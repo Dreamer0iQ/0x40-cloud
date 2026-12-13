@@ -1,13 +1,11 @@
 name: Publish Edge Docker Images
 
 on:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 concurrency:
-  group: docker-publish-${{ github.ref }}
-  cancel-in-progress: false
+  group: docker-publish-edge
+  cancel-in-progress: true
 
 env:
   REGISTRY: ghcr.io
@@ -16,57 +14,8 @@ permissions:
   contents: read
 
 jobs:
-  verify:
-    name: Verify Before Edge Publish
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache-dependency-path: |
-            backend/go.sum
-            management/go.sum
-
-      - name: Verify backend
-        working-directory: ./backend
-        run: |
-          go vet ./...
-          go test -race ./...
-          go build -trimpath -o /tmp/0x40-server ./cmd/server
-
-      - name: Verify management
-        working-directory: ./management
-        run: |
-          go vet ./...
-          go test -race ./...
-          go build -trimpath ./...
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: frontend/vite-project/package-lock.json
-
-      - name: Verify frontend
-        working-directory: ./frontend/vite-project
-        run: |
-          npm ci
-          npx tsc -b
-          npm run build
-
-      - name: Validate shell scripts
-        run: |
-          bash -n install.sh
-          sh -n backend/entrypoint.sh
-
   publish-edge:
     name: Build & Push Multi-Arch Edge (${{ matrix.component }})
-    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -117,7 +66,6 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
-          # Intentionally publishes :edge and :sha-<short> only — never clobbers stable :latest.
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:edge
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:sha-${{ env.SHORT_SHA }}

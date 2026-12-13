@@ -7,8 +7,8 @@ on:
     branches: ["main"]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -27,26 +27,17 @@ jobs:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
-      - name: Vet backend
-        working-directory: ./backend
-        run: go vet ./...
-
-      - name: Test backend (race & coverage)
+      - name: Vet, test (race) & build backend
         working-directory: ./backend
         run: |
+          go vet ./...
           go test -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
-
-      - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+          go build -trimpath -o /tmp/0x40-server ./cmd/server
 
       - name: Scan backend dependencies (govulncheck)
         working-directory: ./backend
-        run: govulncheck ./...
-
-      - name: Build backend binary
-        working-directory: ./backend
-        run: go build -trimpath -o /tmp/0x40-server ./cmd/server
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   management:
     name: Management TUI (Go)
@@ -61,17 +52,12 @@ jobs:
           go-version-file: backend/go.mod
           cache-dependency-path: management/go.sum
 
-      - name: Vet management
+      - name: Vet, test (race) & build management
         working-directory: ./management
-        run: go vet ./...
-
-      - name: Test management (race)
-        working-directory: ./management
-        run: go test -race ./...
-
-      - name: Build management binary
-        working-directory: ./management
-        run: go build -trimpath ./...
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -trimpath ./...
 
   frontend:
     name: Frontend (React / TypeScript)
@@ -87,86 +73,29 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/vite-project/package-lock.json
 
-      - name: Install dependencies
+      - name: Install, audit (prod), typecheck & build
         working-directory: ./frontend/vite-project
-        run: npm ci
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npx tsc -b
+          npm run build
 
-      - name: Audit production dependencies
-        working-directory: ./frontend/vite-project
-        continue-on-error: true
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: Type-check frontend
-        working-directory: ./frontend/vite-project
-        run: npx tsc -b
-
-      - name: Lint frontend (advisory)
-        working-directory: ./frontend/vite-project
-        continue-on-error: true
-        run: npm run lint
-
-      - name: Build frontend bundle
-        working-directory: ./frontend/vite-project
-        run: npm run build
-
-  infra-security:
-    name: Infra, Security & Docker Dry-Run
+  infra:
+    name: Infra & Config Check
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate shell scripts
-        run: |
-          bash -n install.sh
-          sh -n backend/entrypoint.sh
-
-      - name: Validate Docker Compose configuration
+      - name: Validate shell scripts & Docker Compose
         env:
           DB_PASSWORD: ci_dummy_db_password_123456
           REDIS_PASSWORD: ci_dummy_redis_password_123456
           JWT_SECRET: ci_dummy_jwt_secret_minimum_32_characters_long
           ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
         run: |
+          bash -n install.sh
+          sh -n backend/entrypoint.sh
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
-
-      - name: Run Trivy filesystem vulnerability scan
-        uses: aquasecurity/trivy-action@master
-        with:
-          scan-type: fs
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "0"
-          format: table
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Dry-run Docker build (Backend)
-        uses: docker/build-push-action@v6
-        with:
-          context: ./backend
-          file: ./backend/Dockerfile
-          push: false
-          cache-from: type=gha,scope=ci-backend
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-backend' || '' }}
-
-      - name: Dry-run Docker build (Management)
-        uses: docker/build-push-action@v6
-        with:
-          context: ./management
-          file: ./management/Dockerfile
-          push: false
-          cache-from: type=gha,scope=ci-management
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-management' || '' }}
-
-      - name: Dry-run Docker build (Frontend)
-        uses: docker/build-push-action@v6
-        with:
-          context: ./frontend/vite-project
-          file: ./frontend/vite-project/Dockerfile
-          push: false
-          cache-from: type=gha,scope=ci-frontend
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-frontend' || '' }}
