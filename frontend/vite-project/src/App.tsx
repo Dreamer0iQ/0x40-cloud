@@ -7,9 +7,12 @@ import Images from './pages/images/images';
 import Trash from './pages/trash/trash';
 import SharedFiles from './pages/shared/SharedFiles';
 import DownloadPage from './pages/share/DownloadPage';
+import Settings from './pages/settings/Settings';
+import Admin from './pages/admin/Admin';
 import ProtectedRoute from './components/ProtectedRoute';
 import { authService } from './services/authService';
 import { ThemeProvider } from './contexts/ThemeContext';
+import { ToastProvider } from './contexts/toastContext';
 
 function App() {
   const handleLogout = async () => {
@@ -19,60 +22,73 @@ function App() {
 
   return (
     <ThemeProvider>
-      <BrowserRouter>
-        <Routes>
-          {/* Публичные роуты */}
-          <Route path="/login" element={<Login onAuthSuccess={() => {
-            // Перенаправляем на dashboard после успешного входа
-            window.location.href = '/dashboard';
-          }} />} />
+      <ToastProvider>
+        <BrowserRouter>
+          <Routes>
+            {/* Public routes */}
+            <Route path="/login" element={<Login onAuthSuccess={() => {
+              window.location.href = '/dashboard';
+            }} />} />
 
-          {/* Защищенные роуты */}
-          <Route path="/dashboard" element={
-            <ProtectedRoute>
-              <Dashboard onLogout={handleLogout} />
-            </ProtectedRoute>
-          } />
+            {/* Protected routes */}
+            <Route path="/dashboard" element={
+              <ProtectedRoute>
+                <Dashboard onLogout={handleLogout} />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/storage" element={
-            <ProtectedRoute>
-              <Storage onLogout={handleLogout} />
-            </ProtectedRoute>
-          } />
+            <Route path="/storage" element={
+              <ProtectedRoute>
+                <Storage onLogout={handleLogout} />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/favourites" element={
-            <ProtectedRoute>
-              <Favourites />
-            </ProtectedRoute>
-          } />
+            <Route path="/favourites" element={
+              <ProtectedRoute>
+                <Favourites />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/images" element={
-            <ProtectedRoute>
-              <Images />
-            </ProtectedRoute>
-          } />
+            <Route path="/images" element={
+              <ProtectedRoute>
+                <Images />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/trash" element={
-            <ProtectedRoute>
-              <Trash />
-            </ProtectedRoute>
-          } />
+            <Route path="/trash" element={
+              <ProtectedRoute>
+                <Trash />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/shared" element={
-            <ProtectedRoute>
-              <SharedFiles />
-            </ProtectedRoute>
-          } />
+            <Route path="/shared" element={
+              <ProtectedRoute>
+                <SharedFiles />
+              </ProtectedRoute>
+            } />
 
-          <Route path="/share/:token" element={<DownloadPage />} />
+            <Route path="/settings" element={
+              <ProtectedRoute>
+                <Settings />
+              </ProtectedRoute>
+            } />
 
-          {/* Root redirect - всегда идем на dashboard, ProtectedRoute перенаправит на login если не авторизован */}
-          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+            <Route path="/admin" element={
+              <ProtectedRoute requireAdmin>
+                <Admin />
+              </ProtectedRoute>
+            } />
 
-          {/* 404 - редирект на главную */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </BrowserRouter>
+            <Route path="/share/:token" element={<DownloadPage />} />
+
+            {/* Root redirect */}
+            <Route path="/" element={<Navigate to="/dashboard" replace />} />
+
+            {/* 404 fallback */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </BrowserRouter>
+      </ToastProvider>
     </ThemeProvider>
   );
 }

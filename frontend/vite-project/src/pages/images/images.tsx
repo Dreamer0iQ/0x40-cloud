@@ -106,7 +106,7 @@ export default function Images() {
                         title="Images"
                         type="images"
                         refreshTrigger={refreshTrigger}
-                        limit={20}
+                        limit={50}
                     />
                 </div>
                 <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />

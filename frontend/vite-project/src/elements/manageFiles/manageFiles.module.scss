@@ -2,20 +2,24 @@
   background-color: var(--bg-primary);
   padding: 16px;
   margin-top: 70px;
-  min-width: 20%;
+  width: 20%;
+  min-width: 220px;
   position: fixed;
   right: 0;
-  height: 100%;
+  height: calc(100vh - 70px);
+  overflow-y: auto;
+  border-left: 1px solid var(--border-primary);
 
   @media (max-width: 768px) {
     position: relative;
     width: 100%;
+    min-width: 0;
     height: auto;
     margin-top: 0;
+    border-left: none;
     border-bottom: 1px solid var(--border-primary);
     order: -1;
     z-index: 101;
-    /* Ensure it stays above if needed */
   }
 }
 
@@ -28,45 +32,122 @@
 }
 
 .uploadProgress {
-  margin: 12px 10px;
-  padding: 8px;
+  margin: 12px 6px 16px 6px;
+  padding: 12px;
   background-color: var(--bg-secondary);
-  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 
-  .loaderContainer {
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    margin-bottom: 8px;
-  }
+.uploadHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 
-  .progressBar {
-    width: 100%;
-    height: 6px;
-    background-color: var(--bg-tertiary);
-    border-radius: 3px;
-    overflow: hidden;
-    margin-bottom: 6px;
+.loaderInline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
 
-    .progressFill {
-      height: 100%;
-      background: linear-gradient(90deg, #4A9EFF 0%, #5CB3FF 100%);
-      border-radius: 3px;
-      transition: width 0.3s ease;
-    }
-  }
+.uploadCount {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
-  .progressText {
-    font-size: 12px;
-    color: var(--text-secondary);
-    display: block;
-    text-align: center;
+.cancelUploadBtn {
+  background: transparent;
+  border: 1px solid rgba(255, 59, 48, 0.35);
+  color: var(--accent-error);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.2s;
+
+  &:hover {
+    background: rgba(255, 59, 48, 0.12);
+    border-color: var(--accent-error);
   }
 }
 
-.menuItem {
-  margin-left: 10px;
+.uploadItemsList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uploadItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.uploadItemTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.uploadItemName {
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.uploadItemPct {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.progressBar {
   width: 100%;
+  height: 5px;
+  background-color: var(--bg-tertiary);
+  border-radius: 3px;
+  overflow: hidden;
+
+  .progressFill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-primary) 0%, #4A9EFF 100%);
+    border-radius: 3px;
+    transition: width 0.25s ease;
+  }
+}
+
+.uploadItemBytes {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.moreFilesHint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.menuItem {
+  margin-left: 4px;
+  width: calc(100% - 8px);
   display: flex;
   align-items: center;
   gap: 12px;
@@ -76,13 +157,13 @@
   border-radius: 6px;
   cursor: pointer;
   transition: background-color 0.2s ease;
-  color: #B0B0B0;
+  color: var(--text-secondary);
 
   svg {
     width: 20px;
     height: 20px;
     flex-shrink: 0;
-    color: #B0B0B0;
+    color: var(--text-secondary);
     transition: color 0.2s ease;
   }
 

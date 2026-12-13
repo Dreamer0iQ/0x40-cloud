@@ -1,125 +1,332 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"strconv"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/services"
-
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
 type ShareHandler struct {
-	service *services.ShareService
+	service          *services.ShareService
+	cookieSecureMode string
 }
 
-func NewShareHandler(service *services.ShareService) *ShareHandler {
-	return &ShareHandler{service: service}
+func NewShareHandler(service *services.ShareService, cookieSecureMode string) *ShareHandler {
+	return &ShareHandler{
+		service:          service,
+		cookieSecureMode: cookieSecureMode,
+	}
 }
 
-// CreateShare godoc
+func shareAccessCookieName(token string) string {
+	return "share_access_" + token
+}
+
+func (h *ShareHandler) isShareUnlocked(c *gin.Context, token string) bool {
+	cookieVal, err := c.Cookie(shareAccessCookieName(token))
+	if err != nil || cookieVal == "" {
+		return false
+	}
+	return h.service.VerifyShareAccess(token, cookieVal)
+}
+
+func writeShareError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, services.ErrShareNotFound),
+		errors.Is(err, services.ErrFileNotFound),
+		errors.Is(err, services.ErrFolderNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrShareExpired),
+		errors.Is(err, services.ErrShareLimitReached):
+		c.JSON(http.StatusGone, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrShareLocked):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "locked": true})
+	case errors.Is(err, services.ErrSharePreviewDisabled),
+		errors.Is(err, services.ErrAccessDenied):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrShareInvalidPassword):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrInvalidInput):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
+}
+
+func parseOptionalFileIDQuery(c *gin.Context) (*uuid.UUID, bool) {
+	raw := c.Query("file_id")
+	if raw == "" {
+		return nil, true
+	}
+	parsed, err := uuid.Parse(raw)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file_id"})
+		return nil, false
+	}
+	return &parsed, true
+}
+
+// CreateShare creates a public share link for a single file (or folder marker by ID).
 func (h *ShareHandler) CreateShare(c *gin.Context) {
-	userIDRaw, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
-	userID := userIDRaw.(uint)
+
 	fileID, err := uuid.Parse(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid file ID"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
 		return
 	}
 
 	var req models.CreateShareRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	share, err := h.service.CreateShare(userID, fileID, req.Limit, req.ExpiresAt)
+	share, err := h.service.CreateShare(userID, fileID, req)
 	if err != nil {
-		fmt.Printf("CreateShare Error: %v\n", err)
-		if err.Error() == "unauthorized" {
-			c.JSON(http.StatusForbidden, gin.H{"error": "You don't have permission to share this file"})
-			return
-		}
-		if err.Error() == "record not found" {
-			c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeShareError(c, err)
 		return
 	}
 
 	c.JSON(http.StatusCreated, share)
 }
 
-// GetSharedFile godoc
-func (h *ShareHandler) GetSharedFile(c *gin.Context) {
-	token := c.Param("token")
-	share, err := h.service.GetSharedFile(token)
+// CreateFolderShare creates a public share link for a virtual folder.
+func (h *ShareHandler) CreateFolderShare(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	var req models.CreateFolderShareRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
+		return
+	}
+
+	share, err := h.service.CreateFolderShare(userID, req)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		writeShareError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, share)
+
+	c.JSON(http.StatusCreated, share)
 }
 
-// DownloadSharedFile godoc
-func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
-	token := c.Param("token")
-	share, err := h.service.GetSharedFile(token)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		return
-	}
-
-	// headers
-	c.Header("Content-Description", "File Transfer")
-	c.Header("Content-Transfer-Encoding", "binary")
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", share.File.OriginalName))
-	c.Header("Content-Type", share.File.MimeType)
-	c.Header("Content-Length", fmt.Sprintf("%d", share.File.Size))
-
-	if _, err := h.service.DownloadSharedFile(token, c.Writer); err != nil {
-		fmt.Printf("Error downloading shared file: %v\n", err)
-	}
-}
-
-// RevokeShare godoc
-func (h *ShareHandler) RevokeShare(c *gin.Context) {
-	userIDRaw, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
-		return
-	}
-	userID := userIDRaw.(uint)
-	token := c.Param("token")
-
-	if err := h.service.RevokeShare(userID, token); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"message": "Share revoked"})
-}
-
-// ListShares godoc
+// ListShares returns all share links created by the authenticated user.
 func (h *ShareHandler) ListShares(c *gin.Context) {
-	userIDRaw, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
-	userID := userIDRaw.(uint)
+
 	shares, err := h.service.ListUserShares(userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeShareError(c, err)
 		return
 	}
 
 	c.JSON(http.StatusOK, shares)
+}
+
+// RevokeShare deletes a share link owned by the authenticated user.
+func (h *ShareHandler) RevokeShare(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	token := c.Param("token")
+	if err := h.service.RevokeShare(userID, token); err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "share revoked"})
+}
+
+// GetSharedFile returns safe public share metadata without leaking internal keys or emails.
+func (h *ShareHandler) GetSharedFile(c *gin.Context) {
+	token := c.Param("token")
+	unlocked := h.isShareUnlocked(c, token)
+
+	info, err := h.service.GetPublicShareInfo(token, unlocked)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, info)
+}
+
+// UnlockShare validates a share password and sets a signed httpOnly share_access_<token> cookie.
+func (h *ShareHandler) UnlockShare(c *gin.Context) {
+	token := c.Param("token")
+
+	var req struct {
+		Password string `json:"password" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
+		return
+	}
+
+	if err := h.service.VerifySharePassword(token, req.Password); err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	signedVal := h.service.SignShareAccess(token)
+	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
+
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     shareAccessCookieName(token),
+		Value:    signedVal,
+		Path:     "/",
+		MaxAge:   86400,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	c.JSON(http.StatusOK, gin.H{"unlocked": true})
+}
+
+// PreviewSharedFile streams an inline preview (with HTTP Range 206 support) for a shared file
+// or a specific ?file_id= inside a shared folder, enforcing password unlock and allow_preview.
+func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
+	token := c.Param("token")
+	fileID, ok := parseOptionalFileIDQuery(c)
+	if !ok {
+		return
+	}
+	unlocked := h.isShareUnlocked(c, token)
+
+	target, err := h.service.ResolvePublicShareTarget(token, fileID, unlocked, false)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	byteRange, hasRange, rangeErr := utils.ParseRangeHeader(c.GetHeader("Range"), target.File.Size)
+	if rangeErr != nil {
+		c.Header("Content-Range", fmt.Sprintf("bytes */%d", target.File.Size))
+		c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+
+	mimeType := target.File.MimeType
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	c.Header("Content-Type", mimeType)
+	c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.File.OriginalName))
+	c.Header("Accept-Ranges", "bytes")
+	c.Header("X-Content-Type-Options", "nosniff")
+	if mimeType == "image/svg+xml" {
+		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
+
+	if hasRange && byteRange != nil {
+		contentLen := byteRange.End - byteRange.Start + 1
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, target.File.Size))
+		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
+		c.Status(http.StatusPartialContent)
+	} else {
+		c.Header("Content-Length", strconv.FormatInt(target.File.Size, 10))
+		c.Status(http.StatusOK)
+	}
+
+	if err := h.service.StreamTarget(c.Request.Context(), target, byteRange, c.Writer); err != nil {
+		log.Printf("Warning: preview shared file %s failed: %v", token, err)
+	}
+}
+
+// DownloadSharedFile atomically increments the share download counter and streams either
+// a single file (with HTTP Range support), a specific ?file_id= inside a shared folder,
+// or the entire shared folder recursively as a ZIP archive.
+func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
+	token := c.Param("token")
+	fileID, ok := parseOptionalFileIDQuery(c)
+	if !ok {
+		return
+	}
+	unlocked := h.isShareUnlocked(c, token)
+
+	target, err := h.service.ResolvePublicShareTarget(token, fileID, unlocked, true)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	var byteRange *utils.ByteRange
+	var hasRange bool
+	if !target.IsZip {
+		var rangeErr error
+		byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), target.File.Size)
+		if rangeErr != nil {
+			c.Header("Content-Range", fmt.Sprintf("bytes */%d", target.File.Size))
+			c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+	}
+
+	// Atomically enforce limit & expiration BEFORE sending headers/bytes.
+	if err := h.service.ConsumeDownloadSlot(token); err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	if target.IsZip {
+		zipName := "folder.zip"
+		if target.FolderName != "" {
+			zipName = target.FolderName + ".zip"
+		}
+		c.Header("Content-Type", "application/zip")
+		c.Header("Content-Disposition", utils.FormatContentDisposition(false, zipName))
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Status(http.StatusOK)
+
+		if err := h.service.StreamTarget(c.Request.Context(), target, nil, c.Writer); err != nil {
+			log.Printf("Warning: download shared folder zip %s failed: %v", token, err)
+		}
+		return
+	}
+
+	mimeType := target.File.MimeType
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	c.Header("Content-Type", mimeType)
+	c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
+	c.Header("Accept-Ranges", "bytes")
+	c.Header("X-Content-Type-Options", "nosniff")
+
+	if hasRange && byteRange != nil {
+		contentLen := byteRange.End - byteRange.Start + 1
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, target.File.Size))
+		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
+		c.Status(http.StatusPartialContent)
+	} else {
+		c.Header("Content-Length", strconv.FormatInt(target.File.Size, 10))
+		c.Status(http.StatusOK)
+	}
+
+	if err := h.service.StreamTarget(c.Request.Context(), target, byteRange, c.Writer); err != nil {
+		log.Printf("Warning: download shared file %s failed: %v", token, err)
+	}
 }

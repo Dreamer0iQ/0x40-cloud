@@ -165,6 +165,22 @@
   }
 }
 
+.twoFaSubtitle {
+  font-size: 0.9rem;
+  color: #B0B0B0;
+  text-align: center;
+  margin: -1.25rem 0 1.5rem 0;
+  line-height: 1.5;
+}
+
+.totpInput {
+  text-align: center;
+  letter-spacing: 0.28em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 1.25rem !important;
+  font-weight: 600;
+}
+
 // Сообщение об ошибке
 .error {
   background: rgba(255, 59, 48, 0.1);

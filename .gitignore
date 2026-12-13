@@ -1,19 +1,35 @@
-/frontend/node_modules
-frontend/.DS_Store
-frontend/source_design.png
-/backend/storage
-backend/.DS_Store
-.DS_Store
-.DS_Store
+# Environment files (never commit real secrets)
+.env
+.env.*
+*.env
+!.env.example
+!**/.env.example
+
+# Compiled binaries & build artifacts
+backend/server
+backend/bin/
 management/management
-backend/server
-backend/server
-SECURITY.md
-security_audit/run_audit.sh
-security_audit/pentest_suite.py
-security_audit/audit_setup.sh
-security_audit/audit_results.txt
-security_audit/__pycache__/pentest_suite.cpython-314.pyc
+*.exe
+*.out
+
+# Storage, logs & temporary files
+backend/storage/
+tmp/
+*.log
+
+# Node.js / Frontend
+node_modules/
+dist/
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Audit artifacts & scratch reports
 audit_results.txt
-frontend/logo/logo_full_color.svg
+security_audit/
 /report

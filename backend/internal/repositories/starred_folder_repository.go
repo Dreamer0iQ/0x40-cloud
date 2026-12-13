@@ -1,7 +1,7 @@
 package repositories
 
 import (
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"gorm.io/gorm"
 )
 
@@ -21,6 +21,10 @@ func (r *StarredFolderRepository) Delete(userID uint, folderPath string) error {
 	return r.db.Where("user_id = ? AND folder_path = ?", userID, folderPath).Delete(&models.StarredFolder{}).Error
 }
 
+func (r *StarredFolderRepository) DeleteByUserID(userID uint) error {
+	return r.db.Where("user_id = ?", userID).Delete(&models.StarredFolder{}).Error
+}
+
 func (r *StarredFolderRepository) IsStarred(userID uint, folderPath string) (bool, error) {
 	var count int64
 	err := r.db.Model(&models.StarredFolder{}).Where("user_id = ? AND folder_path = ?", userID, folderPath).Count(&count).Error
@@ -31,13 +35,17 @@ func (r *StarredFolderRepository) IsStarred(userID uint, folderPath string) (boo
 }
 
 func (r *StarredFolderRepository) GetStarredMap(userID uint, folderPaths []string) (map[string]bool, error) {
+	result := make(map[string]bool)
+	if len(folderPaths) == 0 {
+		return result, nil
+	}
+
 	var starredFolders []models.StarredFolder
 	err := r.db.Where("user_id = ? AND folder_path IN ?", userID, folderPaths).Find(&starredFolders).Error
 	if err != nil {
 		return nil, err
 	}
 
-	result := make(map[string]bool)
 	for _, sf := range starredFolders {
 		result[sf.FolderPath] = true
 	}

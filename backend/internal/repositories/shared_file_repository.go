@@ -1,8 +1,8 @@
 package repositories
 
 import (
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -15,21 +15,29 @@ func NewSharedFileRepository(db *gorm.DB) *SharedFileRepository {
 }
 
 func (r *SharedFileRepository) Create(share *models.SharedFile) error {
-	return r.db.Create(share).Error
+	if err := r.db.Create(share).Error; err != nil {
+		return err
+	}
+	share.HasPassword = share.PasswordHash != ""
+	return nil
 }
 
 func (r *SharedFileRepository) GetByToken(token string) (*models.SharedFile, error) {
 	var share models.SharedFile
-	if err := r.db.Preload("File").Preload("User").Where("token = ?", token).First(&share).Error; err != nil {
+	if err := r.db.Preload("File").Where("token = ?", token).First(&share).Error; err != nil {
 		return nil, err
 	}
+	share.HasPassword = share.PasswordHash != ""
 	return &share, nil
 }
 
 func (r *SharedFileRepository) GetByUserID(userID uint) ([]models.SharedFile, error) {
 	var shares []models.SharedFile
-	if err := r.db.Preload("File").Where("user_id = ?", userID).Order("created_at desc").Find(&shares).Error; err != nil {
+	if err := r.db.Preload("File").Where("user_id = ?", userID).Order("created_at DESC").Find(&shares).Error; err != nil {
 		return nil, err
+	}
+	for i := range shares {
+		shares[i].HasPassword = shares[i].PasswordHash != ""
 	}
 	return shares, nil
 }
@@ -38,6 +46,25 @@ func (r *SharedFileRepository) Delete(token string) error {
 	return r.db.Where("token = ?", token).Delete(&models.SharedFile{}).Error
 }
 
-func (r *SharedFileRepository) IncrementDownloads(token string) error {
-	return r.db.Model(&models.SharedFile{}).Where("token = ?", token).UpdateColumn("downloads", gorm.Expr("downloads + ?", 1)).Error
+func (r *SharedFileRepository) DeleteByFileID(fileID uuid.UUID) error {
+	return r.db.Where("file_id = ?", fileID).Delete(&models.SharedFile{}).Error
+}
+
+func (r *SharedFileRepository) DeleteByFileIDs(fileIDs []uuid.UUID) error {
+	if len(fileIDs) == 0 {
+		return nil
+	}
+	return r.db.Where("file_id IN ?", fileIDs).Delete(&models.SharedFile{}).Error
+}
+
+// TryIncrementDownloads atomically increments the download counter only if the share
+// is within its download limit and has not expired, eliminating TOCTOU races.
+func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error) {
+	res := r.db.Model(&models.SharedFile{}).
+		Where(`token = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > NOW())`, token).
+		UpdateColumn("downloads", gorm.Expr("downloads + 1"))
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
 }

@@ -1,10 +1,11 @@
 #!/bin/sh
 set -e
 
-# Ensure storage directory exists and has correct permissions
-mkdir -p /app/storage
-chown -R appuser:appuser /app/storage
-chmod -R 755 /app/storage
+STORAGE_DIR="${STORAGE_PATH:-/app/storage}"
+UPLOAD_DIR="${TEMP_UPLOAD_DIR:-/tmp/0x40-uploads}"
 
-# Switch to appuser and run the server
+mkdir -p "$STORAGE_DIR" "$UPLOAD_DIR"
+chown -R appuser:appuser "$STORAGE_DIR" "$UPLOAD_DIR"
+chmod 700 "$STORAGE_DIR" "$UPLOAD_DIR"
+
 exec su-exec appuser ./server

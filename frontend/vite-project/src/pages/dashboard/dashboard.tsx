@@ -112,7 +112,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                 <SearchBar></SearchBar>
                 <div className={styles.container}>
                     <div style={{ marginBottom: '24px' }}>
-                        <StorageWidget />
+                        <StorageWidget refreshTrigger={refreshTrigger} />
                     </div>
 
                     {/* Недавние файлы */}

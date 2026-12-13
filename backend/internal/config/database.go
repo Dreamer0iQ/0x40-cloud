@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -35,7 +35,6 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 
 	log.Println("✓ Database connected successfully")
 
-	// Запускаем миграции
 	if err := runMigrations(db); err != nil {
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
@@ -48,9 +47,12 @@ func runMigrations(db *gorm.DB) error {
 
 	if err := db.AutoMigrate(
 		&models.User{},
+		&models.Session{},
+		&models.SystemSetting{},
 		&models.File{},
 		&models.StarredFile{},
 		&models.StarredFolder{},
+		&models.SharedFile{},
 	); err != nil {
 		return err
 	}

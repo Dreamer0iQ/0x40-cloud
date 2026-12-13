@@ -1,19 +1,27 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/config"
-	"github.com/bhop_dynasty/0x40_cloud/internal/handlers"
-	"github.com/bhop_dynasty/0x40_cloud/internal/middleware"
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/repositories"
-	"github.com/bhop_dynasty/0x40_cloud/internal/services"
-	"github.com/gin-contrib/cors"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/gin-gonic/gin"
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	cfg := config.Load()
 	log.Println("✓ Configuration loaded")
 
@@ -26,45 +34,106 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize Redis: %v", err)
 	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("Warning: failed to close Redis client: %v", err)
+		}
+	}()
+
+	storageCtx, storageCancel := context.WithTimeout(ctx, 15*time.Second)
+	storageBackend, err := storage.NewFromConfig(storageCtx, cfg.Storage)
+	if err != nil {
+		storageCancel()
+		log.Fatalf("Failed to initialize storage backend (%s): %v", cfg.Storage.Backend, err)
+	}
+	if err := storageBackend.HealthCheck(storageCtx); err != nil {
+		storageCancel()
+		log.Fatalf("Storage backend health check failed (%s): %v", storageBackend.Name(), err)
+	}
+	storageCancel()
+	log.Printf("✓ Storage backend ready (%s)", storageBackend.Name())
 
 	if cfg.Server.Env == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.Logger(), gin.Recovery())
+	r.MaxMultipartMemory = 32 << 20 // 32 MiB before spilling to disk
 
-	corsConfig := cors.DefaultConfig()
-	corsConfig.AllowOrigins = cfg.CORS.AllowedOrigins
-	corsConfig.AllowCredentials = true
-	corsConfig.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization"}
-	corsConfig.AllowMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
-	r.Use(cors.New(corsConfig))
+	// Trust RFC1918 / loopback reverse proxies (e.g. Caddy in Docker network)
+	if err := r.SetTrustedProxies([]string{
+		"127.0.0.1/8",
+		"::1/128",
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+	}); err != nil {
+		log.Printf("Warning: failed to set trusted proxies: %v", err)
+	}
+
+	r.Use(middleware.SecurityHeadersMiddleware())
+	r.Use(middleware.CORSMiddleware(cfg))
 
 	// Repositories
 	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
 	fileRepo := repositories.NewFileRepository(db)
 	starredRepo := repositories.NewStarredFileRepository(db)
 	starredFolderRepo := repositories.NewStarredFolderRepository(db)
 	sharedFileRepo := repositories.NewSharedFileRepository(db)
 
 	// Services
-	authService := services.NewAuthService(userRepo, cfg)
-	fileService, err := services.NewFileService(fileRepo, starredRepo, starredFolderRepo, cfg.Storage.Path, cfg.Storage.EncryptionKey, cfg.Storage.Limit, cfg.Storage.MaxUploadSize)
+	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
+	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
+
+	thumbnailService, err := services.NewThumbnailService(storageBackend, cfg.Storage.EncryptionKeyBytes)
+	if err != nil {
+		log.Fatalf("Failed to initialize thumbnail service: %v", err)
+	}
+
+	fileService, err := services.NewFileService(
+		fileRepo,
+		starredRepo,
+		starredFolderRepo,
+		storageBackend,
+		cfg.Storage.EncryptionKeyBytes,
+		settingsService,
+		thumbnailService,
+	)
 	if err != nil {
 		log.Fatalf("Failed to initialize file service: %v", err)
 	}
+
+	uploadService, err := services.NewUploadService(redisClient, fileService, settingsService, cfg.Storage.TempUploadDir)
+	if err != nil {
+		log.Fatalf("Failed to initialize upload service: %v", err)
+	}
+
 	activityService := services.NewActivityService(redisClient, fileRepo)
-	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService)
+	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
+	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
 
 	// Handlers
 	authHandler := handlers.NewAuthHandler(authService)
+	adminHandler := handlers.NewAdminHandler(adminService)
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
-	shareHandler := handlers.NewShareHandler(shareService)
+	uploadHandler := handlers.NewUploadHandler(uploadService)
+	shareHandler := handlers.NewShareHandler(shareService, cfg.Server.CookieSecure)
+
+	// Rate limiters
+	authLimiter := middleware.RateLimitMiddleware(redisClient, "auth", 15, time.Minute)
+	shareUnlockLimiter := middleware.RateLimitMiddleware(redisClient, "share_unlock", 8, time.Minute)
+	publicShareLimiter := middleware.RateLimitMiddleware(redisClient, "public_share", 60, time.Minute)
+	apiLimiter := middleware.RateLimitMiddleware(redisClient, "api", 300, time.Minute)
 
 	healthHandler := func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"status":  "ok",
-			"message": "0x40 cloud API is running",
+		c.JSON(http.StatusOK, gin.H{
+			"status":          "ok",
+			"version":         "2.0.0",
+			"storage_backend": storageBackend.Name(),
+			"message":         "0x40 cloud API is running",
 		})
 	}
 	r.GET("/health", healthHandler)
@@ -72,31 +141,53 @@ func main() {
 
 	api := r.Group("/api")
 	{
+		// Public Auth endpoints
 		auth := api.Group("/auth")
 		{
-			auth.POST("/register", authHandler.Register)
-			auth.POST("/login", authHandler.Login)
+			auth.POST("/register", authLimiter, authHandler.Register)
+			auth.POST("/login", authLimiter, authHandler.Login)
+			auth.POST("/login/2fa", authLimiter, authHandler.Login2FA)
 			auth.POST("/logout", authHandler.Logout)
+			auth.GET("/registration-status", authHandler.GetRegistrationStatus)
 		}
 
-		// Public share routes
+		// Public Share endpoints
 		public := api.Group("/public")
 		{
-			public.GET("/share/:token", shareHandler.GetSharedFile)
-			public.GET("/share/:token/download", shareHandler.DownloadSharedFile)
+			public.GET("/share/:token", publicShareLimiter, shareHandler.GetSharedFile)
+			public.POST("/share/:token/unlock", shareUnlockLimiter, shareHandler.UnlockShare)
+			public.GET("/share/:token/preview", publicShareLimiter, shareHandler.PreviewSharedFile)
+			public.GET("/share/:token/download", publicShareLimiter, shareHandler.DownloadSharedFile)
 		}
 
+		// Protected endpoints (authenticated users)
 		protected := api.Group("")
-		protected.Use(middleware.AuthMiddleware(authService))
+		protected.Use(apiLimiter, middleware.AuthMiddleware(authService))
 		{
+			// Account, Sessions & 2FA
 			protected.GET("/auth/me", authHandler.GetMe)
+			protected.POST("/auth/change-password", authHandler.ChangePassword)
+			protected.GET("/auth/sessions", authHandler.ListSessions)
+			protected.DELETE("/auth/sessions/:id", authHandler.RevokeSession)
+			protected.DELETE("/auth/sessions", authHandler.RevokeOtherSessions)
+			protected.POST("/auth/2fa/setup", authHandler.Setup2FA)
+			protected.POST("/auth/2fa/verify", authHandler.Verify2FA)
+			protected.POST("/auth/2fa/disable", authHandler.Disable2FA)
 
-			// Share management routes
+			// Share management
 			protected.POST("/files/:id/share", shareHandler.CreateShare)
+			protected.POST("/files/folder/share", shareHandler.CreateFolderShare)
 			protected.GET("/shares", shareHandler.ListShares)
 			protected.DELETE("/shares/:token", shareHandler.RevokeShare)
 
-			// File routes - специфичные роуты должны идти ПЕРЕД :id параметрами
+			// Chunked Resumable Uploads (must precede /files/:id)
+			protected.POST("/files/uploads/init", uploadHandler.InitUpload)
+			protected.PUT("/files/uploads/:upload_id/chunks/:index", uploadHandler.UploadChunk)
+			protected.GET("/files/uploads/:upload_id/status", uploadHandler.GetUploadStatus)
+			protected.POST("/files/uploads/:upload_id/complete", uploadHandler.CompleteUpload)
+			protected.DELETE("/files/uploads/:upload_id", uploadHandler.CancelUpload)
+
+			// File & Folder routes (static routes before :id)
 			protected.POST("/files/upload", fileHandler.Upload)
 			protected.GET("/files/storage", fileHandler.GetStorageStats)
 			protected.GET("/files", fileHandler.GetUserFiles)
@@ -107,37 +198,77 @@ func main() {
 			protected.GET("/files/starred", fileHandler.GetStarredFiles)
 			protected.GET("/files/search", fileHandler.SearchFiles)
 			protected.GET("/files/trash", fileHandler.GetDeletedFiles)
+			protected.DELETE("/files/trash", fileHandler.EmptyTrash)
 			protected.GET("/files/download-folder", fileHandler.DownloadFolder)
 			protected.POST("/files/folder", fileHandler.CreateFolder)
+			protected.PATCH("/files/folder/rename", fileHandler.RenameFolder)
 			protected.DELETE("/files/folder", fileHandler.DeleteFolder)
 			protected.POST("/files/folder/star", fileHandler.ToggleStarredFolder)
+			protected.POST("/files/batch", fileHandler.BatchAction)
+			protected.POST("/files/batch/download", fileHandler.BatchDownload)
 
+			// Per-file routes
 			protected.POST("/files/:id/star", fileHandler.ToggleStarred)
 			protected.GET("/files/:id/download", fileHandler.DownloadFile)
+			protected.GET("/files/:id/thumbnail", fileHandler.GetThumbnail)
 			protected.PATCH("/files/:id/rename", fileHandler.RenameFile)
 			protected.PATCH("/files/:id/move", fileHandler.MoveFile)
 			protected.DELETE("/files/:id", fileHandler.DeleteFile)
 			protected.POST("/files/:id/restore", fileHandler.RestoreFile)
 			protected.DELETE("/files/:id/permanent", fileHandler.DeleteFilePermanently)
+
+			// Admin routes
+			admin := protected.Group("/admin")
+			admin.Use(middleware.AdminMiddleware())
+			{
+				admin.GET("/stats", adminHandler.GetStats)
+				admin.GET("/users", adminHandler.ListUsers)
+				admin.PATCH("/users/:id", adminHandler.UpdateUser)
+				admin.DELETE("/users/:id", adminHandler.DeleteUser)
+				admin.GET("/settings", adminHandler.GetSettings)
+				admin.PATCH("/settings", adminHandler.UpdateSettings)
+			}
 		}
 	}
 
-	// Логируем все зарегистрированные роуты
-	log.Println("📋 Registered routes:")
-	for _, route := range r.Routes() {
-		log.Printf("   %s %s", route.Method, route.Path)
+	// Periodic cleanup of expired sessions
+	go func() {
+		ticker := time.NewTicker(1 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if deleted, err := sessionRepo.DeleteExpired(); err != nil {
+					log.Printf("Warning: expired session cleanup failed: %v", err)
+				} else if deleted > 0 {
+					log.Printf("Cleaned up %d expired sessions", deleted)
+				}
+			}
+		}
+	}()
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Server.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("🚀 Server starting on port %s...", cfg.Server.Port)
-	log.Printf("📍 Environment: %s", cfg.Server.Env)
-	log.Printf("🌐 CORS allowed origins: %v", cfg.CORS.AllowedOrigins)
-	log.Printf("💾 Storage path: %s", cfg.Storage.Path)
-	// Инициализация базы данных
-	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.StarredFile{}, &models.StarredFolder{}, &models.SharedFile{}); err != nil {
-		log.Fatal("Failed to migrate database:", err)
-	}
+	go func() {
+		log.Printf("🚀 0x40 Cloud v2 starting on :%s (env=%s, storage=%s)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server failed: %v", err)
+		}
+	}()
 
-	if err := r.Run(":" + cfg.Server.Port); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+	<-ctx.Done()
+	log.Println("Shutting down server gracefully...")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Forced server shutdown: %v", err)
 	}
+	log.Println("✓ Server stopped")
 }

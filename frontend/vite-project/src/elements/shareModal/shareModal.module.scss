@@ -4,48 +4,78 @@
     left: 0;
     right: 0;
     bottom: 0;
-    background-color: rgba(0, 0, 0, 0.5);
+    background-color: rgba(0, 0, 0, 0.55);
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 1000;
-    backdrop-filter: blur(4px);
+    z-index: 1050;
+    backdrop-filter: blur(5px);
+    padding: 16px;
 }
 
 .modal {
     background-color: var(--bg-secondary);
     border-radius: 16px;
     width: 100%;
-    max-width: 440px;
+    max-width: 460px;
     padding: 24px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
-    border: 1px solid var(--border-color);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-primary);
 }
 
 .header {
     display: flex;
     justify-content: space-between;
-    align-items: center;
+    align-items: flex-start;
+    gap: 12px;
     margin-bottom: 20px;
 
+    .titleWrap {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        flex: 1;
+    }
+
     h2 {
-        font-size: 20px;
+        font-size: 18px;
         font-weight: 600;
         margin: 0;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
+}
+
+.typeBadge {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(0, 96, 255, 0.14);
+    color: var(--accent-primary);
+    flex-shrink: 0;
 }
 
 .closeButton {
     background: none;
     border: none;
-    padding: 4px;
+    padding: 6px;
     cursor: pointer;
     color: var(--text-secondary);
-    border-radius: 50%;
+    border-radius: 8px;
     transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
 
     &:hover {
-        background-color: rgba(0, 0, 0, 0.05);
+        background-color: var(--bg-tertiary);
         color: var(--text-primary);
     }
 }
@@ -62,55 +92,186 @@
     gap: 8px;
 
     label {
-        font-size: 14px;
+        font-size: 13px;
         font-weight: 500;
         color: var(--text-secondary);
     }
 
     input {
+        width: 100%;
         padding: 10px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--border-color);
+        border-radius: 10px;
+        border: 1px solid var(--border-secondary);
         background-color: var(--bg-primary);
         color: var(--text-primary);
         font-size: 14px;
         outline: none;
-        transition: border-color 0.2s;
+        transition: border-color 0.2s, box-shadow 0.2s;
+
+        &::placeholder {
+            color: var(--text-muted);
+        }
 
         &:focus {
-            border-color: var(--accent-color);
+            border-color: var(--accent-primary);
+            box-shadow: 0 0 0 3px rgba(0, 96, 255, 0.15);
         }
+    }
+}
+
+.inputWrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+
+    input {
+        padding-right: 58px;
+    }
+}
+
+.eyeBtn {
+    position: absolute;
+    right: 10px;
+    background: none;
+    border: none;
+    color: var(--text-tertiary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 4px 6px;
+
+    &:hover {
+        color: var(--text-primary);
+    }
+}
+
+.presetsRow {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+}
+
+.presetBtn {
+    padding: 8px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border-secondary);
+    background-color: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+
+    &:hover {
+        border-color: var(--border-hover);
+        color: var(--text-primary);
+    }
+
+    &.presetActive {
+        background-color: var(--accent-primary);
+        border-color: var(--accent-primary);
+        color: #ffffff;
+    }
+}
+
+.toggleRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 10px;
+    cursor: pointer;
+    position: relative;
+}
+
+.toggleInfo {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.toggleTitle {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.toggleDesc {
+    font-size: 12px;
+    color: var(--text-tertiary);
+}
+
+.toggleInput {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.toggleTrack {
+    width: 42px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-secondary);
+    position: relative;
+    transition: background-color 0.2s ease;
+    flex-shrink: 0;
+
+    &::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 50%;
+        background: #ffffff;
+        transition: transform 0.2s ease;
+    }
+}
+
+.toggleInput:checked + .toggleTrack {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+
+    &::after {
+        transform: translateX(18px);
     }
 }
 
 .actions {
     display: flex;
     justify-content: flex-end;
-    gap: 12px;
-    margin-top: 24px;
+    gap: 10px;
+    margin-top: 22px;
 }
 
 .cancelButton {
     padding: 10px 16px;
-    border-radius: 8px;
-    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    border: 1px solid var(--border-secondary);
     background: transparent;
     color: var(--text-primary);
+    font-size: 14px;
     font-weight: 500;
     cursor: pointer;
     transition: all 0.2s;
 
     &:hover {
-        background-color: rgba(0, 0, 0, 0.05);
+        background-color: var(--bg-tertiary);
     }
 }
 
 .submitButton {
-    padding: 10px 16px;
-    border-radius: 8px;
+    padding: 10px 18px;
+    border-radius: 10px;
     border: none;
-    background-color: #000;
-    color: #fff;
+    background-color: var(--accent-primary);
+    color: #ffffff;
+    font-size: 14px;
     font-weight: 500;
     cursor: pointer;
     transition: all 0.2s;
@@ -118,30 +279,61 @@
     align-items: center;
     gap: 8px;
 
-    &:hover {
-        opacity: 0.9;
-        transform: translateY(-1px);
+    &:hover:not(:disabled) {
+        background-color: var(--accent-primary-hover);
     }
 
     &:disabled {
-        opacity: 0.5;
+        opacity: 0.55;
         cursor: not-allowed;
-        transform: none;
     }
 }
 
 .result {
-    margin-top: 20px;
-    padding: 16px;
-    background-color: rgba(0, 255, 0, 0.05);
-    border: 1px solid rgba(0, 255, 0, 0.2);
-    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
 
-    p {
-        margin: 0 0 8px 0;
-        font-size: 14px;
-        color: var(--text-secondary);
-    }
+.qrSection {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 18px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 12px;
+}
+
+.qrBox {
+    background: #ffffff;
+    padding: 12px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.qrHint {
+    font-size: 12px;
+    color: var(--text-tertiary);
+}
+
+.metaPills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    justify-content: center;
+}
+
+.pill {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    padding: 4px 10px;
+    border-radius: 999px;
 }
 
 .linkGroup {
@@ -150,25 +342,30 @@
 
     input {
         flex: 1;
-        padding: 8px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--border-color);
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border-secondary);
         background-color: var(--bg-primary);
         color: var(--text-primary);
         font-size: 13px;
+        outline: none;
     }
 
     button {
-        padding: 8px 12px;
-        border-radius: 8px;
-        border: 1px solid var(--border-color);
-        background-color: var(--bg-primary);
+        padding: 10px 16px;
+        border-radius: 10px;
+        border: 1px solid var(--border-secondary);
+        background-color: var(--bg-tertiary);
+        color: var(--text-primary);
+        font-size: 13px;
+        font-weight: 500;
         cursor: pointer;
         transition: all 0.2s;
+        white-space: nowrap;
 
         &:hover {
-            background-color: var(--bg-secondary);
-            border-color: var(--accent-color);
+            border-color: var(--accent-primary);
+            color: var(--accent-primary);
         }
     }
 }

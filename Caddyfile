@@ -1,0 +1,45 @@
+# 0x40 Cloud v2 — Production Caddy 2 Configuration
+# Set DOMAIN=cloud.example.com in .env for automatic HTTPS (Let's Encrypt / ZeroSSL),
+# or leave DOMAIN=:80 for plain HTTP access by IP / localhost.
+
+{$DOMAIN::80} {
+	# Allow large direct & chunked uploads (backend enforces MAX_UPLOAD_SIZE, default 5GB)
+	request_body {
+		max_size 6GB
+	}
+
+	# Security headers
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		-Server
+	}
+
+	# Enable HSTS automatically when served over HTTPS
+	@https protocol https
+	header @https Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	# Backend API & health check — streaming enabled, long timeouts for large transfers
+	@api {
+		path /api /api/* /health
+	}
+	handle @api {
+		reverse_proxy backend:8080 {
+			flush_interval -1
+			transport http {
+				dial_timeout 30s
+				response_header_timeout 10m
+				read_timeout 30m
+				write_timeout 30m
+			}
+		}
+	}
+
+	# Frontend SPA (non-root nginx unprivileged on port 8080)
+	handle {
+		encode zstd gzip
+		reverse_proxy frontend:8080
+	}
+}

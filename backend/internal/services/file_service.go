@@ -2,269 +2,378 @@ package services
 
 import (
 	"archive/zip"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
-	"os"
+	"path"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"time"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+var (
+	ErrFileNotFound      = errors.New("file not found")
+	ErrAccessDenied      = errors.New("access denied")
+	ErrFileTooLarge      = errors.New("file exceeds maximum upload size")
+	ErrQuotaExceeded     = errors.New("storage quota exceeded")
+	ErrFolderExists      = errors.New("folder already exists")
+	ErrFolderNotFound    = errors.New("folder not found")
+	ErrInvalidInput      = errors.New("invalid input")
+	ErrThumbnailNotFound = errors.New("thumbnail not found")
+)
+
+const (
+	syncThumbnailSizeThreshold = 5 * 1024 * 1024 // <= 5 MiB generated inline with short timeout
+)
+
+// Compile-time check that FileService implements FileAdminProvider.
+var _ FileAdminProvider = (*FileService)(nil)
 
 type FileService struct {
 	fileRepo          *repositories.FileRepository
 	starredRepo       *repositories.StarredFileRepository
 	starredFolderRepo *repositories.StarredFolderRepository
-	storageDir        string
-	encryptionKey     []byte // 32 bytes для AES-256
-	storageLimit      int64
-	maxUploadSize     int64
+	storageBackend    storage.Backend
+	kek               []byte
+	quotaProvider     QuotaProvider
+	thumbnailService  *ThumbnailService
 }
 
-func NewFileService(fileRepo *repositories.FileRepository, starredRepo *repositories.StarredFileRepository, starredFolderRepo *repositories.StarredFolderRepository, storageDir string, encryptionKey string, storageLimit int64, maxUploadSize int64) (*FileService, error) {
-	// Убеждаемся, что ключ имеет правильную длину (32 байта для AES-256)
-	key := []byte(encryptionKey)
-	if len(key) != 32 {
-		return nil, fmt.Errorf("encryption key must be exactly 32 bytes, got %d", len(key))
+func NewFileService(
+	fileRepo *repositories.FileRepository,
+	starredRepo *repositories.StarredFileRepository,
+	starredFolderRepo *repositories.StarredFolderRepository,
+	storageBackend storage.Backend,
+	kek []byte,
+	quotaProvider QuotaProvider,
+	thumbnailService *ThumbnailService,
+) (*FileService, error) {
+	if storageBackend == nil {
+		return nil, errors.New("file service: storage backend is nil")
 	}
-
-	// Создаем директорию для хранения, если её нет
-	if err := os.MkdirAll(storageDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create storage directory: %w", err)
+	if len(kek) != 32 {
+		return nil, fmt.Errorf("file service: encryption key must be exactly 32 bytes, got %d", len(kek))
 	}
+	keyCopy := make([]byte, len(kek))
+	copy(keyCopy, kek)
 
 	return &FileService{
 		fileRepo:          fileRepo,
 		starredRepo:       starredRepo,
 		starredFolderRepo: starredFolderRepo,
-		storageDir:        storageDir,
-		encryptionKey:     key,
-		storageLimit:      storageLimit,
-		maxUploadSize:     maxUploadSize,
+		storageBackend:    storageBackend,
+		kek:               keyCopy,
+		quotaProvider:     quotaProvider,
+		thumbnailService:  thumbnailService,
 	}, nil
 }
 
-func (s *FileService) calculateSHA256(file multipart.File) (string, error) {
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", fmt.Errorf("failed to calculate hash: %w", err)
+func normalizeDirPath(p string) string {
+	if p == "" || p == "/" {
+		return "/"
 	}
-
-	if _, err := file.Seek(0, 0); err != nil {
-		return "", fmt.Errorf("failed to reset file cursor: %w", err)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
 	}
-
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
 }
 
-// getStoragePath возвращает путь для хранения файла на основе SHA256 хеша
-// Первые 2 символа - папка, следующие 2 - подпапка
-func (s *FileService) getStoragePath(sha256Hash string) string {
-	if len(sha256Hash) < 4 {
-		return filepath.Join(s.storageDir, "misc", sha256Hash)
-	}
-
-	dir1 := sha256Hash[0:2]
-	dir2 := sha256Hash[2:4]
-
-	return filepath.Join(s.storageDir, dir1, dir2, sha256Hash)
+func joinDirPath(parentPath, folderName string) string {
+	parentPath = normalizeDirPath(parentPath)
+	return parentPath + strings.Trim(folderName, "/") + "/"
 }
 
-func (s *FileService) encryptFile(src multipart.File, dstPath string) (int64, error) {
-	// Проверяем путь на безопасность
-	safePath, err := s.sanitizePath(dstPath)
+func splitFolderPath(inputPath string) (parentPath, folderName, folderPrefix string, err error) {
+	cleaned, err := utils.SanitizePath(inputPath)
 	if err != nil {
-		return 0, fmt.Errorf("invalid destination path: %w", err)
+		return "", "", "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if cleaned == "/" {
+		return "", "", "", fmt.Errorf("%w: root folder cannot be targeted", ErrInvalidInput)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(safePath), 0750); err != nil {
-		return 0, fmt.Errorf("failed to create directories: %w", err)
+	trimmed := strings.TrimSuffix(cleaned, "/")
+	lastSlash := strings.LastIndex(trimmed, "/")
+	if lastSlash < 0 {
+		return "", "", "", fmt.Errorf("%w: invalid folder path", ErrInvalidInput)
 	}
 
-	dstFile, err := os.Create(safePath)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create destination file: %w", err)
-	}
-	defer func() {
-		if closeErr := dstFile.Close(); closeErr != nil {
-			fmt.Printf("Warning: failed to close file: %v\n", closeErr)
-		}
-	}()
-
-	block, err := aes.NewCipher(s.encryptionKey)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create cipher: %w", err)
+	parentPath = trimmed[:lastSlash+1]
+	folderName = trimmed[lastSlash+1:]
+	if folderName == "" {
+		return "", "", "", fmt.Errorf("%w: invalid folder name", ErrInvalidInput)
 	}
 
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create GCM: %w", err)
+	return normalizeDirPath(parentPath), folderName, normalizeDirPath(cleaned), nil
+}
+
+func (s *FileService) getUserStorageLimit(userID uint) int64 {
+	if s.quotaProvider == nil {
+		return 0
 	}
+	return s.quotaProvider.GetUserStorageLimit(userID)
+}
 
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return 0, fmt.Errorf("failed to generate nonce: %w", err)
+func (s *FileService) getMaxUploadSize() int64 {
+	if s.quotaProvider == nil {
+		return 0
 	}
+	return s.quotaProvider.GetMaxUploadSize()
+}
 
-	if _, err := dstFile.Write(nonce); err != nil {
-		return 0, fmt.Errorf("failed to write nonce: %w", err)
+// CheckUploadQuota validates that a file of size bytes fits within max upload size and user quota.
+func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
+	if size < 0 {
+		return fmt.Errorf("%w: negative file size", ErrInvalidInput)
 	}
-
-	buf := make([]byte, 64*1024)
-	var totalWritten int64 = int64(len(nonce))
-
-	for {
-		n, err := src.Read(buf)
-		if err != nil && err != io.EOF {
-			return 0, fmt.Errorf("failed to read source file: %w", err)
-		}
-		if n == 0 {
-			break
-		}
-
-		encrypted := gcm.Seal(nil, nonce, buf[:n], nil)
-
-		written, err := dstFile.Write(encrypted)
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	if limit := s.getUserStorageLimit(userID); limit > 0 {
+		stats, err := s.fileRepo.GetStorageStats(userID)
 		if err != nil {
-			return 0, fmt.Errorf("failed to write encrypted data: %w", err)
+			return fmt.Errorf("failed to check storage quota: %w", err)
 		}
-
-		totalWritten += int64(written)
-
-		for i := len(nonce) - 1; i >= 0; i-- {
-			nonce[i]++
-			if nonce[i] != 0 {
-				break
-			}
+		if stats.TotalUsed+stats.TrashSize+size > limit {
+			return ErrQuotaExceeded
 		}
 	}
-
-	return totalWritten, nil
-}
-
-func (s *FileService) decryptFile(srcPath string, dst io.Writer) error {
-	safePath, err := s.sanitizePath(srcPath)
-	if err != nil {
-		return fmt.Errorf("invalid source path: %w", err)
-	}
-
-	srcFile, err := os.Open(safePath)
-	if err != nil {
-		return fmt.Errorf("failed to open encrypted file: %w", err)
-	}
-	defer func() {
-		if closeErr := srcFile.Close(); closeErr != nil {
-			fmt.Printf("Warning: failed to close file: %v\n", closeErr)
-		}
-	}()
-
-	block, err := aes.NewCipher(s.encryptionKey)
-	if err != nil {
-		return fmt.Errorf("failed to create cipher: %w", err)
-	}
-
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return fmt.Errorf("failed to create GCM: %w", err)
-	}
-
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(srcFile, nonce); err != nil {
-		return fmt.Errorf("failed to read nonce: %w", err)
-	}
-
-	buf := make([]byte, 64*1024+gcm.Overhead())
-
-	for {
-		n, err := srcFile.Read(buf)
-		if err != nil && err != io.EOF {
-			return fmt.Errorf("failed to read encrypted file: %w", err)
-		}
-		if n == 0 {
-			break
-		}
-
-		decrypted, err := gcm.Open(nil, nonce, buf[:n], nil)
-		if err != nil {
-			return fmt.Errorf("failed to decrypt data: %w", err)
-		}
-
-		if _, err := dst.Write(decrypted); err != nil {
-			return fmt.Errorf("failed to write decrypted data: %w", err)
-		}
-
-		for i := len(nonce) - 1; i >= 0; i-- {
-			nonce[i]++
-			if nonce[i] != 0 {
-				break
-			}
-		}
-	}
-
 	return nil
 }
 
-func (s *FileService) UploadFile(userID uint, fileHeader *multipart.FileHeader) (*models.File, error) {
-	return s.UploadFileWithPath(userID, fileHeader, "/", "")
+// StoreFromReader validates inputs and quota, sniffs a safe MIME type, streams encryption
+// into storage.Backend using v2 envelope AES-256-GCM, persists metadata, and triggers thumbnails.
+func (s *FileService) StoreFromReader(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+) (*models.File, error) {
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanFolderName := strings.TrimSpace(folderName)
+	if cleanFolderName != "" {
+		if sanitizedFolder, fnErr := utils.SanitizeFilename(cleanFolderName); fnErr == nil {
+			cleanFolderName = sanitizedFolder
+		} else {
+			cleanFolderName = ""
+		}
+	}
+
+	if err := s.CheckUploadQuota(userID, size); err != nil {
+		return nil, err
+	}
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if src == nil {
+			return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		plainReader = io.MultiReader(bytes.NewReader(sample), src)
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, clientMime)
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+	expectedEncSize := crypto.EncryptedSize(size, crypto.DefaultChunkSize)
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize int64
+		sha256  string
+		err     error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, encErr := crypto.EncryptStream(s.kek, objectKey, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, expectedEncSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	fileModel := &models.File{
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String() + filepath.Ext(cleanName),
+		OriginalName:   cleanName,
+		ObjectKey:      objectKey,
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     cleanFolderName,
+		SHA256:         encRes.sha256,
+		MimeType:       mimeType,
+		Size:           size,
+		EncryptedSize:  encRes.encSize,
+		HasThumbnail:   false,
+		ThumbnailKey:   "",
+	}
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save file metadata: %w", err)
+	}
+
+	s.triggerThumbnailGeneration(ctx, fileModel)
+
+	return fileModel, nil
 }
 
-func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error) {
-	if virtualPath == "" {
-		virtualPath = "/"
-	}
-	if !strings.HasSuffix(virtualPath, "/") {
-		virtualPath += "/"
+func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *models.File) {
+	if s.thumbnailService == nil || file == nil || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
+		return
 	}
 
-	existingFiles, err := s.fileRepo.FindByUserIDAndPath(userID, virtualPath)
-	if err == nil {
-		for _, f := range existingFiles {
-			if f.OriginalName == folderName && f.MimeType == "inode/directory" {
-				return nil, fmt.Errorf("folder already exists")
-			}
-		}
-	}
-
-	emptyHash := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	storagePath := s.getStoragePath(emptyHash)
-
-	if _, err := os.Stat(storagePath); os.IsNotExist(err) {
-		if err := os.MkdirAll(filepath.Dir(storagePath), 0750); err != nil {
-			return nil, fmt.Errorf("failed to create directories: %w", err)
-		}
-		f, err := os.Create(storagePath)
+	if file.Size <= syncThumbnailSizeThreshold {
+		thumbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		thumbKey, err := s.thumbnailService.GenerateForFile(thumbCtx, file)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create marker file: %w", err)
+			log.Printf("Warning: thumbnail generation failed for file %s: %v", file.ID, err)
+			return
 		}
-		if closeErr := f.Close(); closeErr != nil {
-			return nil, fmt.Errorf("failed to close marker file: %w", closeErr)
+		if err := s.fileRepo.UpdateThumbnail(file.ID, thumbKey); err != nil {
+			log.Printf("Warning: failed to persist thumbnail metadata for file %s: %v", file.ID, err)
+			return
 		}
+		file.HasThumbnail = true
+		file.ThumbnailKey = thumbKey
+		return
+	}
+
+	fileCopy := *file
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		thumbKey, err := s.thumbnailService.GenerateForFile(bgCtx, &fileCopy)
+		if err != nil {
+			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
+			return
+		}
+		if err := s.fileRepo.UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
+			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
+		}
+	}()
+}
+
+func (s *FileService) UploadFile(ctx context.Context, userID uint, fileHeader *multipart.FileHeader) (*models.File, error) {
+	return s.UploadFileWithPath(ctx, userID, fileHeader, "/", "")
+}
+
+func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.StoreFromReader(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+	)
+}
+
+// CreateFolder creates a DB-only folder marker without touching physical/object storage.
+func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error) {
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanName, err := utils.SanitizeFilename(folderName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	folderPrefix := joinDirPath(cleanPath, cleanName)
+	if _, err := utils.SanitizePath(folderPrefix); err != nil {
+		return nil, fmt.Errorf("%w: invalid folder name characters", ErrInvalidInput)
+	}
+	exists, err := s.fileRepo.FolderExists(userID, cleanPath, cleanName, folderPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing folder: %w", err)
+	}
+	if exists {
+		return nil, ErrFolderExists
 	}
 
 	fileID := uuid.New()
 	fileModel := &models.File{
-		ID:            fileID,
-		UserID:        userID,
-		Filename:      uuid.New().String(),
-		OriginalName:  folderName,
-		Path:          storagePath,
-		VirtualPath:   virtualPath,
-		FolderName:    "", // Это сама папка, она не часть другой "загружаемой папки" в контексте UploadFolder
-		SHA256:        emptyHash,
-		MimeType:      "inode/directory",
-		Size:          0,
-		EncryptedSize: 0,
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String(),
+		OriginalName:   cleanName,
+		ObjectKey:      "",
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     cleanName,
+		SHA256:         "",
+		MimeType:       "inode/directory",
+		Size:           0,
+		EncryptedSize:  0,
 	}
 
 	if err := s.fileRepo.Create(fileModel); err != nil {
@@ -274,107 +383,121 @@ func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) 
 	return fileModel, nil
 }
 
-func (s *FileService) UploadFileWithPath(userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
-	file, err := fileHeader.Open()
-	if err != nil {
-		return nil, fmt.Errorf("failed to open file: %w", err)
-	}
-	defer file.Close()
-
-	if fileHeader.Size > s.maxUploadSize {
-		return nil, fmt.Errorf("file too large: max size is %d bytes", s.maxUploadSize)
-	}
-
-	stats, err := s.GetStorageStats(userID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check storage quota: %w", err)
-	}
-
-	if stats.TotalUsed+fileHeader.Size > s.storageLimit {
-		return nil, fmt.Errorf("storage quota exceeded")
-	}
-
-	sha256Hash, err := s.calculateSHA256(file)
-	if err != nil {
-		return nil, err
-	}
-
-	existingFile, err := s.fileRepo.FindBySHA256AndUserID(sha256Hash, userID)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, fmt.Errorf("failed to check existing file: %w", err)
-	}
-	if err == nil && existingFile != nil {
-		return existingFile, nil
-	}
-
-	storagePath := s.getStoragePath(sha256Hash)
-
-	var encryptedSize int64
-	if _, err := os.Stat(storagePath); os.IsNotExist(err) {
-		encryptedSize, err = s.encryptFile(file, storagePath)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		fileInfo, err := os.Stat(storagePath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get file info: %w", err)
-		}
-		encryptedSize = fileInfo.Size()
-	}
-
-	if virtualPath == "" {
-		virtualPath = "/"
-	}
-	if virtualPath[len(virtualPath)-1] != '/' {
-		virtualPath += "/"
-	}
-
-	fileModel := &models.File{
-		ID:            uuid.New(),
-		UserID:        userID,
-		Filename:      uuid.New().String() + filepath.Ext(fileHeader.Filename),
-		OriginalName:  fileHeader.Filename,
-		Path:          storagePath,
-		VirtualPath:   virtualPath,
-		FolderName:    folderName,
-		SHA256:        sha256Hash,
-		MimeType:      fileHeader.Header.Get("Content-Type"),
-		Size:          fileHeader.Size,
-		EncryptedSize: encryptedSize,
-	}
-
-	if err := s.fileRepo.Create(fileModel); err != nil {
-		return nil, fmt.Errorf("failed to save file metadata: %w", err)
-	}
-
-	return fileModel, nil
-}
-
 func (s *FileService) GetFile(fileID uuid.UUID, userID uint) (*models.File, error) {
 	file, err := s.fileRepo.FindByID(fileID)
 	if err != nil {
-		return nil, fmt.Errorf("file not found: %w", err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrFileNotFound
+		}
+		return nil, fmt.Errorf("failed to lookup file: %w", err)
 	}
 
 	if file.UserID != userID {
-		return nil, fmt.Errorf("access denied")
+		return nil, ErrAccessDenied
 	}
 
 	return file, nil
 }
 
-func (s *FileService) DownloadFile(fileID uuid.UUID, userID uint, dst io.Writer) (*models.File, error) {
+// StreamFile streams decrypted plaintext for either a full object (byteRange == nil)
+// or an inclusive plaintext byte range (HTTP 206 Partial Content) across Local and S3 backends.
+func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRange *utils.ByteRange, dst io.Writer) error {
+	if file == nil || file.MimeType == "inode/directory" || file.ObjectKey == "" {
+		return fmt.Errorf("%w: cannot stream directory or empty object key", ErrInvalidInput)
+	}
+
+	if byteRange == nil {
+		rc, _, err := s.storageBackend.Get(ctx, file.ObjectKey)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return ErrFileNotFound
+			}
+			return fmt.Errorf("failed to open encrypted object: %w", err)
+		}
+		defer rc.Close()
+
+		if err := crypto.DecryptStream(s.kek, file.ObjectKey, rc, dst); err != nil {
+			return fmt.Errorf("failed to decrypt file stream: %w", err)
+		}
+		return nil
+	}
+
+	if byteRange.Start < 0 || byteRange.End < byteRange.Start || byteRange.End >= file.Size {
+		return fmt.Errorf("%w: byte range %d-%d out of bounds for size %d", ErrInvalidInput, byteRange.Start, byteRange.End, file.Size)
+	}
+
+	headerRC, err := s.storageBackend.GetRange(ctx, file.ObjectKey, 0, crypto.HeaderSize)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to read encrypted header: %w", err)
+	}
+	headerBytes := make([]byte, crypto.HeaderSize)
+	_, readErr := io.ReadFull(headerRC, headerBytes)
+	_ = headerRC.Close()
+	if readErr != nil {
+		return fmt.Errorf("failed to read full encrypted header: %w", readErr)
+	}
+
+	header, dek, err := crypto.ReadHeader(s.kek, file.ObjectKey, headerBytes)
+	if err != nil {
+		return fmt.Errorf("failed to authenticate stream header: %w", err)
+	}
+	defer clear(dek)
+
+	cipherOffset, cipherLength, startChunk, endChunk, skipFirst := crypto.CipherRangeForPlainRange(header, byteRange.Start, byteRange.End)
+	plainLen := byteRange.End - byteRange.Start + 1
+
+	cipherRC, err := s.storageBackend.GetRange(ctx, file.ObjectKey, cipherOffset, cipherLength)
+	if err != nil {
+		return fmt.Errorf("failed to read encrypted range: %w", err)
+	}
+	defer cipherRC.Close()
+
+	if err := crypto.DecryptChunkRange(header, dek, file.ObjectKey, startChunk, endChunk, skipFirst, plainLen, cipherRC, dst); err != nil {
+		return fmt.Errorf("failed to decrypt chunk range: %w", err)
+	}
+	return nil
+}
+
+// GetThumbnail decrypts and writes the thumbnail for fileID to dst, generating on demand
+// if the image has not yet had a thumbnail persisted.
+func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID uint, dst io.Writer) error {
+	if s.thumbnailService == nil {
+		return ErrThumbnailNotFound
+	}
 	file, err := s.GetFile(fileID, userID)
 	if err != nil {
+		return err
+	}
+
+	if !file.HasThumbnail || file.ThumbnailKey == "" {
+		if !s.thumbnailService.IsSupportedImageMime(file.MimeType) {
+			return ErrThumbnailNotFound
+		}
+		thumbKey, genErr := s.thumbnailService.GenerateForFile(ctx, file)
+		if genErr != nil {
+			return ErrThumbnailNotFound
+		}
+		if updateErr := s.fileRepo.UpdateThumbnail(file.ID, thumbKey); updateErr != nil {
+			log.Printf("Warning: failed to persist on-demand thumbnail for file %s: %v", file.ID, updateErr)
+		}
+		file.HasThumbnail = true
+		file.ThumbnailKey = thumbKey
+	}
+
+	return s.thumbnailService.GetThumbnail(ctx, file, dst)
+}
+
+// GetThumbnailBytes buffers the decrypted JPEG thumbnail so handlers can set Content-Length
+// and cleanly return JSON errors if generation/lookup fails.
+func (s *FileService) GetThumbnailBytes(ctx context.Context, fileID uuid.UUID, userID uint) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := s.GetThumbnail(ctx, fileID, userID, &buf); err != nil {
 		return nil, err
 	}
-
-	if err := s.decryptFile(file.Path, dst); err != nil {
-		return nil, fmt.Errorf("failed to decrypt file: %w", err)
-	}
-
-	return file, nil
+	return buf.Bytes(), nil
 }
 
 func (s *FileService) GetUserFiles(userID uint) ([]models.File, error) {
@@ -394,7 +517,11 @@ func (s *FileService) GetRecentFiles(userID uint, limit int) ([]models.File, err
 }
 
 func (s *FileService) GetFilesByPath(userID uint, virtualPath string) ([]models.File, error) {
-	files, err := s.fileRepo.FindByUserIDAndPath(userID, virtualPath)
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	files, err := s.fileRepo.FindByUserIDAndPath(userID, normalizeDirPath(cleanPath))
 	if err != nil {
 		return nil, err
 	}
@@ -402,6 +529,7 @@ func (s *FileService) GetFilesByPath(userID uint, virtualPath string) ([]models.
 }
 
 func (s *FileService) SearchFiles(userID uint, query string, limit int) ([]models.File, error) {
+	query = strings.TrimSpace(query)
 	if query == "" {
 		return []models.File{}, nil
 	}
@@ -413,234 +541,433 @@ func (s *FileService) SearchFiles(userID uint, query string, limit int) ([]model
 }
 
 func (s *FileService) GetImages(userID uint, limit int) ([]models.File, error) {
-	// Список MIME-типов изображений
-	imageMimeTypes := map[string]bool{
-		"image/jpeg":    true,
-		"image/jpg":     true,
-		"image/png":     true,
-		"image/gif":     true,
-		"image/webp":    true,
-		"image/bmp":     true,
-		"image/svg+xml": true,
-		"image/heic":    true,
-		"image/heif":    true,
-	}
-
-	allFiles, err := s.fileRepo.FindByUserID(userID)
+	images, err := s.fileRepo.FindImagesByUserID(userID, limit)
 	if err != nil {
 		return nil, err
 	}
-
-	images := make([]models.File, 0)
-	for _, file := range allFiles {
-		if imageMimeTypes[file.MimeType] {
-			images = append(images, file)
-			if limit > 0 && len(images) >= limit {
-				break
-			}
-		}
-	}
-
 	return s.EnrichFilesWithStarred(images, userID)
 }
 
-func (s *FileService) DownloadFolderAsZip(virtualPath string, userID uint, w io.Writer) error {
-	if virtualPath == "" {
-		virtualPath = "/"
-	}
-	if !strings.HasSuffix(virtualPath, "/") {
-		virtualPath += "/"
-	}
+type zipEntry struct {
+	file    models.File
+	zipPath string
+}
 
-	files, err := s.fileRepo.FindByUserIDAndPath(userID, virtualPath)
-	if err != nil {
-		return fmt.Errorf("failed to get files: %w", err)
+func sanitizeZipEntryPath(entryPath string) string {
+	cleaned := strings.TrimPrefix(path.Clean("/"+entryPath), "/")
+	if cleaned == "" || cleaned == "." {
+		return "file"
 	}
+	return cleaned
+}
 
-	zipWriter := zip.NewWriter(w)
-	defer func() {
-		if closeErr := zipWriter.Close(); closeErr != nil {
-			fmt.Printf("Warning: failed to close zip writer: %v\n", closeErr)
+func deduplicateZipPath(used map[string]int, candidate string) string {
+	candidate = sanitizeZipEntryPath(candidate)
+	if count, exists := used[candidate]; !exists {
+		used[candidate] = 1
+		return candidate
+	} else {
+		dir := path.Dir(candidate)
+		base := path.Base(candidate)
+		ext := path.Ext(base)
+		stem := strings.TrimSuffix(base, ext)
+		for {
+			count++
+			newName := fmt.Sprintf("%s (%d)%s", stem, count, ext)
+			var next string
+			if dir == "." || dir == "" {
+				next = newName
+			} else {
+				next = path.Join(dir, newName)
+			}
+			if _, taken := used[next]; !taken {
+				used[candidate] = count
+				used[next] = 1
+				return next
+			}
 		}
-	}()
+	}
+}
 
-	for _, file := range files {
-		if file.MimeType == "inode/directory" {
-			continue
+func (s *FileService) writeZipEntries(ctx context.Context, entries []zipEntry, dst io.Writer) error {
+	zipWriter := zip.NewWriter(dst)
+	for _, entry := range entries {
+		hdr := &zip.FileHeader{
+			Name:     entry.zipPath,
+			Method:   zip.Deflate,
+			Modified: entry.file.UpdatedAt,
 		}
-
-		zipFile, err := zipWriter.Create(file.OriginalName)
+		zipFile, err := zipWriter.CreateHeader(hdr)
 		if err != nil {
-			return fmt.Errorf("failed to create zip entry: %w", err)
+			_ = zipWriter.Close()
+			return fmt.Errorf("failed to create zip entry %s: %w", entry.zipPath, err)
 		}
-
-		if err := s.decryptFile(file.Path, zipFile); err != nil {
-			return fmt.Errorf("failed to decrypt file %s: %w", file.OriginalName, err)
+		if err := s.StreamFile(ctx, &entry.file, nil, zipFile); err != nil {
+			_ = zipWriter.Close()
+			return fmt.Errorf("failed to stream file %s into zip: %w", entry.file.OriginalName, err)
 		}
 	}
-
+	if err := zipWriter.Close(); err != nil {
+		return fmt.Errorf("failed to finalize zip archive: %w", err)
+	}
 	return nil
 }
 
+// DownloadFolderAsZip recursively streams all files under virtualPath into a ZIP archive,
+// preserving relative subfolder hierarchy.
+func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath string, userID uint, w io.Writer) error {
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	prefix := normalizeDirPath(cleanPath)
+
+	files, err := s.fileRepo.FindAllRecursively(userID, prefix)
+	if err != nil {
+		return fmt.Errorf("failed to list folder files: %w", err)
+	}
+
+	used := make(map[string]int)
+	entries := make([]zipEntry, 0, len(files))
+	for _, file := range files {
+		if file.MimeType == "inode/directory" || file.ObjectKey == "" {
+			continue
+		}
+		relDir := strings.TrimPrefix(normalizeDirPath(file.VirtualPath), prefix)
+		relPath := path.Join(relDir, file.OriginalName)
+		entries = append(entries, zipEntry{
+			file:    file,
+			zipPath: deduplicateZipPath(used, relPath),
+		})
+	}
+
+	return s.writeZipEntries(ctx, entries, w)
+}
+
 func (s *FileService) DeleteFile(fileID uuid.UUID, userID uint) error {
-	_, err := s.GetFile(fileID, userID)
+	file, err := s.GetFile(fileID, userID)
 	if err != nil {
 		return err
+	}
+
+	if file.MimeType == "inode/directory" {
+		return s.DeleteFolder(joinDirPath(file.VirtualPath, file.OriginalName), userID)
 	}
 
 	if err := s.fileRepo.Delete(fileID); err != nil {
 		return fmt.Errorf("failed to delete file metadata: %w", err)
 	}
-
 	return nil
 }
 
+// DeleteFolder recursively soft-deletes all files, nested subfolders, and the folder marker.
 func (s *FileService) DeleteFolder(virtualPath string, userID uint) error {
-	if virtualPath == "" {
-		return fmt.Errorf("cannot delete root folder")
-	}
-	if !strings.HasSuffix(virtualPath, "/") {
-		virtualPath += "/"
-	}
-
-	files, err := s.fileRepo.FindByUserIDAndPath(userID, virtualPath)
+	parentPath, folderName, folderPrefix, err := splitFolderPath(virtualPath)
 	if err != nil {
-		return fmt.Errorf("failed to get files: %w", err)
+		return err
 	}
 
-	for _, file := range files {
-		if err := s.DeleteFile(file.ID, userID); err != nil {
-			return fmt.Errorf("failed to delete file %s: %w", file.OriginalName, err)
-		}
+	if _, err := s.fileRepo.SoftDeleteFolderRecursively(userID, folderPrefix, parentPath, folderName); err != nil {
+		return fmt.Errorf("failed to delete folder: %w", err)
 	}
-
-	folderMarkers, err := s.fileRepo.FindByUserIDAndPath(userID, filepath.Dir(virtualPath)+"/")
-	if err == nil {
-		folderName := filepath.Base(strings.TrimSuffix(virtualPath, "/"))
-		for _, folder := range folderMarkers {
-			if folder.OriginalName == folderName && folder.MimeType == "inode/directory" {
-				if err := s.DeleteFile(folder.ID, userID); err != nil {
-					return fmt.Errorf("failed to delete folder marker: %w", err)
-				}
-				break
-			}
-		}
-	}
-
 	return nil
 }
 
 func (s *FileService) GetDeletedFiles(userID uint) ([]models.File, error) {
-	files, err := s.fileRepo.FindDeletedByUserID(userID)
-	if err != nil {
-		return nil, err
-	}
-
-	return files, nil
+	return s.fileRepo.FindDeletedByUserID(userID)
 }
 
 func (s *FileService) RestoreFile(fileID uuid.UUID, userID uint) error {
 	file, err := s.fileRepo.FindByIDUnscoped(fileID)
 	if err != nil {
-		return fmt.Errorf("file not found: %w", err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to lookup file: %w", err)
 	}
-
 	if file.UserID != userID {
-		return fmt.Errorf("access denied")
+		return ErrAccessDenied
 	}
 
 	if err := s.fileRepo.Restore(fileID); err != nil {
 		return fmt.Errorf("failed to restore file: %w", err)
 	}
-
 	return nil
 }
 
-func (s *FileService) DeleteFilePermanently(fileID uuid.UUID, userID uint) error {
+func (s *FileService) deletePhysicalObjects(ctx context.Context, files []models.File) {
+	for _, f := range files {
+		if f.ObjectKey != "" {
+			if err := s.storageBackend.Delete(ctx, f.ObjectKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				log.Printf("Warning: failed to delete object %s: %v", f.ObjectKey, err)
+			}
+		}
+		if f.ThumbnailKey != "" {
+			if err := s.storageBackend.Delete(ctx, f.ThumbnailKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				log.Printf("Warning: failed to delete thumbnail %s: %v", f.ThumbnailKey, err)
+			}
+		}
+	}
+}
+
+func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUID, userID uint) error {
 	file, err := s.fileRepo.FindByIDUnscoped(fileID)
 	if err != nil {
-		return fmt.Errorf("file not found: %w", err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to lookup file: %w", err)
 	}
-
 	if file.UserID != userID {
-		return fmt.Errorf("access denied")
-	}
-
-	count, err := s.fileRepo.CountBySHA256Unscoped(file.SHA256)
-	if err != nil {
-		return fmt.Errorf("failed to check file usage: %w", err)
+		return ErrAccessDenied
 	}
 
 	if err := s.fileRepo.DeletePermanently(fileID); err != nil {
 		return fmt.Errorf("failed to delete file permanently: %w", err)
 	}
 
-	if count <= 1 {
-		if err := os.Remove(file.Path); err != nil && !os.IsNotExist(err) {
-			fmt.Printf("Warning: failed to delete physical file %s: %v\n", file.Path, err)
-		}
-	}
-
+	s.deletePhysicalObjects(ctx, []models.File{*file})
 	return nil
 }
 
-func (s *FileService) getFileSystemUsage() (total, free uint64, err error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(s.storageDir, &stat); err != nil {
-		return 0, 0, err
+func (s *FileService) EmptyTrash(ctx context.Context, userID uint) (int64, error) {
+	deletedFiles, err := s.fileRepo.EmptyTrash(userID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to empty trash: %w", err)
 	}
 
-	free = uint64(stat.Bavail) * uint64(stat.Bsize)
-	total = uint64(stat.Blocks) * uint64(stat.Bsize)
-	return total, free, nil
+	s.deletePhysicalObjects(ctx, deletedFiles)
+	return int64(len(deletedFiles)), nil
 }
 
-func (s *FileService) GetStorageStats(userID uint) (*models.StorageStats, error) {
+// BatchAction performs bulk delete, restore, permanent_delete, or move operations on fileIDs.
+func (s *FileService) BatchAction(ctx context.Context, userID uint, action string, fileIDs []uuid.UUID, targetPath string) (int64, error) {
+	if len(fileIDs) == 0 {
+		return 0, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
+	}
+
+	uniqueIDs := deduplicateUUIDs(fileIDs)
+
+	switch action {
+	case "delete":
+		files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch files for batch delete: %w", err)
+		}
+		regularIDs := make([]uuid.UUID, 0, len(files))
+		var affected int64
+		for _, f := range files {
+			if f.MimeType == "inode/directory" {
+				parentPath, folderName, folderPrefix, splitErr := splitFolderPath(joinDirPath(f.VirtualPath, f.OriginalName))
+				if splitErr != nil {
+					continue
+				}
+				n, delErr := s.fileRepo.SoftDeleteFolderRecursively(userID, folderPrefix, parentPath, folderName)
+				if delErr != nil {
+					return affected, fmt.Errorf("failed to delete folder %s: %w", f.OriginalName, delErr)
+				}
+				affected += n
+			} else {
+				regularIDs = append(regularIDs, f.ID)
+			}
+		}
+		if len(regularIDs) > 0 {
+			n, err := s.fileRepo.DeleteBatch(regularIDs, userID)
+			if err != nil {
+				return affected, fmt.Errorf("failed to batch delete files: %w", err)
+			}
+			affected += n
+		}
+		return affected, nil
+
+	case "restore":
+		affected, err := s.fileRepo.RestoreBatch(uniqueIDs, userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to batch restore files: %w", err)
+		}
+		return affected, nil
+
+	case "permanent_delete":
+		files, err := s.fileRepo.FindByIDsUnscoped(uniqueIDs, userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch files for permanent delete: %w", err)
+		}
+		var affected int64
+		deleted := make([]models.File, 0, len(files))
+		for _, f := range files {
+			if err := s.fileRepo.DeletePermanently(f.ID); err != nil {
+				return affected, fmt.Errorf("failed to permanently delete file %s: %w", f.ID, err)
+			}
+			deleted = append(deleted, f)
+			affected++
+		}
+		s.deletePhysicalObjects(ctx, deleted)
+		return affected, nil
+
+	case "move":
+		cleanPath, err := utils.SanitizePath(targetPath)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		cleanPath = normalizeDirPath(cleanPath)
+
+		files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to fetch files for batch move: %w", err)
+		}
+		regularIDs := make([]uuid.UUID, 0, len(files))
+		var affected int64
+		for _, f := range files {
+			if f.MimeType == "inode/directory" {
+				if _, moveErr := s.MoveFile(f.ID, userID, cleanPath); moveErr != nil {
+					return affected, moveErr
+				}
+				affected++
+			} else {
+				regularIDs = append(regularIDs, f.ID)
+			}
+		}
+		if len(regularIDs) > 0 {
+			n, err := s.fileRepo.MoveBatch(regularIDs, userID, cleanPath)
+			if err != nil {
+				return affected, fmt.Errorf("failed to batch move files: %w", err)
+			}
+			affected += n
+		}
+		return affected, nil
+
+	default:
+		return 0, fmt.Errorf("%w: unsupported batch action %q", ErrInvalidInput, action)
+	}
+}
+
+func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) ([]zipEntry, error) {
+	if len(fileIDs) == 0 {
+		return nil, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
+	}
+
+	uniqueIDs := deduplicateUUIDs(fileIDs)
+	files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lookup batch download files: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, ErrFileNotFound
+	}
+
+	used := make(map[string]int)
+	entries := make([]zipEntry, 0, len(files))
+	for _, f := range files {
+		if f.MimeType == "inode/directory" {
+			prefix := joinDirPath(f.VirtualPath, f.OriginalName)
+			children, childErr := s.fileRepo.FindAllRecursively(userID, prefix)
+			if childErr != nil {
+				return nil, fmt.Errorf("failed to list folder %s: %w", f.OriginalName, childErr)
+			}
+			for _, child := range children {
+				if child.MimeType == "inode/directory" || child.ObjectKey == "" {
+					continue
+				}
+				relDir := strings.TrimPrefix(normalizeDirPath(child.VirtualPath), prefix)
+				relPath := path.Join(f.OriginalName, relDir, child.OriginalName)
+				entries = append(entries, zipEntry{
+					file:    child,
+					zipPath: deduplicateZipPath(used, relPath),
+				})
+			}
+			continue
+		}
+		if f.ObjectKey == "" {
+			continue
+		}
+		entries = append(entries, zipEntry{
+			file:    f,
+			zipPath: deduplicateZipPath(used, f.OriginalName),
+		})
+	}
+
+	if len(entries) == 0 {
+		return nil, ErrFileNotFound
+	}
+	return entries, nil
+}
+
+// HasBatchDownloadFiles verifies at least one downloadable file exists for fileIDs before streaming.
+func (s *FileService) HasBatchDownloadFiles(userID uint, fileIDs []uuid.UUID) error {
+	_, err := s.collectBatchZipEntries(userID, fileIDs)
+	return err
+}
+
+// DownloadBatchAsZip streams the selected files (and any selected folders recursively) into dst as a ZIP.
+func (s *FileService) DownloadBatchAsZip(ctx context.Context, userID uint, fileIDs []uuid.UUID, dst io.Writer) error {
+	entries, err := s.collectBatchZipEntries(userID, fileIDs)
+	if err != nil {
+		return err
+	}
+	return s.writeZipEntries(ctx, entries, dst)
+}
+
+func (s *FileService) GetStorageStats(ctx context.Context, userID uint) (*models.StorageStats, error) {
 	stats, err := s.fileRepo.GetStorageStats(userID)
 	if err != nil {
 		return nil, err
 	}
 
-	stats.Limit = s.storageLimit
+	stats.Limit = s.getUserStorageLimit(userID)
+	stats.StorageBackend = s.storageBackend.Name()
 
-	total, free, err := s.getFileSystemUsage()
-	if err != nil {
-		fmt.Printf("Warning: failed to get disk usage: %v\n", err)
-	} else {
-		const maxInt64 = int64(^uint64(0) >> 1)
-
-		if total > uint64(maxInt64) {
-			stats.PhysicalTotal = maxInt64
-		} else {
-			stats.PhysicalTotal = int64(total)
-		}
-
-		if free > uint64(maxInt64) {
-			stats.PhysicalFree = maxInt64
-		} else {
-			stats.PhysicalFree = int64(free)
-		}
+	if total, free, available := s.storageBackend.DiskUsage(ctx); available {
+		stats.PhysicalTotal = total
+		stats.PhysicalFree = free
 	}
 
 	return stats, nil
 }
 
-func (s *FileService) sanitizePath(path string) (string, error) {
-	cleanPath := filepath.Clean(path)
+// --- FileAdminProvider implementation ---
 
-	absPath, err := filepath.Abs(cleanPath)
+func (s *FileService) GetGlobalFileStats() (totalFiles int64, totalUsed int64, err error) {
+	return s.fileRepo.GetGlobalFileStats()
+}
+
+func (s *FileService) GetAllUsersStorageUsage() (map[uint]UserStorageUsage, error) {
+	rows, err := s.fileRepo.GetAllUsersStorageUsage()
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve absolute path: %w", err)
+		return nil, err
 	}
+	usage := make(map[uint]UserStorageUsage, len(rows))
+	for _, row := range rows {
+		usage[row.UserID] = UserStorageUsage{
+			UsedBytes: row.UsedBytes,
+			FileCount: row.FileCount,
+		}
+	}
+	return usage, nil
+}
 
-	absStorageDir, err := filepath.Abs(s.storageDir)
+func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID uint) error {
+	files, err := s.fileRepo.FindAllByUserIDUnscoped(userID)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve storage directory: %w", err)
+		return fmt.Errorf("failed to list user files for cleanup: %w", err)
 	}
 
-	if !strings.HasPrefix(absPath, absStorageDir) {
-		return "", errors.New("path traversal attempt detected")
+	if err := s.fileRepo.DeleteAllByUserIDUnscoped(userID); err != nil {
+		return fmt.Errorf("failed to delete user file records: %w", err)
 	}
 
-	return absPath, nil
+	s.deletePhysicalObjects(ctx, files)
+	return nil
+}
+
+func deduplicateUUIDs(ids []uuid.UUID) []uuid.UUID {
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	result := make([]uuid.UUID, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		result = append(result, id)
+	}
+	return result
 }

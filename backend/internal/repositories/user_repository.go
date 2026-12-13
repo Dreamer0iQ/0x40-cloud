@@ -2,8 +2,9 @@ package repositories
 
 import (
 	"errors"
+	"strings"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"gorm.io/gorm"
 )
 
@@ -21,7 +22,8 @@ func (r *UserRepository) Create(user *models.User) error {
 
 func (r *UserRepository) FindByEmail(email string) (*models.User, error) {
 	var user models.User
-	err := r.db.Where("email = ?", email).First(&user).Error
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	err := r.db.Where("LOWER(email) = ?", normalized).First(&user).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
@@ -33,7 +35,7 @@ func (r *UserRepository) FindByEmail(email string) (*models.User, error) {
 
 func (r *UserRepository) FindByUsername(username string) (*models.User, error) {
 	var user models.User
-	err := r.db.Where("username = ?", username).First(&user).Error
+	err := r.db.Where("username = ?", strings.TrimSpace(username)).First(&user).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
@@ -55,10 +57,40 @@ func (r *UserRepository) FindByID(id uint) (*models.User, error) {
 	return &user, nil
 }
 
+func (r *UserRepository) FindAll() ([]models.User, error) {
+	var users []models.User
+	if err := r.db.Order("created_at ASC").Find(&users).Error; err != nil {
+		return nil, err
+	}
+	return users, nil
+}
+
+func (r *UserRepository) Count() (int64, error) {
+	var count int64
+	if err := r.db.Model(&models.User{}).Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (r *UserRepository) CountActiveAdmins() (int64, error) {
+	var count int64
+	if err := r.db.Model(&models.User{}).
+		Where("role = ? AND is_active = ?", models.RoleAdmin, true).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 func (r *UserRepository) Update(user *models.User) error {
 	return r.db.Save(user).Error
 }
 
 func (r *UserRepository) Delete(id uint) error {
 	return r.db.Delete(&models.User{}, id).Error
+}
+
+func (r *UserRepository) DeletePermanently(id uint) error {
+	return r.db.Unscoped().Delete(&models.User{}, id).Error
 }

@@ -4,23 +4,39 @@ import styles from './manageFiles.module.scss';
 import { fileService } from '../../services/fileService';
 import FolderNameModal from '../folderNameModal/folderNameModal';
 import DataPulseLoader from '../Logo/DataPulseLoader';
+import { useToast } from '../../contexts/toastContext';
 
 interface ManageFilesProps {
     onFileUploaded?: () => void;
     currentPath?: string;
 }
 
+interface ActiveUploadItem {
+    id: string;
+    name: string;
+    totalBytes: number;
+    loadedBytes: number;
+    percent: number;
+    status: 'uploading' | 'done' | 'cancelled' | 'error';
+    isChunked: boolean;
+}
+
+const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024;
+
 const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProps, ref) => {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
+    const abortControllerRef = useRef<AbortController | null>(null);
+
     const [isUploading, setIsUploading] = useState(false);
-    const [uploadProgress, setUploadProgress] = useState<number>(0);
+    const [uploadItems, setUploadItems] = useState<ActiveUploadItem[]>([]);
     const [showFolderModal, setShowFolderModal] = useState(false);
     const [pendingFiles, setPendingFiles] = useState<File[]>([]);
-
     const [defaultFolderName, setDefaultFolderName] = useState('');
     const [isCreatingNewFolder, setIsCreatingNewFolder] = useState(false);
+
     const location = useLocation();
+    const { addToast } = useToast();
 
     const isStorageRoute = location.pathname.startsWith('/storage');
     const canCreateFolder = isStorageRoute;
@@ -31,16 +47,20 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
         const fileArray = Array.from(files);
 
         if (isFolder && fileArray.length > 0) {
-            const firstFilePath = (fileArray[0] as any).webkitRelativePath || fileArray[0].name;
+            const firstFilePath = (fileArray[0] as File & { webkitRelativePath?: string }).webkitRelativePath || fileArray[0].name;
             const pathParts = firstFilePath.split('/');
             const detectedFolderName = pathParts.length > 1 ? pathParts[0] : 'My Folder';
 
             setPendingFiles(fileArray);
             setDefaultFolderName(detectedFolderName);
+            setIsCreatingNewFolder(false);
             setShowFolderModal(true);
         } else {
             await uploadFiles(fileArray, false, undefined, currentPath);
         }
+
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        if (folderInputRef.current) folderInputRef.current.value = '';
     };
 
     const handleFolderNameConfirm = async (folderName: string) => {
@@ -51,10 +71,10 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                 setIsUploading(true);
                 await fileService.createFolder(currentPath || '/', folderName);
                 onFileUploaded?.();
-                console.log(`✅ Folder "${folderName}" created successfully`);
+                addToast(`Folder "${folderName}" created`, 'success');
             } catch (error) {
                 console.error('Folder creation error:', error);
-                alert('Ошибка при создании папки');
+                addToast('Failed to create folder', 'error');
             } finally {
                 setIsUploading(false);
                 setIsCreatingNewFolder(false);
@@ -68,61 +88,136 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
     const handleFolderNameCancel = () => {
         setShowFolderModal(false);
         setPendingFiles([]);
+        setIsCreatingNewFolder(false);
         if (folderInputRef.current) {
             folderInputRef.current.value = '';
         }
     };
 
-    const uploadFiles = async (fileArray: File[], isFolder: boolean = false, customFolderName?: string, targetPath?: string) => {
+    const handleCancelUpload = () => {
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+    };
+
+    const uploadFiles = async (
+        fileArray: File[],
+        isFolder: boolean = false,
+        customFolderName?: string,
+        targetPath?: string
+    ) => {
         if (fileArray.length === 0) return;
 
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        const initialItems: ActiveUploadItem[] = fileArray.map((f, idx) => ({
+            id: `${Date.now()}-${idx}`,
+            name: f.name,
+            totalBytes: f.size,
+            loadedBytes: 0,
+            percent: 0,
+            status: 'uploading',
+            isChunked: f.size > CHUNK_THRESHOLD_BYTES,
+        }));
+
+        setUploadItems(initialItems);
         setIsUploading(true);
-        setUploadProgress(0);
+
+        let uploadedCount = 0;
 
         try {
-            if (isFolder) {
-                const folderName = customFolderName || 'Uploaded Folder';
+            for (let i = 0; i < fileArray.length; i++) {
+                if (controller.signal.aborted) {
+                    throw new DOMException('Upload cancelled', 'AbortError');
+                }
 
-                console.log(`📁 Uploading folder: "${folderName}" with ${fileArray.length} files`);
+                const file = fileArray[i];
+                let virtualPath = targetPath || '/';
+                let folderName: string | undefined = undefined;
 
-                let completedFiles = 0;
-                await fileService.uploadFolder(fileArray, folderName, (_fileIndex, progress) => {
-                    if (progress === 100) {
-                        completedFiles++;
+                if (isFolder) {
+                    folderName = customFolderName || 'Uploaded Folder';
+                    const relativePath =
+                        (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+                    const pathParts = relativePath.split('/');
+                    pathParts.pop();
+                    if (pathParts.length > 0 && folderName) {
+                        pathParts[0] = folderName;
                     }
-                    const totalProgress = Math.round((completedFiles / fileArray.length) * 100);
-                    setUploadProgress(totalProgress);
-                }, targetPath);
-
-                console.log(`✅ Folder "${folderName}" uploaded successfully`);
-            } else if (fileArray.length === 1) {
-                // Загрузка одного файла
-                await fileService.uploadFile(fileArray[0], (progress) => {
-                    setUploadProgress(progress);
-                }, targetPath);
-            } else {
-                // Загрузка нескольких файлов
-                let completedFiles = 0;
-                await fileService.uploadFiles(fileArray, (_fileIndex, progress) => {
-                    if (progress === 100) {
-                        completedFiles++;
+                    if (targetPath && targetPath !== '/') {
+                        const prefix = targetPath.endsWith('/') ? targetPath : targetPath + '/';
+                        virtualPath = prefix + (pathParts.length > 0 ? pathParts.join('/') + '/' : '');
+                    } else {
+                        virtualPath = pathParts.length > 0 ? '/' + pathParts.join('/') + '/' : '/';
                     }
-                    const totalProgress = Math.round((completedFiles / fileArray.length) * 100);
-                    setUploadProgress(totalProgress);
-                }, targetPath);
+                }
+
+                await fileService.uploadFileSmart(
+                    file,
+                    (percent, info) => {
+                        setUploadItems((prev) =>
+                            prev.map((item, idx) =>
+                                idx === i
+                                    ? {
+                                          ...item,
+                                          percent,
+                                          loadedBytes: info?.loadedBytes ?? Math.round((percent / 100) * item.totalBytes),
+                                          status: percent === 100 ? 'done' : 'uploading',
+                                      }
+                                    : item
+                            )
+                        );
+                    },
+                    virtualPath,
+                    folderName,
+                    controller.signal
+                );
+
+                uploadedCount++;
+                setUploadItems((prev) =>
+                    prev.map((item, idx) =>
+                        idx === i
+                            ? { ...item, percent: 100, loadedBytes: item.totalBytes, status: 'done' }
+                            : item
+                    )
+                );
             }
 
             onFileUploaded?.();
+            addToast(
+                fileArray.length === 1
+                    ? `Uploaded "${fileArray[0].name}"`
+                    : `Uploaded ${uploadedCount} files`,
+                'success'
+            );
 
             setTimeout(() => {
-                setUploadProgress(0);
+                setUploadItems([]);
                 setIsUploading(false);
-            }, 1000);
-        } catch (error) {
-            console.error('File upload error:', error);
-            alert('Ошибка при загрузке файла');
+            }, 900);
+        } catch (error: unknown) {
+            if (fileService.isAbortError(error)) {
+                addToast(
+                    uploadedCount > 0
+                        ? `Upload cancelled (${uploadedCount} already uploaded)`
+                        : 'Upload cancelled',
+                    'info'
+                );
+                if (uploadedCount > 0) {
+                    onFileUploaded?.();
+                }
+            } else {
+                console.error('File upload error:', error);
+                const msg =
+                    (error as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                    'Failed to upload file';
+                addToast(msg, 'error');
+            }
             setIsUploading(false);
-            setUploadProgress(0);
+            setUploadItems([]);
+        } finally {
+            abortControllerRef.current = null;
         }
     };
 
@@ -143,18 +238,19 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
         setShowFolderModal(true);
     };
 
-    // Expose handleDroppedFiles to parent via ref
     useImperativeHandle(ref, () => ({
         handleDroppedFiles: (files: FileList) => {
             handleFileUpload(files, false);
-        }
+        },
     }));
+
+    const activeUpload = uploadItems.find((u) => u.status === 'uploading') || uploadItems[uploadItems.length - 1];
+    const doneCount = uploadItems.filter((u) => u.status === 'done').length;
 
     return (
         <section className={styles.manageFiles}>
             <h3 className={styles.title}>Manage files</h3>
 
-            {/* Скрытые input элементы */}
             <input
                 ref={fileInputRef}
                 type="file"
@@ -166,25 +262,63 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                 ref={folderInputRef}
                 type="file"
                 multiple
-                // @ts-ignore - webkitdirectory is not in the types but supported by browsers
+                // @ts-expect-error webkitdirectory is supported by browsers
                 webkitdirectory="true"
                 style={{ display: 'none' }}
                 onChange={(e) => handleFileUpload(e.target.files, true)}
             />
 
-            {/* Прогресс загрузки */}
             {isUploading && (
                 <div className={styles.uploadProgress}>
-                    <div className={styles.loaderContainer}>
-                        <DataPulseLoader width={40} height={40} />
+                    <div className={styles.uploadHeader}>
+                        <div className={styles.loaderInline}>
+                            <DataPulseLoader width={24} height={24} />
+                            <span className={styles.uploadCount}>
+                                {uploadItems.length > 1
+                                    ? `Uploading ${Math.min(doneCount + 1, uploadItems.length)}/${uploadItems.length}`
+                                    : activeUpload?.isChunked
+                                        ? 'Chunked upload'
+                                        : 'Uploading...'}
+                            </span>
+                        </div>
+                        {uploadItems.length > 0 && (
+                            <button
+                                type="button"
+                                className={styles.cancelUploadBtn}
+                                onClick={handleCancelUpload}
+                                title="Cancel upload"
+                            >
+                                Cancel
+                            </button>
+                        )}
                     </div>
-                    <div className={styles.progressBar}>
-                        <div
-                            className={styles.progressFill}
-                            style={{ width: `${uploadProgress}%` }}
-                        />
+
+                    <div className={styles.uploadItemsList}>
+                        {uploadItems.slice(0, 4).map((item) => (
+                            <div key={item.id} className={styles.uploadItem}>
+                                <div className={styles.uploadItemTop}>
+                                    <span className={styles.uploadItemName} title={item.name}>
+                                        {item.name}
+                                    </span>
+                                    <span className={styles.uploadItemPct}>{item.percent}%</span>
+                                </div>
+                                <div className={styles.progressBar}>
+                                    <div
+                                        className={styles.progressFill}
+                                        style={{ width: `${item.percent}%` }}
+                                    />
+                                </div>
+                                <div className={styles.uploadItemBytes}>
+                                    {fileService.formatFileSize(item.loadedBytes)} / {fileService.formatFileSize(item.totalBytes)}
+                                </div>
+                            </div>
+                        ))}
+                        {uploadItems.length > 4 && (
+                            <div className={styles.moreFilesHint}>
+                                +{uploadItems.length - 4} more file{uploadItems.length - 4 > 1 ? 's' : ''}
+                            </div>
+                        )}
                     </div>
-                    <span className={styles.progressText}>{uploadProgress}%</span>
                 </div>
             )}
 
@@ -225,14 +359,6 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                 </button>
             )}
 
-            {/* <button className={styles.menuItem} disabled>
-                <svg width="24" height="24" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M22.5 32.5H37.5M37.5 32.5L32.5 27.5M37.5 32.5L32.5 37.5M30.1568 15.1568L29.8432 14.8432C28.9785 13.9784 28.546 13.546 28.0415 13.2368C27.594 12.9627 27.1063 12.7606 26.5963 12.6382C26.0208 12.5 25.4092 12.5 24.1863 12.5H15.5C12.6997 12.5 11.2996 12.5 10.2301 13.045C9.28923 13.5243 8.52432 14.2892 8.04497 15.2301C7.5 16.2996 7.5 17.6997 7.5 20.5V39.5C7.5 42.3003 7.5 43.7005 8.04497 44.77C8.52432 45.7108 9.28923 46.4757 10.2301 46.955C11.2996 47.5 12.6997 47.5 15.5 47.5H44.5C47.3002 47.5 48.7005 47.5 49.77 46.955C50.7108 46.4757 51.4757 45.7108 51.955 44.77C52.5 43.7005 52.5 42.3003 52.5 39.5V25.5C52.5 22.6997 52.5 21.2996 51.955 20.2301C51.4757 19.2892 50.7108 18.5243 49.77 18.045C48.7005 17.5 47.3002 17.5 44.5 17.5H35.8137C34.5907 17.5 33.9792 17.5 33.4037 17.3618C32.8937 17.2394 32.406 17.0373 31.9585 16.7632C31.454 16.454 31.0215 16.0216 30.1568 15.1568Z" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                <span>New shared folder</span>
-            </button> */}
-
-            {/* Модальное окно для ввода имени папки */}
             <FolderNameModal
                 isOpen={showFolderModal}
                 defaultName={defaultFolderName}

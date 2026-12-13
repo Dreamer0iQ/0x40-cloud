@@ -13,36 +13,34 @@ type File struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
-	UserID        uint   `gorm:"not null;index" json:"user_id"`
-	Filename      string `gorm:"not null" json:"filename"`
-	OriginalName  string `gorm:"not null" json:"original_name"`
-	Path          string `gorm:"not null;index" json:"path"`           // Путь к зашифрованному файлу на диске
-	VirtualPath   string `gorm:"default:'/'" json:"virtual_path"`      // Виртуальный путь к файлу (например, /folder1/subfolder/)
-	FolderName    string `gorm:"default:''" json:"folder_name"`        // Имя виртуальной папки, если файл загружен как часть папки
-	SHA256        string `gorm:"not null;index;size:64" json:"sha256"` // SHA256 хеш оригинального файла
-	MimeType      string `json:"mime_type"`
-	Size          int64  `gorm:"not null" json:"size"`           // Размер оригинального файла
-	EncryptedSize int64  `gorm:"not null" json:"encrypted_size"` // Размер зашифрованного файла
+	UserID         uint   `gorm:"not null;index" json:"user_id"`
+	Filename       string `gorm:"not null" json:"filename"`
+	OriginalName   string `gorm:"not null" json:"original_name"`
+	ObjectKey      string `gorm:"not null;index" json:"-"` // NEVER expose internal storage key in API JSON
+	StorageBackend string `gorm:"not null;default:'local';size:16" json:"storage_backend"`
+	VirtualPath    string `gorm:"default:'/';index" json:"virtual_path"`
+	FolderName     string `gorm:"default:''" json:"folder_name"`
+	SHA256         string `gorm:"not null;index;size:64" json:"sha256"`
+	MimeType       string `gorm:"index" json:"mime_type"`
+	Size           int64  `gorm:"not null" json:"size"`
+	EncryptedSize  int64  `gorm:"not null" json:"encrypted_size"`
+	HasThumbnail   bool   `gorm:"not null;default:false" json:"has_thumbnail"`
+	ThumbnailKey   string `gorm:"default:''" json:"-"`
 
-	User      User `gorm:"foreignKey:UserID" json:"user,omitempty"`
-	IsStarred bool `gorm:"-" json:"is_starred"` // Не сохраняется в БД, вычисляется динамически
-}
-
-type FileUploadResponse struct {
-	ID       uint   `json:"id"`
-	Filename string `json:"filename"`
-	Size     int64  `json:"size"`
-	URL      string `json:"url"`
+	User      User `gorm:"foreignKey:UserID" json:"-"`
+	IsStarred bool `gorm:"-" json:"is_starred"`
 }
 
 type StorageStats struct {
-	TotalUsed int64 `json:"total_used"`
-	ImageSize int64 `json:"image_size"`
-	VideoSize int64 `json:"video_size"`
-	DocSize   int64 `json:"doc_size"`
-	OtherSize int64 `json:"other_size"`
-	TrashSize int64 `json:"trash_size"`
-	Limit         int64 `json:"limit"`
-	PhysicalTotal int64 `json:"physical_total"`
-	PhysicalFree  int64 `json:"physical_free"`
+	TotalUsed      int64  `json:"total_used"`
+	ImageSize      int64  `json:"image_size"`
+	VideoSize      int64  `json:"video_size"`
+	AudioSize      int64  `json:"audio_size"`
+	DocSize        int64  `json:"doc_size"`
+	OtherSize      int64  `json:"other_size"`
+	TrashSize      int64  `json:"trash_size"`
+	Limit          int64  `json:"limit"`
+	PhysicalTotal  int64  `json:"physical_total"`
+	PhysicalFree   int64  `json:"physical_free"`
+	StorageBackend string `json:"storage_backend"`
 }

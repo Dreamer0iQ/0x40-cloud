@@ -18,6 +18,51 @@
     }
 }
 
+.headerRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 0 24px;
+    margin-bottom: 12px;
+
+    h2 {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+
+    @media (max-width: 768px) {
+        padding: 16px 16px 0;
+    }
+}
+
+.emptyTrashBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 59, 48, 0.35);
+    background: transparent;
+    color: var(--accent-error);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+
+    &:hover:not(:disabled) {
+        background: rgba(255, 59, 48, 0.1);
+        border-color: var(--accent-error);
+    }
+
+    &:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+    }
+}
+
 .loading {
     display: flex;
     align-items: center;

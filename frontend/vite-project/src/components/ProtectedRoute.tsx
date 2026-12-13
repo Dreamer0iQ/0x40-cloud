@@ -5,22 +5,24 @@ import DataPulseLoader from '../elements/Logo/DataPulseLoader';
 
 interface ProtectedRouteProps {
     children: React.ReactNode;
+    requireAdmin?: boolean;
 }
 
-export default function ProtectedRoute({ children }: ProtectedRouteProps) {
+export default function ProtectedRoute({ children, requireAdmin = false }: ProtectedRouteProps) {
     const [isChecking, setIsChecking] = useState(true);
     const [isAuthenticated, setIsAuthenticated] = useState(false);
+    const [isAdmin, setIsAdmin] = useState(false);
 
     useEffect(() => {
         const checkAuth = async () => {
             try {
-                // Проверяем валидность токена через запрос к серверу
-                await authService.getMe();
+                const user = await authService.getMe();
                 setIsAuthenticated(true);
-            } catch (error) {
-                // Токен невалиден или отсутствует
+                setIsAdmin(user.role === 'admin');
+            } catch {
                 authService.clearCachedUser();
                 setIsAuthenticated(false);
+                setIsAdmin(false);
             } finally {
                 setIsChecking(false);
             }
@@ -31,12 +33,12 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
 
     if (isChecking) {
         return (
-            <div style={{ 
-                display: 'flex', 
-                justifyContent: 'center', 
-                alignItems: 'center', 
+            <div style={{
+                display: 'flex',
+                justifyContent: 'center',
+                alignItems: 'center',
                 height: '100vh',
-                background: '#1E1E1E'
+                background: 'var(--bg-primary)'
             }}>
                 <DataPulseLoader width={80} height={80} />
             </div>
@@ -45,6 +47,10 @@ export default function ProtectedRoute({ children }: ProtectedRouteProps) {
 
     if (!isAuthenticated) {
         return <Navigate to="/login" replace />;
+    }
+
+    if (requireAdmin && !isAdmin) {
+        return <Navigate to="/dashboard" replace />;
     }
 
     return <>{children}</>;

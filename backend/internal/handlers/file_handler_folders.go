@@ -1,19 +1,19 @@
 package handlers
 
 import (
-	"fmt"
 	"log"
 	"net/http"
+	"path"
 	"strings"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/utils"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/gin-gonic/gin"
 )
 
 func (h *FileHandler) GetFilesByPath(c *gin.Context) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
 
@@ -28,26 +28,27 @@ func (h *FileHandler) GetFilesByPath(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetFilesByPath(userID.(uint), sanitizedPath)
+	files, err := h.fileService.GetFilesByPath(userID, sanitizedPath)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeFileServiceError(c, err)
 		return
+	}
+	if files == nil {
+		files = []models.File{}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"files": files})
 }
 
 func (h *FileHandler) ToggleStarredFolder(c *gin.Context) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
 
 	var req struct {
 		Path string `json:"path" binding:"required"`
 	}
-
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
 		return
@@ -59,77 +60,78 @@ func (h *FileHandler) ToggleStarredFolder(c *gin.Context) {
 		return
 	}
 
-	if len(sanitizedPath) > 0 && sanitizedPath[len(sanitizedPath)-1] != '/' {
-		sanitizedPath += "/"
-	}
-	if sanitizedPath == "" {
-		sanitizedPath = "/"
-	}
-
-	isStarred, err := h.fileService.ToggleStarredFolder(sanitizedPath, userID.(uint))
+	isStarred, err := h.fileService.ToggleStarredFolder(sanitizedPath, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeFileServiceError(c, err)
 		return
 	}
 
+	msg := "folder unstarred"
+	if isStarred {
+		msg = "folder starred"
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"is_starred": isStarred,
-		"message":    fmt.Sprintf("folder %s", map[bool]string{true: "starred", false: "unstarred"}[isStarred]),
+		"message":    msg,
 	})
 }
 
 func (h *FileHandler) DownloadFolder(c *gin.Context) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
 
-	path := c.Query("path")
-	if path == "" {
+	rawPath := c.Query("path")
+	if rawPath == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
 		return
 	}
 
-	sanitizedPath, err := utils.SanitizePath(path)
+	sanitizedPath, err := utils.SanitizePath(rawPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
 		return
 	}
 
-	c.Header("Content-Description", "File Transfer")
-	c.Header("Content-Transfer-Encoding", "binary")
-	c.Header("Content-Disposition", "attachment; filename=folder.zip")
-	c.Header("Content-Type", "application/zip")
+	zipName := "archive.zip"
+	if sanitizedPath != "/" {
+		base := path.Base(strings.TrimSuffix(sanitizedPath, "/"))
+		if base != "" && base != "." && base != "/" {
+			zipName = base + ".zip"
+		}
+	}
 
-	if err := h.fileService.DownloadFolderAsZip(sanitizedPath, userID.(uint), c.Writer); err != nil {
-		// Note: if we already started writing zip, this error might not be properly sent as JSON
-		log.Printf("Failed to download folder: %v", err)
-		return
+	c.Header("Content-Type", "application/zip")
+	c.Header("Content-Disposition", utils.FormatContentDisposition(false, zipName))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Status(http.StatusOK)
+
+	if err := h.fileService.DownloadFolderAsZip(c.Request.Context(), sanitizedPath, userID, c.Writer); err != nil {
+		log.Printf("Warning: failed to stream folder zip %s: %v", sanitizedPath, err)
 	}
 }
 
 func (h *FileHandler) DeleteFolder(c *gin.Context) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
 
-	path := c.Query("path")
-	if path == "" {
+	rawPath := c.Query("path")
+	if rawPath == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
 		return
 	}
 
-	sanitizedPath, err := utils.SanitizePath(path)
+	sanitizedPath, err := utils.SanitizePath(rawPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
 		return
 	}
 
-	if err := h.fileService.DeleteFolder(sanitizedPath, userID.(uint)); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := h.fileService.DeleteFolder(sanitizedPath, userID); err != nil {
+		writeFileServiceError(c, err)
 		return
 	}
 
@@ -137,9 +139,8 @@ func (h *FileHandler) DeleteFolder(c *gin.Context) {
 }
 
 func (h *FileHandler) CreateFolder(c *gin.Context) {
-	userID, exists := c.Get("user_id")
-	if !exists {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+	userID, ok := extractUserID(c)
+	if !ok {
 		return
 	}
 
@@ -147,13 +148,13 @@ func (h *FileHandler) CreateFolder(c *gin.Context) {
 		Path string `json:"path"`
 		Name string `json:"name" binding:"required"`
 	}
-
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
 		return
 	}
 
-	if req.Name == "" || strings.Contains(req.Name, "/") || strings.Contains(req.Name, "\\") {
+	cleanName, err := utils.SanitizeFilename(req.Name)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid folder name"})
 		return
 	}
@@ -164,11 +165,38 @@ func (h *FileHandler) CreateFolder(c *gin.Context) {
 		return
 	}
 
-	file, err := h.fileService.CreateFolder(userID.(uint), sanitizedPath, req.Name)
+	file, err := h.fileService.CreateFolder(userID, sanitizedPath, cleanName)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeFileServiceError(c, err)
 		return
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"folder": file})
+}
+
+func (h *FileHandler) RenameFolder(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Path    string `json:"path" binding:"required"`
+		NewName string `json:"new_name" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "path and new_name are required"})
+		return
+	}
+
+	newPath, err := h.fileService.RenameFolder(userID, req.Path, req.NewName)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":  "folder renamed successfully",
+		"new_path": newPath,
+	})
 }

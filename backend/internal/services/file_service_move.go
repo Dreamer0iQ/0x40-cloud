@@ -2,31 +2,55 @@ package services
 
 import (
 	"fmt"
+	"strings"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
 )
 
-// MoveFile перемещает файл в другую папку (меняет virtual_path)
+// MoveFile moves a file (or folder marker and its descendants) to newPath after sanitizing the destination path.
 func (s *FileService) MoveFile(fileID uuid.UUID, userID uint, newPath string) (*models.File, error) {
-	// Проверяем права доступа
 	file, err := s.GetFile(fileID, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Нормализуем путь
-	if newPath == "" {
-		newPath = "/"
+	cleanPath, err := utils.SanitizePath(newPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	if len(newPath) > 0 && newPath[len(newPath)-1] != '/' {
-		newPath += "/"
+	cleanPath = normalizeDirPath(cleanPath)
+
+	if file.MimeType == "inode/directory" {
+		oldParent := normalizeDirPath(file.VirtualPath)
+		oldPrefix := joinDirPath(oldParent, file.OriginalName)
+		newPrefix := joinDirPath(cleanPath, file.OriginalName)
+
+		if oldParent == cleanPath {
+			return file, nil
+		}
+		if strings.HasPrefix(cleanPath, oldPrefix) {
+			return nil, fmt.Errorf("%w: cannot move a folder into itself", ErrInvalidInput)
+		}
+
+		exists, err := s.fileRepo.FolderExists(userID, cleanPath, file.OriginalName, newPrefix)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check target folder collision: %w", err)
+		}
+		if exists {
+			return nil, ErrFolderExists
+		}
+
+		if err := s.fileRepo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanPath, file.OriginalName); err != nil {
+			return nil, fmt.Errorf("failed to move folder: %w", err)
+		}
+
+		file.VirtualPath = cleanPath
+		return file, nil
 	}
 
-	// Update path
-	file.VirtualPath = newPath
-
-	// Сохраняем изменения
+	file.VirtualPath = cleanPath
 	if err := s.fileRepo.Update(file); err != nil {
 		return nil, fmt.Errorf("failed to move file: %w", err)
 	}

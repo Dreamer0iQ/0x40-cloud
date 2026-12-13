@@ -1,38 +1,153 @@
 package services
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"path"
+	"strings"
 	"time"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/repositories"
-
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
+
+var (
+	ErrShareNotFound        = errors.New("share not found")
+	ErrShareExpired         = errors.New("share link has expired")
+	ErrShareLimitReached    = errors.New("download limit reached")
+	ErrShareLocked          = errors.New("password required to access this share")
+	ErrShareInvalidPassword = errors.New("invalid share password")
+	ErrSharePreviewDisabled = errors.New("preview is disabled for this share")
+)
+
+// PublicShareTarget describes the resolved target for a public share download or preview request.
+type PublicShareTarget struct {
+	Share      *models.SharedFile
+	File       *models.File
+	IsZip      bool
+	FolderName string
+}
 
 type ShareService struct {
 	repo        *repositories.SharedFileRepository
 	fileRepo    *repositories.FileRepository
 	fileService *FileService
+	jwtSecret   string
 }
 
-func NewShareService(repo *repositories.SharedFileRepository, fileRepo *repositories.FileRepository, fileService *FileService) *ShareService {
-	return &ShareService{repo: repo, fileRepo: fileRepo, fileService: fileService}
+func NewShareService(
+	repo *repositories.SharedFileRepository,
+	fileRepo *repositories.FileRepository,
+	fileService *FileService,
+	jwtSecret string,
+) *ShareService {
+	return &ShareService{
+		repo:        repo,
+		fileRepo:    fileRepo,
+		fileService: fileService,
+		jwtSecret:   jwtSecret,
+	}
 }
 
-func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, limit *int, expiresAt *time.Time) (*models.SharedFile, error) {
+func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.CreateShareRequest) (*models.SharedFile, error) {
 	file, err := s.fileRepo.FindByID(fileID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrFileNotFound
+		}
+		return nil, fmt.Errorf("failed to find file: %w", err)
+	}
+	if file.UserID != userID {
+		return nil, ErrAccessDenied
+	}
+
+	// If an explicit folder marker UUID is passed, create a folder share seamlessly.
+	if file.MimeType == "inode/directory" {
+		return s.CreateFolderShare(userID, models.CreateFolderShareRequest{
+			Path:         joinDirPath(file.VirtualPath, file.OriginalName),
+			Password:     req.Password,
+			Limit:        req.Limit,
+			ExpiresAt:    req.ExpiresAt,
+			AllowPreview: req.AllowPreview,
+		})
+	}
+
+	if req.Limit != nil && *req.Limit <= 0 {
+		return nil, fmt.Errorf("%w: download limit must be positive", ErrInvalidInput)
+	}
+
+	passwordHash, err := hashOptionalPassword(req.Password)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Printf("DEBUG: CreateShare - Request UserID: %d, File UserID: %d, FileID: %s\n", userID, file.UserID, file.ID)
 
-	if file.UserID != userID {
-		return nil, errors.New("unauthorized")
+	allowPreview := true
+	if req.AllowPreview != nil {
+		allowPreview = *req.AllowPreview
+	}
+
+	token, err := generateToken(32)
+	if err != nil {
+		return nil, err
+	}
+
+	fileIDCopy := file.ID
+	share := &models.SharedFile{
+		Token:        token,
+		UserID:       userID,
+		ShareType:    models.ShareTypeFile,
+		FileID:       &fileIDCopy,
+		PasswordHash: passwordHash,
+		HasPassword:  passwordHash != "",
+		AllowPreview: allowPreview,
+		Limit:        req.Limit,
+		ExpiresAt:    req.ExpiresAt,
+		File:         file,
+	}
+
+	if err := s.repo.Create(share); err != nil {
+		return nil, fmt.Errorf("failed to create share: %w", err)
+	}
+
+	return share, nil
+}
+
+func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderShareRequest) (*models.SharedFile, error) {
+	parentPath, folderName, folderPrefix, err := splitFolderPath(req.Path)
+	if err != nil {
+		return nil, err
+	}
+
+	exists, err := s.fileRepo.FolderExists(userID, parentPath, folderName, folderPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check folder: %w", err)
+	}
+	if !exists {
+		return nil, ErrFolderNotFound
+	}
+
+	if req.Limit != nil && *req.Limit <= 0 {
+		return nil, fmt.Errorf("%w: download limit must be positive", ErrInvalidInput)
+	}
+
+	passwordHash, err := hashOptionalPassword(req.Password)
+	if err != nil {
+		return nil, err
+	}
+
+	allowPreview := true
+	if req.AllowPreview != nil {
+		allowPreview = *req.AllowPreview
 	}
 
 	token, err := generateToken(32)
@@ -41,81 +156,329 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, limit *int, ex
 	}
 
 	share := &models.SharedFile{
-		Token:     token,
-		FileID:    fileID,
-		UserID:    userID,
-		Limit:     limit,
-		ExpiresAt: expiresAt,
+		Token:        token,
+		UserID:       userID,
+		ShareType:    models.ShareTypeFolder,
+		FileID:       nil,
+		FolderPath:   folderPrefix,
+		FolderName:   folderName,
+		PasswordHash: passwordHash,
+		HasPassword:  passwordHash != "",
+		AllowPreview: allowPreview,
+		Limit:        req.Limit,
+		ExpiresAt:    req.ExpiresAt,
 	}
 
 	if err := s.repo.Create(share); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create folder share: %w", err)
 	}
 
 	return share, nil
 }
 
-func (s *ShareService) GetSharedFile(token string) (*models.SharedFile, error) {
+// SignShareAccess computes an HMAC-SHA256 cookie value proving the caller unlocked token.
+func (s *ShareService) SignShareAccess(token string) string {
+	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac.Write([]byte("share-access:" + token))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyShareAccess verifies an HMAC-SHA256 share unlock cookie in constant time.
+func (s *ShareService) VerifyShareAccess(token, cookieVal string) bool {
+	if token == "" || cookieVal == "" {
+		return false
+	}
+	expected := s.SignShareAccess(token)
+	return hmac.Equal([]byte(expected), []byte(cookieVal))
+}
+
+func (s *ShareService) loadActiveShare(token string) (*models.SharedFile, error) {
 	share, err := s.repo.GetByToken(token)
 	if err != nil {
-		return nil, errors.New("share not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrShareNotFound
+		}
+		return nil, fmt.Errorf("failed to lookup share: %w", err)
 	}
 
-	// Check expiration
 	if share.ExpiresAt != nil && time.Now().After(*share.ExpiresAt) {
-		return nil, errors.New("link expired")
+		return nil, ErrShareExpired
+	}
+	if share.Limit != nil && share.Downloads >= *share.Limit {
+		return nil, ErrShareLimitReached
 	}
 
-	// Check download limit
-	if share.Limit != nil && share.Downloads >= *share.Limit {
-		return nil, errors.New("download limit reached")
+	shareType := share.ShareType
+	if shareType == "" {
+		shareType = models.ShareTypeFile
+		share.ShareType = shareType
+	}
+
+	if shareType == models.ShareTypeFile && share.File == nil {
+		return nil, ErrFileNotFound
 	}
 
 	return share, nil
 }
 
-func (s *ShareService) DownloadSharedFile(token string, dst io.Writer) (*models.SharedFile, error) {
-	share, err := s.GetSharedFile(token)
+// GetPublicShareInfo returns sanitized metadata safe for unauthenticated public clients.
+// It never exposes ObjectKey, PasswordHash, internal FolderPath, or owner Email.
+func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.PublicShareInfo, error) {
+	share, err := s.loadActiveShare(token)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.repo.IncrementDownloads(token); err != nil {
-		return nil, err
+	hasPassword := share.PasswordHash != ""
+	locked := hasPassword && !unlocked
+
+	info := &models.PublicShareInfo{
+		Token:        share.Token,
+		ShareType:    share.ShareType,
+		HasPassword:  hasPassword,
+		Locked:       locked,
+		AllowPreview: share.AllowPreview,
+		Downloads:    share.Downloads,
+		Limit:        share.Limit,
+		ExpiresAt:    share.ExpiresAt,
+		CreatedAt:    share.CreatedAt,
 	}
 
-	if err := s.fileService.decryptFile(share.File.Path, dst); err != nil {
-		return nil, err
+	if share.ShareType == models.ShareTypeFile {
+		info.Name = share.File.OriginalName
+		info.Size = share.File.Size
+		info.MimeType = share.File.MimeType
+		if !locked {
+			info.File = &models.PublicFileMeta{
+				ID:           share.File.ID,
+				OriginalName: share.File.OriginalName,
+				VirtualPath:  "/",
+				MimeType:     share.File.MimeType,
+				Size:         share.File.Size,
+				HasThumbnail: share.File.HasThumbnail,
+				CreatedAt:    share.File.CreatedAt,
+			}
+		}
+		return info, nil
 	}
 
-	return share, nil
+	// Folder share
+	folderPrefix := normalizeDirPath(share.FolderPath)
+	folderName := share.FolderName
+	if folderName == "" {
+		folderName = path.Base(strings.TrimSuffix(folderPrefix, "/"))
+	}
+	info.Name = folderName
+	info.MimeType = "inode/directory"
+
+	allFiles, err := s.fileRepo.FindAllRecursively(share.UserID, folderPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list shared folder contents: %w", err)
+	}
+
+	var totalSize int64
+	publicFiles := make([]models.PublicFileMeta, 0, len(allFiles))
+	for _, f := range allFiles {
+		if f.MimeType == "inode/directory" {
+			continue
+		}
+		totalSize += f.Size
+		if !locked {
+			relPath := "/" + strings.TrimPrefix(normalizeDirPath(f.VirtualPath), folderPrefix)
+			publicFiles = append(publicFiles, models.PublicFileMeta{
+				ID:           f.ID,
+				OriginalName: f.OriginalName,
+				VirtualPath:  relPath,
+				MimeType:     f.MimeType,
+				Size:         f.Size,
+				HasThumbnail: f.HasThumbnail,
+				CreatedAt:    f.CreatedAt,
+			})
+		}
+	}
+
+	info.Size = totalSize
+	if !locked {
+		info.Files = publicFiles
+	}
+
+	return info, nil
 }
 
-func (s *ShareService) TrackDownload(token string) error {
-	return s.repo.IncrementDownloads(token)
+// VerifySharePassword checks password against the share's bcrypt hash.
+func (s *ShareService) VerifySharePassword(token, password string) error {
+	share, err := s.loadActiveShare(token)
+	if err != nil {
+		return err
+	}
+	if share.PasswordHash == "" {
+		return nil
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(share.PasswordHash), []byte(password)); err != nil {
+		return ErrShareInvalidPassword
+	}
+	return nil
+}
+
+// ResolvePublicShareTarget validates share access (active, unlocked, preview permission)
+// and resolves the target file or folder ZIP before HTTP headers are written.
+func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID, unlocked bool, isDownload bool) (*PublicShareTarget, error) {
+	share, err := s.loadActiveShare(token)
+	if err != nil {
+		return nil, err
+	}
+
+	if share.PasswordHash != "" && !unlocked {
+		return nil, ErrShareLocked
+	}
+	if !isDownload && !share.AllowPreview {
+		return nil, ErrSharePreviewDisabled
+	}
+
+	if share.ShareType == models.ShareTypeFile {
+		if fileID != nil && *fileID != share.File.ID {
+			return nil, ErrFileNotFound
+		}
+		return &PublicShareTarget{
+			Share: share,
+			File:  share.File,
+			IsZip: false,
+		}, nil
+	}
+
+	// Folder share
+	folderPrefix := normalizeDirPath(share.FolderPath)
+	if fileID != nil {
+		file, err := s.fileRepo.FindByID(*fileID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrFileNotFound
+			}
+			return nil, fmt.Errorf("failed to find shared file: %w", err)
+		}
+		if file.UserID != share.UserID || file.MimeType == "inode/directory" {
+			return nil, ErrFileNotFound
+		}
+		if !strings.HasPrefix(normalizeDirPath(file.VirtualPath), folderPrefix) {
+			return nil, ErrFileNotFound
+		}
+		return &PublicShareTarget{
+			Share: share,
+			File:  file,
+			IsZip: false,
+		}, nil
+	}
+
+	if !isDownload {
+		return nil, fmt.Errorf("%w: file_id is required to preview a file inside a shared folder", ErrInvalidInput)
+	}
+
+	folderName := share.FolderName
+	if folderName == "" {
+		folderName = path.Base(strings.TrimSuffix(folderPrefix, "/"))
+	}
+	return &PublicShareTarget{
+		Share:      share,
+		IsZip:      true,
+		FolderName: folderName,
+	}, nil
+}
+
+// ConsumeDownloadSlot atomically increments the share download counter while enforcing
+// both limit and expiration in a single SQL statement.
+func (s *ShareService) ConsumeDownloadSlot(token string) error {
+	ok, err := s.repo.TryIncrementDownloads(token)
+	if err != nil {
+		return fmt.Errorf("failed to increment share downloads: %w", err)
+	}
+	if !ok {
+		share, lookupErr := s.repo.GetByToken(token)
+		if lookupErr == nil && share.ExpiresAt != nil && time.Now().After(*share.ExpiresAt) {
+			return ErrShareExpired
+		}
+		return ErrShareLimitReached
+	}
+	return nil
+}
+
+// StreamTarget writes the resolved target file (with optional byteRange) or folder ZIP to dst.
+func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarget, byteRange *utils.ByteRange, dst io.Writer) error {
+	if target == nil {
+		return ErrShareNotFound
+	}
+	if target.IsZip {
+		return s.fileService.DownloadFolderAsZip(ctx, target.Share.FolderPath, target.Share.UserID, dst)
+	}
+	return s.fileService.StreamFile(ctx, target.File, byteRange, dst)
+}
+
+// StreamPublicShare enforces share rules, atomically increments downloads when isDownload is true,
+// and streams either a single file (with Range support) or a recursive folder ZIP to dst.
+func (s *ShareService) StreamPublicShare(
+	ctx context.Context,
+	token string,
+	fileID *uuid.UUID,
+	unlocked bool,
+	byteRange *utils.ByteRange,
+	isDownload bool,
+	dst io.Writer,
+) error {
+	target, err := s.ResolvePublicShareTarget(token, fileID, unlocked, isDownload)
+	if err != nil {
+		return err
+	}
+
+	if isDownload {
+		if err := s.ConsumeDownloadSlot(token); err != nil {
+			return err
+		}
+	}
+
+	return s.StreamTarget(ctx, target, byteRange, dst)
 }
 
 func (s *ShareService) ListUserShares(userID uint) ([]models.SharedFile, error) {
-	return s.repo.GetByUserID(userID)
+	shares, err := s.repo.GetByUserID(userID)
+	if err != nil {
+		return nil, err
+	}
+	if shares == nil {
+		return []models.SharedFile{}, nil
+	}
+	return shares, nil
 }
 
 func (s *ShareService) RevokeShare(userID uint, token string) error {
 	share, err := s.repo.GetByToken(token)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrShareNotFound
+		}
 		return err
 	}
 
 	if share.UserID != userID {
-		return errors.New("unauthorized")
+		return ErrAccessDenied
 	}
 
 	return s.repo.Delete(token)
 }
 
+func hashOptionalPassword(password string) (string, error) {
+	if password == "" {
+		return "", nil
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash share password: %w", err)
+	}
+	return string(hash), nil
+}
+
 func generateToken(length int) (string, error) {
-	bytes := make([]byte, length)
-	if _, err := rand.Read(bytes); err != nil {
+	b := make([]byte, length)
+	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(bytes), nil
+	return hex.EncodeToString(b), nil
 }
