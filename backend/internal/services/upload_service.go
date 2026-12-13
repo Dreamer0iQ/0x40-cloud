@@ -41,6 +41,7 @@ type InitUploadRequest struct {
 	VirtualPath string `json:"virtual_path"`
 	FolderName  string `json:"folder_name"`
 	ChunkSize   int64  `json:"chunk_size"`
+	SHA256      string `json:"sha256,omitempty"`
 }
 
 type UploadSession struct {
@@ -57,10 +58,12 @@ type UploadSession struct {
 }
 
 type UploadStatusResponse struct {
-	UploadID       string `json:"upload_id"`
-	ChunkSize      int64  `json:"chunk_size"`
-	TotalChunks    int    `json:"total_chunks"`
-	UploadedChunks []int  `json:"uploaded_chunks"`
+	UploadID       string       `json:"upload_id"`
+	ChunkSize      int64        `json:"chunk_size"`
+	TotalChunks    int          `json:"total_chunks"`
+	UploadedChunks []int        `json:"uploaded_chunks"`
+	Deduplicated   bool         `json:"deduplicated,omitempty"`
+	File           *models.File `json:"file,omitempty"`
 }
 
 type ChunkUploadResponse struct {
@@ -287,6 +290,29 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 
 	if err := s.fileService.CheckUploadQuota(userID, req.Size); err != nil {
 		return nil, err
+	}
+
+	if req.SHA256 != "" && req.Size > 0 {
+		dedupFile, matched, dedupErr := s.fileService.DeduplicateUploadBySHA256(
+			ctx,
+			userID,
+			req.SHA256,
+			req.Size,
+			cleanName,
+			req.MimeType,
+			cleanPath,
+			req.FolderName,
+		)
+		if dedupErr != nil {
+			return nil, dedupErr
+		}
+		if matched && dedupFile != nil {
+			return &UploadStatusResponse{
+				UploadedChunks: []int{},
+				Deduplicated:   true,
+				File:           dedupFile,
+			}, nil
+		}
 	}
 
 	chunkSize := req.ChunkSize

@@ -15,10 +15,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
-var _ Backend = (*S3Backend)(nil)
+const s3MaxDeleteBatchSize = 1000
+
+var (
+	_ Backend      = (*S3Backend)(nil)
+	_ BatchDeleter = (*S3Backend)(nil)
+)
 
 // S3Backend stores objects in Amazon S3 or any S3-compatible object store (MinIO, R2, B2, etc.).
 type S3Backend struct {
@@ -64,8 +70,8 @@ func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) 
 	})
 
 	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
-		u.PartSize = 10 * 1024 * 1024 // 10 MiB multipart chunks
-		u.Concurrency = 3
+		u.PartSize = 8 * 1024 * 1024 // 8 MiB multipart chunks
+		u.Concurrency = 4
 	})
 
 	return &S3Backend{
@@ -237,6 +243,76 @@ func (b *S3Backend) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("storage: s3 delete %q: %w", key, err)
 	}
 	return nil
+}
+
+// DeleteBatch removes up to len(keys) objects using S3 DeleteObjects in chunks of at most
+// 1000 keys with Quiet=true, mapping every key safely through b.objectKey.
+func (b *S3Backend) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]struct{}, len(keys))
+	objects := make([]s3types.ObjectIdentifier, 0, len(keys))
+	for _, key := range keys {
+		fullKey, err := b.objectKey(key)
+		if err != nil {
+			return 0, err
+		}
+		if _, dup := seen[fullKey]; dup {
+			continue
+		}
+		seen[fullKey] = struct{}{}
+		objects = append(objects, s3types.ObjectIdentifier{
+			Key: aws.String(fullKey),
+		})
+	}
+
+	var (
+		deleted int
+		errs    []error
+	)
+	for start := 0; start < len(objects); start += s3MaxDeleteBatchSize {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return deleted, errors.Join(errs...)
+		}
+
+		end := start + s3MaxDeleteBatchSize
+		if end > len(objects) {
+			end = len(objects)
+		}
+		chunk := objects[start:end]
+
+		out, err := b.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(b.bucket),
+			Delete: &s3types.Delete{
+				Objects: chunk,
+				Quiet:   aws.Bool(true),
+			},
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("storage: s3 delete batch [%d:%d]: %w", start, end, err))
+			continue
+		}
+
+		failedInChunk := 0
+		for _, delErr := range out.Errors {
+			code := aws.ToString(delErr.Code)
+			if code == "NoSuchKey" || code == "NotFound" {
+				continue
+			}
+			failedInChunk++
+			errs = append(errs, fmt.Errorf("storage: s3 delete %q: %s: %s",
+				aws.ToString(delErr.Key), code, aws.ToString(delErr.Message)))
+		}
+		deleted += len(chunk) - failedInChunk
+	}
+
+	return deleted, errors.Join(errs...)
 }
 
 func (b *S3Backend) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {

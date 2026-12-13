@@ -42,6 +42,10 @@ export const shareService = {
         return fileId ? `${base}?file_id=${encodeURIComponent(fileId)}` : base;
     },
 
+    getPublicThumbnailUrl: (token: string, fileId: string): string => {
+        return `${getApiBaseUrl()}/public/share/${encodeURIComponent(token)}/thumbnail/${encodeURIComponent(fileId)}`;
+    },
+
     getPublicDownloadUrl: (token: string, fileId?: string): string => {
         const base = `${getApiBaseUrl()}/public/share/${encodeURIComponent(token)}/download`;
         return fileId ? `${base}?file_id=${encodeURIComponent(fileId)}` : base;
@@ -89,6 +93,9 @@ export const shareService = {
         }
         if (meta.burn_after_read) {
             formData.append('burn_after_read', 'true');
+        }
+        if (meta.sender_note && meta.sender_note.trim()) {
+            formData.append('sender_note', meta.sender_note.trim());
         }
 
         const response = await api.post<SharedFile>('/shares/zk', formData, {

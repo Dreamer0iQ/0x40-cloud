@@ -252,6 +252,7 @@ func (s *FileService) DeleteRawObjectKey(ctx context.Context, objectKey string) 
 	if strings.TrimSpace(objectKey) == "" {
 		return nil
 	}
+	s.headerCache.Delete(objectKey)
 	if err := s.storageBackend.Delete(ctx, objectKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}

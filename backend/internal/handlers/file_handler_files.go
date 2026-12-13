@@ -492,6 +492,37 @@ func (h *FileHandler) GetImages(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"files": files})
 }
 
+func (h *FileHandler) GetMediaTimeline(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	mediaType := strings.TrimSpace(c.DefaultQuery("type", "all"))
+	cursor := strings.TrimSpace(c.Query("cursor"))
+
+	limit := 60
+	if limitParam := strings.TrimSpace(c.Query("limit")); limitParam != "" {
+		parsedLimit, err := strconv.Atoi(limitParam)
+		if err != nil || parsedLimit <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid limit parameter"})
+			return
+		}
+		limit = parsedLimit
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	res, err := h.fileService.GetMediaTimeline(userID, mediaType, cursor, limit)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
+}
+
 func (h *FileHandler) GetStorageStats(c *gin.Context) {
 	userID, ok := extractUserID(c)
 	if !ok {

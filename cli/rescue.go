@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -153,6 +155,119 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type rescueSource interface {
+	Kind() string
+	ReadManifest(ctx context.Context) ([]byte, error)
+	OpenObject(ctx context.Context, objectKey string) (io.ReadCloser, bool, error)
+}
+
+type localRescueSource struct {
+	sourceAbs string
+}
+
+func (s *localRescueSource) Kind() string { return "local" }
+
+func (s *localRescueSource) ReadManifest(_ context.Context) ([]byte, error) {
+	manifestPath := filepath.Join(s.sourceAbs, "_0x40", "manifest.enc")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read encrypted manifest %s: %w", manifestPath, err)
+	}
+	return raw, nil
+}
+
+func (s *localRescueSource) OpenObject(_ context.Context, objectKey string) (io.ReadCloser, bool, error) {
+	srcPath, err := safeResolveSourceObject(s.sourceAbs, objectKey)
+	if err != nil {
+		return nil, false, fmt.Errorf("unsafe object key %q: %w", objectKey, err)
+	}
+	f, err := os.Open(srcPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open %s: %w", srcPath, err)
+	}
+	return f, true, nil
+}
+
+type s3RescueSource struct {
+	client      *S3Client
+	presentKeys map[string]bool
+	listed      bool
+}
+
+func newS3RescueSource(ctx context.Context, client *S3Client) (*s3RescueSource, error) {
+	objs, err := client.ListObjectsV2(ctx, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to list S3 bucket %q: %w", client.cfg.Bucket, err)
+	}
+	present := make(map[string]bool, len(objs))
+	for _, obj := range objs {
+		if rel, ok := client.StripPrefix(obj.Key); ok {
+			present[rel] = true
+		}
+	}
+	return &s3RescueSource{
+		client:      client,
+		presentKeys: present,
+		listed:      true,
+	}, nil
+}
+
+func (s *s3RescueSource) Kind() string { return "s3" }
+
+func (s *s3RescueSource) ReadManifest(ctx context.Context) ([]byte, error) {
+	rc, _, err := s.client.GetObject(ctx, RescueManifestObjectKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch encrypted manifest %s from S3: %w", RescueManifestObjectKey, err)
+	}
+	defer rc.Close()
+
+	limited := io.LimitReader(rc, maxDecompressedManifestBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read encrypted manifest %s from S3: %w", RescueManifestObjectKey, err)
+	}
+	if int64(len(raw)) > maxDecompressedManifestBytes {
+		return nil, fmt.Errorf("encrypted manifest exceeds safety limit of %d bytes", maxDecompressedManifestBytes)
+	}
+	return raw, nil
+}
+
+func (s *s3RescueSource) OpenObject(ctx context.Context, objectKey string) (io.ReadCloser, bool, error) {
+	cleanKey, err := validateRescueObjectKey(objectKey)
+	if err != nil {
+		return nil, false, fmt.Errorf("unsafe object key %q: %w", objectKey, err)
+	}
+	if s.listed && !s.presentKeys[cleanKey] {
+		return nil, false, nil
+	}
+	rc, _, err := s.client.GetObject(ctx, cleanKey)
+	if err != nil {
+		if isS3NotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("fetch S3 object %s: %w", cleanKey, err)
+	}
+	return rc, true, nil
+}
+
+type rescueSummary struct {
+	Source              string `json:"source"`
+	S3Bucket            string `json:"s3_bucket,omitempty"`
+	ManifestGeneratedAt string `json:"manifest_generated_at"`
+	InstanceVersion     string `json:"instance_version"`
+	StorageBackend      string `json:"storage_backend"`
+	VerifyOnly          bool   `json:"verify_only"`
+	OutDir              string `json:"out_dir,omitempty"`
+	Restored            int    `json:"restored"`
+	Verified            int    `json:"verified"`
+	Skipped             int    `json:"skipped"`
+	Failed              int    `json:"failed"`
+	TotalBytes          int64  `json:"total_bytes"`
+}
+
 func (a *App) cmdRescue(args []string) error {
 	fs := flag.NewFlagSet("rescue", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -163,19 +278,40 @@ func (a *App) cmdRescue(args []string) error {
 	userFlag := fs.String("user", "", "Only restore/verify files belonging to this username")
 	versionsFlag := fs.Bool("versions", false, "Also restore/verify historical file versions under <out>/_versions/")
 
+	// Offline S3 Disaster Recovery flags (fall back to S3_* environment variables).
+	s3Flag := fs.Bool("s3", false, "Rescue directly from an S3-compatible bucket without a running server or database")
+	s3BucketFlag := fs.String("s3-bucket", "", "S3 bucket name (fallback: S3_BUCKET)")
+	s3EndpointFlag := fs.String("s3-endpoint", "", "Custom S3 endpoint URL (fallback: S3_ENDPOINT)")
+	s3RegionFlag := fs.String("s3-region", "", "S3 region (fallback: S3_REGION, default: us-east-1)")
+	s3AccessKeyFlag := fs.String("s3-access-key", "", "S3 access key ID (fallback: S3_ACCESS_KEY)")
+	s3SecretKeyFlag := fs.String("s3-secret-key", "", "S3 secret access key (fallback: S3_SECRET_KEY)")
+	s3PrefixFlag := fs.String("s3-prefix", "", "S3 object key prefix (fallback: S3_PREFIX)")
+	s3PathStyleFlag := fs.Bool("s3-path-style", false, "Use path-style S3 addressing (fallback: S3_USE_PATH_STYLE)")
+	jsonFlag := a.registerJSONFlag(fs)
+
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 rescue --source <dir> --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions]", strings.Join(fs.Args(), " "))
+		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]", strings.Join(fs.Args(), " "))
 	}
 
+	explicitFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
 	sourceDir := strings.TrimSpace(*sourceFlag)
-	if sourceDir == "" {
-		return errors.New("--source is required\nusage: 0x40 rescue --source <dir> --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions]")
+	useS3 := *s3Flag
+
+	if useS3 && sourceDir != "" {
+		return errors.New("--source and --s3 cannot be used together")
+	}
+	if !useS3 && sourceDir == "" {
+		return errors.New("--source or --s3 is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]")
 	}
 	if strings.TrimSpace(*keyFlag) == "" {
-		return errors.New("--key is required\nusage: 0x40 rescue --source <dir> --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions]")
+		return errors.New("--key is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]")
 	}
 
 	verifyOnly := *verifyOnlyFlag
@@ -184,20 +320,72 @@ func (a *App) cmdRescue(args []string) error {
 		return errors.New("--out is required unless --verify-only is set")
 	}
 
-	sourceAbs, err := filepath.Abs(sourceDir)
-	if err != nil {
-		return fmt.Errorf("failed to resolve source path %s: %w", sourceDir, err)
-	}
-	srcInfo, err := os.Stat(sourceAbs)
-	if err != nil {
-		return fmt.Errorf("failed to access source directory %s: %w", sourceDir, err)
-	}
-	if !srcInfo.IsDir() {
-		return fmt.Errorf("source path %s is not a directory", sourceDir)
+	ctx := context.Background()
+	var (
+		src      rescueSource
+		s3Bucket string
+	)
+
+	if useS3 {
+		bucket := firstNonEmpty(*s3BucketFlag, a.getenv("S3_BUCKET"))
+		endpoint := firstNonEmpty(*s3EndpointFlag, a.getenv("S3_ENDPOINT"))
+		region := firstNonEmpty(*s3RegionFlag, a.getenv("S3_REGION"), s3DefaultRegion)
+		accessKey := firstNonEmpty(*s3AccessKeyFlag, a.getenv("S3_ACCESS_KEY"))
+		secretKey := firstNonEmpty(*s3SecretKeyFlag, a.getenv("S3_SECRET_KEY"))
+		prefix := firstNonEmpty(*s3PrefixFlag, a.getenv("S3_PREFIX"))
+		pathStyle := *s3PathStyleFlag
+		if !explicitFlags["s3-path-style"] {
+			if envPS := strings.TrimSpace(a.getenv("S3_USE_PATH_STYLE")); envPS != "" {
+				if parsed, err := strconv.ParseBool(envPS); err == nil {
+					pathStyle = parsed
+				}
+			}
+		}
+
+		s3Client, err := NewS3Client(S3Config{
+			Bucket:       bucket,
+			Endpoint:     endpoint,
+			Region:       region,
+			AccessKey:    accessKey,
+			SecretKey:    secretKey,
+			SessionToken: strings.TrimSpace(a.getenv("AWS_SESSION_TOKEN")),
+			Prefix:       prefix,
+			UsePathStyle: pathStyle,
+		}, a.HTTPClient)
+		if err != nil {
+			return err
+		}
+		if a.Now != nil {
+			s3Client.Now = a.Now
+		}
+		if a.RetryBaseDelay > 0 {
+			s3Client.RetryBaseDelay = a.RetryBaseDelay
+		}
+
+		s3Src, err := newS3RescueSource(ctx, s3Client)
+		if err != nil {
+			return err
+		}
+		src = s3Src
+		s3Bucket = bucket
+	} else {
+		sourceAbs, err := filepath.Abs(sourceDir)
+		if err != nil {
+			return fmt.Errorf("failed to resolve source path %s: %w", sourceDir, err)
+		}
+		srcInfo, err := os.Stat(sourceAbs)
+		if err != nil {
+			return fmt.Errorf("failed to access source directory %s: %w", sourceDir, err)
+		}
+		if !srcInfo.IsDir() {
+			return fmt.Errorf("source path %s is not a directory", sourceDir)
+		}
+		src = &localRescueSource{sourceAbs: sourceAbs}
 	}
 
 	var outAbs string
 	if !verifyOnly {
+		var err error
 		outAbs, err = filepath.Abs(outDir)
 		if err != nil {
 			return fmt.Errorf("failed to resolve output path %s: %w", outDir, err)
@@ -212,10 +400,9 @@ func (a *App) cmdRescue(args []string) error {
 		return err
 	}
 
-	manifestPath := filepath.Join(sourceAbs, "_0x40", "manifest.enc")
-	manifestRaw, err := os.ReadFile(manifestPath)
+	manifestRaw, err := src.ReadManifest(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to read encrypted manifest %s: %w", manifestPath, err)
+		return err
 	}
 
 	manifest, err := OpenRescueManifest(priv, manifestRaw)
@@ -276,25 +463,18 @@ func (a *App) cmdRescue(args []string) error {
 			return
 		}
 
-		srcPath, srcErr := safeResolveSourceObject(sourceAbs, objectKey)
-		if srcErr != nil {
-			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: unsafe object key %q: %v\n", relDisplay, objectKey, srcErr)
-			return
-		}
-
-		srcFile, openErr := os.Open(srcPath)
+		objReader, exists, openErr := src.OpenObject(ctx, objectKey)
 		if openErr != nil {
-			if errors.Is(openErr, os.ErrNotExist) {
-				skippedCount++
-				fmt.Fprintf(a.Stderr, "Warning: skipping missing object %s (%s)\n", objectKey, relDisplay)
-				return
-			}
 			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: open %s: %v\n", relDisplay, srcPath, openErr)
+			fmt.Fprintf(a.Stderr, "FAILED  %s: %v\n", relDisplay, openErr)
 			return
 		}
-		defer srcFile.Close()
+		if !exists {
+			skippedCount++
+			fmt.Fprintf(a.Stderr, "Warning: skipping missing object %s (%s)\n", objectKey, relDisplay)
+			return
+		}
+		defer objReader.Close()
 
 		var (
 			dst     io.Writer
@@ -331,7 +511,7 @@ func (a *App) cmdRescue(args []string) error {
 		}
 
 		cw := &countingWriter{w: dst}
-		actualSHA, decErr := DecryptV2Stream(keks, priv, objectKey, srcFile, cw)
+		actualSHA, decErr := DecryptV2Stream(keks, priv, objectKey, objReader, cw)
 		if decErr != nil {
 			cleanupTemp()
 			failedCount++
@@ -403,12 +583,40 @@ func (a *App) cmdRescue(args []string) error {
 	if !manifest.GeneratedAt.IsZero() {
 		genAt = manifest.GeneratedAt.UTC().Format(time.RFC3339)
 	}
+
+	if *jsonFlag {
+		summary := rescueSummary{
+			Source:              src.Kind(),
+			S3Bucket:            s3Bucket,
+			ManifestGeneratedAt: genAt,
+			InstanceVersion:     manifest.InstanceVersion,
+			StorageBackend:      manifest.StorageBackend,
+			VerifyOnly:          verifyOnly,
+			OutDir:              outDir,
+			Restored:            restoredCount,
+			Verified:            verifiedCount,
+			Skipped:             skippedCount,
+			Failed:              failedCount,
+			TotalBytes:          totalBytes,
+		}
+		if err := writeJSONOutput(a.Stdout, summary); err != nil {
+			return err
+		}
+		if failedCount > 0 {
+			return fmt.Errorf("rescue finished with %d failed file(s)", failedCount)
+		}
+		return nil
+	}
+
 	modeDesc := "restore -> " + outDir
 	if verifyOnly {
 		modeDesc = "verify-only"
 	}
 
 	fmt.Fprintf(a.Stdout, "Manifest generated_at: %s (version=%s, backend=%s)\n", genAt, manifest.InstanceVersion, manifest.StorageBackend)
+	if useS3 {
+		fmt.Fprintf(a.Stdout, "Source:                s3://%s\n", s3Bucket)
+	}
 	fmt.Fprintf(a.Stdout, "Mode:                  %s\n", modeDesc)
 	fmt.Fprintf(a.Stdout, "Restored:              %d\n", restoredCount)
 	fmt.Fprintf(a.Stdout, "Verified:              %d\n", verifiedCount)
@@ -420,6 +628,38 @@ func (a *App) cmdRescue(args []string) error {
 		return fmt.Errorf("rescue finished with %d failed file(s)", failedCount)
 	}
 	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func validateRescueObjectKey(objectKey string) (string, error) {
+	if strings.TrimSpace(objectKey) == "" {
+		return "", errors.New("object key is empty")
+	}
+	if !utf8.ValidString(objectKey) || strings.ContainsRune(objectKey, '\\') {
+		return "", fmt.Errorf("invalid object key %q", objectKey)
+	}
+	var parts []string
+	for _, seg := range strings.Split(objectKey, "/") {
+		if seg == "" {
+			continue
+		}
+		if err := validateSafePathSegment(seg); err != nil {
+			return "", err
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("object key %q has no path segments", objectKey)
+	}
+	return strings.Join(parts, "/"), nil
 }
 
 func decodeBase64Key(s string) ([]byte, error) {

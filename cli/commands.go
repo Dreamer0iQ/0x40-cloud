@@ -2,13 +2,16 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +19,97 @@ import (
 	"text/tabwriter"
 	"time"
 )
+
+var errNoClipboardTool = errors.New("no clipboard utility found")
+
+// copyToClipboard copies text to the system clipboard using the first available
+// platform utility (pbcopy on macOS, wl-copy/xclip/xsel on Linux, clip on Windows).
+func copyToClipboard(text string, getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	type clipCmd struct {
+		name string
+		args []string
+	}
+
+	var candidates []clipCmd
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = []clipCmd{{name: "pbcopy"}}
+	case "windows":
+		candidates = []clipCmd{{name: "clip"}}
+	default:
+		if strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != "" {
+			candidates = []clipCmd{
+				{name: "wl-copy"},
+				{name: "xclip", args: []string{"-selection", "clipboard"}},
+				{name: "xsel", args: []string{"--clipboard", "--input"}},
+			}
+		} else {
+			candidates = []clipCmd{
+				{name: "xclip", args: []string{"-selection", "clipboard"}},
+				{name: "xsel", args: []string{"--clipboard", "--input"}},
+				{name: "wl-copy"},
+			}
+		}
+	}
+
+	var lastErr error
+	var triedTool string
+	for _, cand := range candidates {
+		binPath, err := exec.LookPath(cand.name)
+		if err != nil {
+			continue
+		}
+		triedTool = cand.name
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cmd := exec.CommandContext(ctx, binPath, cand.args...)
+		cmd.Stdin = strings.NewReader(text)
+		out, runErr := cmd.CombinedOutput()
+		cancel()
+		if runErr == nil {
+			return cand.name, nil
+		}
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			lastErr = fmt.Errorf("%s failed: %w (%s)", cand.name, runErr, msg)
+		} else {
+			lastErr = fmt.Errorf("%s failed: %w", cand.name, runErr)
+		}
+	}
+
+	if triedTool == "" {
+		return "", errNoClipboardTool
+	}
+	return triedTool, lastErr
+}
+
+func (a *App) copyShareURL(shareURL string, jsonOut bool) bool {
+	fn := a.ClipboardFunc
+	if fn == nil {
+		fn = func(text string) (string, error) {
+			return copyToClipboard(text, a.getenv)
+		}
+	}
+	tool, err := fn(shareURL)
+	if err != nil {
+		if errors.Is(err, errNoClipboardTool) {
+			fmt.Fprintln(a.Stderr, "Note: could not copy URL to clipboard (no clipboard utility found; install pbcopy, wl-copy, xclip, xsel, or clip).")
+		} else {
+			fmt.Fprintf(a.Stderr, "Note: could not copy URL to clipboard (%v).\n", err)
+		}
+		return false
+	}
+	if !jsonOut {
+		if tool != "" {
+			fmt.Fprintf(a.Stderr, "Copied share URL to clipboard via %s.\n", tool)
+		} else {
+			fmt.Fprintln(a.Stderr, "Copied share URL to clipboard.")
+		}
+	}
+	return true
+}
 
 // --- Flag reordering helper (allows flags before or after positional arguments) ---
 
@@ -76,6 +170,7 @@ func (a *App) cmdLogin(args []string) error {
 	fs.SetOutput(a.Stderr)
 	urlFlag := fs.String("url", "", "Server URL (e.g. https://cloud.example.com)")
 	tokenFlag := fs.String("token", "", "Personal Access Token (0x40_pat_...)")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
@@ -117,6 +212,12 @@ func (a *App) cmdLogin(args []string) error {
 	if err != nil {
 		return err
 	}
+	if a.Now != nil {
+		client.Now = a.Now
+	}
+	if a.Sleep != nil {
+		client.Sleep = a.Sleep
+	}
 
 	user, err := client.GetMe()
 	if err != nil {
@@ -131,6 +232,14 @@ func (a *App) cmdLogin(args []string) error {
 		return err
 	}
 
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"server":      normURL,
+			"config_path": cfgPath,
+			"user":        user,
+		})
+	}
+
 	fmt.Fprintf(a.Stdout, "Logged in as %s (%s) [role: %s]\n", user.Username, user.Email, user.Role)
 	fmt.Fprintf(a.Stdout, "Config saved to %s\n", cfgPath)
 	return nil
@@ -139,6 +248,7 @@ func (a *App) cmdLogin(args []string) error {
 func (a *App) cmdWhoami(args []string) error {
 	fs := flag.NewFlagSet("whoami", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
@@ -157,6 +267,19 @@ func (a *App) cmdWhoami(args []string) error {
 	}
 
 	stats, statsErr := client.GetStorageStats()
+
+	if *jsonFlag {
+		out := map[string]any{
+			"server": cfg.URL,
+			"user":   user,
+		}
+		if statsErr == nil && stats != nil {
+			out["storage"] = stats
+		} else if statsErr != nil {
+			out["storage_error"] = statsErr.Error()
+		}
+		return writeJSONOutput(a.Stdout, out)
+	}
 
 	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "Server:\t%s\n", cfg.URL)
@@ -193,11 +316,12 @@ func (a *App) cmdWhoami(args []string) error {
 func (a *App) cmdLs(args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return errors.New("usage: 0x40 ls [remote-path]")
+		return errors.New("usage: 0x40 ls [remote-path] [--json]")
 	}
 
 	remotePath := "/"
@@ -215,17 +339,28 @@ func (a *App) cmdLs(args []string) error {
 		return err
 	}
 
-	if len(items) == 0 {
-		fmt.Fprintln(a.Stdout, "(empty)")
-		return nil
-	}
-
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].IsDir() != items[j].IsDir() {
 			return items[i].IsDir()
 		}
 		return strings.ToLower(items[i].OriginalName) < strings.ToLower(items[j].OriginalName)
 	})
+
+	if *jsonFlag {
+		cleanPath, _ := sanitizeVirtualPath(remotePath)
+		if items == nil {
+			items = []FileItem{}
+		}
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"path":  normalizeDirPath(cleanPath),
+			"items": items,
+		})
+	}
+
+	if len(items) == 0 {
+		fmt.Fprintln(a.Stdout, "(empty)")
+		return nil
+	}
 
 	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TYPE\tSIZE\tMODIFIED\tNAME\tID")
@@ -263,11 +398,12 @@ func (a *App) cmdLs(args []string) error {
 func (a *App) cmdMkdir(args []string) error {
 	fs := flag.NewFlagSet("mkdir", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: 0x40 mkdir <remote-path>")
+		return errors.New("usage: 0x40 mkdir <remote-path> [--json]")
 	}
 
 	clean, err := sanitizeVirtualPath(fs.Arg(0))
@@ -288,6 +424,13 @@ func (a *App) cmdMkdir(args []string) error {
 		return err
 	}
 
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"path":    clean,
+			"created": created,
+		})
+	}
+
 	if created {
 		fmt.Fprintf(a.Stdout, "Created folder %s\n", clean)
 	} else {
@@ -301,20 +444,22 @@ func (a *App) cmdPut(args []string) error {
 	fs.SetOutput(a.Stderr)
 	nameOverride := fs.String("name", "", "Override remote filename")
 	shareFlag := fs.Bool("share", false, "Create a public share link after upload")
+	copyFlag := fs.Bool("copy", false, "Copy share link URL to clipboard (requires --share)")
 	ttlFlag := fs.String("ttl", "", "Share link TTL (e.g. 30m, 1h, 24h, 7d)")
 	burnFlag := fs.Bool("burn", false, "Burn share link after first download")
 	limitFlag := fs.Int("limit", 0, "Share download limit")
 	passwordFlag := fs.String("password", "", "Share link password")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: 0x40 put <local-file | -> [remote-path] [--name <filename>] [--share] [--ttl 24h] [--burn] [--limit N] [--password <pw>]")
+		return errors.New("usage: 0x40 put <local-file | -> [remote-path] [--name <filename>] [--share] [--copy] [--ttl 24h] [--burn] [--limit N] [--password <pw>] [--json]")
 	}
 
-	if !*shareFlag && (*ttlFlag != "" || *burnFlag || *limitFlag != 0 || *passwordFlag != "") {
-		return errors.New("--ttl, --burn, --limit, and --password require --share")
+	if !*shareFlag && (*ttlFlag != "" || *burnFlag || *limitFlag != 0 || *passwordFlag != "" || *copyFlag) {
+		return errors.New("--ttl, --burn, --limit, --password, and --copy require --share")
 	}
 
 	var shareReq CreateShareRequest
@@ -342,70 +487,93 @@ func (a *App) cmdPut(args []string) error {
 		return err
 	}
 
-	var file *os.File
-	var size int64
+	var res *UploadResult
 	if localSource == "-" {
-		tmp, err := os.CreateTemp("", "0x40-stdin-*")
+		// Stream directly from stdin in memory chunk buffers — zero /tmp file!
+		res, err = client.UploadStream(filename, virtualDir, a.Stdin, nil)
 		if err != nil {
-			return fmt.Errorf("failed to create temp file for stdin: %w", err)
+			return err
 		}
-		tmpPath := tmp.Name()
-		defer func() {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}()
-
-		written, err := io.Copy(tmp, a.Stdin)
-		if err != nil {
-			return fmt.Errorf("failed to read stdin: %w", err)
-		}
-		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("failed to rewind stdin buffer: %w", err)
-		}
-		file = tmp
-		size = written
 	} else {
-		info, err := os.Stat(localSource)
-		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", localSource, err)
+		info, statErr := os.Stat(localSource)
+		if statErr != nil {
+			return fmt.Errorf("failed to open %s: %w", localSource, statErr)
 		}
 		if info.IsDir() {
 			return fmt.Errorf("%s is a directory; use '0x40 sync' to upload directories", localSource)
 		}
-		f, err := os.Open(localSource)
-		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", localSource, err)
+		f, openErr := os.Open(localSource)
+		if openErr != nil {
+			return fmt.Errorf("failed to open %s: %w", localSource, openErr)
 		}
 		defer f.Close()
-		file = f
-		size = info.Size()
+
+		size := info.Size()
+		var pb *progressBar
+		var progressFn ProgressFunc
+		if !*jsonFlag && isTerminal(a.Stderr) && size > 0 {
+			pb = newProgressBar(a.Stderr, "Uploading", filename, size)
+			progressFn = pb.Update
+		}
+
+		res, err = client.UploadFileWithOptions(f, filename, virtualDir, size, UploadOptions{
+			LocalPath:       localSource,
+			ModTimeUnixNano: info.ModTime().UnixNano(),
+		}, progressFn)
+		if pb != nil {
+			pb.Finish()
+		}
+		if err != nil {
+			return err
+		}
 	}
 
-	var pb *progressBar
-	var progressFn ProgressFunc
-	if isTerminal(a.Stderr) && size > 0 {
-		pb = newProgressBar(a.Stderr, "Uploading", filename, size)
-		progressFn = pb.Update
-	}
-
-	uploaded, err := client.UploadFile(file, filename, virtualDir, size, progressFn)
-	if pb != nil {
-		pb.Finish()
-	}
-	if err != nil {
-		return err
-	}
+	uploaded := res.File
 
 	if *shareFlag {
-		share, err := client.CreateShare(uploaded.ID, shareReq)
-		if err != nil {
-			return fmt.Errorf("file uploaded (id=%s), but failed to create share link: %w", uploaded.ID, err)
+		share, shareErr := client.CreateShare(uploaded.ID, shareReq)
+		if shareErr != nil {
+			return fmt.Errorf("file uploaded (id=%s), but failed to create share link: %w", uploaded.ID, shareErr)
 		}
-		fmt.Fprintf(a.Stdout, "%s/share/%s\n", client.BaseURL, share.Token)
+		shareURL := fmt.Sprintf("%s/share/%s", client.BaseURL, share.Token)
+		copied := false
+		if *copyFlag {
+			copied = a.copyShareURL(shareURL, *jsonFlag)
+		}
+		if *jsonFlag {
+			return writeJSONOutput(a.Stdout, map[string]any{
+				"file":           uploaded,
+				"path":           virtualDir + filename,
+				"size":           res.Size,
+				"deduplicated":   res.Deduplicated,
+				"resumed_chunks": res.ResumedChunks,
+				"share":          share,
+				"share_url":      shareURL,
+				"copied":         copied,
+			})
+		}
+		fmt.Fprintf(a.Stdout, "%s\n", shareURL)
 		return nil
 	}
 
-	fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s)\n", virtualDir, filename, humanBytes(size), uploaded.ID)
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"file":           uploaded,
+			"path":           virtualDir + filename,
+			"size":           res.Size,
+			"deduplicated":   res.Deduplicated,
+			"resumed_chunks": res.ResumedChunks,
+		})
+	}
+
+	switch {
+	case res.Deduplicated:
+		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s, deduplicated — instant match)\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID)
+	case res.ResumedChunks > 0:
+		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s, resumed %d chunk(s))\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID, res.ResumedChunks)
+	default:
+		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s)\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID)
+	}
 	return nil
 }
 
@@ -413,11 +581,12 @@ func (a *App) cmdGet(args []string) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	pqKeyFlag := fs.String("pq-key", "", "Post-Quantum private key (0x40_pqsec_... or key/recovery-kit file) for on-the-fly E2EE decryption")
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: 0x40 get [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -]")
+		return errors.New("usage: 0x40 get [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -] [--json]")
 	}
 
 	var pqPriv *HybridPrivateKey
@@ -522,7 +691,7 @@ func (a *App) cmdGet(args []string) error {
 
 	var pb *progressBar
 	var reader io.Reader = dl.Body
-	if isTerminal(a.Stderr) && dl.ContentLength > 0 {
+	if !*jsonFlag && isTerminal(a.Stderr) && dl.ContentLength > 0 {
 		label := "Downloading"
 		if decryptOnFly {
 			label = "Decrypting"
@@ -548,6 +717,18 @@ func (a *App) cmdGet(args []string) error {
 		if closeErr != nil {
 			return fmt.Errorf("failed to close %s: %w", outPath, closeErr)
 		}
+		if *jsonFlag {
+			return writeJSONOutput(a.Stdout, map[string]any{
+				"file_id":        item.ID,
+				"path":           outPath,
+				"bytes":          cw.n,
+				"is_e2ee":        true,
+				"decrypted":      true,
+				"sha256":         shaHex,
+				"object_key":     dl.ObjectKey,
+				"pq_fingerprint": dl.PQFingerprint,
+			})
+		}
 		fmt.Fprintf(a.Stdout, "Downloaded & decrypted %s (%s, sha256=%s)\n", outPath, humanBytes(cw.n), shaHex)
 		return nil
 	}
@@ -566,6 +747,23 @@ func (a *App) cmdGet(args []string) error {
 	}
 	if closeErr != nil {
 		return fmt.Errorf("failed to close %s: %w", outPath, closeErr)
+	}
+
+	if *jsonFlag {
+		out := map[string]any{
+			"file_id":   item.ID,
+			"path":      outPath,
+			"bytes":     written,
+			"is_e2ee":   dl.IsE2EE,
+			"decrypted": false,
+		}
+		if dl.ObjectKey != "" {
+			out["object_key"] = dl.ObjectKey
+		}
+		if dl.PQFingerprint != "" {
+			out["pq_fingerprint"] = dl.PQFingerprint
+		}
+		return writeJSONOutput(a.Stdout, out)
 	}
 
 	fmt.Fprintf(a.Stdout, "Downloaded %s (%s)\n", outPath, humanBytes(written))
@@ -588,12 +786,13 @@ func (a *App) cmdRm(args []string) error {
 	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	folderFlag := fs.Bool("folder", false, "Delete a remote folder recursively")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: 0x40 rm <remote-path-or-uuid> [--folder]")
+		return errors.New("usage: 0x40 rm <remote-path-or-uuid> [--folder] [--json]")
 	}
 
 	target := strings.TrimSpace(fs.Arg(0))
@@ -604,10 +803,19 @@ func (a *App) cmdRm(args []string) error {
 
 	if *folderFlag {
 		if isUUID(target) {
-			if err := client.DeleteFile(strings.ToLower(target)); err != nil {
+			id := strings.ToLower(target)
+			if err := client.DeleteFile(id); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.Stdout, "Deleted folder (id=%s)\n", strings.ToLower(target))
+			if *jsonFlag {
+				return writeJSONOutput(a.Stdout, map[string]any{
+					"deleted": true,
+					"target":  target,
+					"id":      id,
+					"folder":  true,
+				})
+			}
+			fmt.Fprintf(a.Stdout, "Deleted folder (id=%s)\n", id)
 			return nil
 		}
 		clean, err := sanitizeVirtualPath(target)
@@ -616,6 +824,13 @@ func (a *App) cmdRm(args []string) error {
 		}
 		if err := client.DeleteFolder(clean); err != nil {
 			return err
+		}
+		if *jsonFlag {
+			return writeJSONOutput(a.Stdout, map[string]any{
+				"deleted": true,
+				"target":  clean,
+				"folder":  true,
+			})
 		}
 		fmt.Fprintf(a.Stdout, "Deleted folder %s\n", clean)
 		return nil
@@ -632,6 +847,14 @@ func (a *App) cmdRm(args []string) error {
 	if err := client.DeleteFile(item.ID); err != nil {
 		return err
 	}
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"deleted": true,
+			"target":  target,
+			"id":      item.ID,
+			"folder":  false,
+		})
+	}
 	fmt.Fprintf(a.Stdout, "Deleted %s (id=%s)\n", target, item.ID)
 	return nil
 }
@@ -643,12 +866,14 @@ func (a *App) cmdShare(args []string) error {
 	limitFlag := fs.Int("limit", 0, "Maximum download count")
 	burnFlag := fs.Bool("burn", false, "Burn share link after first download")
 	passwordFlag := fs.String("password", "", "Protect share link with a password")
+	copyFlag := fs.Bool("copy", false, "Copy share URL to system clipboard")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: 0x40 share <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw>]")
+		return errors.New("usage: 0x40 share <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw>] [--copy] [--json]")
 	}
 
 	shareReq, err := buildShareRequest(*ttlFlag, *limitFlag, *burnFlag, *passwordFlag, a.now())
@@ -684,7 +909,21 @@ func (a *App) cmdShare(args []string) error {
 		return err
 	}
 
-	fmt.Fprintf(a.Stdout, "%s/share/%s\n", client.BaseURL, share.Token)
+	shareURL := fmt.Sprintf("%s/share/%s", client.BaseURL, share.Token)
+	copied := false
+	if *copyFlag {
+		copied = a.copyShareURL(shareURL, *jsonFlag)
+	}
+
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"url":    shareURL,
+			"share":  share,
+			"copied": copied,
+		})
+	}
+
+	fmt.Fprintf(a.Stdout, "%s\n", shareURL)
 	return nil
 }
 
@@ -692,12 +931,13 @@ func (a *App) cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	outFlag := fs.String("out", "", "Write full Recovery Kit (including private key) to file with 0600 permissions")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 keygen [--out <file>]", strings.Join(fs.Args(), " "))
+		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 keygen [--out <file>] [--json]", strings.Join(fs.Args(), " "))
 	}
 
 	pub, priv, err := GenerateHybridKeypair()
@@ -728,11 +968,31 @@ Private Key (KEEP SECRET & OFFLINE — NEVER upload to server):
 			return err
 		}
 
+		if *jsonFlag {
+			return writeJSONOutput(a.Stdout, map[string]any{
+				"algorithm":   "X25519 + ML-KEM-768 (FIPS 203)",
+				"generated":   generatedAt,
+				"fingerprint": fp,
+				"public_key":  pubStr,
+				"out_file":    outPath,
+			})
+		}
+
 		fmt.Fprintf(a.Stdout, "Algorithm:    X25519 + ML-KEM-768 (FIPS 203)\n")
 		fmt.Fprintf(a.Stdout, "Fingerprint:  %s\n", fp)
 		fmt.Fprintf(a.Stdout, "Public Key:   %s\n", pubStr)
 		fmt.Fprintf(a.Stdout, "Recovery kit saved to %s (mode 0600)\n", outPath)
 		return nil
+	}
+
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"algorithm":   "X25519 + ML-KEM-768 (FIPS 203)",
+			"generated":   generatedAt,
+			"fingerprint": fp,
+			"public_key":  pubStr,
+			"private_key": privStr,
+		})
 	}
 
 	fmt.Fprintf(a.Stdout, "Algorithm:    X25519 + ML-KEM-768 (FIPS 203)\n")
@@ -791,19 +1051,20 @@ func (a *App) cmdDecrypt(args []string) error {
 	fs.SetOutput(a.Stderr)
 	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path)")
 	objectKeyFlag := fs.String("object-key", "", "Storage object key (from X-0x40-Object-Key header or manifest)")
+	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output>")
+		return errors.New("usage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
 	}
 	if strings.TrimSpace(*keyFlag) == "" {
-		return errors.New("--key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output>")
+		return errors.New("--key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
 	}
 	objectKey := strings.TrimSpace(*objectKeyFlag)
 	if objectKey == "" {
-		return errors.New("--object-key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output>")
+		return errors.New("--object-key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
 	}
 
 	priv, err := LoadPrivateKeyArg(*keyFlag)
@@ -884,6 +1145,15 @@ func (a *App) cmdDecrypt(args []string) error {
 	}
 	tmpPath = ""
 
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"output":     outputPath,
+			"bytes":      cw.n,
+			"sha256":     shaHex,
+			"object_key": objectKey,
+		})
+	}
+
 	fmt.Fprintf(a.Stdout, "Decrypted %s (%s, sha256=%s)\n", outputPath, humanBytes(cw.n), shaHex)
 	return nil
 }
@@ -891,11 +1161,12 @@ func (a *App) cmdDecrypt(args []string) error {
 func (a *App) cmdVersions(args []string) error {
 	fs := flag.NewFlagSet("versions", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: 0x40 versions <remote-path-or-uuid>")
+		return errors.New("usage: 0x40 versions <remote-path-or-uuid> [--json]")
 	}
 
 	client, _, err := a.newClientFromConfig()
@@ -917,11 +1188,6 @@ func (a *App) cmdVersions(args []string) error {
 		return err
 	}
 
-	if len(resp.Versions) == 0 {
-		fmt.Fprintln(a.Stdout, "(no historical versions)")
-		return nil
-	}
-
 	versions := append([]FileVersion(nil), resp.Versions...)
 	sort.Slice(versions, func(i, j int) bool {
 		if versions[i].VersionNumber != versions[j].VersionNumber {
@@ -929,6 +1195,22 @@ func (a *App) cmdVersions(args []string) error {
 		}
 		return versions[i].CreatedAt.After(versions[j].CreatedAt)
 	})
+
+	if *jsonFlag {
+		if versions == nil {
+			versions = []FileVersion{}
+		}
+		return writeJSONOutput(a.Stdout, FileVersionsResponse{
+			FileID:   resp.FileID,
+			Current:  resp.Current,
+			Versions: versions,
+		})
+	}
+
+	if len(versions) == 0 {
+		fmt.Fprintln(a.Stdout, "(no historical versions)")
+		return nil
+	}
 
 	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tVERSION\tSIZE\tSHA-256\tCREATED")
@@ -949,11 +1231,12 @@ func (a *App) cmdVersions(args []string) error {
 func (a *App) cmdRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
+	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: 0x40 restore <remote-path-or-uuid> <version-id>")
+		return errors.New("usage: 0x40 restore <remote-path-or-uuid> <version-id> [--json]")
 	}
 
 	target := fs.Arg(0)
@@ -978,6 +1261,14 @@ func (a *App) cmdRestore(args []string) error {
 	restored, err := client.RestoreFileVersion(item.ID, versionID)
 	if err != nil {
 		return err
+	}
+
+	if *jsonFlag {
+		return writeJSONOutput(a.Stdout, map[string]any{
+			"restored":   true,
+			"version_id": versionID,
+			"file":       restored,
+		})
 	}
 
 	displayPath := target

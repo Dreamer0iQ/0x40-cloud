@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -204,5 +208,209 @@ func TestThumbnailKeyRingMultiEpochAndE2EERejection(t *testing.T) {
 		t.Fatalf("expected error for IsE2EE file in GenerateForFile")
 	} else if !errors.Is(err, crypto.ErrE2EEFile) {
 		t.Fatalf("expected crypto.ErrE2EEFile, got %v", err)
+	}
+}
+
+func injectOrientationEXIFJPEG(t *testing.T, img image.Image, orientation uint16) []byte {
+	t.Helper()
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	raw := jpgBuf.Bytes()
+
+	// Minimal LittleEndian TIFF with 1 IFD0 entry: Orientation (0x0112), SHORT (3), count=1.
+	var tiff bytes.Buffer
+	tiff.WriteString("II")
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(42))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(8)) // IFD0 offset
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(1)) // 1 entry
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0112))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(3))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&tiff, binary.LittleEndian, orientation)
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0)) // pad inline value to 4 bytes
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(0)) // next IFD offset = 0
+
+	app1 := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	var out bytes.Buffer
+	out.Write(raw[:2]) // SOI
+	out.Write([]byte{0xFF, 0xE1})
+	_ = binary.Write(&out, binary.BigEndian, uint16(len(app1)+2))
+	out.Write(app1)
+	out.Write(raw[2:])
+	return out.Bytes()
+}
+
+func TestThumbnailEXIFOrientation6AutoRotate(t *testing.T) {
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	svc, err := NewThumbnailService(backend, kek)
+	if err != nil {
+		t.Fatalf("NewThumbnailService: %v", err)
+	}
+
+	// Encoded as landscape 800x400 with red top-left half (x < 400) and blue right half (x >= 400),
+	// tagged with EXIF Orientation=6 (Rotate 90° CW -> visual portrait 400x800, red on top, blue on bottom).
+	srcImg := image.NewRGBA(image.Rect(0, 0, 800, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 800; x++ {
+			if x < 400 {
+				srcImg.SetRGBA(x, y, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+			} else {
+				srcImg.SetRGBA(x, y, color.RGBA{R: 20, G: 20, B: 220, A: 255})
+			}
+		}
+	}
+	jpgWithEXIF := injectOrientationEXIFJPEG(t, srcImg, 6)
+
+	ctx := context.Background()
+	fileID := uuid.New()
+	thumbKey, err := svc.GenerateThumbnail(ctx, 1, fileID, bytes.NewReader(jpgWithEXIF))
+	if err != nil {
+		t.Fatalf("GenerateThumbnail(orientation=6): %v", err)
+	}
+
+	var outBuf bytes.Buffer
+	if err := svc.GetThumbnail(ctx, &models.File{
+		ID:           fileID,
+		UserID:       1,
+		HasThumbnail: true,
+		ThumbnailKey: thumbKey,
+	}, &outBuf); err != nil {
+		t.Fatalf("GetThumbnail: %v", err)
+	}
+
+	decoded, err := jpeg.Decode(bytes.NewReader(outBuf.Bytes()))
+	if err != nil {
+		t.Fatalf("jpeg.Decode: %v", err)
+	}
+	dstW := decoded.Bounds().Dx()
+	dstH := decoded.Bounds().Dy()
+	if dstH <= dstW || dstW != 240 || dstH != 480 {
+		t.Fatalf("expected portrait 240x480 thumbnail (dstH > dstW) after Orientation=6 rotation, got %dx%d", dstW, dstH)
+	}
+
+	// Verify 90° CW pixel orientation: top should be predominantly red, bottom predominantly blue.
+	topR, _, topB, _ := decoded.At(dstW/2, 40).RGBA()
+	botR, _, botB, _ := decoded.At(dstW/2, dstH-40).RGBA()
+	if topR <= topB {
+		t.Fatalf("expected rotated top region to be red (R > B), got R=%d B=%d", topR, topB)
+	}
+	if botB <= botR {
+		t.Fatalf("expected rotated bottom region to be blue (B > R), got R=%d B=%d", botR, botB)
+	}
+}
+
+type slowCountingStorageBackend struct {
+	storage.Backend
+	getCalls atomic.Int32
+	putCalls atomic.Int32
+	delay    time.Duration
+}
+
+func (b *slowCountingStorageBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	b.getCalls.Add(1)
+	if b.delay > 0 {
+		time.Sleep(b.delay)
+	}
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *slowCountingStorageBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	b.putCalls.Add(1)
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func TestThumbnailGenerateForFileSingleflightDeduplication(t *testing.T) {
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	kr, err := crypto.NewKeyRing(0, kek)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	// Store an encrypted source image directly in local backend before wrapping with slowCountingStorageBackend.
+	srcImg := image.NewRGBA(image.Rect(0, 0, 600, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 600; x++ {
+			srcImg.SetRGBA(x, y, color.RGBA{R: 40, G: 180, B: 90, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+
+	ctx := context.Background()
+	fileID := uuid.New()
+	objectKey := "users/9/" + fileID.String() + ".enc"
+	var encSrc bytes.Buffer
+	encSize, _, err := crypto.EncryptStreamWithKeyRing(kr, objectKey, int64(pngBuf.Len()), bytes.NewReader(pngBuf.Bytes()), &encSrc)
+	if err != nil {
+		t.Fatalf("EncryptStreamWithKeyRing: %v", err)
+	}
+	if err := local.Put(ctx, objectKey, bytes.NewReader(encSrc.Bytes()), encSize); err != nil {
+		t.Fatalf("local.Put: %v", err)
+	}
+
+	counting := &slowCountingStorageBackend{
+		Backend: local,
+		delay:   60 * time.Millisecond,
+	}
+	svc, err := NewThumbnailServiceWithKeyRing(counting, kr)
+	if err != nil {
+		t.Fatalf("NewThumbnailServiceWithKeyRing: %v", err)
+	}
+
+	file := &models.File{
+		ID:        fileID,
+		UserID:    9,
+		ObjectKey: objectKey,
+		MimeType:  "image/png",
+		Size:      int64(pngBuf.Len()),
+	}
+
+	const workers = 10
+	results := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = svc.GenerateForFile(ctx, file)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if results[i] == "" || results[i] != results[0] {
+			t.Fatalf("worker %d got thumbKey=%q, want shared %q", i, results[i], results[0])
+		}
+	}
+	if got := counting.getCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce storage Get calls to 1, got %d", got)
+	}
+	if got := counting.putCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce storage Put calls to 1, got %d", got)
 	}
 }

@@ -81,10 +81,24 @@ func RegisterRoutesWithFS(r *gin.Engine, spaFS fs.FS) {
 		}
 
 		// HTML5 history fallback to index.html for client-side SPA routes.
-		if !serveStaticFile(c, spaFS, "index.html", "no-cache") {
+		if !serveIndexHTML(c, spaFS, reqPath) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		}
 	})
+}
+
+func serveIndexHTML(c *gin.Context, fsys fs.FS, reqPath string) bool {
+	if title, desc, ok := resolveOpenGraph(reqPath); ok {
+		raw, err := fs.ReadFile(fsys, "index.html")
+		if err != nil {
+			return false
+		}
+		injected := InjectOpenGraphMeta(raw, title, desc, buildPublicRequestURL(c.Request))
+		setSPAHeaders(c, "index.html", "no-cache")
+		http.ServeContent(c.Writer, c.Request, "index.html", time.Time{}, bytes.NewReader(injected))
+		return true
+	}
+	return serveStaticFile(c, fsys, "index.html", "no-cache")
 }
 
 func resolveFS(spaDir string) (fs.FS, string) {

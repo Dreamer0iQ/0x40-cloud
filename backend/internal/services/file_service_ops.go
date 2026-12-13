@@ -150,31 +150,34 @@ func (s *FileService) UpdateTextContent(
 	mimeType := utils.DetectSafeMimeType(content[:sampleLen], existing.OriginalName, existing.MimeType)
 
 	newObjectKey := fmt.Sprintf("users/%d/%s.enc", userID, uuid.New().String())
-	expectedEncSize := crypto.EncryptedSize(newSize, crypto.DefaultChunkSize)
+	putSize := adaptivePutSize(mimeType, existing.OriginalName, newSize)
 	keyRing := s.getKeyRing()
 
 	pr, pw := io.Pipe()
 	type encryptResult struct {
-		encSize int64
-		sha256  string
-		err     error
+		encSize    int64
+		sha256     string
+		compressed bool
+		err        error
 	}
 	resCh := make(chan encryptResult, 1)
 	go func() {
-		encSize, shaHex, encErr := crypto.EncryptStreamWithKeyRing(keyRing, newObjectKey, newSize, bytes.NewReader(content), pw)
+		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, newObjectKey, mimeType, existing.OriginalName, newSize, bytes.NewReader(content), pw)
 		_ = pw.CloseWithError(encErr)
-		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
 	}()
 
-	putErr := s.storageBackend.Put(ctx, newObjectKey, pr, expectedEncSize)
+	putErr := s.storageBackend.Put(ctx, newObjectKey, pr, putSize)
 	_ = pr.Close()
 	encRes := <-resCh
 
 	if putErr != nil {
+		s.headerCache.Delete(newObjectKey)
 		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 		return nil, fmt.Errorf("failed to store updated file content: %w", putErr)
 	}
 	if encRes.err != nil {
+		s.headerCache.Delete(newObjectKey)
 		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 		return nil, fmt.Errorf("failed to encrypt updated file content: %w", encRes.err)
 	}
@@ -190,6 +193,8 @@ func (s *FileService) UpdateTextContent(
 			mimeType,
 			newSize,
 			encRes.encSize,
+			encRes.compressed,
+			nil,
 			maxVersions,
 			true,
 		)
@@ -199,6 +204,7 @@ func (s *FileService) UpdateTextContent(
 	} else {
 		// Identical content: discard duplicate blob and update timestamp.
 		if existing.SHA256 == encRes.sha256 && existing.Size == newSize {
+			s.headerCache.Delete(newObjectKey)
 			_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 			existing.UpdatedAt = time.Now().UTC()
 			if err := s.fileRepo.Update(existing); err != nil {
@@ -216,12 +222,14 @@ func (s *FileService) UpdateTextContent(
 			existing.MimeType = mimeType
 			existing.Size = newSize
 			existing.EncryptedSize = encRes.encSize
+			existing.IsCompressed = encRes.compressed
 			existing.HasThumbnail = false
 			existing.ThumbnailKey = ""
 			existing.UpdatedAt = time.Now().UTC()
 
 			if err := s.fileRepo.Update(existing); err != nil {
 				*existing = prev
+				s.headerCache.Delete(newObjectKey)
 				_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 				return nil, fmt.Errorf("failed to update file metadata: %w", err)
 			}

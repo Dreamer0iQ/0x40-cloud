@@ -976,3 +976,79 @@ func TestDropBoxPreEncryptedPQUpload(t *testing.T) {
 		t.Fatalf("unexpected dropbox counters after rejected uploads: count=%d bytes=%d", afterBox.UploadCount, afterBox.TotalUploadedBytes)
 	}
 }
+
+func TestDropBoxService_CryptographicReceiptAndNotification(t *testing.T) {
+	store := newMemDropBoxStore()
+	uploader := &mockDropBoxUploader{}
+	svc := NewDropBoxService(store, uploader, &mockQuotaProvider{maxUploadSize: 50 << 20}, "receipt-signing-secret")
+	notifier := &captureNotifier{}
+	svc.SetNotifier(notifier)
+
+	_, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+
+	box, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:       "Tax Documents",
+		Description: "Upload 2026 PDFs",
+		FolderPath:  "/taxes",
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+
+	fh := makeMultipartFileHeader(t, "w2.pdf", []byte("pdf-payload-bytes"))
+	receipt, err := svc.UploadToDropBox(context.Background(), box.Token, true, fh, "Alice")
+	if err != nil {
+		t.Fatalf("UploadToDropBox: %v", err)
+	}
+
+	if !strings.HasPrefix(receipt.ReceiptID, "rcpt_") {
+		t.Fatalf("expected rcpt_ prefix, got %q", receipt.ReceiptID)
+	}
+	if receipt.ReceivedAt.IsZero() {
+		t.Fatalf("expected ReceivedAt to be populated")
+	}
+	if !receipt.IsPQEncrypted || receipt.PQFingerprint != pub.Fingerprint() {
+		t.Fatalf("expected PQ metadata in receipt, got is_pq=%v fp=%q", receipt.IsPQEncrypted, receipt.PQFingerprint)
+	}
+	if receipt.ReceiptSignature == "" {
+		t.Fatalf("expected non-empty ReceiptSignature")
+	}
+	if !svc.VerifyUploadReceipt(box.Token, receipt) {
+		t.Fatalf("VerifyUploadReceipt failed for authentic receipt")
+	}
+
+	// Tampering with any bound field MUST invalidate signature.
+	tampered := *receipt
+	tampered.Size++
+	if svc.VerifyUploadReceipt(box.Token, &tampered) {
+		t.Fatalf("expected VerifyUploadReceipt to fail when Size is tampered")
+	}
+
+	// Check non-blocking notification was dispatched.
+	alerts := notifier.list()
+	if len(alerts) != 1 || alerts[0].event != "dropbox.upload" {
+		t.Fatalf("expected 1 dropbox.upload notification, got %+v", alerts)
+	}
+
+	// Password-locked drop-box MUST NOT leak title/description via OG metadata.
+	lockedBox, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:       "Secret M&A Deal",
+		Description: "Confidential term sheets",
+		FolderPath:  "/secret",
+		Password:    "hunter2",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox locked: %v", err)
+	}
+	ogTitle, ogDesc, ok := svc.ResolveOGMetadata(lockedBox.Token)
+	if !ok {
+		t.Fatalf("expected OG metadata for locked drop-box")
+	}
+	if strings.Contains(ogTitle, "M&A") || strings.Contains(ogDesc, "Confidential") {
+		t.Fatalf("locked drop-box OG leaked private metadata: title=%q desc=%q", ogTitle, ogDesc)
+	}
+}

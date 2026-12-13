@@ -26,6 +26,7 @@ type SharedFile struct {
 	HasPassword   bool       `gorm:"-" json:"has_password"`
 	AllowPreview  bool       `gorm:"not null;default:true" json:"allow_preview"`
 	BurnAfterRead bool       `gorm:"not null;default:false" json:"burn_after_read"`
+	SenderNote    string     `gorm:"size:500;default:''" json:"sender_note,omitempty"`
 	Downloads     int        `gorm:"not null;default:0" json:"downloads"`
 	Limit         *int       `json:"limit"`      // nil means unlimited
 	ExpiresAt     *time.Time `json:"expires_at"` // nil means never expires
@@ -53,6 +54,7 @@ type ShareListItem struct {
 	HasPassword   bool       `json:"has_password"`
 	AllowPreview  bool       `json:"allow_preview"`
 	BurnAfterRead bool       `json:"burn_after_read"`
+	SenderNote    string     `json:"sender_note,omitempty"`
 	IsZK          bool       `json:"is_zk"`
 	ZKObjectKey   string     `json:"zk_object_key,omitempty"`
 	Downloads     int        `json:"downloads"`
@@ -71,6 +73,7 @@ func (s *SharedFile) ToListItem() ShareListItem {
 		HasPassword:   s.HasPassword || s.PasswordHash != "",
 		AllowPreview:  s.AllowPreview,
 		BurnAfterRead: s.BurnAfterRead,
+		SenderNote:    s.SenderNote,
 		IsZK:          s.IsZK,
 		ZKObjectKey:   s.ZKObjectKey,
 		Downloads:     s.Downloads,
@@ -100,6 +103,7 @@ type CreateShareRequest struct {
 	ExpiresAt     *time.Time `json:"expires_at"`
 	AllowPreview  *bool      `json:"allow_preview"`
 	BurnAfterRead bool       `json:"burn_after_read"`
+	SenderNote    string     `json:"sender_note"`
 }
 
 type CreateFolderShareRequest struct {
@@ -109,6 +113,7 @@ type CreateFolderShareRequest struct {
 	ExpiresAt     *time.Time `json:"expires_at"`
 	AllowPreview  *bool      `json:"allow_preview"`
 	BurnAfterRead bool       `json:"burn_after_read"`
+	SenderNote    string     `json:"sender_note"`
 }
 
 type PublicFileMeta struct {
@@ -122,22 +127,25 @@ type PublicFileMeta struct {
 }
 
 type PublicShareInfo struct {
-	Token         string           `json:"token"`
-	ShareType     string           `json:"share_type"`
-	Name          string           `json:"name"`
-	Filename      string           `json:"filename,omitempty"`
-	Size          int64            `json:"size"`
-	MimeType      string           `json:"mime_type,omitempty"`
-	HasPassword   bool             `json:"has_password"`
-	Locked        bool             `json:"locked"`
-	AllowPreview  bool             `json:"allow_preview"`
-	BurnAfterRead bool             `json:"burn_after_read"`
-	IsZK          bool             `json:"is_zk"`
-	ZKObjectKey   string           `json:"zk_object_key,omitempty"`
-	Downloads     int              `json:"downloads"`
-	Limit         *int             `json:"limit"`
-	ExpiresAt     *time.Time       `json:"expires_at"`
-	CreatedAt     time.Time        `json:"created_at"`
-	File          *PublicFileMeta  `json:"file,omitempty"`
-	Files         []PublicFileMeta `json:"files,omitempty"`
+	Token           string           `json:"token"`
+	ShareType       string           `json:"share_type"`
+	Name            string           `json:"name"`
+	Filename        string           `json:"filename,omitempty"`
+	Size            int64            `json:"size"`
+	MimeType        string           `json:"mime_type,omitempty"`
+	HasPassword     bool             `json:"has_password"`
+	Locked          bool             `json:"locked"`
+	AllowPreview    bool             `json:"allow_preview"`
+	BurnAfterRead   bool             `json:"burn_after_read"`
+	SenderNote      string           `json:"sender_note,omitempty"`
+	InstanceName    string           `json:"instance_name,omitempty"`
+	InstanceTagline string           `json:"instance_tagline,omitempty"`
+	IsZK            bool             `json:"is_zk"`
+	ZKObjectKey     string           `json:"zk_object_key,omitempty"`
+	Downloads       int              `json:"downloads"`
+	Limit           *int             `json:"limit"`
+	ExpiresAt       *time.Time       `json:"expires_at"`
+	CreatedAt       time.Time        `json:"created_at"`
+	File            *PublicFileMeta  `json:"file,omitempty"`
+	Files           []PublicFileMeta `json:"files,omitempty"`
 }

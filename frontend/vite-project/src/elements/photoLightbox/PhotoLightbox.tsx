@@ -12,17 +12,38 @@ interface PhotoLightboxProps {
     onNavigate: (newIndex: number) => void;
     onToggleStar: (photo: FileMetadata) => void | Promise<void>;
     onShare: (photo: FileMetadata) => void;
+    onDelete?: (photo: FileMetadata) => void | Promise<void>;
     shortcutsDisabled?: boolean;
 }
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 0.5;
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv']);
 
 function isHeicFile(file: FileMetadata): boolean {
     const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
     const mime = (file.mime_type || '').toLowerCase();
     return ext === 'heic' || ext === 'heif' || mime === 'image/heic' || mime === 'image/heif';
+}
+
+export function isVideoMedia(file: FileMetadata): boolean {
+    const mime = (file.mime_type || '').toLowerCase();
+    if (mime.startsWith('video/')) return true;
+    const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
+    return VIDEO_EXTS.has(ext);
+}
+
+function formatCameraLabel(make?: string, model?: string): string {
+    const cleanMake = (make || '').trim();
+    const cleanModel = (model || '').trim();
+    if (!cleanMake && !cleanModel) return '';
+    if (!cleanMake) return cleanModel;
+    if (!cleanModel) return cleanMake;
+    if (cleanModel.toLowerCase().startsWith(cleanMake.toLowerCase())) {
+        return cleanModel;
+    }
+    return `${cleanMake} ${cleanModel}`;
 }
 
 function isEditableFocused(): boolean {
@@ -39,19 +60,23 @@ export default function PhotoLightbox({
     onNavigate,
     onToggleStar,
     onShare,
+    onDelete,
     shortcutsDisabled = false,
 }: PhotoLightboxProps) {
     const photo = photos[currentIndex];
     const total = photos.length;
+    const isVideo = photo ? isVideoMedia(photo) : false;
 
     const [zoom, setZoom] = useState(1);
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [isPanning, setIsPanning] = useState(false);
     const [infoOpen, setInfoOpen] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+    const [copiedField, setCopiedField] = useState<'gps' | 'sha256' | null>(null);
 
     const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
-    const [imgLoading, setImgLoading] = useState(true);
-    const [imgError, setImgError] = useState<string | null>(null);
+    const [mediaLoading, setMediaLoading] = useState(true);
+    const [mediaError, setMediaError] = useState<string | null>(null);
 
     const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -72,10 +97,12 @@ export default function PhotoLightbox({
     }, [currentIndex, total, onNavigate]);
 
     const zoomIn = useCallback(() => {
+        if (isVideo) return;
         setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 10) / 10));
-    }, []);
+    }, [isVideo]);
 
     const zoomOut = useCallback(() => {
+        if (isVideo) return;
         setZoom((z) => {
             const next = Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 10) / 10);
             if (next === 1) {
@@ -83,12 +110,43 @@ export default function PhotoLightbox({
             }
             return next;
         });
-    }, []);
+    }, [isVideo]);
 
     const resetZoom = useCallback(() => {
         setZoom(1);
         setPan({ x: 0, y: 0 });
     }, []);
+
+    const handleDeleteCurrent = useCallback(async () => {
+        if (!photo || !onDelete || deleting) return;
+        try {
+            setDeleting(true);
+            await onDelete(photo);
+        } finally {
+            setDeleting(false);
+        }
+    }, [photo, onDelete, deleting]);
+
+    const copyValue = async (text: string, field: 'gps' | 'sha256') => {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
+            setCopiedField(field);
+            setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1800);
+        } catch {
+            // Silent ignore if clipboard permission denied
+        }
+    };
 
     // Lock body scroll while lightbox is open
     useEffect(() => {
@@ -99,7 +157,7 @@ export default function PhotoLightbox({
         };
     }, []);
 
-    // Reset zoom/pan and load full-res image (with heic2any fallback) when active photo changes
+    // Reset zoom/pan and load full-res image or video stream (with heic2any fallback)
     useEffect(() => {
         if (!photo) return;
         let cancelled = false;
@@ -107,12 +165,13 @@ export default function PhotoLightbox({
 
         setZoom(1);
         setPan({ x: 0, y: 0 });
-        setImgError(null);
-        setImgLoading(true);
+        setMediaError(null);
+        setMediaLoading(true);
+        setCopiedField(null);
 
         const streamUrl = fileService.getStreamUrl(photo.id);
 
-        if (!isHeicFile(photo)) {
+        if (isVideoMedia(photo) || !isHeicFile(photo)) {
             setResolvedUrl(streamUrl);
             return;
         }
@@ -138,8 +197,8 @@ export default function PhotoLightbox({
             } catch (err) {
                 console.error('Failed to convert HEIC in lightbox:', err);
                 if (!cancelled) {
-                    setImgError('Unable to decode HEIC image in browser');
-                    setImgLoading(false);
+                    setMediaError('Unable to decode HEIC image in browser');
+                    setMediaLoading(false);
                 }
             }
         };
@@ -154,10 +213,10 @@ export default function PhotoLightbox({
         };
     }, [photo?.id]);
 
-    // Preload immediate neighbor images subtly for instant switching
+    // Preload immediate neighbor images subtly for instant switching (skip videos & HEIC)
     useEffect(() => {
         const neighbors = [photos[currentIndex - 1], photos[currentIndex + 1]].filter(
-            (p): p is FileMetadata => !!p && !isHeicFile(p)
+            (p): p is FileMetadata => !!p && !isHeicFile(p) && !isVideoMedia(p)
         );
         const preloaded: HTMLImageElement[] = neighbors.map((neighbor) => {
             const img = new Image();
@@ -195,13 +254,16 @@ export default function PhotoLightbox({
             } else if (e.key === 'i' || e.key === 'I') {
                 e.preventDefault();
                 setInfoOpen((prev) => !prev);
-            } else if (e.key === '+' || e.key === '=') {
+            } else if (e.key === 'Delete' && onDelete) {
+                e.preventDefault();
+                void handleDeleteCurrent();
+            } else if (!isVideo && (e.key === '+' || e.key === '=')) {
                 e.preventDefault();
                 zoomIn();
-            } else if (e.key === '-' || e.key === '_') {
+            } else if (!isVideo && (e.key === '-' || e.key === '_')) {
                 e.preventDefault();
                 zoomOut();
-            } else if (e.key === '0') {
+            } else if (!isVideo && e.key === '0') {
                 e.preventDefault();
                 resetZoom();
             }
@@ -209,11 +271,26 @@ export default function PhotoLightbox({
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [photo, shortcutsDisabled, onClose, goPrev, goNext, onToggleStar, onShare, zoomIn, zoomOut, resetZoom]);
+    }, [
+        photo,
+        isVideo,
+        shortcutsDisabled,
+        onClose,
+        goPrev,
+        goNext,
+        onToggleStar,
+        onShare,
+        onDelete,
+        handleDeleteCurrent,
+        zoomIn,
+        zoomOut,
+        resetZoom,
+    ]);
 
     if (!photo) return null;
 
     const handleDoubleClick = () => {
+        if (isVideo) return;
         if (zoom > 1) {
             resetZoom();
         } else {
@@ -223,7 +300,7 @@ export default function PhotoLightbox({
     };
 
     const handlePointerDown = (e: React.PointerEvent) => {
-        if (zoom <= 1) return;
+        if (isVideo || zoom <= 1) return;
         e.preventDefault();
         setIsPanning(true);
         panStartRef.current = {
@@ -280,6 +357,21 @@ export default function PhotoLightbox({
         void fileService.downloadFile(photo.id, photo.original_name);
     };
 
+    const cameraLabel = formatCameraLabel(photo.camera_make, photo.camera_model);
+    const hasDimensions =
+        typeof photo.media_width === 'number' &&
+        photo.media_width > 0 &&
+        typeof photo.media_height === 'number' &&
+        photo.media_height > 0;
+    const hasGPS =
+        typeof photo.gps_lat === 'number' &&
+        typeof photo.gps_lon === 'number' &&
+        !Number.isNaN(photo.gps_lat) &&
+        !Number.isNaN(photo.gps_lon);
+    const gpsString = hasGPS
+        ? `${photo.gps_lat!.toFixed(5)}, ${photo.gps_lon!.toFixed(5)}`
+        : '';
+
     return (
         <div className={styles.overlay} role="dialog" aria-modal="true" aria-label={photo.original_name}>
             {/* Top Bar */}
@@ -288,47 +380,50 @@ export default function PhotoLightbox({
                     <span className={styles.counter}>
                         {currentIndex + 1} / {total}
                     </span>
+                    {isVideo && <span className={styles.videoPill}>VIDEO</span>}
                     <span className={styles.filename} title={photo.original_name}>
                         {photo.original_name}
                     </span>
                 </div>
 
                 <div className={styles.topActions}>
-                    <div className={styles.zoomGroup}>
-                        <button
-                            type="button"
-                            className={styles.iconBtn}
-                            onClick={zoomOut}
-                            disabled={zoom <= MIN_ZOOM}
-                            title="Zoom out (-)"
-                            aria-label="Zoom out"
-                        >
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                                <line x1="5" y1="12" x2="19" y2="12" />
-                            </svg>
-                        </button>
-                        <button
-                            type="button"
-                            className={styles.zoomLabel}
-                            onClick={resetZoom}
-                            title="Reset zoom (0)"
-                        >
-                            {Math.round(zoom * 100)}%
-                        </button>
-                        <button
-                            type="button"
-                            className={styles.iconBtn}
-                            onClick={zoomIn}
-                            disabled={zoom >= MAX_ZOOM}
-                            title="Zoom in (+)"
-                            aria-label="Zoom in"
-                        >
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-                                <line x1="12" y1="5" x2="12" y2="19" />
-                                <line x1="5" y1="12" x2="19" y2="12" />
-                            </svg>
-                        </button>
-                    </div>
+                    {!isVideo && (
+                        <div className={styles.zoomGroup}>
+                            <button
+                                type="button"
+                                className={styles.iconBtn}
+                                onClick={zoomOut}
+                                disabled={zoom <= MIN_ZOOM}
+                                title="Zoom out (-)"
+                                aria-label="Zoom out"
+                            >
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                                    <line x1="5" y1="12" x2="19" y2="12" />
+                                </svg>
+                            </button>
+                            <button
+                                type="button"
+                                className={styles.zoomLabel}
+                                onClick={resetZoom}
+                                title="Reset zoom (0)"
+                            >
+                                {Math.round(zoom * 100)}%
+                            </button>
+                            <button
+                                type="button"
+                                className={styles.iconBtn}
+                                onClick={zoomIn}
+                                disabled={zoom >= MAX_ZOOM}
+                                title="Zoom in (+)"
+                                aria-label="Zoom in"
+                            >
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                                    <line x1="12" y1="5" x2="12" y2="19" />
+                                    <line x1="5" y1="12" x2="19" y2="12" />
+                                </svg>
+                            </button>
+                        </div>
+                    )}
 
                     <button
                         type="button"
@@ -347,7 +442,7 @@ export default function PhotoLightbox({
                         className={styles.iconBtn}
                         onClick={() => onShare(photo)}
                         title="Share (L)"
-                        aria-label="Share photo"
+                        aria-label="Share"
                     >
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
@@ -361,7 +456,7 @@ export default function PhotoLightbox({
                         className={styles.iconBtn}
                         onClick={handleDownload}
                         title="Download"
-                        aria-label="Download photo"
+                        aria-label="Download"
                     >
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -370,12 +465,28 @@ export default function PhotoLightbox({
                         </svg>
                     </button>
 
+                    {onDelete && (
+                        <button
+                            type="button"
+                            className={`${styles.iconBtn} ${styles.dangerBtn}`}
+                            onClick={() => void handleDeleteCurrent()}
+                            disabled={deleting}
+                            title="Move to trash (Del)"
+                            aria-label="Move to trash"
+                        >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="3 6 5 6 21 6" />
+                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                            </svg>
+                        </button>
+                    )}
+
                     <button
                         type="button"
                         className={`${styles.iconBtn} ${infoOpen ? styles.activeBtn : ''}`}
                         onClick={() => setInfoOpen((prev) => !prev)}
-                        title="Info (I)"
-                        aria-label="Toggle info drawer"
+                        title="EXIF & Info (I)"
+                        aria-label="Toggle EXIF and info drawer"
                     >
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <circle cx="12" cy="12" r="10" />
@@ -420,7 +531,7 @@ export default function PhotoLightbox({
                                 goPrev();
                             }}
                             title="Previous (←)"
-                            aria-label="Previous photo"
+                            aria-label="Previous item"
                         >
                             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <polyline points="15 18 9 12 15 6" />
@@ -428,19 +539,35 @@ export default function PhotoLightbox({
                         </button>
                     )}
 
-                    {imgLoading && !imgError && (
+                    {mediaLoading && !mediaError && (
                         <div className={styles.loaderOverlay}>
                             <DataPulseLoader width={48} height={48} />
                         </div>
                     )}
 
-                    {imgError ? (
+                    {mediaError ? (
                         <div className={styles.errorState}>
-                            <p>{imgError}</p>
+                            <p>{mediaError}</p>
                             <button type="button" onClick={handleDownload}>
                                 Download Original
                             </button>
                         </div>
+                    ) : resolvedUrl && isVideo ? (
+                        <video
+                            key={photo.id}
+                            src={resolvedUrl}
+                            controls
+                            autoPlay
+                            playsInline
+                            className={styles.videoPlayer}
+                            style={{ opacity: mediaLoading ? 0 : 1 }}
+                            onLoadedData={() => setMediaLoading(false)}
+                            onCanPlay={() => setMediaLoading(false)}
+                            onError={() => {
+                                setMediaLoading(false);
+                                setMediaError('Failed to stream video');
+                            }}
+                        />
                     ) : resolvedUrl ? (
                         <img
                             key={photo.id}
@@ -449,13 +576,13 @@ export default function PhotoLightbox({
                             className={`${styles.photo} ${zoom > 1 ? styles.photoZoomed : ''} ${isPanning ? styles.photoDragging : ''}`}
                             style={{
                                 transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-                                opacity: imgLoading ? 0 : 1,
+                                opacity: mediaLoading ? 0 : 1,
                             }}
                             draggable={false}
-                            onLoad={() => setImgLoading(false)}
+                            onLoad={() => setMediaLoading(false)}
                             onError={() => {
-                                setImgLoading(false);
-                                setImgError('Failed to load image');
+                                setMediaLoading(false);
+                                setMediaError('Failed to load image');
                             }}
                             onDoubleClick={handleDoubleClick}
                             onPointerDown={handlePointerDown}
@@ -474,7 +601,7 @@ export default function PhotoLightbox({
                                 goNext();
                             }}
                             title="Next (→)"
-                            aria-label="Next photo"
+                            aria-label="Next item"
                         >
                             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <polyline points="9 18 15 12 9 6" />
@@ -486,7 +613,7 @@ export default function PhotoLightbox({
                 {infoOpen && (
                     <aside className={styles.infoDrawer}>
                         <div className={styles.infoHeader}>
-                            <h3>Details</h3>
+                            <h3>EXIF &amp; Details</h3>
                             <button
                                 type="button"
                                 className={styles.infoCloseBtn}
@@ -505,28 +632,89 @@ export default function PhotoLightbox({
                                 <dt>Filename</dt>
                                 <dd>{photo.original_name}</dd>
                             </div>
+
+                            {photo.taken_at && (
+                                <div className={styles.infoRow}>
+                                    <dt>Date Taken</dt>
+                                    <dd>{new Date(photo.taken_at).toLocaleString()}</dd>
+                                </div>
+                            )}
+
+                            {cameraLabel && (
+                                <div className={styles.infoRow}>
+                                    <dt>Camera</dt>
+                                    <dd>{cameraLabel}</dd>
+                                </div>
+                            )}
+
+                            {hasDimensions && (
+                                <div className={styles.infoRow}>
+                                    <dt>Dimensions</dt>
+                                    <dd className={styles.mono}>
+                                        {photo.media_width} × {photo.media_height} px
+                                    </dd>
+                                </div>
+                            )}
+
+                            {hasGPS && (
+                                <div className={styles.infoRow}>
+                                    <dt>GPS Coordinates</dt>
+                                    <dd className={styles.copyValueRow}>
+                                        <span className={styles.mono}>{gpsString}</span>
+                                        <button
+                                            type="button"
+                                            className={styles.copyInlineBtn}
+                                            onClick={() => void copyValue(gpsString, 'gps')}
+                                        >
+                                            {copiedField === 'gps' ? 'Copied' : 'Copy'}
+                                        </button>
+                                    </dd>
+                                </div>
+                            )}
+
                             <div className={styles.infoRow}>
                                 <dt>Size</dt>
-                                <dd>{fileService.formatFileSize(photo.size)}</dd>
+                                <dd className={styles.sizeBadgeRow}>
+                                    <span>{fileService.formatFileSize(photo.size)}</span>
+                                    {photo.is_compressed && (
+                                        <span className={styles.compressedBadge}>ZSTD</span>
+                                    )}
+                                </dd>
                             </div>
+
                             <div className={styles.infoRow}>
                                 <dt>MIME Type</dt>
                                 <dd>{photo.mime_type || 'Unknown'}</dd>
                             </div>
+
                             <div className={styles.infoRow}>
                                 <dt>Folder Path</dt>
                                 <dd className={styles.mono}>{photo.virtual_path || '/'}</dd>
                             </div>
+
                             <div className={styles.infoRow}>
-                                <dt>Created</dt>
+                                <dt>Uploaded</dt>
                                 <dd>{new Date(photo.created_at).toLocaleString()}</dd>
                             </div>
+
                             <div className={styles.infoRow}>
                                 <dt>SHA-256</dt>
-                                <dd className={styles.mono} title={photo.sha256}>
-                                    {photo.sha256 ? `${photo.sha256.slice(0, 16)}…` : '—'}
+                                <dd className={styles.copyValueRow}>
+                                    <span className={styles.mono} title={photo.sha256}>
+                                        {photo.sha256 ? `${photo.sha256.slice(0, 16)}…` : '—'}
+                                    </span>
+                                    {photo.sha256 && (
+                                        <button
+                                            type="button"
+                                            className={styles.copyInlineBtn}
+                                            onClick={() => void copyValue(photo.sha256, 'sha256')}
+                                        >
+                                            {copiedField === 'sha256' ? 'Copied' : 'Copy'}
+                                        </button>
+                                    )}
                                 </dd>
                             </div>
+
                             <div className={styles.infoRow}>
                                 <dt>Storage Backend</dt>
                                 <dd className={styles.backendTag}>
@@ -539,8 +727,9 @@ export default function PhotoLightbox({
                             <span>←/→ Navigate</span>
                             <span>S Star</span>
                             <span>L Share</span>
-                            <span>I Info</span>
-                            <span>+/- / 0 Zoom</span>
+                            <span>I EXIF</span>
+                            {onDelete && <span>Del Trash</span>}
+                            {!isVideo && <span>+/- / 0 Zoom</span>}
                             <span>Esc Close</span>
                         </div>
                     </aside>

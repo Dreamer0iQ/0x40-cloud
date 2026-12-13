@@ -38,6 +38,56 @@ type Backend interface {
 	HealthCheck(ctx context.Context) error
 }
 
+// BatchDeleter is an optional extension interface implemented by storage backends
+// capable of deleting multiple objects in batched operations (e.g. S3 DeleteObjects).
+type BatchDeleter interface {
+	DeleteBatch(ctx context.Context, keys []string) (deleted int, err error)
+}
+
+// DeleteBatch removes multiple keys from b, delegating to BatchDeleter when supported
+// and falling back to sequential b.Delete calls otherwise.
+func DeleteBatch(ctx context.Context, b Backend, keys []string) (int, error) {
+	if b == nil {
+		return 0, errors.New("storage: backend is nil")
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if bd, ok := b.(BatchDeleter); ok {
+		return bd.DeleteBatch(ctx, keys)
+	}
+
+	seen := make(map[string]struct{}, len(keys))
+	var (
+		deleted int
+		errs    []error
+	)
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return deleted, errors.Join(errs...)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		if err := b.Delete(ctx, key); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				deleted++
+				continue
+			}
+			errs = append(errs, err)
+			continue
+		}
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
+}
+
 // NewFromConfig initializes the configured storage backend ("local" or "s3").
 func NewFromConfig(ctx context.Context, cfg config.StorageConfig) (Backend, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Backend)) {

@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -14,16 +17,21 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
 const (
-	ChunkUploadThreshold int64 = 5 * 1024 * 1024 // 5 MiB: files > 5 MiB use resumable chunked upload
-	DefaultChunkSize     int64 = 5 * 1024 * 1024 // 5 MiB chunks
-	MaxChunkRetries            = 3
-	ZeroUUID                   = "00000000-0000-0000-0000-000000000000"
+	ChunkUploadThreshold int64         = 5 * 1024 * 1024 // 5 MiB: files > 5 MiB use resumable chunked upload
+	DefaultChunkSize     int64         = 5 * 1024 * 1024 // 5 MiB chunks
+	MaxChunkRetries                    = 3
+	MaxHTTPRetries                     = 3
+	MaxRetryBackoff                    = 30 * time.Second
+	MaxRetryAfterDelay                 = 5 * time.Minute
+	UploadSessionMaxAge                = 24 * time.Hour
+	ZeroUUID                           = "00000000-0000-0000-0000-000000000000"
 )
 
 // ProgressFunc receives cumulative bytes transferred and total expected bytes (-1 if unknown).
@@ -34,6 +42,7 @@ type APIError struct {
 	StatusCode int
 	Message    string
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -57,6 +66,49 @@ func isRetryableError(err error) bool {
 		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
 	}
 	return true
+}
+
+func isRetryableJSONStatus(method string, status int) bool {
+	if status == http.StatusTooManyRequests {
+		return true
+	}
+	if status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
+		return true
+	}
+	if status >= 500 && (method == http.MethodGet || method == http.MethodHead || method == http.MethodPut || method == http.MethodDelete) {
+		return true
+	}
+	return false
+}
+
+// parseRetryAfter parses an HTTP Retry-After header containing either
+// non-negative delay-seconds or an HTTP-date (RFC1123, RFC850, ANSI C).
+func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseInt(val, 10, 64); err == nil {
+		if secs < 0 {
+			secs = 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > MaxRetryAfterDelay {
+			d = MaxRetryAfterDelay
+		}
+		return d, true
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		if d > MaxRetryAfterDelay {
+			d = MaxRetryAfterDelay
+		}
+		return d, true
+	}
+	return 0, false
 }
 
 // User matches backend models.UserResponse from GET /api/auth/me.
@@ -197,13 +249,16 @@ type InitUploadRequest struct {
 	VirtualPath string `json:"virtual_path"`
 	FolderName  string `json:"folder_name,omitempty"`
 	ChunkSize   int64  `json:"chunk_size"`
+	SHA256      string `json:"sha256,omitempty"`
 }
 
 type UploadStatusResponse struct {
-	UploadID       string `json:"upload_id"`
-	ChunkSize      int64  `json:"chunk_size"`
-	TotalChunks    int    `json:"total_chunks"`
-	UploadedChunks []int  `json:"uploaded_chunks"`
+	UploadID       string    `json:"upload_id"`
+	ChunkSize      int64     `json:"chunk_size"`
+	TotalChunks    int       `json:"total_chunks"`
+	UploadedChunks []int     `json:"uploaded_chunks"`
+	Deduplicated   bool      `json:"deduplicated,omitempty"`
+	File           *FileItem `json:"file,omitempty"`
 }
 
 type ChunkUploadResponse struct {
@@ -212,15 +267,37 @@ type ChunkUploadResponse struct {
 	TotalChunks   int `json:"total_chunks"`
 }
 
+// UploadOptions provides optional local file metadata for SHA-256 deduplication
+// and persistent resumable upload sessions.
+type UploadOptions struct {
+	LocalPath       string
+	ModTimeUnixNano int64
+	SHA256          string
+	UploadsPath     string
+	StatCachePath   string
+}
+
+// UploadResult holds the uploaded FileItem along with deduplication and resume stats.
+type UploadResult struct {
+	File          *FileItem
+	Size          int64
+	Deduplicated  bool
+	ResumedChunks int
+}
+
 // Client communicates with a 0x40 Cloud server over HTTP(S) using Bearer token auth.
 type Client struct {
-	BaseURL        string
-	Token          string
-	HTTPClient     *http.Client
-	ChunkSize      int64
-	ChunkThreshold int64
-	RetryBaseDelay time.Duration
-	UserAgent      string
+	BaseURL          string
+	Token            string
+	HTTPClient       *http.Client
+	ChunkSize        int64
+	ChunkThreshold   int64
+	RetryBaseDelay   time.Duration
+	UserAgent        string
+	Now              func() time.Time
+	Sleep            func(time.Duration)
+	UploadsStatePath string
+	StatCachePath    string
 }
 
 // DefaultHTTPClient returns an http.Client suitable for streaming large uploads/downloads.
@@ -286,6 +363,56 @@ func (c *Client) retryBaseDelay() time.Duration {
 	return 500 * time.Millisecond
 }
 
+func (c *Client) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *Client) sleep(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if c.Sleep != nil {
+		c.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+// retryDelay computes exponential jittered backoff, honoring server-provided
+// Retry-After when present.
+func (c *Client) retryDelay(attempt int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	if hasRetryAfter && retryAfter > 0 {
+		jitterCap := retryAfter / 10
+		if jitterCap > 250*time.Millisecond {
+			jitterCap = 250 * time.Millisecond
+		}
+		if jitterCap > 0 {
+			return retryAfter + time.Duration(rand.Int64N(int64(jitterCap)+1))
+		}
+		return retryAfter
+	}
+
+	if attempt < 1 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 10 {
+		shift = 10
+	}
+	exp := c.retryBaseDelay() * time.Duration(1<<shift)
+	if exp > MaxRetryBackoff {
+		exp = MaxRetryBackoff
+	}
+	half := exp / 2
+	if half <= 0 {
+		return exp
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
 func (c *Client) newRequest(method, apiPath string, body io.Reader) (*http.Request, error) {
 	fullURL := c.BaseURL + apiPath
 	req, err := http.NewRequest(method, fullURL, body)
@@ -300,6 +427,10 @@ func (c *Client) newRequest(method, apiPath string, body io.Reader) (*http.Reque
 }
 
 func parseAPIError(resp *http.Response) error {
+	return parseAPIErrorAt(resp, time.Now())
+}
+
+func parseAPIErrorAt(resp *http.Response, now time.Time) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	bodyText := strings.TrimSpace(string(raw))
 
@@ -322,48 +453,89 @@ func parseAPIError(resp *http.Response) error {
 			msg = http.StatusText(resp.StatusCode)
 		}
 	}
+
+	retryAfter, _ := parseRetryAfter(resp.Header.Get("Retry-After"), now)
 	return &APIError{
 		StatusCode: resp.StatusCode,
 		Message:    msg,
 		Body:       bodyText,
+		RetryAfter: retryAfter,
 	}
 }
 
 func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
-	var bodyReader io.Reader
+	var encoded []byte
 	if reqBody != nil {
-		encoded, err := json.Marshal(reqBody)
+		var err error
+		encoded, err = json.Marshal(reqBody)
 		if err != nil {
 			return fmt.Errorf("failed to marshal request JSON: %w", err)
 		}
-		bodyReader = bytes.NewReader(encoded)
 	}
 
-	req, err := c.newRequest(method, apiPath, bodyReader)
-	if err != nil {
-		return err
-	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.Header.Set("Accept", "application/json")
+	var lastErr error
+	var lastRetryAfter time.Duration
+	var hasRetryAfter bool
 
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("request %s %s failed: %w", method, apiPath, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parseAPIError(resp)
-	}
-
-	if dst != nil {
-		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-			return fmt.Errorf("failed to decode JSON response from %s %s: %w", method, apiPath, err)
+	for attempt := 0; attempt <= MaxHTTPRetries; attempt++ {
+		if attempt > 0 {
+			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
 		}
+		lastRetryAfter = 0
+		hasRetryAfter = false
+
+		var bodyReader io.Reader
+		if encoded != nil {
+			bodyReader = bytes.NewReader(encoded)
+		}
+
+		req, err := c.newRequest(method, apiPath, bodyReader)
+		if err != nil {
+			return err
+		}
+		if reqBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("request %s %s failed: %w", method, apiPath, err)
+			if method == http.MethodGet || method == http.MethodHead || method == http.MethodPut || method == http.MethodDelete {
+				continue
+			}
+			return lastErr
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if dst != nil {
+				decErr := json.NewDecoder(resp.Body).Decode(dst)
+				_ = resp.Body.Close()
+				if decErr != nil {
+					return fmt.Errorf("failed to decode JSON response from %s %s: %w", method, apiPath, decErr)
+				}
+				return nil
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			return nil
+		}
+
+		rawRetryHeader := resp.Header.Get("Retry-After")
+		apiErr := parseAPIErrorAt(resp, c.now())
+		_ = resp.Body.Close()
+		lastErr = apiErr
+		if isRetryableJSONStatus(method, resp.StatusCode) && attempt < MaxHTTPRetries {
+			if d, ok := parseRetryAfter(rawRetryHeader, c.now()); ok {
+				lastRetryAfter = d
+				hasRetryAfter = true
+			}
+			continue
+		}
+		return apiErr
 	}
-	return nil
+
+	return lastErr
 }
 
 // GetMe calls GET /api/auth/me and returns the authenticated user profile.
@@ -499,16 +671,111 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
+// persistedUploadSession tracks an active chunked upload session in uploads.json
+// so interrupted uploads can query /api/files/uploads/:id/status and resume only
+// missing chunks.
+type persistedUploadSession struct {
+	UploadID        string    `json:"upload_id"`
+	ServerURL       string    `json:"server_url"`
+	LocalPath       string    `json:"local_path"`
+	RemotePath      string    `json:"remote_path"`
+	Size            int64     `json:"size"`
+	ModTimeUnixNano int64     `json:"mod_time_unix_nano"`
+	ChunkSize       int64     `json:"chunk_size"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+func makeUploadSessionKey(serverURL, absLocalPath, remotePath string, size, modTimeUnixNano int64) string {
+	return fmt.Sprintf("%s|%s|%d|%d|%s", serverURL, absLocalPath, size, modTimeUnixNano, remotePath)
+}
+
+func loadUploadSessions(storePath string, now time.Time) map[string]persistedUploadSession {
+	out := make(map[string]persistedUploadSession)
+	if strings.TrimSpace(storePath) == "" {
+		return out
+	}
+	raw, err := os.ReadFile(storePath)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return out
+	}
+	var decoded map[string]persistedUploadSession
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return out
+	}
+	cutoff := now.Add(-UploadSessionMaxAge)
+	for k, sess := range decoded {
+		if sess.UploadID == "" {
+			continue
+		}
+		if !sess.CreatedAt.IsZero() && sess.CreatedAt.Before(cutoff) {
+			continue
+		}
+		out[k] = sess
+	}
+	return out
+}
+
+func saveUploadSession(storePath, key string, sess persistedUploadSession, now time.Time) {
+	if strings.TrimSpace(storePath) == "" || key == "" || sess.UploadID == "" {
+		return
+	}
+	sessions := loadUploadSessions(storePath, now)
+	sessions[key] = sess
+	_ = writeJSONFileAtomic(storePath, ".0x40-uploads-*.tmp", 0o600, sessions)
+}
+
+func deleteUploadSession(storePath, key string, now time.Time) {
+	if strings.TrimSpace(storePath) == "" || key == "" {
+		return
+	}
+	sessions := loadUploadSessions(storePath, now)
+	if _, ok := sessions[key]; !ok {
+		return
+	}
+	delete(sessions, key)
+	_ = writeJSONFileAtomic(storePath, ".0x40-uploads-*.tmp", 0o600, sessions)
+}
+
+// GetUploadStatus calls GET /api/files/uploads/:upload_id/status to discover
+// which chunks have already been persisted on the server.
+func (c *Client) GetUploadStatus(uploadID string) (*UploadStatusResponse, error) {
+	statusPath := fmt.Sprintf("/api/files/uploads/%s/status", url.PathEscape(uploadID))
+	var status UploadStatusResponse
+	if err := c.doJSON(http.MethodGet, statusPath, nil, &status); err != nil {
+		return nil, err
+	}
+	return &status, nil
+}
+
 // UploadFile uploads file using chunked resumable upload if size > ChunkThreshold,
 // or direct multipart upload otherwise.
 func (c *Client) UploadFile(file *os.File, filename, virtualPath string, size int64, progress ProgressFunc) (*FileItem, error) {
-	if size > c.chunkThreshold() {
-		return c.UploadFileChunked(filename, virtualPath, file, size, progress)
+	res, err := c.UploadFileWithOptions(file, filename, virtualPath, size, UploadOptions{}, progress)
+	if err != nil {
+		return nil, err
 	}
-	return c.UploadFileDirect(filename, virtualPath, file, size, progress)
+	return res.File, nil
+}
+
+// UploadFileWithOptions uploads a local file using direct multipart upload (<= threshold)
+// or resumable chunked upload with pre-upload SHA-256 deduplication and persistent resume
+// (> threshold).
+func (c *Client) UploadFileWithOptions(file *os.File, filename, virtualPath string, size int64, opts UploadOptions, progress ProgressFunc) (*UploadResult, error) {
+	if size > c.chunkThreshold() {
+		return c.UploadFileChunkedWithOptions(filename, virtualPath, file, size, opts, progress)
+	}
+	item, err := c.UploadFileDirect(filename, virtualPath, file, size, progress)
+	if err != nil {
+		return nil, err
+	}
+	return &UploadResult{
+		File: item,
+		Size: size,
+	}, nil
 }
 
 // UploadFileDirect streams a multipart upload to POST /api/files/upload (used for files <= 5 MiB).
+// If r implements io.ReadSeeker, transient 429/503 responses are retried with Retry-After support.
 func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, error) {
 	cleanName, err := sanitizeFilename(filename)
 	if err != nil {
@@ -520,6 +787,52 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
+	rs, seekable := r.(io.ReadSeeker)
+	var startOffset int64
+	if seekable {
+		off, sErr := rs.Seek(0, io.SeekCurrent)
+		if sErr == nil {
+			startOffset = off
+		} else {
+			seekable = false
+		}
+	}
+
+	maxAttempts := 1
+	if seekable {
+		maxAttempts = MaxHTTPRetries + 1
+	}
+
+	var lastErr error
+	var lastRetryAfter time.Duration
+	var hasRetryAfter bool
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
+			if _, sErr := rs.Seek(startOffset, io.SeekStart); sErr != nil {
+				return nil, fmt.Errorf("failed to rewind upload stream for retry: %w", sErr)
+			}
+		}
+		lastRetryAfter = 0
+		hasRetryAfter = false
+
+		item, retryAfter, gotRetryAfter, retryable, upErr := c.uploadFileDirectOnce(cleanName, cleanPath, r, size, progress)
+		if upErr == nil {
+			return item, nil
+		}
+		lastErr = upErr
+		if seekable && retryable && attempt+1 < maxAttempts {
+			lastRetryAfter = retryAfter
+			hasRetryAfter = gotRetryAfter
+			continue
+		}
+		return nil, upErr
+	}
+	return nil, lastErr
+}
+
+func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, time.Duration, bool, bool, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
@@ -563,7 +876,7 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 	if err != nil {
 		_ = pr.Close()
 		<-writeErrCh
-		return nil, err
+		return nil, 0, false, false, err
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
@@ -573,9 +886,9 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 		_ = pr.Close()
 		wErr := <-writeErrCh
 		if wErr != nil {
-			return nil, fmt.Errorf("direct upload failed: %w", wErr)
+			return nil, 0, false, false, fmt.Errorf("direct upload failed: %w", wErr)
 		}
-		return nil, fmt.Errorf("direct upload request failed: %w", err)
+		return nil, 0, false, true, fmt.Errorf("direct upload request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -583,27 +896,63 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 	wErr := <-writeErrCh
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseAPIError(resp)
+		rawRetryHeader := resp.Header.Get("Retry-After")
+		apiErr := parseAPIErrorAt(resp, c.now())
+		retryAfter, hasRA := parseRetryAfter(rawRetryHeader, c.now())
+		retryable := resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusBadGateway ||
+			resp.StatusCode == http.StatusServiceUnavailable ||
+			resp.StatusCode == http.StatusGatewayTimeout
+		return nil, retryAfter, hasRA, retryable, apiErr
 	}
 	if wErr != nil {
-		return nil, fmt.Errorf("direct upload body stream error: %w", wErr)
+		return nil, 0, false, false, fmt.Errorf("direct upload body stream error: %w", wErr)
 	}
 
 	var uploaded FileItem
 	if err := json.NewDecoder(resp.Body).Decode(&uploaded); err != nil {
-		return nil, fmt.Errorf("failed to decode upload response: %w", err)
+		return nil, 0, false, false, fmt.Errorf("failed to decode upload response: %w", err)
 	}
 	if progress != nil && size >= 0 {
 		progress(size, size)
 	}
-	return &uploaded, nil
+	return &uploaded, 0, false, false, nil
 }
 
-// UploadFileChunked performs a resumable chunked upload via:
-//   - POST /api/files/uploads/init
-//   - PUT  /api/files/uploads/:upload_id/chunks/:index (with retries on transient failures)
-//   - POST /api/files/uploads/:upload_id/complete
-func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, size int64, progress ProgressFunc) (*FileItem, error) {
+type chunkSliceReader struct {
+	chunks [][]byte
+	idx    int
+	off    int
+}
+
+func (r *chunkSliceReader) Read(p []byte) (int, error) {
+	for r.idx < len(r.chunks) {
+		cur := r.chunks[r.idx]
+		if r.off >= len(cur) {
+			r.chunks[r.idx] = nil
+			r.idx++
+			r.off = 0
+			continue
+		}
+		n := copy(p, cur[r.off:])
+		r.off += n
+		if r.off >= len(cur) {
+			r.chunks[r.idx] = nil
+			r.idx++
+			r.off = 0
+		}
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+// UploadStream uploads an unknown-length stream (such as stdin) without creating
+// any temporary file on disk. If the entire stream fits within ChunkThreshold
+// (default 5 MiB) on the first read, it performs a single direct multipart upload;
+// otherwise it reads stdin in ChunkSize (default 5 MiB) memory buffers, initializes
+// a chunked upload with exact size and SHA-256 (enabling instant server-side dedup),
+// streams PUT chunks/i (releasing each memory buffer immediately), and completes.
+func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progress ProgressFunc) (*UploadResult, error) {
 	cleanName, err := sanitizeFilename(filename)
 	if err != nil {
 		return nil, err
@@ -614,18 +963,88 @@ func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, 
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
-	mimeType := detectFileMimeType(file, cleanName)
+	threshold := c.chunkThreshold()
+	chunkSize := c.chunkSize()
+
+	firstBuf := make([]byte, threshold)
+	n, readErr := io.ReadFull(r, firstBuf)
+	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+		item, err := c.UploadFileDirect(cleanName, cleanPath, bytes.NewReader(firstBuf[:n]), int64(n), progress)
+		if err != nil {
+			return nil, err
+		}
+		return &UploadResult{File: item, Size: int64(n)}, nil
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to read input stream: %w", readErr)
+	}
+
+	// Peek 1 byte to check whether stream ends right at the threshold.
+	var peek [1]byte
+	pn, peekErr := io.ReadFull(r, peek[:])
+	if pn == 0 && errors.Is(peekErr, io.EOF) {
+		item, err := c.UploadFileDirect(cleanName, cleanPath, bytes.NewReader(firstBuf), threshold, progress)
+		if err != nil {
+			return nil, err
+		}
+		return &UploadResult{File: item, Size: threshold}, nil
+	}
+	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("failed to read input stream: %w", peekErr)
+	}
+
+	sampleLen := len(firstBuf)
+	if sampleLen > 512 {
+		sampleLen = 512
+	}
+	mimeType := detectMimeTypeFromSample(firstBuf[:sampleLen], cleanName)
+
+	// Read remaining stdin directly into ChunkSize (5 MiB) memory buffers — zero /tmp file.
+	hasher := sha256.New()
+	hasher.Write(firstBuf)
+	chunks := [][]byte{firstBuf}
+	totalBytes := int64(len(firstBuf))
+
+	remReader := io.MultiReader(bytes.NewReader(peek[:pn]), r)
+	for {
+		buf := make([]byte, chunkSize)
+		cn, cErr := io.ReadFull(remReader, buf)
+		if cn > 0 {
+			slice := buf[:cn]
+			hasher.Write(slice)
+			chunks = append(chunks, slice)
+			totalBytes += int64(cn)
+		}
+		if errors.Is(cErr, io.EOF) || errors.Is(cErr, io.ErrUnexpectedEOF) {
+			break
+		}
+		if cErr != nil {
+			return nil, fmt.Errorf("failed to read input stream: %w", cErr)
+		}
+	}
+
 	initReq := InitUploadRequest{
 		Filename:    cleanName,
-		Size:        size,
+		Size:        totalBytes,
 		MimeType:    mimeType,
 		VirtualPath: cleanPath,
-		ChunkSize:   c.chunkSize(),
+		ChunkSize:   chunkSize,
+		SHA256:      hex.EncodeToString(hasher.Sum(nil)),
 	}
 
 	var status UploadStatusResponse
 	if err := c.doJSON(http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
-		return nil, fmt.Errorf("failed to initialize chunked upload: %w", err)
+		return nil, fmt.Errorf("failed to initialize chunked stdin upload: %w", err)
+	}
+	if status.Deduplicated && status.File != nil {
+		if progress != nil {
+			progress(totalBytes, totalBytes)
+		}
+		return &UploadResult{
+			File:         status.File,
+			Size:         totalBytes,
+			Deduplicated: true,
+		}, nil
 	}
 	if status.UploadID == "" || status.TotalChunks <= 0 || status.ChunkSize <= 0 {
 		return nil, errors.New("server returned invalid chunked upload session")
@@ -634,6 +1053,226 @@ func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, 
 	uploadedSet := make(map[int]bool, len(status.UploadedChunks))
 	for _, idx := range status.UploadedChunks {
 		uploadedSet[idx] = true
+	}
+
+	alignedChunks := status.ChunkSize == chunkSize && threshold == chunkSize && len(chunks) == status.TotalChunks
+	var (
+		streamSrc *chunkSliceReader
+		rechunk   []byte
+	)
+	if !alignedChunks {
+		streamSrc = &chunkSliceReader{chunks: chunks}
+		rechunk = make([]byte, status.ChunkSize)
+	}
+
+	var uploadedBytes int64
+	for i := 0; i < status.TotalChunks; i++ {
+		var chunkData []byte
+		if alignedChunks {
+			chunkData = chunks[i]
+		} else {
+			offset := int64(i) * status.ChunkSize
+			chunkLen := status.ChunkSize
+			if offset+chunkLen > totalBytes {
+				chunkLen = totalBytes - offset
+			}
+			chunkData = rechunk[:chunkLen]
+			if chunkLen > 0 {
+				if _, err := io.ReadFull(streamSrc, chunkData); err != nil {
+					c.cancelUploadBestEffort(status.UploadID)
+					return nil, fmt.Errorf("failed to assemble stdin chunk %d: %w", i+1, err)
+				}
+			}
+		}
+
+		if uploadedSet[i] {
+			uploadedBytes += int64(len(chunkData))
+			if alignedChunks {
+				chunks[i] = nil
+			}
+			continue
+		}
+
+		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, uploadedBytes, totalBytes, progress); err != nil {
+			c.cancelUploadBestEffort(status.UploadID)
+			return nil, fmt.Errorf("failed to upload stdin chunk %d/%d: %w", i+1, status.TotalChunks, err)
+		}
+		uploadedBytes += int64(len(chunkData))
+		if alignedChunks {
+			chunks[i] = nil // release buffer immediately after upload
+		}
+	}
+
+	var completed FileItem
+	completePath := fmt.Sprintf("/api/files/uploads/%s/complete", url.PathEscape(status.UploadID))
+	if err := c.doJSON(http.MethodPost, completePath, nil, &completed); err != nil {
+		return nil, fmt.Errorf("failed to complete chunked stdin upload: %w", err)
+	}
+	if progress != nil {
+		progress(totalBytes, totalBytes)
+	}
+	return &UploadResult{
+		File: &completed,
+		Size: totalBytes,
+	}, nil
+}
+
+// UploadFileChunked performs a resumable chunked upload via:
+//   - POST /api/files/uploads/init (with pre-upload SHA-256 deduplication)
+//   - PUT  /api/files/uploads/:upload_id/chunks/:index (with retries on transient failures)
+//   - POST /api/files/uploads/:upload_id/complete
+func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, size int64, progress ProgressFunc) (*FileItem, error) {
+	res, err := c.UploadFileChunkedWithOptions(filename, virtualPath, file, size, UploadOptions{}, progress)
+	if err != nil {
+		return nil, err
+	}
+	return res.File, nil
+}
+
+// UploadFileChunkedWithOptions performs a resumable chunked upload with pre-upload
+// SHA-256 deduplication and persistent session resume stored in uploads.json.
+func (c *Client) UploadFileChunkedWithOptions(filename, virtualPath string, file *os.File, size int64, opts UploadOptions, progress ProgressFunc) (*UploadResult, error) {
+	cleanName, err := sanitizeFilename(filename)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath, err := sanitizeVirtualPath(virtualPath)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	localPath := opts.LocalPath
+	modTimeNS := opts.ModTimeUnixNano
+	if file != nil && (localPath == "" || modTimeNS == 0) {
+		if st, stErr := file.Stat(); stErr == nil {
+			if modTimeNS == 0 {
+				modTimeNS = st.ModTime().UnixNano()
+			}
+		}
+		if localPath == "" && file.Name() != "" {
+			localPath = file.Name()
+		}
+	}
+	absLocalPath := ""
+	if localPath != "" {
+		if abs, absErr := filepath.Abs(localPath); absErr == nil {
+			absLocalPath = abs
+		} else {
+			absLocalPath = localPath
+		}
+	}
+
+	uploadsPath := opts.UploadsPath
+	if uploadsPath == "" {
+		uploadsPath = c.UploadsStatePath
+	}
+	statCachePath := opts.StatCachePath
+	if statCachePath == "" {
+		statCachePath = c.StatCachePath
+	}
+
+	remoteFullPath := cleanPath + cleanName
+	sessionKey := ""
+	if uploadsPath != "" && absLocalPath != "" {
+		sessionKey = makeUploadSessionKey(c.BaseURL, absLocalPath, remoteFullPath, size, modTimeNS)
+	}
+
+	var (
+		status        UploadStatusResponse
+		resumed       bool
+		resumedChunks int
+	)
+
+	// 1. Check persistent upload store for an interrupted session to resume.
+	if sessionKey != "" {
+		sessions := loadUploadSessions(uploadsPath, c.now())
+		if saved, ok := sessions[sessionKey]; ok && saved.UploadID != "" {
+			st, stErr := c.GetUploadStatus(saved.UploadID)
+			if stErr == nil && st != nil && st.UploadID != "" && st.TotalChunks > 0 && st.ChunkSize > 0 {
+				status = *st
+				resumed = true
+				resumedChunks = len(st.UploadedChunks)
+			} else if stErr != nil && (isAPIStatus(stErr, http.StatusNotFound) || isAPIStatus(stErr, http.StatusGone) || isAPIStatus(stErr, http.StatusBadRequest)) {
+				deleteUploadSession(uploadsPath, sessionKey, c.now())
+			}
+		}
+	}
+
+	// 2. If not resuming an active server session, compute SHA-256 and initialize upload.
+	if !resumed {
+		shaHex := strings.TrimSpace(opts.SHA256)
+		if shaHex == "" && file != nil {
+			shaHex, err = computeFileSHA256WithCache(file, absLocalPath, size, modTimeNS, statCachePath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to compute SHA-256 for %s: %w", cleanName, err)
+			}
+		}
+
+		mimeType := detectFileMimeType(file, cleanName)
+		initReq := InitUploadRequest{
+			Filename:    cleanName,
+			Size:        size,
+			MimeType:    mimeType,
+			VirtualPath: cleanPath,
+			ChunkSize:   c.chunkSize(),
+			SHA256:      shaHex,
+		}
+
+		if err := c.doJSON(http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
+			return nil, fmt.Errorf("failed to initialize chunked upload: %w", err)
+		}
+
+		// Instant server-side SHA-256 deduplication: skip all chunk transfers!
+		if status.Deduplicated && status.File != nil {
+			if sessionKey != "" {
+				deleteUploadSession(uploadsPath, sessionKey, c.now())
+			}
+			if progress != nil && size >= 0 {
+				progress(size, size)
+			}
+			return &UploadResult{
+				File:         status.File,
+				Size:         size,
+				Deduplicated: true,
+			}, nil
+		}
+
+		if status.UploadID == "" || status.TotalChunks <= 0 || status.ChunkSize <= 0 {
+			return nil, errors.New("server returned invalid chunked upload session")
+		}
+
+		if sessionKey != "" {
+			saveUploadSession(uploadsPath, sessionKey, persistedUploadSession{
+				UploadID:        status.UploadID,
+				ServerURL:       c.BaseURL,
+				LocalPath:       absLocalPath,
+				RemotePath:      remoteFullPath,
+				Size:            size,
+				ModTimeUnixNano: modTimeNS,
+				ChunkSize:       status.ChunkSize,
+				CreatedAt:       c.now().UTC(),
+			}, c.now())
+		}
+	}
+
+	uploadedSet := make(map[int]bool, len(status.UploadedChunks))
+	var completedBytes int64
+	for _, idx := range status.UploadedChunks {
+		if idx >= 0 && idx < status.TotalChunks && !uploadedSet[idx] {
+			uploadedSet[idx] = true
+			offset := int64(idx) * status.ChunkSize
+			chunkLen := status.ChunkSize
+			if offset+chunkLen > size {
+				chunkLen = size - offset
+			}
+			if chunkLen > 0 {
+				completedBytes += chunkLen
+			}
+		}
+	}
+	if progress != nil && completedBytes > 0 {
+		progress(completedBytes, size)
 	}
 
 	buf := make([]byte, status.ChunkSize)
@@ -658,37 +1297,88 @@ func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, 
 			sr := io.NewSectionReader(file, offset, chunkLen)
 			if _, err := io.ReadFull(sr, chunkData); err != nil {
 				c.cancelUploadBestEffort(status.UploadID)
+				if sessionKey != "" {
+					deleteUploadSession(uploadsPath, sessionKey, c.now())
+				}
 				return nil, fmt.Errorf("failed to read chunk %d from file: %w", i, err)
 			}
 		}
 
-		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, offset, size, progress); err != nil {
-			c.cancelUploadBestEffort(status.UploadID)
+		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, completedBytes, size, progress); err != nil {
+			// Preserve persisted session on retryable/network errors so re-running
+			// `0x40 put` can query /status and resume only missing chunks.
+			if sessionKey == "" || !isRetryableError(err) {
+				c.cancelUploadBestEffort(status.UploadID)
+				if sessionKey != "" {
+					deleteUploadSession(uploadsPath, sessionKey, c.now())
+				}
+			}
 			return nil, fmt.Errorf("failed to upload chunk %d/%d: %w", i+1, status.TotalChunks, err)
 		}
+		completedBytes += chunkLen
 	}
 
 	var completed FileItem
 	completePath := fmt.Sprintf("/api/files/uploads/%s/complete", url.PathEscape(status.UploadID))
 	if err := c.doJSON(http.MethodPost, completePath, nil, &completed); err != nil {
+		if sessionKey != "" && (isAPIStatus(err, http.StatusNotFound) || isAPIStatus(err, http.StatusBadRequest)) {
+			deleteUploadSession(uploadsPath, sessionKey, c.now())
+		}
 		return nil, fmt.Errorf("failed to complete chunked upload: %w", err)
+	}
+
+	if sessionKey != "" {
+		deleteUploadSession(uploadsPath, sessionKey, c.now())
 	}
 
 	if progress != nil && size >= 0 {
 		progress(size, size)
 	}
-	return &completed, nil
+	return &UploadResult{
+		File:          &completed,
+		Size:          size,
+		ResumedChunks: resumedChunks,
+	}, nil
+}
+
+func computeFileSHA256WithCache(file *os.File, absPath string, size, modTimeNS int64, cachePath string) (string, error) {
+	var sc *StatCache
+	if cachePath != "" && absPath != "" {
+		if loaded, err := LoadStatCache(cachePath); err == nil {
+			sc = loaded
+			if cached, ok := sc.Lookup(absPath, size, modTimeNS); ok {
+				return cached, nil
+			}
+		}
+	}
+
+	h := sha256.New()
+	if size > 0 {
+		sr := io.NewSectionReader(file, 0, size)
+		if _, err := io.Copy(h, sr); err != nil {
+			return "", err
+		}
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if sc != nil && absPath != "" {
+		sc.Put(absPath, size, modTimeNS, sum)
+		_ = sc.Save()
+	}
+	return sum, nil
 }
 
 func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, baseOffset, totalSize int64, progress ProgressFunc) error {
 	chunkPath := fmt.Sprintf("/api/files/uploads/%s/chunks/%d", url.PathEscape(uploadID), index)
 	var lastErr error
+	var lastRetryAfter time.Duration
+	var hasRetryAfter bool
 
 	for attempt := 0; attempt <= MaxChunkRetries; attempt++ {
 		if attempt > 0 {
-			delay := c.retryBaseDelay() * (1 << (attempt - 1))
-			time.Sleep(delay)
+			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
 		}
+		lastRetryAfter = 0
+		hasRetryAfter = false
 
 		var body io.Reader = bytes.NewReader(data)
 		if progress != nil {
@@ -723,10 +1413,15 @@ func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, b
 			return nil
 		}
 
-		apiErr := parseAPIError(resp)
+		rawRetryHeader := resp.Header.Get("Retry-After")
+		apiErr := parseAPIErrorAt(resp, c.now())
 		_ = resp.Body.Close()
 		lastErr = apiErr
 		if isRetryableError(apiErr) {
+			if d, ok := parseRetryAfter(rawRetryHeader, c.now()); ok {
+				lastRetryAfter = d
+				hasRetryAfter = true
+			}
 			continue
 		}
 		return apiErr
@@ -741,6 +1436,18 @@ func (c *Client) cancelUploadBestEffort(uploadID string) {
 }
 
 func detectFileMimeType(file *os.File, filename string) string {
+	var sample []byte
+	if file != nil {
+		var buf [512]byte
+		n, err := file.ReadAt(buf[:], 0)
+		if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			sample = buf[:n]
+		}
+	}
+	return detectMimeTypeFromSample(sample, filename)
+}
+
+func detectMimeTypeFromSample(sample []byte, filename string) string {
 	if ext := filepath.Ext(filename); ext != "" {
 		if byExt := mime.TypeByExtension(ext); byExt != "" {
 			if mediaType, _, err := mime.ParseMediaType(byExt); err == nil && mediaType != "" {
@@ -749,12 +1456,8 @@ func detectFileMimeType(file *os.File, filename string) string {
 			return byExt
 		}
 	}
-	if file != nil {
-		var sample [512]byte
-		n, err := file.ReadAt(sample[:], 0)
-		if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
-			return http.DetectContentType(sample[:n])
-		}
+	if len(sample) > 0 {
+		return http.DetectContentType(sample)
 	}
 	return "application/octet-stream"
 }
@@ -763,37 +1466,63 @@ func detectFileMimeType(file *os.File, filename string) string {
 // together with Content-Disposition filename, Content-Length, and v2.3.0 E2EE headers.
 func (c *Client) OpenDownloadStream(fileID string) (*DownloadStream, error) {
 	dlPath := fmt.Sprintf("/api/files/%s/download", url.PathEscape(fileID))
-	req, err := c.newRequest(http.MethodGet, dlPath, nil)
-	if err != nil {
-		return nil, err
-	}
 
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download request failed: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		defer resp.Body.Close()
-		return nil, parseAPIError(resp)
-	}
+	var lastErr error
+	var lastRetryAfter time.Duration
+	var hasRetryAfter bool
 
-	suggestedName := ""
-	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
-		if _, params, err := mime.ParseMediaType(cd); err == nil {
-			if fn := strings.TrimSpace(params["filename"]); fn != "" {
-				suggestedName = fn
-			}
+	for attempt := 0; attempt <= MaxHTTPRetries; attempt++ {
+		if attempt > 0 {
+			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
 		}
+		lastRetryAfter = 0
+		hasRetryAfter = false
+
+		req, err := c.newRequest(http.MethodGet, dlPath, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("download request failed: %w", err)
+			continue
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			suggestedName := ""
+			if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+				if _, params, err := mime.ParseMediaType(cd); err == nil {
+					if fn := strings.TrimSpace(params["filename"]); fn != "" {
+						suggestedName = fn
+					}
+				}
+			}
+
+			return &DownloadStream{
+				Body:          resp.Body,
+				Filename:      suggestedName,
+				ContentLength: resp.ContentLength,
+				IsE2EE:        strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-0x40-E2EE")), "true"),
+				ObjectKey:     strings.TrimSpace(resp.Header.Get("X-0x40-Object-Key")),
+				PQFingerprint: strings.TrimSpace(resp.Header.Get("X-0x40-PQ-Fingerprint")),
+			}, nil
+		}
+
+		rawRetryHeader := resp.Header.Get("Retry-After")
+		apiErr := parseAPIErrorAt(resp, c.now())
+		_ = resp.Body.Close()
+		lastErr = apiErr
+		if isRetryableJSONStatus(http.MethodGet, resp.StatusCode) && attempt < MaxHTTPRetries {
+			if d, ok := parseRetryAfter(rawRetryHeader, c.now()); ok {
+				lastRetryAfter = d
+				hasRetryAfter = true
+			}
+			continue
+		}
+		return nil, apiErr
 	}
 
-	return &DownloadStream{
-		Body:          resp.Body,
-		Filename:      suggestedName,
-		ContentLength: resp.ContentLength,
-		IsE2EE:        strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-0x40-E2EE")), "true"),
-		ObjectKey:     strings.TrimSpace(resp.Header.Get("X-0x40-Object-Key")),
-		PQFingerprint: strings.TrimSpace(resp.Header.Get("X-0x40-PQ-Fingerprint")),
-	}, nil
+	return nil, lastErr
 }
 
 // OpenDownload opens GET /api/files/:id/download and returns the body stream,

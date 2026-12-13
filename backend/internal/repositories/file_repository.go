@@ -703,3 +703,77 @@ func (r *FileRepository) FindExistingRegularFile(userID uint, virtualPath, origi
 	}
 	return &file, nil
 }
+
+// FindMediaTimeline queries non-deleted image and/or video files for userID ordered by
+// COALESCE(taken_at, created_at) DESC, id DESC with portable cursor pagination across
+// PostgreSQL and SQLite (default limit 60, max 200 per page, unlimited total pages).
+func (r *FileRepository) FindMediaTimeline(
+	userID uint,
+	mediaType string,
+	cursorTime *time.Time,
+	cursorID *uuid.UUID,
+	limit int,
+) ([]models.File, int64, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	base := r.db.Model(&models.File{}).Where("user_id = ?", userID)
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image", "images":
+		base = base.Where("LOWER(COALESCE(mime_type, '')) LIKE ?", "image/%")
+	case "video", "videos":
+		base = base.Where("LOWER(COALESCE(mime_type, '')) LIKE ?", "video/%")
+	default:
+		base = base.Where("(LOWER(COALESCE(mime_type, '')) LIKE ? OR LOWER(COALESCE(mime_type, '')) LIKE ?)", "image/%", "video/%")
+	}
+
+	var total int64
+	if err := base.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	q := base.Session(&gorm.Session{})
+	if cursorTime != nil {
+		ct := cursorTime.UTC()
+		if cursorID != nil && *cursorID != uuid.Nil {
+			q = q.Where(
+				"(COALESCE(taken_at, created_at) < ? OR (COALESCE(taken_at, created_at) = ? AND id < ?))",
+				ct, ct, *cursorID,
+			)
+		} else {
+			q = q.Where("COALESCE(taken_at, created_at) < ?", ct)
+		}
+	}
+
+	var files []models.File
+	err := q.Order("COALESCE(taken_at, created_at) DESC, id DESC").
+		Limit(limit).
+		Find(&files).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return files, total, nil
+}
+
+// FindExactMatchBySHA256AndSize returns the latest non-deleted, non-E2EE regular file
+// owned by userID matching sha256Hex and size for pre-upload deduplication.
+func (r *FileRepository) FindExactMatchBySHA256AndSize(userID uint, sha256Hex string, size int64) (*models.File, error) {
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if sha256Hex == "" || size <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+
+	var file models.File
+	err := r.db.Where(
+		"user_id = ? AND sha256 = ? AND size = ? AND is_e2ee = ? AND object_key != '' AND COALESCE(mime_type, '') != ?",
+		userID, sha256Hex, size, false, "inode/directory",
+	).Order("updated_at DESC, created_at DESC").First(&file).Error
+	if err != nil {
+		return nil, err
+	}
+	return &file, nil
+}

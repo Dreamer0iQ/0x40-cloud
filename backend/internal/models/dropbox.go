@@ -84,11 +84,17 @@ type DropBoxPreEncryptInit struct {
 	PQFingerprint string `json:"pq_fingerprint"`
 }
 
-// DropBoxUploadReceipt is the safe minimal confirmation returned to anonymous uploaders.
+// DropBoxUploadReceipt is the safe cryptographic delivery confirmation returned to anonymous uploaders.
 type DropBoxUploadReceipt struct {
-	ID           uuid.UUID `json:"id"`
-	OriginalName string    `json:"original_name"`
-	Size         int64     `json:"size"`
-	MimeType     string    `json:"mime_type"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID               uuid.UUID `json:"id"`
+	ReceiptID        string    `json:"receipt_id"`
+	OriginalName     string    `json:"original_name"`
+	Size             int64     `json:"size"`
+	MimeType         string    `json:"mime_type"`
+	CreatedAt        time.Time `json:"created_at"`
+	ReceivedAt       time.Time `json:"received_at"`
+	SHA256           string    `json:"sha256,omitempty"`
+	IsPQEncrypted    bool      `json:"is_pq_encrypted"`
+	PQFingerprint    string    `json:"pq_fingerprint,omitempty"`
+	ReceiptSignature string    `json:"receipt_signature"`
 }

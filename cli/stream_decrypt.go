@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 	// Header flag bitmask definitions for the frozen 0X40V2 binary format.
 	FlagE2EE         uint16 = 1 << 0
 	FlagExtHeader    uint16 = 1 << 1
+	FlagCompressed   uint16 = 1 << 2
 	MaxExtHeaderSize uint32 = 64 * 1024
 
 	// Extended TLV header type identifiers.
@@ -67,10 +70,88 @@ type parsedExtTLVs struct {
 	hasRecipientFP bool
 }
 
+// v2ChunkDecryptReader streams authenticated plaintext chunks from a 0X40V2
+// ciphertext reader, verifying every AES-256-GCM tag and checking EOF after the
+// final chunk.
+type v2ChunkDecryptReader struct {
+	h          *StreamHeader
+	dekGCM     cipher.AEAD
+	objectKey  string
+	src        io.Reader
+	cipherBuf  []byte
+	plainBuf   []byte
+	cur        []byte
+	remaining  uint64
+	chunkIndex uint64
+	eofChecked bool
+	err        error
+}
+
+func newV2ChunkDecryptReader(h *StreamHeader, dekGCM cipher.AEAD, objectKey string, src io.Reader) *v2ChunkDecryptReader {
+	return &v2ChunkDecryptReader{
+		h:         h,
+		dekGCM:    dekGCM,
+		objectKey: objectKey,
+		src:       src,
+		cipherBuf: make([]byte, int(h.ChunkSize)+GCMTagSize),
+		plainBuf:  make([]byte, 0, int(h.ChunkSize)),
+		remaining: h.PlaintextSize,
+	}
+}
+
+func (r *v2ChunkDecryptReader) Read(p []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	for len(r.cur) == 0 {
+		if r.remaining == 0 {
+			if !r.eofChecked {
+				r.eofChecked = true
+				if err := ensureV2StreamEOF(r.src); err != nil {
+					r.err = err
+					return 0, err
+				}
+			}
+			return 0, io.EOF
+		}
+
+		cs := uint64(r.h.ChunkSize)
+		plainLen := cs
+		if r.remaining < plainLen {
+			plainLen = r.remaining
+		}
+		cipherLen := int(plainLen) + GCMTagSize
+		ct := r.cipherBuf[:cipherLen]
+
+		if _, err := io.ReadFull(r.src, ct); err != nil {
+			r.err = fmt.Errorf("stream: read ciphertext chunk %d: %w", r.chunkIndex, err)
+			return 0, r.err
+		}
+
+		r.remaining -= plainLen
+		isFinal := r.remaining == 0
+
+		nonce := deriveV2ChunkNonce(r.h.BaseNonce, r.chunkIndex)
+		aad := buildV2ChunkAAD(r.h.Version, r.chunkIndex, isFinal, r.objectKey)
+		pt, err := r.dekGCM.Open(r.plainBuf[:0], nonce[:], ct, aad)
+		if err != nil {
+			r.err = fmt.Errorf("%w: decrypt chunk %d: %v", ErrStreamAuthFailed, r.chunkIndex, err)
+			return 0, r.err
+		}
+		r.cur = pt
+		r.chunkIndex++
+	}
+
+	n := copy(p, r.cur)
+	r.cur = r.cur[n:]
+	return n, nil
+}
+
 // DecryptV2Stream reads a complete 0X40V2 encrypted stream from src (either server-KEK
-// encrypted or hybrid Post-Quantum E2EE encrypted with FlagE2EE|FlagExtHeader),
-// authenticates the header, extended TLV header, and every chunk, writes plaintext to dst,
-// verifies there are no trailing bytes, and returns the lowercase hex SHA-256 of the plaintext.
+// encrypted or hybrid Post-Quantum E2EE encrypted with FlagE2EE|FlagExtHeader, and
+// optionally Zstd-compressed with FlagCompressed), authenticates the header, extended TLV
+// header, and every chunk, writes plaintext to dst, verifies there are no trailing bytes,
+// and returns the lowercase hex SHA-256 of the restored plaintext.
 func DecryptV2Stream(keks map[uint32][]byte, pqPriv *HybridPrivateKey, objectKey string, src io.Reader, dst io.Writer) (string, error) {
 	if src == nil || dst == nil {
 		return "", errors.New("stream: source or destination is nil")
@@ -160,6 +241,34 @@ func DecryptV2Stream(keks map[uint32][]byte, pqPriv *HybridPrivateKey, objectKey
 		return "", err
 	}
 
+	if h.Flags&FlagCompressed != 0 {
+		cr := newV2ChunkDecryptReader(h, dekGCM, objectKey, src)
+		zr, err := zstd.NewReader(cr, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return "", fmt.Errorf("stream: init zstd decoder: %w", err)
+		}
+		defer zr.Close()
+
+		if _, err := io.Copy(io.MultiWriter(dst, hasher), zr); err != nil {
+			if cr.err != nil {
+				return "", cr.err
+			}
+			return "", fmt.Errorf("stream: zstd decompress: %w", err)
+		}
+		if cr.err != nil {
+			return "", cr.err
+		}
+		if cr.remaining != 0 || len(cr.cur) != 0 {
+			return "", fmt.Errorf("%w: unread compressed stream payload after zstd EOF", ErrStreamTrailingData)
+		}
+		if !cr.eofChecked {
+			if err := ensureV2StreamEOF(src); err != nil {
+				return "", err
+			}
+		}
+		return hex.EncodeToString(hasher.Sum(nil)), nil
+	}
+
 	cs := uint64(h.ChunkSize)
 	cipherBuf := make([]byte, int(h.ChunkSize)+GCMTagSize)
 	plainBuf := make([]byte, 0, int(h.ChunkSize))
@@ -212,6 +321,24 @@ func EncryptV2StreamForTest(kek []byte, kekID uint32, objectKey string, plaintex
 	return encryptV2StreamInternal(kek, kekID, 0, nil, objectKey, plaintextSize, src, dst)
 }
 
+// EncryptV2StreamCompressedForTest compresses plaintext with Zstd and encrypts it as a
+// 0X40V2 stream with FlagCompressed set, returning ciphertext bytes written and the
+// uncompressed plaintext SHA-256 hex digest.
+func EncryptV2StreamCompressedForTest(kek []byte, kekID uint32, objectKey string, src io.Reader, dst io.Writer) (int64, string, error) {
+	if len(kek) != streamKeySize {
+		return 0, "", ErrStreamInvalidKey
+	}
+	compressed, plainSHA, err := compressForTest(src)
+	if err != nil {
+		return 0, "", err
+	}
+	written, _, err := encryptV2StreamInternal(kek, kekID, FlagCompressed, nil, objectKey, int64(len(compressed)), bytes.NewReader(compressed), dst)
+	if err != nil {
+		return 0, "", err
+	}
+	return written, plainSHA, nil
+}
+
 // EncryptV2StreamPQForTest encrypts plaintext from src into dst as a 0X40V2 stream
 // with FlagE2EE|FlagExtHeader using the recipient's hybrid Post-Quantum public key.
 func EncryptV2StreamPQForTest(pub *HybridPublicKey, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (int64, string, error) {
@@ -226,6 +353,49 @@ func EncryptV2StreamPQForTest(pub *HybridPublicKey, objectKey string, plaintextS
 
 	extHeader := encodePQExtHeader(kemCT, pub.FingerprintBytes())
 	return encryptV2StreamInternal(sharedKey, 0, FlagE2EE|FlagExtHeader, extHeader, objectKey, plaintextSize, src, dst)
+}
+
+// EncryptV2StreamPQCompressedForTest compresses plaintext with Zstd and encrypts it as a
+// hybrid PQ E2EE 0X40V2 stream with FlagE2EE|FlagExtHeader|FlagCompressed.
+func EncryptV2StreamPQCompressedForTest(pub *HybridPublicKey, objectKey string, src io.Reader, dst io.Writer) (int64, string, error) {
+	if pub == nil {
+		return 0, "", ErrInvalidPQPublicKey
+	}
+	compressed, plainSHA, err := compressForTest(src)
+	if err != nil {
+		return 0, "", err
+	}
+	kemCT, sharedKey, err := EncapsulateHybrid(pub, pqStreamKEMLabel)
+	if err != nil {
+		return 0, "", err
+	}
+	defer clear(sharedKey)
+
+	extHeader := encodePQExtHeader(kemCT, pub.FingerprintBytes())
+	written, _, err := encryptV2StreamInternal(sharedKey, 0, FlagE2EE|FlagExtHeader|FlagCompressed, extHeader, objectKey, int64(len(compressed)), bytes.NewReader(compressed), dst)
+	if err != nil {
+		return 0, "", err
+	}
+	return written, plainSHA, nil
+}
+
+func compressForTest(src io.Reader) ([]byte, string, error) {
+	hasher := sha256.New()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, "", fmt.Errorf("stream: init zstd encoder: %w", err)
+	}
+	if src != nil {
+		if _, err := io.Copy(zw, io.TeeReader(src, hasher)); err != nil {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("stream: zstd compress: %w", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, "", fmt.Errorf("stream: close zstd encoder: %w", err)
+	}
+	return buf.Bytes(), hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func encryptV2StreamInternal(wrapKey []byte, kekID uint32, flags uint16, extHeaderBytes []byte, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (int64, string, error) {
@@ -391,7 +561,7 @@ func parseV2HeaderFields(headerBytes []byte) (*StreamHeader, error) {
 	}
 
 	flags := binary.BigEndian.Uint16(headerBytes[14:16])
-	const knownFlags = FlagE2EE | FlagExtHeader
+	const knownFlags = FlagE2EE | FlagExtHeader | FlagCompressed
 	if flags&^knownFlags != 0 {
 		return nil, fmt.Errorf("%w: unsupported flags 0x%04x", ErrStreamUnsupportedFormat, flags)
 	}

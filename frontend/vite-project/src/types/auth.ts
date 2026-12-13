@@ -91,6 +91,14 @@ export interface SystemSettings {
     max_upload_size: number;
     trash_retention_days?: number;
     max_versions_per_file?: number;
+    instance_name?: string;
+    instance_tagline?: string;
+    webhook_url?: string;
+    webhook_secret_configured?: boolean;
+    telegram_chat_id?: string;
+    telegram_bot_configured?: boolean;
+    ntfy_url?: string;
+    ntfy_topic?: string;
 }
 
 export interface UpdateSystemSettingsRequest {
@@ -99,6 +107,19 @@ export interface UpdateSystemSettingsRequest {
     max_upload_size?: number;
     trash_retention_days?: number;
     max_versions_per_file?: number;
+    instance_name?: string;
+    instance_tagline?: string;
+    webhook_url?: string;
+    webhook_secret?: string;
+    telegram_bot_token?: string;
+    telegram_chat_id?: string;
+    ntfy_url?: string;
+    ntfy_topic?: string;
+}
+
+export interface PublicBranding {
+    instance_name: string;
+    instance_tagline: string;
 }
 
 export interface EncryptionKeyInfo {

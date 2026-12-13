@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { dropboxService } from '../../services/dropboxService';
-import type { PublicDropBoxInfo } from '../../services/dropboxService';
+import type { DropBoxUploadReceipt, PublicDropBoxInfo } from '../../services/dropboxService';
+import { adminService } from '../../services/adminService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import Logo from '../../elements/Logo/Logo';
@@ -19,11 +20,52 @@ interface QueueItem {
     status: 'queued' | 'encrypting' | 'uploading' | 'done' | 'error';
     statusNote?: string;
     error?: string;
+    receipt?: DropBoxUploadReceipt;
+}
+
+function sanitizeReceiptFilenamePart(filename: string): string {
+    const cleaned = filename.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+    return (cleaned || 'file').slice(0, 80);
+}
+
+function buildDeliveryReceiptText(
+    instanceName: string,
+    dropBoxTitle: string,
+    receipt: DropBoxUploadReceipt
+): string {
+    const receivedUtc = new Date(receipt.received_at || receipt.created_at).toISOString();
+    const kemSuite = receipt.is_pq_encrypted
+        ? 'Hybrid Post-Quantum E2EE (X25519 + ML-KEM-768)'
+        : 'Standard Server-Side Encryption (0X40V2 AES-256-GCM)';
+
+    const lines = [
+        '========================================================================',
+        `${instanceName.toUpperCase()} — CRYPTOGRAPHIC DELIVERY RECEIPT`,
+        '========================================================================',
+        `Receipt ID          : ${receipt.receipt_id || receipt.id}`,
+        `File ID             : ${receipt.id}`,
+        `Received At (UTC)   : ${receivedUtc}`,
+        `Drop-Box            : ${dropBoxTitle}`,
+        `Filename            : ${receipt.original_name}`,
+        `Size                : ${receipt.size} bytes (${fileService.formatFileSize(receipt.size)})`,
+        `MIME Type           : ${receipt.mime_type || 'application/octet-stream'}`,
+        `SHA-256             : ${receipt.sha256 || 'N/A'}`,
+        `Encryption Suite    : ${kemSuite}`,
+    ];
+    if (receipt.pq_fingerprint) {
+        lines.push(`PQ Key Fingerprint  : ${receipt.pq_fingerprint}`);
+    }
+    lines.push(`HMAC-SHA256 Sig     : ${receipt.receipt_signature || 'N/A'}`);
+    lines.push('========================================================================');
+    lines.push('Retain this file as verifiable proof of encrypted file delivery.');
+    lines.push('');
+    return lines.join('\n');
 }
 
 export default function DropBoxPage() {
     const { token } = useParams<{ token: string }>();
     const { theme, toggleTheme } = useTheme();
+    const [brandName, setBrandName] = useState('0x40 Cloud');
     const [dropBox, setDropBox] = useState<PublicDropBoxInfo | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -41,10 +83,40 @@ export default function DropBoxPage() {
     const dragCounterRef = useRef(0);
 
     useEffect(() => {
+        adminService
+            .getPublicBranding()
+            .then((b) => {
+                if (b?.instance_name?.trim()) {
+                    setBrandName(b.instance_name.trim());
+                }
+            })
+            .catch(() => {
+                // Keep default branding if endpoint is unavailable
+            });
+    }, []);
+
+    useEffect(() => {
         if (token) {
-            loadDropBox(token);
+            void loadDropBox(token);
         }
     }, [token]);
+
+    const handleDownloadReceipt = (receipt: DropBoxUploadReceipt) => {
+        const text = buildDeliveryReceiptText(brandName, dropBox?.title || 'Drop-Box', receipt);
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const url = window.URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute(
+            'download',
+            `0x40-receipt-${sanitizeReceiptFilenamePart(receipt.original_name)}.txt`
+        );
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+    };
 
     const loadDropBox = async (dropToken: string, silent = false) => {
         try {
@@ -256,6 +328,7 @@ export default function DropBoxPage() {
                                   status: 'done',
                                   percent: 100,
                                   statusNote: doneNote,
+                                  receipt,
                               }
                             : q
                     )
@@ -357,7 +430,7 @@ export default function DropBoxPage() {
             <header className={styles.header}>
                 <div className={styles.brand}>
                     <Logo width={24} height={24} />
-                    <span>0x40 Cloud</span>
+                    <span>{brandName}</span>
                 </div>
                 <button
                     type="button"
@@ -604,6 +677,29 @@ export default function DropBoxPage() {
                                                         className={`${styles.progressFill} ${item.status === 'done' ? styles.progressDone : item.status === 'encrypting' ? styles.progressEncrypting : ''}`}
                                                         style={{ width: item.status === 'encrypting' ? '35%' : `${item.percent}%` }}
                                                     />
+                                                </div>
+                                            )}
+                                            {item.status === 'done' && item.receipt && (
+                                                <div className={styles.receiptRow}>
+                                                    <span
+                                                        className={styles.receiptIdTag}
+                                                        title={item.receipt.receipt_id || item.receipt.id}
+                                                    >
+                                                        Receipt {(item.receipt.receipt_id || item.receipt.id).slice(0, 18)}…
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        className={styles.receiptBtn}
+                                                        onClick={() => handleDownloadReceipt(item.receipt!)}
+                                                    >
+                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                                            <polyline points="14 2 14 8 20 8" />
+                                                            <line x1="12" y1="18" x2="12" y2="12" />
+                                                            <polyline points="9 15 12 18 15 15" />
+                                                        </svg>
+                                                        <span>Download Receipt</span>
+                                                    </button>
                                                 </div>
                                             )}
                                         </div>

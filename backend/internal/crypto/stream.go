@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 	// Header flag bitmask definitions for the frozen 0X40V2 binary format.
 	FlagE2EE         uint16 = 1 << 0
 	FlagExtHeader    uint16 = 1 << 1
+	FlagCompressed   uint16 = 1 << 2
 	MaxExtHeaderSize uint32 = 64 * 1024
 
 	// Extended header TLV entry types.
@@ -409,6 +412,29 @@ func ReadHeaderWithKeyRing(kr *KeyRing, objectKey string, headerBytes, extHeader
 	return h, dek, nil
 }
 
+// UnwrapDEKWithKeyRing rejects offline E2EE headers with ErrE2EEFile, selects the KEK
+// matching h.KEKID from kr (returning ErrUnknownKEKID if absent), and unwraps the 32-byte DEK
+// directly from an already-parsed StreamHeader (e.g., from HeaderCache).
+func UnwrapDEKWithKeyRing(kr *KeyRing, objectKey string, h *StreamHeader, extHeaderBytes []byte) ([]byte, error) {
+	if kr == nil {
+		return nil, ErrInvalidKey
+	}
+	if h == nil {
+		return nil, ErrInvalidHeader
+	}
+	if h.Flags&FlagE2EE != 0 {
+		return nil, ErrE2EEFile
+	}
+
+	kek, ok := kr.Key(h.KEKID)
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrUnknownKEKID, h.KEKID)
+	}
+	defer clear(kek)
+
+	return unwrapHeaderDEK(kek, objectKey, h, extHeaderBytes)
+}
+
 // ReadHeaderPQ validates a 128-byte 0X40V2 header and extended TLV header for a PQ E2EE stream,
 // decapsulates the hybrid X25519 + ML-KEM-768 ciphertext using recipientPriv, and unwraps the DEK.
 func ReadHeaderPQ(recipientPriv *HybridPrivateKey, objectKey string, headerBytes, extHeaderBytes []byte) (*StreamHeader, []byte, error) {
@@ -447,7 +473,7 @@ func parseHeaderFields(headerBytes []byte) (*StreamHeader, error) {
 	}
 
 	flags := binary.BigEndian.Uint16(headerBytes[14:16])
-	const knownFlags = FlagE2EE | FlagExtHeader
+	const knownFlags = FlagE2EE | FlagExtHeader | FlagCompressed
 	if flags&^knownFlags != 0 {
 		return nil, fmt.Errorf("%w: unsupported flags 0x%04x", ErrUnsupportedFormat, flags)
 	}
@@ -698,7 +724,74 @@ func DecryptStreamPQ(recipientPriv *HybridPrivateKey, objectKey string, src io.R
 	return decryptChunks(h, dek, objectKey, src, dst)
 }
 
+// DecryptChunksWithDEK authenticates and decrypts all ciphertext chunks from src
+// (positioned right after the fixed/extended headers) using an already-validated header
+// and unwrapped DEK, transparently decompressing Zstd streams when FlagCompressed is set.
+func DecryptChunksWithDEK(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
+	if h == nil {
+		return ErrInvalidHeader
+	}
+	if len(dek) != keySize {
+		return ErrInvalidKey
+	}
+	if h.ChunkSize == 0 || h.ChunkSize > maxChunkSize {
+		return fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, h.ChunkSize)
+	}
+	if src == nil || dst == nil {
+		return errors.New("crypto: source or destination is nil")
+	}
+	return decryptChunks(h, dek, objectKey, src, dst)
+}
+
 func decryptChunks(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
+	if h.Flags&FlagCompressed == 0 {
+		return decryptChunksRaw(h, dek, objectKey, src, dst)
+	}
+	return decryptChunksCompressed(h, dek, objectKey, src, dst)
+}
+
+func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
+	pr, pw := io.Pipe()
+	decErrCh := make(chan error, 1)
+	go func() {
+		err := decryptChunksRaw(h, dek, objectKey, src, pw)
+		_ = pw.CloseWithError(err)
+		decErrCh <- err
+	}()
+
+	zr, err := zstd.NewReader(pr, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		_ = pr.CloseWithError(err)
+		<-decErrCh
+		return fmt.Errorf("crypto: init zstd decoder: %w", err)
+	}
+	defer zr.Close()
+
+	_, copyErr := io.Copy(dst, zr)
+	if copyErr != nil {
+		_ = pr.CloseWithError(copyErr)
+	} else {
+		// Drain pipe to guarantee decryptChunksRaw completes EOF verification before returning.
+		_, _ = io.Copy(io.Discard, pr)
+		_ = pr.Close()
+	}
+
+	decErr := <-decErrCh
+	if decErr != nil {
+		if errors.Is(decErr, ErrAuthFailed) || errors.Is(decErr, ErrTrailingData) || errors.Is(decErr, ErrInvalidHeader) {
+			return decErr
+		}
+		if copyErr == nil {
+			return decErr
+		}
+	}
+	if copyErr != nil {
+		return fmt.Errorf("crypto: zstd decompress: %w", copyErr)
+	}
+	return nil
+}
+
+func decryptChunksRaw(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
 	if h.PlaintextSize == 0 {
 		return ensureStreamEOF(src)
 	}

@@ -13,7 +13,10 @@ import (
 	"syscall"
 )
 
-var _ Backend = (*LocalBackend)(nil)
+var (
+	_ Backend      = (*LocalBackend)(nil)
+	_ BatchDeleter = (*LocalBackend)(nil)
+)
 
 // LocalBackend stores objects on the local filesystem rooted at baseDir.
 type LocalBackend struct {
@@ -245,6 +248,45 @@ func (b *LocalBackend) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("storage: delete object: %w", err)
 	}
 	return nil
+}
+
+// DeleteBatch removes multiple keys from local storage, tolerating already-missing files
+// and deduplicating keys while checking context cancellation.
+func (b *LocalBackend) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]struct{}, len(keys))
+	var (
+		deleted int
+		errs    []error
+	)
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return deleted, errors.Join(errs...)
+		}
+		targetPath, err := b.resolvePath(key)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if _, dup := seen[targetPath]; dup {
+			continue
+		}
+		seen[targetPath] = struct{}{}
+
+		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("storage: delete object %q: %w", key, err))
+			continue
+		}
+		deleted++
+	}
+	return deleted, errors.Join(errs...)
 }
 
 func (b *LocalBackend) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {

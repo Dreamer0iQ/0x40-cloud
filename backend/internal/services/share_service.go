@@ -71,17 +71,34 @@ type ShareFileService interface {
 	DeleteRawObjectKey(ctx context.Context, objectKey string) error
 }
 
+const shareMaxSenderNoteRunes = 500
+
+// BrandingProvider supplies public instance branding metadata.
+type BrandingProvider interface {
+	GetPublicBranding() models.PublicBrandingDTO
+}
+
+// ShareThumbnailService is an optional extension of ShareFileService for serving
+// decrypted JPEG thumbnails of shared images.
+type ShareThumbnailService interface {
+	GetThumbnailBytes(ctx context.Context, fileID uuid.UUID, userID uint) ([]byte, error)
+}
+
 var (
-	_ ShareStore       = (*repositories.SharedFileRepository)(nil)
-	_ ShareFileStore   = (*repositories.FileRepository)(nil)
-	_ ShareFileService = (*FileService)(nil)
+	_ ShareStore            = (*repositories.SharedFileRepository)(nil)
+	_ ShareFileStore        = (*repositories.FileRepository)(nil)
+	_ ShareFileService      = (*FileService)(nil)
+	_ ShareThumbnailService = (*FileService)(nil)
+	_ BrandingProvider      = (*SettingsService)(nil)
 )
 
 type ShareService struct {
-	repo        ShareStore
-	fileRepo    ShareFileStore
-	fileService ShareFileService
-	jwtSecret   string
+	repo             ShareStore
+	fileRepo         ShareFileStore
+	fileService      ShareFileService
+	jwtSecret        string
+	brandingProvider BrandingProvider
+	notifier         Notifier
 }
 
 func NewShareService(
@@ -118,6 +135,55 @@ func newShareServiceWithStores(
 		fileRepo:    fileRepo,
 		fileService: fileService,
 		jwtSecret:   jwtSecret,
+	}
+}
+
+// SetBrandingProvider attaches an optional branding provider for public share pages.
+func (s *ShareService) SetBrandingProvider(provider BrandingProvider) {
+	s.brandingProvider = provider
+}
+
+// SetNotifier attaches an optional non-blocking notifier for share download/burn alerts.
+func (s *ShareService) SetNotifier(notifier Notifier) {
+	s.notifier = notifier
+}
+
+func (s *ShareService) getBranding() models.PublicBrandingDTO {
+	if s.brandingProvider != nil {
+		b := s.brandingProvider.GetPublicBranding()
+		if strings.TrimSpace(b.InstanceName) != "" {
+			return b
+		}
+		b.InstanceName = models.DefaultInstanceName
+		return b
+	}
+	return models.PublicBrandingDTO{InstanceName: models.DefaultInstanceName}
+}
+
+func sanitizeSenderNote(raw string) string {
+	clean := strings.TrimSpace(strings.ToValidUTF8(raw, ""))
+	if clean == "" {
+		return ""
+	}
+	return strings.TrimSpace(truncateRunes(clean, shareMaxSenderNoteRunes))
+}
+
+func shareDisplayName(share *models.SharedFile) string {
+	if share == nil {
+		return "Shared item"
+	}
+	switch {
+	case share.IsZK && share.ZKFileName != "":
+		return share.ZKFileName
+	case share.ShareType == models.ShareTypeFolder:
+		if share.FolderName != "" {
+			return share.FolderName
+		}
+		return path.Base(strings.TrimSuffix(normalizeDirPath(share.FolderPath), "/"))
+	case share.File != nil && share.File.OriginalName != "":
+		return share.File.OriginalName
+	default:
+		return "Shared item"
 	}
 }
 
@@ -162,6 +228,7 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 			ExpiresAt:     req.ExpiresAt,
 			AllowPreview:  req.AllowPreview,
 			BurnAfterRead: req.BurnAfterRead,
+			SenderNote:    req.SenderNote,
 		})
 	}
 	if file.IsE2EE {
@@ -193,6 +260,7 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 		HasPassword:   passwordHash != "",
 		AllowPreview:  allowPreview,
 		BurnAfterRead: req.BurnAfterRead,
+		SenderNote:    sanitizeSenderNote(req.SenderNote),
 		Limit:         limit,
 		ExpiresAt:     req.ExpiresAt,
 		File:          file,
@@ -245,6 +313,7 @@ func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderSha
 		HasPassword:   passwordHash != "",
 		AllowPreview:  allowPreview,
 		BurnAfterRead: req.BurnAfterRead,
+		SenderNote:    sanitizeSenderNote(req.SenderNote),
 		Limit:         limit,
 		ExpiresAt:     req.ExpiresAt,
 	}
@@ -353,6 +422,7 @@ func (s *ShareService) CreateZKShare(
 		HasPassword:   passwordHash != "",
 		AllowPreview:  allowPreview,
 		BurnAfterRead: req.BurnAfterRead,
+		SenderNote:    sanitizeSenderNote(req.SenderNote),
 		Limit:         limit,
 		ExpiresAt:     req.ExpiresAt,
 		IsZK:          true,
@@ -461,19 +531,25 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 
 	hasPassword := share.PasswordHash != ""
 	locked := hasPassword && !unlocked
+	branding := s.getBranding()
 
 	info := &models.PublicShareInfo{
-		Token:         share.Token,
-		ShareType:     share.ShareType,
-		HasPassword:   hasPassword,
-		Locked:        locked,
-		AllowPreview:  share.AllowPreview,
-		BurnAfterRead: share.BurnAfterRead,
-		IsZK:          share.IsZK,
-		Downloads:     share.Downloads,
-		Limit:         share.Limit,
-		ExpiresAt:     share.ExpiresAt,
-		CreatedAt:     share.CreatedAt,
+		Token:           share.Token,
+		ShareType:       share.ShareType,
+		HasPassword:     hasPassword,
+		Locked:          locked,
+		AllowPreview:    share.AllowPreview,
+		BurnAfterRead:   share.BurnAfterRead,
+		InstanceName:    branding.InstanceName,
+		InstanceTagline: branding.InstanceTagline,
+		IsZK:            share.IsZK,
+		Downloads:       share.Downloads,
+		Limit:           share.Limit,
+		ExpiresAt:       share.ExpiresAt,
+		CreatedAt:       share.CreatedAt,
+	}
+	if !locked && share.SenderNote != "" {
+		info.SenderNote = share.SenderNote
 	}
 
 	if share.IsZK {
@@ -547,6 +623,54 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 	}
 
 	return info, nil
+}
+
+// ResolveOGMetadata returns safe OpenGraph title/description for a public share token.
+// For password-protected shares, it NEVER leaks filenames or sender notes.
+func (s *ShareService) ResolveOGMetadata(token string) (title, description string, ok bool) {
+	share, err := s.loadActiveShare(token)
+	if err != nil {
+		return "", "", false
+	}
+	branding := s.getBranding()
+	instanceName := branding.InstanceName
+
+	if share.PasswordHash != "" {
+		return fmt.Sprintf("Protected Share · %s", instanceName),
+			fmt.Sprintf("Password-protected encrypted share on %s.", instanceName),
+			true
+	}
+
+	name := shareDisplayName(share)
+	title = fmt.Sprintf("%s · %s", name, instanceName)
+	if note := strings.TrimSpace(share.SenderNote); note != "" {
+		description = note
+	} else if share.IsZK {
+		description = fmt.Sprintf("Zero-knowledge end-to-end encrypted file shared via %s.", instanceName)
+	} else if share.ShareType == models.ShareTypeFolder {
+		description = fmt.Sprintf("Encrypted folder shared via %s.", instanceName)
+	} else {
+		description = fmt.Sprintf("Encrypted file shared via %s.", instanceName)
+	}
+	return title, description, true
+}
+
+// GetSharedFileThumbnail validates public share access (active, unlocked, allow_preview, and
+// verifies fileID matches the shared file or belongs to the shared folder) and returns the
+// decrypted JPEG thumbnail bytes.
+func (s *ShareService) GetSharedFileThumbnail(ctx context.Context, token string, fileID uuid.UUID, unlocked bool) ([]byte, error) {
+	target, err := s.ResolvePublicShareTarget(token, &fileID, unlocked, false)
+	if err != nil {
+		return nil, err
+	}
+	if target.IsZK || target.IsZip || target.File == nil {
+		return nil, ErrThumbnailNotFound
+	}
+	thumbSvc, ok := s.fileService.(ShareThumbnailService)
+	if !ok || thumbSvc == nil {
+		return nil, ErrThumbnailNotFound
+	}
+	return thumbSvc.GetThumbnailBytes(ctx, target.File.ID, target.File.UserID)
 }
 
 // VerifySharePassword checks password against the share's Argon2id (or legacy bcrypt) hash.
@@ -668,6 +792,24 @@ func (s *ShareService) ConsumeDownloadSlot(token string) error {
 		}
 		return ErrShareLimitReached
 	}
+
+	if s.notifier != nil {
+		if share, lookupErr := s.repo.GetByToken(token); lookupErr == nil && share != nil {
+			name := shareDisplayName(share)
+			s.notifier.Notify(
+				"share.download",
+				"Shared link downloaded",
+				fmt.Sprintf("%q was downloaded (%d total downloads).", name, share.Downloads),
+				map[string]any{
+					"share_type":      share.ShareType,
+					"name":            name,
+					"downloads":       share.Downloads,
+					"burn_after_read": share.BurnAfterRead,
+					"is_zk":           share.IsZK,
+				},
+			)
+		}
+	}
 	return nil
 }
 
@@ -677,9 +819,15 @@ func (s *ShareService) BurnIfRequired(token string) error {
 	if token == "" {
 		return nil
 	}
-	var zkKeyToDelete string
-	if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead && share.IsZK {
-		zkKeyToDelete = share.ZKObjectKey
+	var (
+		zkKeyToDelete string
+		burnedShare   *models.SharedFile
+	)
+	if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
+		burnedShare = share
+		if share.IsZK {
+			zkKeyToDelete = share.ZKObjectKey
+		}
 	}
 	if err := s.repo.DeleteIfBurnAfterRead(token); err != nil {
 		return err
@@ -688,6 +836,19 @@ func (s *ShareService) BurnIfRequired(token string) error {
 		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), zkKeyToDelete); delErr != nil {
 			log.Printf("Warning: failed to delete burned ZK object %s: %v", zkKeyToDelete, delErr)
 		}
+	}
+	if burnedShare != nil && s.notifier != nil {
+		name := shareDisplayName(burnedShare)
+		s.notifier.Notify(
+			"share.burned",
+			"Burn-after-read share destroyed",
+			fmt.Sprintf("Share %q self-destructed after download.", name),
+			map[string]any{
+				"share_type": burnedShare.ShareType,
+				"name":       name,
+				"is_zk":      burnedShare.IsZK,
+			},
+		)
 	}
 	return nil
 }

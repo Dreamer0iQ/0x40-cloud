@@ -16,6 +16,24 @@ export interface FileMetadata {
   is_e2ee?: boolean;
   pq_key_fingerprint?: string;
   object_key?: string;
+  taken_at?: string | null;
+  camera_make?: string;
+  camera_model?: string;
+  media_width?: number;
+  media_height?: number;
+  orientation?: number;
+  gps_lat?: number | null;
+  gps_lon?: number | null;
+  is_compressed?: boolean;
+}
+
+export type MediaTimelineFilter = 'all' | 'image' | 'video';
+
+export interface MediaTimelineResponse {
+  files: FileMetadata[];
+  next_cursor?: string;
+  has_more: boolean;
+  total?: number;
 }
 
 export interface DuplicateGroup {

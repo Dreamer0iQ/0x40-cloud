@@ -194,6 +194,8 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
 		}
 
+		var purgeKeys []string
+		purgeSeen := make(map[string]struct{})
 		for _, f := range expiredFiles {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -217,15 +219,22 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			report.TrashedPurged++
 
 			if s.storageBackend != nil {
-				keysToDelete := collectFilePhysicalKeys(f, versions)
-				for _, key := range keysToDelete {
-					if err := ctx.Err(); err != nil {
-						return nil, err
+				for _, key := range collectFilePhysicalKeys(f, versions) {
+					if _, dup := purgeSeen[key]; dup {
+						continue
 					}
-					reclaimed := s.deleteObjectAndMeasure(ctx, key)
-					report.BytesReclaimed += reclaimed
+					purgeSeen[key] = struct{}{}
+					purgeKeys = append(purgeKeys, key)
 				}
 			}
+		}
+
+		if !dryRun && s.storageBackend != nil && len(purgeKeys) > 0 {
+			reclaimed, err := s.batchDeleteAndMeasure(ctx, purgeKeys)
+			if err != nil {
+				return nil, err
+			}
+			report.BytesReclaimed += reclaimed
 		}
 	}
 
@@ -265,6 +274,9 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			}
 		}
 
+		validCandidates := make([]storage.ObjectInfo, 0, len(candidates))
+		orphanKeys := make([]string, 0, len(candidates))
+		var totalOrphanBytes int64
 		for _, obj := range candidates {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -272,16 +284,30 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			if isReservedSystemKey(obj.Key) {
 				continue
 			}
-			report.OrphansFound++
-			if dryRun {
-				continue
+			validCandidates = append(validCandidates, obj)
+			orphanKeys = append(orphanKeys, obj.Key)
+			if obj.Size > 0 {
+				totalOrphanBytes += obj.Size
 			}
-			if err := s.storageBackend.Delete(ctx, obj.Key); err != nil {
-				log.Printf("Warning: janitor failed to delete orphaned object %q: %v", obj.Key, err)
-				continue
+		}
+
+		report.OrphansFound += len(validCandidates)
+		if !dryRun && len(orphanKeys) > 0 {
+			deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
+			if delErr != nil {
+				log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
+				report.OrphansDeleted += deletedCount
+				for _, obj := range validCandidates {
+					if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
+						if obj.Size > 0 {
+							report.BytesReclaimed += obj.Size
+						}
+					}
+				}
+			} else {
+				report.OrphansDeleted += deletedCount
+				report.BytesReclaimed += totalOrphanBytes
 			}
-			report.OrphansDeleted++
-			report.BytesReclaimed += obj.Size
 		}
 	}
 
@@ -401,22 +427,56 @@ func inspectUploadSessionDir(dir string) (latestMod time.Time, totalBytes int64,
 	return latestMod, totalBytes, true
 }
 
-func (s *JanitorService) deleteObjectAndMeasure(ctx context.Context, key string) int64 {
-	if key == "" || isReservedSystemKey(key) {
-		return 0
+func (s *JanitorService) batchDeleteAndMeasure(ctx context.Context, keys []string) (int64, error) {
+	if len(keys) == 0 {
+		return 0, nil
 	}
-	size, statErr := s.storageBackend.Stat(ctx, key)
-	if statErr != nil && errors.Is(statErr, storage.ErrNotFound) {
-		return 0
+
+	type measuredKey struct {
+		key  string
+		size int64
 	}
-	if err := s.storageBackend.Delete(ctx, key); err != nil {
-		log.Printf("Warning: janitor failed to delete purged object %q: %v", key, err)
-		return 0
+	toDelete := make([]string, 0, len(keys))
+	measured := make([]measuredKey, 0, len(keys))
+	var totalBytes int64
+
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if key == "" || isReservedSystemKey(key) {
+			continue
+		}
+		size, statErr := s.storageBackend.Stat(ctx, key)
+		if statErr != nil && errors.Is(statErr, storage.ErrNotFound) {
+			continue
+		}
+		if statErr != nil || size < 0 {
+			size = 0
+		}
+		toDelete = append(toDelete, key)
+		measured = append(measured, measuredKey{key: key, size: size})
+		totalBytes += size
 	}
-	if statErr != nil || size < 0 {
-		return 0
+
+	if len(toDelete) == 0 {
+		return 0, nil
 	}
-	return size
+
+	if _, err := storage.DeleteBatch(ctx, s.storageBackend, toDelete); err != nil {
+		log.Printf("Warning: janitor batch delete of %d purged objects reported errors: %v", len(toDelete), err)
+		var reclaimed int64
+		for _, m := range measured {
+			if m.size <= 0 {
+				continue
+			}
+			if _, statErr := s.storageBackend.Stat(ctx, m.key); errors.Is(statErr, storage.ErrNotFound) {
+				reclaimed += m.size
+			}
+		}
+		return reclaimed, nil
+	}
+	return totalBytes, nil
 }
 
 func collectFilePhysicalKeys(f models.File, versions []models.FileVersion) []string {

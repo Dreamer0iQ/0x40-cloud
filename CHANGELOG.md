@@ -11,6 +11,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.0] - 2026-12-13
+
+**Hyper-Fast S3 Engine** (adaptive Zstd compression in `0X40V2`, 1-RTT Range 206 header LRU cache, pre-upload SHA-256 instant dedup, S3 batch `DeleteObjects`, bounded `singleflight` thumbnail pool), **Pro Photos** (pure-Go EXIF parser + portrait auto-rotate + videos + infinite cursor timeline + multi-select curation), **Branded Public Photo Galleries & Alerts** (Telegram / ntfy / HMAC Webhook + dynamic OpenGraph + signed Drop-Box receipts), and **Power-User CLI `v2.6`** (`0x40 bisync --watch`, `.0x40ignore`, stat-cache, zero-`/tmp` streaming `stdin`, `0x40 rescue --s3`, `0x40 share --copy`, shell completions & `--json`).
+
+### Added
+- **Hyper-Fast S3 Engine & Adaptive Zstd (`backend/internal/crypto`, `storage`, `services`)**:
+  - **Adaptive Zstd Compression (`FlagCompressed = 1 << 2` in `0X40V2`)**: automatically compresses compressible uploads (text, Markdown, JSON, SQL, CSV, logs, code, tar, SVG) via `klauspost/compress/zstd` before AES-256-GCM encryption only when shrinking >=10%, skipping already-compressed media & archives for O(1) seek performance; 100% backward-compatible with backend, WASM, and `0x40` CLI.
+  - **128B `0X40V2` Header LRU Cache (`HeaderCache`, 2048 entries)**: eliminates redundant S3 header GETs so HTTP `Range 206` streaming & video seeks complete in 1 S3 round-trip.
+  - **Pre-Upload SHA-256 Instant Deduplication (`POST /api/files/uploads/init`)**: detects exact user-owned SHA-256 + size matches before chunk transfer and performs instant CoW encrypted object copy (`200 OK`, `deduplicated: true`).
+  - **S3 Batch `DeleteObjects` (`storage.DeleteBatch`)**: chunks up to 1,000 keys per S3 `DeleteObjects` API call across Empty Trash, Delete Folder, and Janitor GC; tuned S3 multipart uploader (`8 MiB` parts, concurrency `4`).
+  - **Bounded `singleflight` Thumbnail Pool**: caps concurrent image decoding (`max(2, min(8, NumCPU))`) and coalesces duplicate thumbnail requests via `singleflight.Group`.
+- **Pro Photos Timeline & Pure-Go EXIF (`backend/internal/exif`, `frontend/pages/images`)**:
+  - **Zero-Dependency Pure-Go JPEG EXIF Parser**: parses Little-Endian & Big-Endian TIFF/EXIF/GPS tags (`DateTimeOriginal`, camera Make/Model, dimensions, Orientation 1–8, decimal GPS coordinates) with strict bounds & loop safety.
+  - **EXIF Orientation Auto-Rotate**: upright portrait JPEG thumbnails for iPhone/Android shots.
+  - **Cursor-Paginated Media Timeline (`GET /api/files/media`)**: combines Photos & Videos sorted by `COALESCE(taken_at, created_at) DESC, id DESC` with infinite scroll (`IntersectionObserver`) and no 200-item ceiling.
+  - **Pro Lightbox & Curation**: inline HTML5 `<video>` playback, full EXIF & GPS metadata drawer (`i`), soft-delete (`Del`) with Undo toast & auto-advance, segmented `All / Photos / Videos` filter pills, and multi-select batch curation (Star, ZIP Download, Delete).
+- **Branded Public Photo Gallery Shares, OpenGraph & Alerts**:
+  - **Public Folder Photo Gallery (`GET /api/public/share/:token/thumbnail/:file_id`)**: responsive thumbnail gallery grid with Gallery/List toggle and inline Public Lightbox (`←`/`→`, `Esc`, Download) on shared folders, plus optional **Sender Notes** (`sender_note`, up to 500 chars) and custom **Instance Branding** (`GET /api/public/branding`).
+  - **Dynamic OpenGraph Meta Injection (`internal/spa/og.go`)**: injects safe HTML-escaped `og:title`, `og:description`, and Twitter Card tags for public `/share/:token` and `/drop/:token` links without ever leaking locked share filenames or notes.
+  - **Cryptographic Drop-Box Delivery Receipts**: HMAC-SHA256 signed receipt (`receipt_id`, UTC timestamp, SHA-256, PQ KEM fingerprint, signature) with 1-click `.txt` download on `DropBoxPage`.
+  - **SSRF-Hardened Async Alerts (`NotificationService`)**: dispatches Drop-Box upload & Share download/burn alerts to **Webhook** (with `X-0x40-Signature` HMAC-SHA256), **ntfy**, and **Telegram Bot API**, configurable in Admin with **Send Test Alert** (`POST /api/admin/notifications/test`).
+- **Power-User CLI `v2.6.0` (`cli/`)**:
+  - **`0x40 bisync <local> <remote> [--watch] [--interval 5s] [--conflict keep-both|local|remote]`**: 3-way SHA-256 bidirectional sync with persistent `.0x40-bisync-state.json`, `.0x40ignore` gitignore-style exclusions, local `.0x40-statcache.json` (`mtime+size -> sha256`), and zero-data-loss conflict copies.
+  - **Zero-`/tmp` Streaming `stdin` (`0x40 put -`)**, pre-upload SHA-256 dedup, persistent resumable chunk sessions (`~/.config/0x40/uploads.json`), and HTTP `429 Retry-After` backoff.
+  - **Offline S3 Disaster Recovery (`0x40 rescue --s3`)**: pure-Go AWS SigV4 `ListObjectsV2` + `GetObject` client rescuing encrypted archives straight from AWS S3, Cloudflare R2, MinIO, Backblaze B2, or Yandex Object Storage with zero running server.
+  - **Ergonomics**: `0x40 share --copy` / `0x40 put --share --copy` clipboard support, `0x40 completion bash|zsh|fish`, global `--json` output across all commands, and `FlagCompressed` Zstd decryption.
+
+---
+
 ## [2.5.0] - 2026-12-13
 
 15-second **Single-Container All-in-One** deployment (`SQLite WAL` + in-memory cache + `//go:embed` SPA + First-Run Setup Wizard), **True Browser WASM Post-Quantum E2EE** (`X25519 + ML-KEM-768` + 1-click `.0x40enc` browser decrypt + Zero-Knowledge `#key=` share links), **OIDC/SSO + ForwardAuth + Passkeys (WebAuthn)**, **Tamper-Evident Hash-Chained Audit Log**, `/readyz`, and Prometheus `/metrics`.

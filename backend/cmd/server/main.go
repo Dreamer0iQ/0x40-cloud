@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -182,9 +183,15 @@ func main() {
 		log.Fatalf("Failed to initialize upload service: %v", err)
 	}
 
+	notificationService := services.NewNotificationService(settingsService)
+	defer notificationService.Close()
+
 	activityService := services.NewActivityService(redisClient, fileRepo)
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
+	shareService.SetBrandingProvider(settingsService)
+	shareService.SetNotifier(notificationService)
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
+	dropBoxService.SetNotifier(notificationService)
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
 	janitorService := services.NewJanitorService(
 		storageBackend,
@@ -247,6 +254,7 @@ func main() {
 	)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
 	adminHandler := handlers.NewAdminHandler(adminService)
+	adminHandler.SetNotificationService(notificationService)
 	cryptoAdminHandler := handlers.NewCryptoAdminHandler(cryptoService, janitorService)
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
 	uploadHandler := handlers.NewUploadHandler(uploadService)
@@ -318,13 +326,16 @@ func main() {
 			auth.POST("/passkeys/login/finish", authLimiter, passkeyHandler.FinishLogin)
 		}
 
-		// Public Share & Drop-Box endpoints
+		// Public Share, Branding & Drop-Box endpoints
 		public := api.Group("/public")
 		{
+			public.GET("/branding", publicShareLimiter, adminHandler.GetPublicBranding)
+
 			public.GET("/share/:token", publicShareLimiter, shareHandler.GetSharedFile)
 			public.POST("/share/:token/unlock", shareUnlockLimiter, shareHandler.UnlockShare)
 			public.GET("/share/:token/preview", publicShareLimiter, shareHandler.PreviewSharedFile)
 			public.GET("/share/:token/download", publicShareLimiter, shareHandler.DownloadSharedFile)
+			public.GET("/share/:token/thumbnail/:file_id", publicShareLimiter, shareHandler.ThumbnailSharedFile)
 
 			public.GET("/drop/:token", publicShareLimiter, dropBoxHandler.GetPublicDropBox)
 			public.POST("/drop/:token/unlock", shareUnlockLimiter, dropBoxHandler.UnlockDropBox)
@@ -397,6 +408,7 @@ func main() {
 			protected.GET("/files/recent", filesRead, fileHandler.GetRecentFiles)
 			protected.GET("/files/suggested", filesRead, fileHandler.GetSuggestedFiles)
 			protected.GET("/files/images", filesRead, fileHandler.GetImages)
+			protected.GET("/files/media", filesRead, fileHandler.GetMediaTimeline)
 			protected.GET("/files/starred", filesRead, fileHandler.GetStarredFiles)
 			protected.GET("/files/search", filesRead, fileHandler.SearchFiles)
 			protected.GET("/files/duplicates", filesRead, fileHandler.GetDuplicates)
@@ -438,6 +450,7 @@ func main() {
 				admin.DELETE("/users/:id", adminHandler.DeleteUser)
 				admin.GET("/settings", adminHandler.GetSettings)
 				admin.PATCH("/settings", adminHandler.UpdateSettings)
+				admin.POST("/notifications/test", adminHandler.SendTestNotification)
 
 				// Tamper-evident hash-chained Audit Log
 				admin.GET("/audit", auditHandler.ListAdminAudit)
@@ -453,6 +466,23 @@ func main() {
 			}
 		}
 	}
+
+	// Dynamic OpenGraph metadata for public /share/:token and /drop/:token links (never leaks locked shares)
+	spa.SetOGResolver(func(reqPath string) (string, string, bool) {
+		switch {
+		case strings.HasPrefix(reqPath, "/share/"):
+			token := strings.Trim(strings.TrimPrefix(reqPath, "/share/"), "/")
+			if token != "" && !strings.Contains(token, "/") {
+				return shareService.ResolveOGMetadata(token)
+			}
+		case strings.HasPrefix(reqPath, "/drop/"):
+			token := strings.Trim(strings.TrimPrefix(reqPath, "/drop/"), "/")
+			if token != "" && !strings.Contains(token, "/") {
+				return dropBoxService.ResolveOGMetadata(token)
+			}
+		}
+		return "", "", false
+	})
 
 	// Single-container All-in-One embedded/directory SPA serving (mounted last)
 	spa.RegisterRoutes(r, cfg.Server.SPADir)

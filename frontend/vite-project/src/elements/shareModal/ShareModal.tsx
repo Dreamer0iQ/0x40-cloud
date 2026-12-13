@@ -50,6 +50,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [allowPreview, setAllowPreview] = useState(true);
     const [burnAfterRead, setBurnAfterRead] = useState(false);
     const [zeroKnowledge, setZeroKnowledge] = useState(false);
+    const [senderNote, setSenderNote] = useState('');
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
@@ -71,6 +72,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             setAllowPreview(true);
             setBurnAfterRead(false);
             setZeroKnowledge(false);
+            setSenderNote('');
             setCopied(false);
         }
     }, [isOpen, file?.id, folderPath]);
@@ -106,6 +108,8 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 expiresAt = date.toISOString();
             }
 
+            const trimmedNote = senderNote.trim();
+
             if (zeroKnowledge && canUseZK && file) {
                 setZkStatus('Fetching file for browser encryption...');
                 const dlResp = await api.get<ArrayBuffer>(
@@ -139,6 +143,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                     ...(limit ? { download_limit: limit } : {}),
                     allow_preview: burnAfterRead ? false : allowPreview,
                     burn_after_read: burnAfterRead,
+                    ...(trimmedNote ? { sender_note: trimmedNote } : {}),
                 });
 
                 const url = `${window.location.origin}/share/${response.token}#key=${encodeURIComponent(encResult.keyB64)}`;
@@ -154,6 +159,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 ...(expiresAt ? { expires_at: expiresAt } : {}),
                 allow_preview: burnAfterRead ? false : allowPreview,
                 burn_after_read: burnAfterRead,
+                ...(trimmedNote ? { sender_note: trimmedNote } : {}),
             };
 
             const response = isFolder
@@ -329,6 +335,22 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     <span className={styles.toggleTrack} />
                                 </label>
                             )}
+
+                            <div className={styles.field}>
+                                <div className={styles.labelRow}>
+                                    <label htmlFor="share-sender-note">Note for recipient (optional)</label>
+                                    <span className={styles.charCount}>{senderNote.length}/500</span>
+                                </div>
+                                <textarea
+                                    id="share-sender-note"
+                                    rows={2}
+                                    maxLength={500}
+                                    placeholder="Add a short message or context for the recipient…"
+                                    value={senderNote}
+                                    onChange={(e) => setSenderNote(e.target.value)}
+                                    disabled={loading}
+                                />
+                            </div>
 
                             {zkStatus && (
                                 <div className={styles.zkStatusBar}>
