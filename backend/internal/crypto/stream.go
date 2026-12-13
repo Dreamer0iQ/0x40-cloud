@@ -20,11 +20,16 @@ const (
 	GCMTagSize       = 16
 	StreamVersion    = uint16(2)
 
-	keySize          = 32
-	nonceSize        = 12
-	wrappedDEKSize   = keySize + GCMTagSize // 48 bytes
-	maxChunkSize     = 16 * 1024 * 1024     // 16 MiB safety cap against corrupted headers
-	headerAADPrefix  = "0x40-v2-hdr:"
+	// Header flag bitmask definitions for the frozen 0X40V2 binary format.
+	FlagE2EE         uint16 = 1 << 0
+	FlagExtHeader    uint16 = 1 << 1
+	MaxExtHeaderSize uint32 = 64 * 1024
+
+	keySize         = 32
+	nonceSize       = 12
+	wrappedDEKSize  = keySize + GCMTagSize // 48 bytes
+	maxChunkSize    = 16 * 1024 * 1024     // 16 MiB safety cap against corrupted headers
+	headerAADPrefix = "0x40-v2-hdr:"
 )
 
 var (
@@ -47,20 +52,30 @@ type StreamHeader struct {
 	WrappedDEK    [48]byte
 	BaseNonce     [12]byte
 	PlaintextSize uint64
+	KEKID         uint32
+	ExtHeaderLen  uint32
 }
 
 // EncryptedSize returns the exact ciphertext size in bytes (including the 128-byte header)
 // for a stream with the given plaintextSize and chunkSize.
 func EncryptedSize(plaintextSize int64, chunkSize uint32) int64 {
+	return EncryptedSizeWithExt(plaintextSize, chunkSize, 0)
+}
+
+// EncryptedSizeWithExt returns the exact ciphertext size in bytes (including the 128-byte
+// fixed header and extHeaderLen-byte extended TLV header) for a stream with the given
+// plaintextSize and chunkSize.
+func EncryptedSizeWithExt(plaintextSize int64, chunkSize uint32, extHeaderLen uint32) int64 {
+	base := int64(HeaderSize) + int64(extHeaderLen)
 	if plaintextSize <= 0 {
-		return int64(HeaderSize)
+		return base
 	}
 	if chunkSize == 0 {
 		chunkSize = DefaultChunkSize
 	}
 	cs := int64(chunkSize)
 	numChunks := (plaintextSize-1)/cs + 1
-	return int64(HeaderSize) + plaintextSize + numChunks*int64(GCMTagSize)
+	return base + plaintextSize + numChunks*int64(GCMTagSize)
 }
 
 // EncryptStream encrypts plaintextSize bytes from src into dst using v2 envelope
@@ -101,7 +116,13 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 		return 0, "", fmt.Errorf("crypto: generate base nonce: %w", err)
 	}
 
-	wrappedDEK := kekGCM.Seal(nil, headerNonce[:], dek, headerAAD(objectKey))
+	const (
+		flags        uint16 = 0
+		kekID        uint32 = 0
+		extHeaderLen uint32 = 0
+	)
+	aad := buildHeaderAAD(objectKey, StreamVersion, DefaultChunkSize, flags, baseNonce, uint64(plaintextSize), kekID, extHeaderLen, nil)
+	wrappedDEK := kekGCM.Seal(nil, headerNonce[:], dek, aad)
 	if len(wrappedDEK) != wrappedDEKSize {
 		return 0, "", errors.New("crypto: unexpected wrapped DEK length")
 	}
@@ -110,12 +131,14 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 	copy(hdr[0:8], streamMagic[:])
 	binary.BigEndian.PutUint16(hdr[8:10], StreamVersion)
 	binary.BigEndian.PutUint32(hdr[10:14], DefaultChunkSize)
-	binary.BigEndian.PutUint16(hdr[14:16], 0)
+	binary.BigEndian.PutUint16(hdr[14:16], flags)
 	copy(hdr[16:28], headerNonce[:])
 	copy(hdr[28:76], wrappedDEK)
 	copy(hdr[76:88], baseNonce[:])
 	binary.BigEndian.PutUint64(hdr[88:96], uint64(plaintextSize))
-	// hdr[96:128] remains 32 zero bytes (Reserved).
+	binary.BigEndian.PutUint32(hdr[96:100], kekID)
+	binary.BigEndian.PutUint32(hdr[100:104], extHeaderLen)
+	// hdr[104:128] remains 24 zero bytes (Reserved).
 
 	hasher := sha256.New()
 
@@ -165,8 +188,8 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 		isFinal := remaining == 0
 
 		nonce := deriveChunkNonce(baseNonce, chunkIndex)
-		aad := buildChunkAAD(StreamVersion, chunkIndex, isFinal, objectKey)
-		sealed := dekGCM.Seal(cipherBuf[:0], nonce[:], chunk, aad)
+		chunkAAD := buildChunkAAD(StreamVersion, chunkIndex, isFinal, objectKey)
+		sealed := dekGCM.Seal(cipherBuf[:0], nonce[:], chunk, chunkAAD)
 
 		if err := writeAll(dst, sealed); err != nil {
 			return 0, "", fmt.Errorf("crypto: write ciphertext chunk %d: %w", chunkIndex, err)
@@ -182,62 +205,116 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 	return written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-// ReadHeader validates a 128-byte v2 stream header and unwraps the 32-byte DEK using kek and objectKey.
+// ReadHeader validates a 128-byte v2 stream header (with ExtHeaderLen == 0) and unwraps
+// the 32-byte DEK using kek and objectKey.
 func ReadHeader(kek []byte, objectKey string, headerBytes []byte) (*StreamHeader, []byte, error) {
+	return ReadHeaderWithExt(kek, objectKey, headerBytes, nil)
+}
+
+// ReadHeaderWithExt validates a 128-byte v2 stream header together with any extended TLV
+// header bytes (when ExtHeaderLen > 0), authenticates all header metadata (and SHA-256 of
+// extHeaderBytes when present) via GCM AAD, and unwraps the 32-byte DEK.
+func ReadHeaderWithExt(kek []byte, objectKey string, headerBytes []byte, extHeaderBytes []byte) (*StreamHeader, []byte, error) {
 	if len(kek) != keySize {
 		return nil, nil, ErrInvalidKey
 	}
+
+	h, err := parseHeaderFields(headerBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dek, err := unwrapHeaderDEK(kek, objectKey, h, extHeaderBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return h, dek, nil
+}
+
+func parseHeaderFields(headerBytes []byte) (*StreamHeader, error) {
 	if len(headerBytes) != HeaderSize {
-		return nil, nil, fmt.Errorf("%w: expected %d bytes, got %d", ErrInvalidHeader, HeaderSize, len(headerBytes))
+		return nil, fmt.Errorf("%w: expected %d bytes, got %d", ErrInvalidHeader, HeaderSize, len(headerBytes))
 	}
 	if !bytes.Equal(headerBytes[0:8], streamMagic[:]) {
-		return nil, nil, fmt.Errorf("%w: bad magic", ErrInvalidHeader)
+		return nil, fmt.Errorf("%w: bad magic", ErrInvalidHeader)
 	}
 
 	version := binary.BigEndian.Uint16(headerBytes[8:10])
 	if version != StreamVersion {
-		return nil, nil, fmt.Errorf("%w: version %d", ErrUnsupportedFormat, version)
+		return nil, fmt.Errorf("%w: version %d", ErrUnsupportedFormat, version)
 	}
 
 	chunkSize := binary.BigEndian.Uint32(headerBytes[10:14])
 	if chunkSize == 0 || chunkSize > maxChunkSize {
-		return nil, nil, fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, chunkSize)
+		return nil, fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, chunkSize)
 	}
 
 	flags := binary.BigEndian.Uint16(headerBytes[14:16])
-	if flags != 0 {
-		return nil, nil, fmt.Errorf("%w: unsupported flags %d", ErrUnsupportedFormat, flags)
+	const knownFlags = FlagE2EE | FlagExtHeader
+	if flags&^knownFlags != 0 {
+		return nil, fmt.Errorf("%w: unsupported flags 0x%04x", ErrUnsupportedFormat, flags)
+	}
+
+	plaintextSize := binary.BigEndian.Uint64(headerBytes[88:96])
+	if plaintextSize > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: plaintext size exceeds int64", ErrInvalidHeader)
+	}
+
+	kekID := binary.BigEndian.Uint32(headerBytes[96:100])
+	extHeaderLen := binary.BigEndian.Uint32(headerBytes[100:104])
+	if extHeaderLen > MaxExtHeaderSize {
+		return nil, fmt.Errorf("%w: extended header length %d exceeds max %d", ErrInvalidHeader, extHeaderLen, MaxExtHeaderSize)
+	}
+	if (extHeaderLen > 0) != ((flags & FlagExtHeader) != 0) {
+		return nil, fmt.Errorf("%w: inconsistent FlagExtHeader (0x%04x) and extHeaderLen (%d)", ErrInvalidHeader, flags, extHeaderLen)
+	}
+	if !isAllZero(headerBytes[104:128]) {
+		return nil, fmt.Errorf("%w: non-zero reserved header bytes", ErrInvalidHeader)
 	}
 
 	h := &StreamHeader{
 		Version:       version,
 		ChunkSize:     chunkSize,
 		Flags:         flags,
-		PlaintextSize: binary.BigEndian.Uint64(headerBytes[88:96]),
+		PlaintextSize: plaintextSize,
+		KEKID:         kekID,
+		ExtHeaderLen:  extHeaderLen,
 	}
-	if h.PlaintextSize > math.MaxInt64 {
-		return nil, nil, fmt.Errorf("%w: plaintext size exceeds int64", ErrInvalidHeader)
-	}
-
 	copy(h.HeaderNonce[:], headerBytes[16:28])
 	copy(h.WrappedDEK[:], headerBytes[28:76])
 	copy(h.BaseNonce[:], headerBytes[76:88])
 
-	kekGCM, err := newAESGCM(kek)
-	if err != nil {
-		return nil, nil, err
+	return h, nil
+}
+
+func unwrapHeaderDEK(kek []byte, objectKey string, h *StreamHeader, extHeaderBytes []byte) ([]byte, error) {
+	var extHeaderHash []byte
+	if h.ExtHeaderLen > 0 {
+		if uint32(len(extHeaderBytes)) != h.ExtHeaderLen {
+			return nil, fmt.Errorf("%w: extended header length mismatch (expected %d, got %d)", ErrInvalidHeader, h.ExtHeaderLen, len(extHeaderBytes))
+		}
+		sum := sha256.Sum256(extHeaderBytes)
+		extHeaderHash = sum[:]
+	} else if len(extHeaderBytes) != 0 {
+		return nil, fmt.Errorf("%w: unexpected extended header bytes (%d) when extHeaderLen is 0", ErrInvalidHeader, len(extHeaderBytes))
 	}
 
-	dek, err := kekGCM.Open(nil, h.HeaderNonce[:], h.WrappedDEK[:], headerAAD(objectKey))
+	kekGCM, err := newAESGCM(kek)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: unwrap DEK: %v", ErrAuthFailed, err)
+		return nil, err
+	}
+
+	aad := buildHeaderAAD(objectKey, h.Version, h.ChunkSize, h.Flags, h.BaseNonce, h.PlaintextSize, h.KEKID, h.ExtHeaderLen, extHeaderHash)
+	dek, err := kekGCM.Open(nil, h.HeaderNonce[:], h.WrappedDEK[:], aad)
+	if err != nil {
+		return nil, fmt.Errorf("%w: unwrap DEK: %v", ErrAuthFailed, err)
 	}
 	if len(dek) != keySize {
 		clear(dek)
-		return nil, nil, fmt.Errorf("%w: invalid unwrapped DEK length %d", ErrInvalidHeader, len(dek))
+		return nil, fmt.Errorf("%w: invalid unwrapped DEK length %d", ErrInvalidHeader, len(dek))
 	}
-
-	return h, dek, nil
+	return dek, nil
 }
 
 // DecryptStream reads a complete v2 encrypted stream from src, authenticates and decrypts
@@ -255,7 +332,20 @@ func DecryptStream(kek []byte, objectKey string, src io.Reader, dst io.Writer) e
 		return fmt.Errorf("crypto: read header: %w", err)
 	}
 
-	h, dek, err := ReadHeader(kek, objectKey, hdrBuf[:])
+	h, err := parseHeaderFields(hdrBuf[:])
+	if err != nil {
+		return err
+	}
+
+	var extHeaderBytes []byte
+	if h.ExtHeaderLen > 0 {
+		extHeaderBytes = make([]byte, h.ExtHeaderLen)
+		if _, err := io.ReadFull(src, extHeaderBytes); err != nil {
+			return fmt.Errorf("crypto: read extended header: %w", err)
+		}
+	}
+
+	dek, err := unwrapHeaderDEK(kek, objectKey, h, extHeaderBytes)
 	if err != nil {
 		return err
 	}
@@ -312,7 +402,7 @@ func DecryptStream(kek []byte, objectKey string, src io.Reader, dst io.Writer) e
 // chunk bounds, and initial plaintext skip offset required to decrypt the inclusive plaintext
 // byte range [start, end].
 func CipherRangeForPlainRange(h *StreamHeader, start, end int64) (cipherOffset int64, cipherLength int64, startChunk uint64, endChunk uint64, skipFirst int64) {
-	if h == nil || h.ChunkSize == 0 || h.PlaintextSize == 0 || start < 0 || end < start || uint64(start) >= h.PlaintextSize {
+	if h == nil || h.ChunkSize == 0 || h.PlaintextSize == 0 || h.ExtHeaderLen > MaxExtHeaderSize || start < 0 || end < start || uint64(start) >= h.PlaintextSize {
 		return 0, 0, 0, 0, 0
 	}
 
@@ -328,7 +418,7 @@ func CipherRangeForPlainRange(h *StreamHeader, start, end int64) (cipherOffset i
 	endChunk = uint64(end / cs)
 	skipFirst = start % cs
 
-	cipherOffset = int64(HeaderSize) + int64(startChunk)*encChunkSize
+	cipherOffset = int64(HeaderSize) + int64(h.ExtHeaderLen) + int64(startChunk)*encChunkSize
 
 	startChunkPlainStart := int64(startChunk) * cs
 	endChunkPlainEnd := (int64(endChunk) + 1) * cs
@@ -453,10 +543,44 @@ func newAESGCM(key []byte) (cipher.AEAD, error) {
 	return gcm, nil
 }
 
-func headerAAD(objectKey string) []byte {
-	aad := make([]byte, len(headerAADPrefix)+len(objectKey))
-	copy(aad, headerAADPrefix)
-	copy(aad[len(headerAADPrefix):], objectKey)
+// buildHeaderAAD constructs the GCM additional authenticated data for the wrapped DEK,
+// binding all stream header metadata (plus SHA-256 of any extended TLV header) and objectKey:
+// "0x40-v2-hdr:" || version(2) || chunkSize(4) || flags(2) || baseNonce(12) ||
+// plaintextSize(8) || kekID(4) || extHeaderLen(4) || [extHeaderHash(32) if extHeaderLen>0] || objectKey.
+func buildHeaderAAD(
+	objectKey string,
+	version uint16,
+	chunkSize uint32,
+	flags uint16,
+	baseNonce [nonceSize]byte,
+	plaintextSize uint64,
+	kekID uint32,
+	extHeaderLen uint32,
+	extHeaderHash []byte,
+) []byte {
+	size := len(headerAADPrefix) + 2 + 4 + 2 + nonceSize + 8 + 4 + 4 + len(objectKey)
+	if extHeaderLen > 0 {
+		size += len(extHeaderHash)
+	}
+	aad := make([]byte, size)
+	off := copy(aad, headerAADPrefix)
+	binary.BigEndian.PutUint16(aad[off:off+2], version)
+	off += 2
+	binary.BigEndian.PutUint32(aad[off:off+4], chunkSize)
+	off += 4
+	binary.BigEndian.PutUint16(aad[off:off+2], flags)
+	off += 2
+	off += copy(aad[off:off+nonceSize], baseNonce[:])
+	binary.BigEndian.PutUint64(aad[off:off+8], plaintextSize)
+	off += 8
+	binary.BigEndian.PutUint32(aad[off:off+4], kekID)
+	off += 4
+	binary.BigEndian.PutUint32(aad[off:off+4], extHeaderLen)
+	off += 4
+	if extHeaderLen > 0 {
+		off += copy(aad[off:], extHeaderHash)
+	}
+	copy(aad[off:], objectKey)
 	return aad
 }
 

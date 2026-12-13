@@ -1,0 +1,191 @@
+package middleware
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+func init() {
+	gin.SetMode(gin.TestMode)
+}
+
+func newCSRFTestRouter(allowedOrigins []string) *gin.Engine {
+	r := gin.New()
+	r.Use(CSRFMiddleware(allowedOrigins))
+
+	okHandler := func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	}
+	r.GET("/api/test", okHandler)
+	r.HEAD("/api/test", okHandler)
+	r.OPTIONS("/api/test", okHandler)
+	r.POST("/api/test", okHandler)
+	r.PUT("/api/test", okHandler)
+	r.PATCH("/api/test", okHandler)
+	r.DELETE("/api/test", okHandler)
+	return r
+}
+
+func TestCSRFMiddleware(t *testing.T) {
+	router := newCSRFTestRouter([]string{"http://localhost:5173", "https://cloud.example.com"})
+
+	t.Run("GET passes even with cross-site headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://api.local/api/test", nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for GET, got %d", rec.Code)
+		}
+	})
+
+	t.Run("HEAD and OPTIONS pass", func(t *testing.T) {
+		for _, method := range []string{http.MethodHead, http.MethodOptions} {
+			req := httptest.NewRequest(method, "http://api.local/api/test", nil)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Origin", "https://evil.example")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 for %s, got %d", method, rec.Code)
+			}
+		}
+	})
+
+	t.Run("Bearer auth passes on mutating requests", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		req.Header.Set("Authorization", "Bearer my-jwt-token")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for Bearer POST, got %d", rec.Code)
+		}
+	})
+
+	t.Run("Sec-Fetch-Site same-origin passes", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "http://api.local")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for same-origin POST, got %d", rec.Code)
+		}
+	})
+
+	t.Run("Sec-Fetch-Site cross-site blocked 403 on all mutating methods", func(t *testing.T) {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			req := httptest.NewRequest(method, "http://api.local/api/test", nil)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 for %s with Sec-Fetch-Site: cross-site, got %d", method, rec.Code)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("failed to parse JSON response: %v", err)
+			}
+			if body["error"] != "cross-site request blocked" {
+				t.Fatalf("unexpected error body: %v", body)
+			}
+		}
+	})
+
+	t.Run("disallowed Origin blocked 403", func(t *testing.T) {
+		for _, badOrigin := range []string{"https://evil.example", "http://evil.local:8080", "null"} {
+			req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			req.Header.Set("Origin", badOrigin)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("expected 403 for disallowed Origin %q, got %d", badOrigin, rec.Code)
+			}
+		}
+	})
+
+	t.Run("allowed Origin passes", func(t *testing.T) {
+		for _, goodOrigin := range []string{"http://localhost:5173", "https://cloud.example.com", "https://cloud.example.com:443"} {
+			req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			req.Header.Set("Origin", goodOrigin)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 for allowed Origin %q, got %d", goodOrigin, rec.Code)
+			}
+		}
+	})
+
+	t.Run("same-host HTTPS behind reverse proxy passes", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "http://mycloud.internal/api/test", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Origin", "https://mycloud.internal")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for reverse-proxied same-origin HTTPS request, got %d", rec.Code)
+		}
+	})
+
+	t.Run("scheme mismatch against Host blocked 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://mycloud.internal/api/test", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Origin", "http://mycloud.internal")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for http Origin against https Host, got %d", rec.Code)
+		}
+	})
+}
+
+func TestSecurityHeadersMiddlewareCSP(t *testing.T) {
+	r := gin.New()
+	r.Use(SecurityHeadersMiddleware())
+	r.GET("/api/json", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	r.GET("/api/svg", func(c *gin.Context) {
+		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+		c.Data(http.StatusOK, "image/svg+xml", []byte("<svg/>"))
+	})
+
+	t.Run("default API CSP", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/json", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		want := "default-src 'none'; frame-ancestors 'none'"
+		if got := rec.Header().Get("Content-Security-Policy"); got != want {
+			t.Fatalf("CSP=%q, want %q", got, want)
+		}
+	})
+
+	t.Run("handler override preserved for SVG sandbox", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/svg", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		want := "default-src 'none'; sandbox"
+		if got := rec.Header().Get("Content-Security-Policy"); got != want {
+			t.Fatalf("CSP=%q, want %q", got, want)
+		}
+	})
+}

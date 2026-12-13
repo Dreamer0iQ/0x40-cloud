@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
@@ -74,6 +75,7 @@ func main() {
 
 	r.Use(middleware.SecurityHeadersMiddleware())
 	r.Use(middleware.CORSMiddleware(cfg))
+	r.Use(middleware.CSRFMiddleware(cfg.CORS.AllowedOrigins))
 
 	// Repositories
 	userRepo := repositories.NewUserRepository(db)
@@ -88,7 +90,13 @@ func main() {
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
 
-	thumbnailService, err := services.NewThumbnailService(storageBackend, cfg.Storage.EncryptionKeyBytes)
+	fileKEK, err := crypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, crypto.PurposeFileKEK)
+	if err != nil {
+		log.Fatalf("Failed to derive file encryption subkey: %v", err)
+	}
+	defer clear(fileKEK)
+
+	thumbnailService, err := services.NewThumbnailService(storageBackend, fileKEK)
 	if err != nil {
 		log.Fatalf("Failed to initialize thumbnail service: %v", err)
 	}
@@ -98,7 +106,7 @@ func main() {
 		starredRepo,
 		starredFolderRepo,
 		storageBackend,
-		cfg.Storage.EncryptionKeyBytes,
+		fileKEK,
 		settingsService,
 		thumbnailService,
 	)
@@ -133,6 +141,7 @@ func main() {
 			"status":          "ok",
 			"version":         "2.0.0",
 			"storage_backend": storageBackend.Name(),
+			"pqc_ready":       true,
 			"message":         "0x40 cloud API is running",
 		})
 	}

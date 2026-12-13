@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"testing"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
@@ -21,9 +22,13 @@ func TestThumbnailGenerateAndDecryptRoundtrip(t *testing.T) {
 		t.Fatalf("NewLocalBackend: %v", err)
 	}
 
-	kek := make([]byte, 32)
-	if _, err := rand.Read(kek); err != nil {
+	masterKey := make([]byte, 32)
+	if _, err := rand.Read(masterKey); err != nil {
 		t.Fatalf("rand.Read: %v", err)
+	}
+	kek, err := crypto.DeriveSubkey(masterKey, crypto.PurposeFileKEK)
+	if err != nil {
+		t.Fatalf("DeriveSubkey: %v", err)
 	}
 
 	svc, err := NewThumbnailService(backend, kek)
