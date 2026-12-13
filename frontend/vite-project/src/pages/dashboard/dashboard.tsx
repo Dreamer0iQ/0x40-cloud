@@ -1,10 +1,9 @@
 import { useEffect, useState, useRef } from 'react';
 import { authService } from '../../services/authService';
-import type { User } from '../../types/auth';
 import styles from './dashboard.module.scss';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
-import ManageFiles from '../../elements/manageFiles/manageFiles';
+import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Recommendations from '../../elements/recommendations/recommendations';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import StorageWidget from '../../elements/StorageWidget/StorageWidget';
@@ -15,13 +14,11 @@ interface DashboardProps {
 }
 
 export default function Dashboard({ onLogout }: DashboardProps) {
-    const [user, setUser] = useState<User | null>(null);
-    console.log(user); // Fix unused variable
     const [loading, setLoading] = useState(true);
     const [refreshTrigger, setRefreshTrigger] = useState(0);
     const [isDragging, setIsDragging] = useState(false);
     const dragCounterRef = useRef(0);
-    const manageFilesRef = useRef<any>(null);
+    const manageFilesRef = useRef<ManageFilesHandle | null>(null);
 
     useEffect(() => {
         loadUser();
@@ -29,8 +26,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
 
     const loadUser = async () => {
         try {
-            const userData = await authService.getMe();
-            setUser(userData);
+            await authService.getMe();
         } catch (error) {
             console.error('Failed to load user:', error);
             await authService.logout();
@@ -41,7 +37,6 @@ export default function Dashboard({ onLogout }: DashboardProps) {
     };
 
     const handleFileUploaded = () => {
-        // Обновляем список файлов после загрузки
         setRefreshTrigger(prev => prev + 1);
     };
 
@@ -54,6 +49,7 @@ export default function Dashboard({ onLogout }: DashboardProps) {
     const handleDragEnter = (e: React.DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
+        if (loading) return;
         dragCounterRef.current++;
         if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
             setIsDragging(true);
@@ -63,8 +59,10 @@ export default function Dashboard({ onLogout }: DashboardProps) {
     const handleDragLeave = (e: React.DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
+        if (loading) return;
         dragCounterRef.current--;
-        if (dragCounterRef.current === 0) {
+        if (dragCounterRef.current <= 0) {
+            dragCounterRef.current = 0;
             setIsDragging(false);
         }
     };
@@ -80,20 +78,14 @@ export default function Dashboard({ onLogout }: DashboardProps) {
         setIsDragging(false);
         dragCounterRef.current = 0;
 
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            if (manageFilesRef.current?.handleDroppedFiles) {
-                manageFilesRef.current.handleDroppedFiles(e.dataTransfer.files);
-            }
+        if (loading) return;
+
+        if (manageFilesRef.current?.handleDroppedDataTransfer) {
+            manageFilesRef.current.handleDroppedDataTransfer(e.dataTransfer);
+        } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            manageFilesRef.current?.handleDroppedFiles?.(e.dataTransfer.files);
         }
     };
-
-    if (loading) {
-        return (
-            <div className={styles.container}>
-                <FullPageLoader />
-            </div>
-        );
-    }
 
     return (
         <div
@@ -111,32 +103,39 @@ export default function Dashboard({ onLogout }: DashboardProps) {
                             <path d="M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                             <path d="M20 21H4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                         </svg>
-                        <span>Отпустите файлы для загрузки</span>
+                        <span>Drop files to upload</span>
                     </div>
                 </div>
             )}
             <ToolBar>
-                <SearchBar></SearchBar>
+                <SearchBar />
                 <div className={styles.container}>
-                    <div style={{ marginBottom: '24px' }}>
-                        <StorageWidget refreshTrigger={refreshTrigger} />
-                    </div>
+                    {loading ? (
+                        <FullPageLoader />
+                    ) : (
+                        <>
+                            <div style={{ marginBottom: '24px' }}>
+                                <StorageWidget
+                                    refreshTrigger={refreshTrigger}
+                                    onStorageChanged={handleFileUploaded}
+                                />
+                            </div>
 
-                    {/* Недавние файлы */}
-                    <Recommendations
-                        title="Recent files"
-                        type="recent"
-                        refreshTrigger={refreshTrigger}
-                        limit={4}
-                    />
+                            <Recommendations
+                                title="Recent files"
+                                type="recent"
+                                refreshTrigger={refreshTrigger}
+                                limit={4}
+                            />
 
-                    {/* Рекомендованные файлы (на основе активности) */}
-                    <Recommendations
-                        title="Suggested for you"
-                        type="suggested"
-                        refreshTrigger={refreshTrigger}
-                        limit={4}
-                    />
+                            <Recommendations
+                                title="Suggested for you"
+                                type="suggested"
+                                refreshTrigger={refreshTrigger}
+                                limit={4}
+                            />
+                        </>
+                    )}
                 </div>
                 <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />
             </ToolBar>

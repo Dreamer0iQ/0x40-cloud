@@ -361,17 +361,37 @@ func (r *FileRepository) FindImagesByUserID(userID uint, limit int) ([]models.Fi
 	return files, err
 }
 
-// SearchByName searches non-directory files by original_name (case-insensitive).
+// SearchByName searches user files and folders using Spotlight query operators
+// (type:, size comparisons, is:e2ee, is:starred, in:<folder>, and multi-word AND terms).
 func (r *FileRepository) SearchByName(userID uint, query string, limit int) ([]models.File, error) {
-	var files []models.File
-	searchPattern := "%" + escapeLikePattern(query) + "%"
-	q := r.db.Where("user_id = ? AND original_name ILIKE ? ESCAPE '\\' AND mime_type != ?",
-		userID, searchPattern, "inode/directory").
-		Order("updated_at DESC")
-	if limit > 0 {
-		q = q.Limit(limit)
+	parsed := ParseSpotlightQuery(query)
+	if !parsed.HasFilters() {
+		return []models.File{}, nil
 	}
-	err := q.Find(&files).Error
+
+	limit = NormalizeSearchLimit(limit)
+
+	var files []models.File
+	q := r.db.Model(&models.File{}).Where("user_id = ?", userID)
+	q = parsed.ApplyToDB(q)
+	err := q.Order("updated_at DESC").Limit(limit).Find(&files).Error
+	return files, err
+}
+
+// FindDuplicateFiles returns all non-deleted, non-folder files belonging to userID
+// that share a non-empty SHA-256 digest with at least one other file (COUNT(*) > 1).
+func (r *FileRepository) FindDuplicateFiles(userID uint) ([]models.File, error) {
+	subQuery := r.db.Model(&models.File{}).
+		Select("sha256").
+		Where("user_id = ? AND COALESCE(mime_type, '') != ? AND sha256 != ''", userID, "inode/directory").
+		Group("sha256").
+		Having("COUNT(*) > 1")
+
+	var files []models.File
+	err := r.db.
+		Where("user_id = ? AND COALESCE(mime_type, '') != ? AND sha256 IN (?)", userID, "inode/directory", subQuery).
+		Order("size DESC, sha256 ASC, created_at ASC").
+		Find(&files).Error
 	return files, err
 }
 
@@ -513,56 +533,51 @@ func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldP
 func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, error) {
 	stats := &models.StorageStats{}
 
-	type fileSizeRow struct {
-		MimeType string
-		Size     int64
+	var agg struct {
+		TotalUsed int64 `gorm:"column:total_used"`
+		ImageSize int64 `gorm:"column:image_size"`
+		VideoSize int64 `gorm:"column:video_size"`
+		AudioSize int64 `gorm:"column:audio_size"`
+		DocSize   int64 `gorm:"column:doc_size"`
+		TrashSize int64 `gorm:"column:trash_size"`
 	}
 
-	var results []fileSizeRow
-	err := r.db.Model(&models.File{}).
-		Select("mime_type, size").
-		Where("user_id = ? AND mime_type != ?", userID, "inode/directory").
-		Find(&results).Error
+	const activeRegularCond = "deleted_at IS NULL AND COALESCE(mime_type, '') != 'inode/directory'"
+	err := r.db.Unscoped().Model(&models.File{}).
+		Select(`
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` THEN size ELSE 0 END), 0) AS total_used,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'image/%' THEN size ELSE 0 END), 0) AS image_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'video/%' THEN size ELSE 0 END), 0) AS video_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%' THEN size ELSE 0 END), 0) AS audio_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND (
+				LOWER(COALESCE(mime_type, '')) LIKE 'application/pdf%' OR
+				LOWER(COALESCE(mime_type, '')) LIKE 'application/msword%' OR
+				LOWER(COALESCE(mime_type, '')) LIKE 'application/vnd.openxmlformats-officedocument.%' OR
+				LOWER(COALESCE(mime_type, '')) LIKE 'application/vnd.ms-%' OR
+				LOWER(COALESCE(mime_type, '')) LIKE 'application/vnd.oasis.opendocument.%' OR
+				LOWER(COALESCE(mime_type, '')) LIKE 'text/%'
+			) THEN size ELSE 0 END), 0) AS doc_size,
+			COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN size ELSE 0 END), 0) AS trash_size
+		`).
+		Where("user_id = ?", userID).
+		Scan(&agg).Error
 	if err != nil {
 		return nil, err
 	}
 
-	for _, res := range results {
-		stats.TotalUsed += res.Size
-		mime := strings.ToLower(res.MimeType)
-		switch {
-		case strings.HasPrefix(mime, "image/"):
-			stats.ImageSize += res.Size
-		case strings.HasPrefix(mime, "video/"):
-			stats.VideoSize += res.Size
-		case strings.HasPrefix(mime, "audio/"):
-			stats.AudioSize += res.Size
-		case strings.HasPrefix(mime, "application/pdf"),
-			strings.HasPrefix(mime, "application/msword"),
-			strings.HasPrefix(mime, "application/vnd.openxmlformats-officedocument."),
-			strings.HasPrefix(mime, "application/vnd.ms-"),
-			strings.HasPrefix(mime, "application/vnd.oasis.opendocument."),
-			strings.HasPrefix(mime, "text/"):
-			stats.DocSize += res.Size
-		default:
-			stats.OtherSize += res.Size
-		}
+	stats.TotalUsed = agg.TotalUsed
+	stats.ImageSize = agg.ImageSize
+	stats.VideoSize = agg.VideoSize
+	stats.AudioSize = agg.AudioSize
+	stats.DocSize = agg.DocSize
+	stats.OtherSize = agg.TotalUsed - agg.ImageSize - agg.VideoSize - agg.AudioSize - agg.DocSize
+	if stats.OtherSize < 0 {
+		stats.OtherSize = 0
 	}
-
-	var trashResult struct {
-		TotalSize int64
-	}
-	err = r.db.Unscoped().Model(&models.File{}).
-		Select("COALESCE(SUM(size), 0) AS total_size").
-		Where("user_id = ? AND deleted_at IS NOT NULL", userID).
-		Scan(&trashResult).Error
-	if err != nil {
-		return nil, err
-	}
-	stats.TrashSize = trashResult.TotalSize
+	stats.TrashSize = agg.TrashSize
 
 	var versionsResult struct {
-		TotalSize int64
+		TotalSize int64 `gorm:"column:total_size"`
 	}
 	err = r.db.Model(&models.FileVersion{}).
 		Select("COALESCE(SUM(size), 0) AS total_size").

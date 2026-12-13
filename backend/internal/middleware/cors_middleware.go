@@ -34,6 +34,9 @@ func CORSMiddleware(cfg *config.Config) gin.HandlerFunc {
 			"X-RateLimit-Limit",
 			"X-RateLimit-Remaining",
 			"Retry-After",
+			"X-0x40-E2EE",
+			"X-0x40-PQ-Fingerprint",
+			"X-0x40-Object-Key",
 		},
 		MaxAge: 12 * time.Hour,
 	}

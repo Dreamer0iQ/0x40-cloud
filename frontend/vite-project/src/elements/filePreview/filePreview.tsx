@@ -1,6 +1,7 @@
-import { useEffect, useState, useRef, useMemo } from 'react';
+import { useCallback, useEffect, useState, useRef, useMemo } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
+import { useToast } from '../../contexts/toastContext';
 import styles from './filePreview.module.scss';
 import { renderAsync } from 'docx-preview';
 import readXlsxFile, { type Sheet, type CellValue } from 'read-excel-file/browser';
@@ -8,7 +9,8 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import heic2any from 'heic2any';
 
-export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'>;
+export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'> &
+    Partial<Pick<FileMetadata, 'is_e2ee'>>;
 
 export interface FilePreviewProps {
     file: PreviewableFile;
@@ -16,6 +18,9 @@ export interface FilePreviewProps {
     customStreamUrl?: string;
     customDownloadUrl?: string;
     inline?: boolean;
+    files?: FileMetadata[];
+    onNavigate?: (file: FileMetadata) => void;
+    onFileUpdated?: () => void;
 }
 
 type PreviewKind =
@@ -43,10 +48,13 @@ const TEXT_CODE_EXTS = new Set([
     'sh', 'bash', 'zsh', 'fish', 'ps1', 'sql', 'graphql', 'gql', 'vue', 'svelte',
     'gitignore', 'dockerignore', 'dockerfile', 'makefile', 'editorconfig', 'properties',
 ]);
+const EDITABLE_EXTS = new Set([...MARKDOWN_EXTS, ...TEXT_CODE_EXTS]);
 
 const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for in-browser text/spreadsheet parsing
+const MAX_EDIT_BYTES = 5 * 1024 * 1024; // 5 MiB limit for inline text/code editing
 const MAX_PREVIEW_ROWS = 1000;
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function getExtension(filename: string): string {
     const base = filename.split('/').pop() || filename;
     const lower = base.toLowerCase();
@@ -55,6 +63,7 @@ export function getExtension(filename: string): string {
     return dot >= 0 ? lower.slice(dot + 1) : '';
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function detectPreviewKind(filename: string, mimeType?: string): PreviewKind {
     const ext = getExtension(filename);
     const mime = (mimeType || '').toLowerCase();
@@ -78,6 +87,7 @@ export function detectPreviewKind(filename: string, mimeType?: string): PreviewK
     return 'none';
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function isStreamableFile(filename: string, mimeType?: string): boolean {
     const kind = detectPreviewKind(filename, mimeType);
     return kind === 'video' || kind === 'audio' || kind === 'image' || kind === 'pdf';
@@ -155,12 +165,16 @@ export default function FilePreview({
     customStreamUrl,
     customDownloadUrl,
     inline = false,
+    files,
+    onNavigate,
+    onFileUpdated,
 }: FilePreviewProps) {
     const kind = useMemo(() => detectPreviewKind(file.original_name, file.mime_type), [file.original_name, file.mime_type]);
     const streamUrl = useMemo(
         () => customStreamUrl || fileService.getStreamUrl(file.id),
         [customStreamUrl, file.id]
     );
+    const { addToast } = useToast();
 
     const [heicUrl, setHeicUrl] = useState<string | null>(null);
     const [textContent, setTextContent] = useState<string | null>(null);
@@ -173,8 +187,42 @@ export default function FilePreview({
     const [error, setError] = useState<string | null>(null);
     const [isExiting, setIsExiting] = useState(false);
 
+    // Inline editor state
+    const [isEditing, setIsEditing] = useState(false);
+    const [draft, setDraft] = useState('');
+    const [saving, setSaving] = useState(false);
+    const [displaySize, setDisplaySize] = useState<number | null>(null);
+
     const modalRef = useRef<HTMLDivElement>(null);
     const docxContainerRef = useRef<HTMLDivElement>(null);
+    const editorRef = useRef<HTMLTextAreaElement>(null);
+    const fileSizeRef = useRef(file.size);
+    fileSizeRef.current = file.size;
+
+    const previewableFiles = useMemo(
+        () => (files || []).filter((f) => f.mime_type !== 'inode/directory' && !f.is_e2ee),
+        [files]
+    );
+    const currentIndex = useMemo(
+        () => previewableFiles.findIndex((f) => f.id === file.id),
+        [previewableFiles, file.id]
+    );
+    const canNavigate = !inline && Boolean(onNavigate) && previewableFiles.length > 1 && currentIndex >= 0;
+    const prevFile = canNavigate && currentIndex > 0 ? previewableFiles[currentIndex - 1] : null;
+    const nextFile =
+        canNavigate && currentIndex < previewableFiles.length - 1
+            ? previewableFiles[currentIndex + 1]
+            : null;
+
+    const isEditable = useMemo(() => {
+        if (inline || customStreamUrl) return false;
+        if (file.is_e2ee) return false;
+        if ((displaySize ?? file.size) > MAX_EDIT_BYTES) return false;
+        if (kind !== 'text' && kind !== 'markdown') return false;
+        const mime = (file.mime_type || '').toLowerCase();
+        const ext = getExtension(file.original_name);
+        return mime.startsWith('text/') || EDITABLE_EXTS.has(ext);
+    }, [inline, customStreamUrl, file.is_e2ee, file.size, file.mime_type, file.original_name, displaySize, kind]);
 
     useEffect(() => {
         let cancelled = false;
@@ -186,6 +234,10 @@ export default function FilePreview({
         setSheets([]);
         setActiveSheetIdx(0);
         setError(null);
+        setIsEditing(false);
+        setDraft('');
+        setSaving(false);
+        setDisplaySize(null);
 
         // Streamed types need zero upfront fetch!
         if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf' || kind === 'none') {
@@ -193,9 +245,9 @@ export default function FilePreview({
             return;
         }
 
-        if (file.size > MAX_CLIENT_PARSE_BYTES) {
+        if (fileSizeRef.current > MAX_CLIENT_PARSE_BYTES) {
             setLoading(false);
-            setError(`File is too large for in-browser document preview (${fileService.formatFileSize(file.size)}). Please download to view.`);
+            setError(`File is too large for in-browser document preview (${fileService.formatFileSize(fileSizeRef.current)}). Please download to view.`);
             return;
         }
 
@@ -284,7 +336,7 @@ export default function FilePreview({
                 URL.revokeObjectURL(createdObjectUrl);
             }
         };
-    }, [file.id, file.original_name, file.size, kind, streamUrl]);
+    }, [file.id, file.original_name, kind, streamUrl]);
 
     useEffect(() => {
         if (kind === 'docx' && blobContent && docxContainerRef.current) {
@@ -299,31 +351,118 @@ export default function FilePreview({
         }
     }, [kind, blobContent]);
 
-    useEffect(() => {
-        if (inline || !onClose) return;
-
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                handleClose();
-            }
-        };
-
-        window.addEventListener('keydown', handleKeyDown);
-        modalRef.current?.focus();
-
-        return () => {
-            window.removeEventListener('keydown', handleKeyDown);
-        };
-    }, [inline, onClose]);
-
-    const handleClose = () => {
+    const handleClose = useCallback(() => {
         if (!onClose) return;
         setIsExiting(true);
         setTimeout(() => {
             onClose();
         }, 180);
-    };
+    }, [onClose]);
+
+    const handleStartEdit = useCallback(() => {
+        if (textContent === null) return;
+        setDraft(textContent);
+        setIsEditing(true);
+        requestAnimationFrame(() => {
+            editorRef.current?.focus();
+        });
+    }, [textContent]);
+
+    const handleCancelEdit = useCallback(() => {
+        if (saving) return;
+        setIsEditing(false);
+        setDraft('');
+    }, [saving]);
+
+    const handleSaveEdit = useCallback(async () => {
+        if (saving) return;
+        try {
+            setSaving(true);
+            const updated = await fileService.updateFileContent(file.id, draft);
+            setTextContent(draft);
+            const nextSize =
+                typeof updated?.size === 'number' ? updated.size : new Blob([draft]).size;
+            setDisplaySize(nextSize);
+            setIsEditing(false);
+            addToast(`Saved "${file.original_name}" (new snapshot created)`, 'success');
+            onFileUpdated?.();
+        } catch (err: unknown) {
+            console.error('Failed to save file content:', err);
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to save changes';
+            addToast(msg, 'error');
+        } finally {
+            setSaving(false);
+        }
+    }, [saving, file.id, file.original_name, draft, addToast, onFileUpdated]);
+
+    useEffect(() => {
+        if (inline || !onClose) return;
+
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (isEditing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                void handleSaveEdit();
+                return;
+            }
+
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                if (isEditing) {
+                    handleCancelEdit();
+                } else {
+                    handleClose();
+                }
+                return;
+            }
+
+            if (isEditing || saving || !canNavigate || !onNavigate) return;
+            if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+
+            const target = e.target as HTMLElement | null;
+            if (
+                target &&
+                (target.tagName === 'INPUT' ||
+                    target.tagName === 'TEXTAREA' ||
+                    target.tagName === 'SELECT' ||
+                    target.tagName === 'AUDIO' ||
+                    target.tagName === 'VIDEO' ||
+                    target.isContentEditable)
+            ) {
+                return;
+            }
+
+            if (e.key === 'ArrowLeft' && prevFile) {
+                e.preventDefault();
+                onNavigate(prevFile);
+            } else if (e.key === 'ArrowRight' && nextFile) {
+                e.preventDefault();
+                onNavigate(nextFile);
+            }
+        };
+
+        window.addEventListener('keydown', handleKeyDown);
+        if (!isEditing) {
+            modalRef.current?.focus();
+        }
+
+        return () => {
+            window.removeEventListener('keydown', handleKeyDown);
+        };
+    }, [
+        inline,
+        onClose,
+        isEditing,
+        saving,
+        canNavigate,
+        onNavigate,
+        prevFile,
+        nextFile,
+        handleClose,
+        handleCancelEdit,
+        handleSaveEdit,
+    ]);
 
     const handleDownload = () => {
         if (customDownloadUrl) {
@@ -340,13 +479,14 @@ export default function FilePreview({
     };
 
     const handleCopyText = async () => {
-        if (!textContent) return;
+        const valueToCopy = isEditing ? draft : textContent;
+        if (valueToCopy === null) return;
         try {
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(textContent);
+                await navigator.clipboard.writeText(valueToCopy);
             } else {
                 const ta = document.createElement('textarea');
-                ta.value = textContent;
+                ta.value = valueToCopy;
                 ta.style.position = 'fixed';
                 ta.style.left = '-9999px';
                 document.body.appendChild(ta);
@@ -363,7 +503,10 @@ export default function FilePreview({
 
     const extLabel = (getExtension(file.original_name) || 'FILE').toUpperCase();
     const lines = useMemo(() => (textContent !== null ? textContent.split('\n') : []), [textContent]);
+    const draftLineCount = useMemo(() => (isEditing ? draft.split('\n').length : 0), [isEditing, draft]);
+    const hasUnsavedChanges = isEditing && draft !== (textContent ?? '');
     const currentSheet = sheets[activeSheetIdx] || null;
+    const effectiveSize = displaySize ?? file.size;
 
     const renderBody = () => {
         if (loading) {
@@ -455,6 +598,29 @@ export default function FilePreview({
                     title={file.original_name}
                     className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
                 />
+            );
+        }
+
+        if (isEditing) {
+            return (
+                <div className={styles.editorWrapper}>
+                    <textarea
+                        ref={editorRef}
+                        className={styles.codeEditor}
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                        spellCheck={false}
+                        disabled={saving}
+                        aria-label={`Edit ${file.original_name}`}
+                    />
+                    <div className={styles.editorStatusBar}>
+                        <span>
+                            {draftLineCount} {draftLineCount === 1 ? 'line' : 'lines'} · {draft.length} chars
+                            {hasUnsavedChanges ? ' · Unsaved' : ''}
+                        </span>
+                        <span className={styles.editorHint}>⌘S / Ctrl+S to save · Esc to cancel</span>
+                    </div>
+                </div>
             );
         }
 
@@ -576,37 +742,104 @@ export default function FilePreview({
 
     const headerControls = (
         <div className={styles.actions}>
-            {kind === 'markdown' && textContent !== null && (
-                <div className={styles.segmentedToggle}>
+            {canNavigate && onNavigate && !isEditing && (
+                <div className={styles.navGroup} aria-label="Navigate files">
                     <button
                         type="button"
-                        className={mdMode === 'rendered' ? styles.segActive : ''}
-                        onClick={() => setMdMode('rendered')}
+                        className={styles.navBtn}
+                        onClick={() => prevFile && onNavigate(prevFile)}
+                        disabled={!prevFile}
+                        title="Previous file (←)"
+                        aria-label="Previous file"
                     >
-                        Rendered
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="15 18 9 12 15 6" />
+                        </svg>
                     </button>
+                    <span className={styles.navCounter}>
+                        {currentIndex + 1} / {previewableFiles.length}
+                    </span>
                     <button
                         type="button"
-                        className={mdMode === 'raw' ? styles.segActive : ''}
-                        onClick={() => setMdMode('raw')}
+                        className={styles.navBtn}
+                        onClick={() => nextFile && onNavigate(nextFile)}
+                        disabled={!nextFile}
+                        title="Next file (→)"
+                        aria-label="Next file"
                     >
-                        Raw
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="9 18 15 12 9 6" />
+                        </svg>
                     </button>
                 </div>
             )}
 
-            {(kind === 'text' || kind === 'markdown') && textContent !== null && (
-                <button
-                    type="button"
-                    className={styles.textActionBtn}
-                    onClick={handleCopyText}
-                    title="Copy content"
-                >
-                    {copied ? 'Copied' : 'Copy'}
-                </button>
+            {isEditing ? (
+                <>
+                    <button
+                        type="button"
+                        className={styles.textActionBtn}
+                        onClick={handleCancelEdit}
+                        disabled={saving}
+                    >
+                        Cancel
+                    </button>
+                    <button
+                        type="button"
+                        className={styles.primaryActionBtn}
+                        onClick={() => void handleSaveEdit()}
+                        disabled={saving}
+                        title="Save changes (⌘S / Ctrl+S)"
+                    >
+                        {saving ? 'Saving…' : 'Save'}
+                    </button>
+                </>
+            ) : (
+                <>
+                    {kind === 'markdown' && textContent !== null && (
+                        <div className={styles.segmentedToggle}>
+                            <button
+                                type="button"
+                                className={mdMode === 'rendered' ? styles.segActive : ''}
+                                onClick={() => setMdMode('rendered')}
+                            >
+                                Rendered
+                            </button>
+                            <button
+                                type="button"
+                                className={mdMode === 'raw' ? styles.segActive : ''}
+                                onClick={() => setMdMode('raw')}
+                            >
+                                Raw
+                            </button>
+                        </div>
+                    )}
+
+                    {isEditable && textContent !== null && (
+                        <button
+                            type="button"
+                            className={styles.textActionBtn}
+                            onClick={handleStartEdit}
+                            title="Edit file"
+                        >
+                            Edit
+                        </button>
+                    )}
+
+                    {(kind === 'text' || kind === 'markdown') && textContent !== null && (
+                        <button
+                            type="button"
+                            className={styles.textActionBtn}
+                            onClick={handleCopyText}
+                            title="Copy content"
+                        >
+                            {copied ? 'Copied' : 'Copy'}
+                        </button>
+                    )}
+                </>
             )}
 
-            {!inline && (
+            {!inline && !isEditing && (
                 <button type="button" onClick={handleDownload} title="Download">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -615,7 +848,12 @@ export default function FilePreview({
             )}
 
             {!inline && onClose && (
-                <button type="button" onClick={handleClose} title="Close">
+                <button
+                    type="button"
+                    onClick={isEditing ? handleCancelEdit : handleClose}
+                    title={isEditing ? 'Cancel editing' : 'Close'}
+                    disabled={saving}
+                >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -643,14 +881,17 @@ export default function FilePreview({
         <div
             className={`${styles.overlay} ${isExiting ? styles.exiting : ''}`}
             onClick={(e) => {
-                if (e.target === e.currentTarget) handleClose();
+                if (e.target === e.currentTarget && !isEditing) handleClose();
             }}
         >
             <div className={`${styles.modal} ${isExiting ? styles.exiting : ''}`} tabIndex={-1} ref={modalRef}>
                 <div className={styles.header}>
                     <div className={styles.titleBlock}>
-                        <div className={styles.title} title={file.original_name}>{file.original_name}</div>
-                        <span className={styles.headerMeta}>{fileService.formatFileSize(file.size)}</span>
+                        <div className={styles.title} title={file.original_name}>
+                            {file.original_name}
+                        </div>
+                        {hasUnsavedChanges && <span className={styles.unsavedDot} title="Unsaved changes" />}
+                        <span className={styles.headerMeta}>{fileService.formatFileSize(effectiveSize)}</span>
                     </div>
                     {headerControls}
                 </div>

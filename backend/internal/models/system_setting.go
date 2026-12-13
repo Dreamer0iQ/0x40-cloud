@@ -9,6 +9,7 @@ const (
 	SettingTrashRetentionDays  = "trash_retention_days"
 	SettingMaxVersionsPerFile  = "max_versions_per_file"
 	SettingPQRecoveryPublicKey = "pq_recovery_public_key"
+	SettingLegacyHMACPeppers   = "legacy_hmac_peppers"
 )
 
 type SystemSetting struct {

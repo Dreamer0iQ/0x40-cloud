@@ -5,6 +5,8 @@ import styles from './recommendations.module.scss';
 import FileContextMenu from '../fileContextMenu/fileContextMenu';
 import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
 import DataPulseLoader from '../Logo/DataPulseLoader';
+import { useConfirm } from '../../contexts/confirmContext';
+import { useToast } from '../../contexts/toastContext';
 
 interface RecommendationsProps {
     title?: string;
@@ -30,11 +32,13 @@ const FileThumbnail = ({ file, getFileIcon }: FileThumbnailProps) => {
     const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
     const isWebImage = IMAGE_THUMB_EXTS.has(ext) || file.mime_type.startsWith('image/');
 
-    const src = file.has_thumbnail
-        ? fileService.getThumbnailUrl(file.id)
-        : isWebImage && file.size <= 10 * 1024 * 1024
-            ? fileService.getStreamUrl(file.id)
-            : null;
+    const src = file.is_e2ee
+        ? null
+        : file.has_thumbnail
+            ? fileService.getThumbnailUrl(file.id)
+            : isWebImage && file.size <= 10 * 1024 * 1024
+                ? fileService.getStreamUrl(file.id)
+                : null;
 
     if (src && !thumbFailed) {
         return (
@@ -65,6 +69,9 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     const [renamingFileId, setRenamingFileId] = useState<string | null>(null);
     const [newFileName, setNewFileName] = useState('');
     const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
+
+    const confirm = useConfirm();
+    const { addToast } = useToast();
 
     useEffect(() => {
         loadRecentFiles();
@@ -107,18 +114,35 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
 
     const handleDownload = async (file: FileMetadata) => {
         try {
-            await fileService.downloadFile(file.id, file.original_name);
+            const downloadName =
+                file.is_e2ee && !file.original_name.endsWith('.0x40enc')
+                    ? `${file.original_name}.0x40enc`
+                    : file.original_name;
+            await fileService.downloadFile(file.id, downloadName);
         } catch (error) {
             console.error('Failed to download file:', error);
+            addToast('Failed to download file', 'error');
         }
         handleMenuClose();
     };
 
-    const handlePreview = (file: FileMetadata) => {
+    const handlePreview = async (file: FileMetadata) => {
+        if (file.is_e2ee) {
+            addToast(
+                'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
+                'info'
+            );
+            return;
+        }
         // Streamable formats (video, audio, images, PDF) stream directly with HTTP Range 206 - no size limit!
         if (!isStreamableFile(file.original_name, file.mime_type) && file.size > 25 * 1024 * 1024) {
-            if (confirm(`File is large for document preview (${fileService.formatFileSize(file.size)}). Download instead?`)) {
-                handleDownload(file);
+            const shouldDownload = await confirm({
+                title: 'Large document preview',
+                message: `File is large for inline document preview (${fileService.formatFileSize(file.size)}). Download "${file.original_name}" instead?`,
+                confirmLabel: 'Download',
+            });
+            if (shouldDownload) {
+                void handleDownload(file);
             }
             return;
         }
@@ -146,18 +170,30 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     };
 
     const handleDelete = async () => {
-        if (activeMenuFileId) {
-            if (confirm('Are you sure you want to delete this file?')) {
-                try {
-                    await fileService.deleteFile(activeMenuFileId);
-                    await loadRecentFiles();
-                } catch (error) {
-                    console.error('Failed to delete file:', error);
-                    alert('Failed to delete file');
-                }
-            }
-        }
+        const targetId = activeMenuFileId;
+        const targetFile = files.find(f => f.id === targetId);
         handleMenuClose();
+
+        if (!targetId) return;
+
+        const confirmed = await confirm({
+            title: 'Move to Trash',
+            message: targetFile
+                ? `Move "${targetFile.original_name}" to Trash? You can restore it anytime from Deleted.`
+                : 'Are you sure you want to move this file to Trash?',
+            confirmLabel: 'Move to Trash',
+            danger: true,
+        });
+        if (!confirmed) return;
+
+        try {
+            await fileService.deleteFile(targetId);
+            addToast('Moved to Trash', 'success');
+            await loadRecentFiles();
+        } catch (error) {
+            console.error('Failed to delete file:', error);
+            addToast('Failed to delete file', 'error');
+        }
     };
 
     const handleRenameSubmit = async (fileId: string) => {
@@ -169,10 +205,11 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         try {
             await fileService.renameFile(fileId, newFileName.trim());
             setRenamingFileId(null);
+            addToast('File renamed', 'success');
             await loadRecentFiles();
         } catch (error) {
             console.error('Failed to rename file:', error);
-            alert('Failed to rename file');
+            addToast('Failed to rename file', 'error');
             setRenamingFileId(null);
         }
     };

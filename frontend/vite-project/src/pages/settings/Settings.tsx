@@ -14,6 +14,7 @@ import type {
     CreateTokenResponse,
 } from '../../types/auth';
 import { useToast } from '../../contexts/toastContext';
+import { useConfirm } from '../../contexts/confirmContext';
 import styles from './settings.module.scss';
 
 type SettingsTab = 'profile' | '2fa' | 'sessions' | 'api';
@@ -25,6 +26,29 @@ const TOKEN_SCOPES: { scope: TokenScope; description: string }[] = [
     { scope: 'shares:write', description: 'Create and manage share links' },
     { scope: 'dav:read', description: 'Read-only WebDAV mount access' },
     { scope: 'dav:write', description: 'Read & write WebDAV access (includes read)' },
+];
+
+const TOKEN_SCOPE_PRESETS: { id: string; label: string; scopes: TokenScope[] }[] = [
+    {
+        id: 'cli-webdav',
+        label: 'CLI + WebDAV',
+        scopes: ['files:read', 'files:write', 'dav:read', 'dav:write', 'shares:write'],
+    },
+    {
+        id: 'cli-only',
+        label: 'CLI Only',
+        scopes: ['files:read', 'files:write', 'shares:write'],
+    },
+    {
+        id: 'webdav-only',
+        label: 'WebDAV Only',
+        scopes: ['dav:read', 'dav:write'],
+    },
+    {
+        id: 'read-only',
+        label: 'Read-Only',
+        scopes: ['files:read', 'dav:read'],
+    },
 ];
 
 const EXPIRATION_OPTIONS: { value: number; label: string }[] = [
@@ -72,6 +96,7 @@ export default function Settings() {
     const [user, setUser] = useState<User | null>(null);
     const [loading, setLoading] = useState(true);
     const { addToast } = useToast();
+    const confirm = useConfirm();
 
     // Change Password state
     const [currentPassword, setCurrentPassword] = useState('');
@@ -97,7 +122,13 @@ export default function Settings() {
     const [tokens, setTokens] = useState<PersonalAccessToken[]>([]);
     const [tokensLoading, setTokensLoading] = useState(false);
     const [tokenName, setTokenName] = useState('');
-    const [selectedScopes, setSelectedScopes] = useState<TokenScope[]>(['dav:read', 'dav:write']);
+    const [selectedScopes, setSelectedScopes] = useState<TokenScope[]>([
+        'files:read',
+        'files:write',
+        'dav:read',
+        'dav:write',
+        'shares:write',
+    ]);
     const [expiresInDays, setExpiresInDays] = useState<number>(90);
     const [creatingToken, setCreatingToken] = useState(false);
     const [createdToken, setCreatedToken] = useState<CreateTokenResponse | null>(null);
@@ -278,7 +309,14 @@ export default function Settings() {
     };
 
     const handleRevokeAllOther = async () => {
-        if (!confirm('Log out all other active devices?')) return;
+        const confirmed = await confirm({
+            title: 'Revoke All Other Sessions',
+            message: 'Log out all other active devices? Only your current session will remain signed in.',
+            confirmLabel: 'Revoke All',
+            danger: true,
+        });
+        if (!confirmed) return;
+
         try {
             setRevokingId('all');
             await authService.revokeOtherSessions();
@@ -297,6 +335,10 @@ export default function Settings() {
             prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]
         );
     };
+
+    const isPresetActive = (presetScopes: TokenScope[]) =>
+        selectedScopes.length === presetScopes.length &&
+        presetScopes.every((scope) => selectedScopes.includes(scope));
 
     const handleCreateToken = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -333,9 +375,14 @@ export default function Settings() {
     };
 
     const handleRevokeToken = async (token: PersonalAccessToken) => {
-        if (!confirm(`Revoke token "${token.name}"? Any apps or mounts using it will immediately lose access.`)) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Revoke Personal Access Token',
+            message: `Revoke token "${token.name}"? Any apps, CLI sessions, or WebDAV mounts using it will immediately lose access.`,
+            confirmLabel: 'Revoke Token',
+            danger: true,
+        });
+        if (!confirmed) return;
+
         try {
             setRevokingTokenId(token.id);
             await authService.revokeToken(token.id);
@@ -355,7 +402,16 @@ export default function Settings() {
     };
 
     if (loading) {
-        return <FullPageLoader />;
+        return (
+            <div className={styles.wrapper}>
+                <ToolBar>
+                    <SearchBar />
+                    <div className={styles.container}>
+                        <FullPageLoader />
+                    </div>
+                </ToolBar>
+            </div>
+        );
     }
 
     const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
@@ -1136,7 +1192,29 @@ export default function Settings() {
                                         </div>
 
                                         <div className={styles.field}>
-                                            <label>Scopes</label>
+                                            <div className={styles.quickStartHeader}>
+                                                <label>Scopes</label>
+                                                <div
+                                                    className={styles.segmentedControl}
+                                                    role="group"
+                                                    aria-label="Token scope presets"
+                                                >
+                                                    {TOKEN_SCOPE_PRESETS.map((preset) => {
+                                                        const active = isPresetActive(preset.scopes);
+                                                        return (
+                                                            <button
+                                                                key={preset.id}
+                                                                type="button"
+                                                                aria-pressed={active}
+                                                                className={`${styles.segmentBtn} ${active ? styles.segmentActive : ''}`}
+                                                                onClick={() => setSelectedScopes([...preset.scopes])}
+                                                            >
+                                                                {preset.label}
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
                                             <div className={styles.scopesGrid}>
                                                 {TOKEN_SCOPES.map(({ scope, description }) => {
                                                     const checked = selectedScopes.includes(scope);

@@ -254,7 +254,67 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 		FileSystem: userFS,
 		LockSystem: h.lockSystemForUser(userID),
 	}
-	davHandler.ServeHTTP(w, r)
+	outWriter := w
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		outWriter = &davMetadataResponseWriter{
+			ResponseWriter: w,
+			infoFn:         userFS.openedFileInfo,
+		}
+	}
+	davHandler.ServeHTTP(outWriter, r)
+}
+
+// davMetadataResponseWriter injects rclone-compatible ownCloud/Nextcloud integrity
+// headers (OC-Checksum and X-OC-Mtime) onto successful GET/HEAD responses right before
+// response headers are flushed, without incurring any extra metadata queries.
+type davMetadataResponseWriter struct {
+	http.ResponseWriter
+	infoFn      func() *davFileInfo
+	wroteHeader bool
+}
+
+func (w *davMetadataResponseWriter) applyMetadataHeaders(statusCode int) {
+	if statusCode != http.StatusOK && statusCode != http.StatusPartialContent && statusCode != http.StatusNotModified {
+		return
+	}
+	if w.infoFn == nil {
+		return
+	}
+	info := w.infoFn()
+	if info == nil || info.isDir {
+		return
+	}
+	if info.sha256 != "" && w.Header().Get("OC-Checksum") == "" {
+		w.Header().Set("OC-Checksum", "SHA256:"+info.sha256)
+	}
+	if info.hasModTime && !info.modTime.IsZero() && w.Header().Get("X-OC-Mtime") == "" {
+		w.Header().Set("X-OC-Mtime", strconv.FormatInt(info.modTime.Unix(), 10))
+	}
+}
+
+func (w *davMetadataResponseWriter) WriteHeader(statusCode int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.applyMetadataHeaders(statusCode)
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *davMetadataResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *davMetadataResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *davMetadataResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (h *Handler) handleAuthFailure(w http.ResponseWriter, r *http.Request, clientIP string) {

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
@@ -69,14 +71,35 @@ type jwtClaims struct {
 	jwt.RegisteredClaims
 }
 
+type authUserStore interface {
+	FindByEmail(email string) (*models.User, error)
+	FindByUsername(username string) (*models.User, error)
+	FindByID(id uint) (*models.User, error)
+	CreateWithFirstAdminRole(user *models.User) error
+	Update(user *models.User) error
+}
+
+var _ authUserStore = (*repositories.UserRepository)(nil)
+
+type twoFAAttemptRecord struct {
+	count     int
+	expiresAt time.Time
+}
+
 type AuthService struct {
-	userRepo        *repositories.UserRepository
+	userRepo        authUserStore
 	sessionRepo     *repositories.SessionRepository
 	settingsService *SettingsService
 	redisClient     *redis.Client
 	Config          *config.Config
 	totpKey         []byte
 	backupPepper    []byte
+
+	pepperMu              sync.RWMutex
+	fallbackBackupPeppers [][]byte
+
+	attemptsMu    sync.Mutex
+	localAttempts map[string]twoFAAttemptRecord
 }
 
 func NewAuthService(
@@ -86,7 +109,25 @@ func NewAuthService(
 	redisClient *redis.Client,
 	cfg *config.Config,
 ) *AuthService {
-	var totpKey, backupPepper []byte
+	var uStore authUserStore
+	if userRepo != nil {
+		uStore = userRepo
+	}
+	return newAuthServiceWithStore(uStore, sessionRepo, settingsService, redisClient, cfg)
+}
+
+func newAuthServiceWithStore(
+	userStore authUserStore,
+	sessionRepo *repositories.SessionRepository,
+	settingsService *SettingsService,
+	redisClient *redis.Client,
+	cfg *config.Config,
+) *AuthService {
+	var (
+		totpKey         []byte
+		backupPepper    []byte
+		fallbackPeppers [][]byte
+	)
 	if cfg != nil && len(cfg.Storage.EncryptionKeyBytes) == 32 {
 		if k, err := appcrypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeTOTPSecret); err == nil {
 			totpKey = k
@@ -95,16 +136,78 @@ func NewAuthService(
 			backupPepper = p
 		}
 	}
+	if cfg != nil && len(cfg.Storage.PreviousEncryptionKeyBytes) == 32 &&
+		!bytes.Equal(cfg.Storage.PreviousEncryptionKeyBytes, cfg.Storage.EncryptionKeyBytes) {
+		if prevP, err := appcrypto.DeriveSubkey(cfg.Storage.PreviousEncryptionKeyBytes, appcrypto.PurposeBackupPepper); err == nil {
+			fallbackPeppers = appendUniqueKey(fallbackPeppers, backupPepper, prevP)
+		}
+	}
 
 	return &AuthService{
-		userRepo:        userRepo,
-		sessionRepo:     sessionRepo,
-		settingsService: settingsService,
-		redisClient:     redisClient,
-		Config:          cfg,
-		totpKey:         totpKey,
-		backupPepper:    backupPepper,
+		userRepo:              userStore,
+		sessionRepo:           sessionRepo,
+		settingsService:       settingsService,
+		redisClient:           redisClient,
+		Config:                cfg,
+		totpKey:               totpKey,
+		backupPepper:          backupPepper,
+		fallbackBackupPeppers: fallbackPeppers,
+		localAttempts:         make(map[string]twoFAAttemptRecord),
 	}
+}
+
+// SetPreviousMasterKey derives and registers the backup-code HMAC pepper for a
+// rotated ENCRYPTION_KEY_PREVIOUS so existing 2FA backup codes keep verifying.
+func (s *AuthService) SetPreviousMasterKey(prevMasterKey []byte) error {
+	if len(prevMasterKey) == 0 {
+		return nil
+	}
+	prevPepper, err := appcrypto.DeriveSubkey(prevMasterKey, appcrypto.PurposeBackupPepper)
+	if err != nil {
+		return fmt.Errorf("failed to derive previous backup code pepper: %w", err)
+	}
+	s.AddFallbackBackupPeppers([][]byte{prevPepper})
+	clear(prevPepper)
+	return nil
+}
+
+// SetFallbackBackupPeppers replaces/merges legacy 32-byte backup-code HMAC peppers
+// (e.g. unwrapped from CryptoService after master key rotation).
+func (s *AuthService) SetFallbackBackupPeppers(peppers [][]byte) {
+	s.AddFallbackBackupPeppers(peppers)
+}
+
+// AddFallbackBackupPeppers registers additional 32-byte backup-code HMAC verification peppers.
+func (s *AuthService) AddFallbackBackupPeppers(peppers [][]byte) {
+	if len(peppers) == 0 {
+		return
+	}
+	primary, _ := s.backupCodePepper()
+	s.pepperMu.Lock()
+	defer s.pepperMu.Unlock()
+	for _, p := range peppers {
+		if len(p) != 32 {
+			continue
+		}
+		s.fallbackBackupPeppers = appendUniqueKey(s.fallbackBackupPeppers, primary, p)
+	}
+}
+
+func appendUniqueKey(existing [][]byte, primary []byte, candidate []byte) [][]byte {
+	if len(candidate) != 32 {
+		return existing
+	}
+	if len(primary) == 32 && bytes.Equal(primary, candidate) {
+		return existing
+	}
+	for _, k := range existing {
+		if bytes.Equal(k, candidate) {
+			return existing
+		}
+	}
+	cp := make([]byte, len(candidate))
+	copy(cp, candidate)
+	return append(existing, cp)
 }
 
 func (s *AuthService) totpEncryptionKey() ([]byte, error) {
@@ -127,6 +230,25 @@ func (s *AuthService) backupCodePepper() ([]byte, error) {
 	return nil, appcrypto.ErrInvalidKey
 }
 
+func (s *AuthService) fallbackBackupCodePeppers(primary []byte) [][]byte {
+	s.pepperMu.RLock()
+	out := make([][]byte, 0, len(s.fallbackBackupPeppers)+1)
+	for _, p := range s.fallbackBackupPeppers {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		out = append(out, cp)
+	}
+	s.pepperMu.RUnlock()
+
+	if s.Config != nil && len(s.Config.Storage.PreviousEncryptionKeyBytes) == 32 {
+		if prev, err := appcrypto.DeriveSubkey(s.Config.Storage.PreviousEncryptionKeyBytes, appcrypto.PurposeBackupPepper); err == nil {
+			out = appendUniqueKey(out, primary, prev)
+			clear(prev)
+		}
+	}
+	return out
+}
+
 func revokedSessionKey(sessionID uuid.UUID) string {
 	return fmt.Sprintf("revoked:session:%s", sessionID.String())
 }
@@ -137,6 +259,94 @@ func twoFAChallengeKey(token string) string {
 
 func twoFAAttemptsKey(token string) string {
 	return fmt.Sprintf("2fa:attempts:%s", token)
+}
+
+// Check2FAAttempt returns ErrTooMany2FAAttempts if the given scope has reached
+// the maximum failed 2FA verification attempts within the current window.
+func (s *AuthService) Check2FAAttempt(ctx context.Context, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if s.redisClient != nil {
+		if attempts, err := s.redisClient.Get(ctx, twoFAAttemptsKey(scope)).Int(); err == nil && attempts >= twoFAMaxAttempts {
+			return ErrTooMany2FAAttempts
+		}
+		return nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localAttempts == nil {
+		return nil
+	}
+	rec, ok := s.localAttempts[scope]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(rec.expiresAt) {
+		delete(s.localAttempts, scope)
+		return nil
+	}
+	if rec.count >= twoFAMaxAttempts {
+		return ErrTooMany2FAAttempts
+	}
+	return nil
+}
+
+func (s *AuthService) record2FAFailure(ctx context.Context, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if s.redisClient != nil {
+		key := twoFAAttemptsKey(scope)
+		attempts, err := s.redisClient.Incr(ctx, key).Result()
+		if err == nil {
+			if attempts == 1 {
+				_ = s.redisClient.Expire(ctx, key, twoFAChallengeTTL).Err()
+			}
+			if attempts >= twoFAMaxAttempts {
+				return ErrTooMany2FAAttempts
+			}
+		}
+		return nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localAttempts == nil {
+		s.localAttempts = make(map[string]twoFAAttemptRecord)
+	}
+	now := time.Now()
+	rec := s.localAttempts[scope]
+	if rec.count == 0 || now.After(rec.expiresAt) {
+		rec = twoFAAttemptRecord{
+			count:     1,
+			expiresAt: now.Add(twoFAChallengeTTL),
+		}
+	} else {
+		rec.count++
+	}
+	s.localAttempts[scope] = rec
+	if rec.count >= twoFAMaxAttempts {
+		return ErrTooMany2FAAttempts
+	}
+	return nil
+}
+
+func (s *AuthService) clear2FAAttempts(ctx context.Context, scope string) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return
+	}
+	if s.redisClient != nil {
+		_ = s.redisClient.Del(ctx, twoFAAttemptsKey(scope)).Err()
+		return
+	}
+	s.attemptsMu.Lock()
+	delete(s.localAttempts, scope)
+	s.attemptsMu.Unlock()
 }
 
 func totpUsedKey(userID uint, normalizedCode string) string {
@@ -682,6 +892,13 @@ func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, er
 }
 
 func (s *AuthService) Disable2FA(userID uint, password, code string) error {
+	ctx := context.Background()
+	attemptScope := fmt.Sprintf("disable:%d", userID)
+
+	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
+		return err
+	}
+
 	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		return err
@@ -694,15 +911,37 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 	}
 
 	if ok, _, verifyErr := appcrypto.VerifyPassword(user.Password, password); verifyErr != nil || !ok {
+		if limitErr := s.record2FAFailure(ctx, attemptScope); limitErr != nil {
+			return limitErr
+		}
 		return ErrInvalidPassword
 	}
 
-	valid, _, _, err := s.checkTOTPOrBackupCode(context.Background(), user, code)
+	valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, code)
 	if err != nil {
 		return err
 	}
 	if !valid {
+		if limitErr := s.record2FAFailure(ctx, attemptScope); limitErr != nil {
+			return limitErr
+		}
 		return ErrInvalid2FACode
+	}
+
+	// Consume the one-time backup code immediately before disabling 2FA so it
+	// can never be replayed even if the subsequent disable update fails or races.
+	if backupIdx >= 0 {
+		remaining := make([]string, 0, len(hashes)-1)
+		remaining = append(remaining, hashes[:backupIdx]...)
+		remaining = append(remaining, hashes[backupIdx+1:]...)
+		encoded, marshalErr := json.Marshal(remaining)
+		if marshalErr != nil {
+			return fmt.Errorf("failed to update backup codes: %w", marshalErr)
+		}
+		user.BackupCodes = string(encoded)
+		if err := s.userRepo.Update(user); err != nil {
+			return fmt.Errorf("failed to persist consumed backup code: %w", err)
+		}
 	}
 
 	user.TOTPSecret = ""
@@ -712,6 +951,7 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 		return fmt.Errorf("failed to disable 2FA: %w", err)
 	}
 
+	s.clear2FAAttempts(ctx, attemptScope)
 	return nil
 }
 
@@ -858,6 +1098,28 @@ func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.Us
 		return false, -1, nil, fmt.Errorf("failed to derive backup code pepper: %w", err)
 	}
 
+	if matchedIdx := matchBackupCodeWithPepper(pepper, cleanCode, hashes); matchedIdx >= 0 {
+		return true, matchedIdx, hashes, nil
+	}
+
+	// Fallback: verify against previous master key pepper(s) so rotating ENCRYPTION_KEY
+	// never invalidates existing 2FA backup codes.
+	fallbacks := s.fallbackBackupCodePeppers(pepper)
+	for _, fbPepper := range fallbacks {
+		matchedIdx := matchBackupCodeWithPepper(fbPepper, cleanCode, hashes)
+		clear(fbPepper)
+		if matchedIdx >= 0 {
+			for _, rem := range fallbacks {
+				clear(rem)
+			}
+			return true, matchedIdx, hashes, nil
+		}
+	}
+
+	return false, -1, hashes, nil
+}
+
+func matchBackupCodeWithPepper(pepper []byte, cleanCode string, hashes []string) int {
 	candidateMAC := computeBackupCodeMAC(pepper, cleanCode)
 	matchedIdx := -1
 	for i, storedHash := range hashes {
@@ -869,11 +1131,7 @@ func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.Us
 			matchedIdx = i
 		}
 	}
-	if matchedIdx >= 0 {
-		return true, matchedIdx, hashes, nil
-	}
-
-	return false, -1, hashes, nil
+	return matchedIdx
 }
 
 func hashPassword(password string) (string, error) {

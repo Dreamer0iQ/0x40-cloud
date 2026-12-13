@@ -14,7 +14,7 @@
   /* Crisp off-white typographic scale */
   --text-primary: #EDEDED;
   --text-secondary: #8F8F96;
-  --text-tertiary: #63636B;
+  --text-tertiary: #80808A;
   --text-muted: #4A4A52;
 
   /* Surgical Dropbox Blue + High-contrast Vercel monochrome CTA */
@@ -49,7 +49,7 @@
 
   --text-primary: #0A0A0A;
   --text-secondary: #5C5C66;
-  --text-tertiary: #8A8A94;
+  --text-tertiary: #6A6A74;
   --text-muted: #ADADB8;
 
   --accent-primary: #0061FF;

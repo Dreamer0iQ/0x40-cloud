@@ -11,6 +11,7 @@ import type {
   UploadProgressInfo,
   BatchActionType,
   BatchActionResponse,
+  DuplicatesResponse,
 } from '../types/file';
 
 const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -317,10 +318,15 @@ export const fileService = {
     return response.data.files || [];
   },
 
-  searchFiles: async (query: string, limit: number = 20): Promise<FileMetadata[]> => {
+  searchFiles: async (
+    query: string,
+    limit: number = 20,
+    signal?: AbortSignal
+  ): Promise<FileMetadata[]> => {
     if (!query.trim()) return [];
     const response = await api.get<FileListResponse>('/files/search', {
       params: { q: query, limit },
+      signal,
     });
     return response.data.files || [];
   },
@@ -477,6 +483,45 @@ export const fileService = {
 
   downloadVersion: (fileId: string, versionId: string, filename: string): void => {
     triggerBrowserDownload(fileService.getVersionDownloadUrl(fileId, versionId), filename);
+  },
+
+  getDuplicates: async (): Promise<DuplicatesResponse> => {
+    const response = await api.get<DuplicatesResponse>('/files/duplicates');
+    const data = response.data;
+    const groups = Array.isArray(data?.groups) ? data.groups : [];
+    const totalWasted =
+      typeof data?.total_wasted_bytes === 'number'
+        ? data.total_wasted_bytes
+        : groups.reduce(
+            (sum, group) =>
+              sum +
+              (typeof group.wasted_bytes === 'number'
+                ? group.wasted_bytes
+                : Math.max(0, (group.files?.length || 0) - 1) *
+                  (group.size || group.files?.[0]?.size || 0)),
+            0
+          );
+
+    return {
+      groups,
+      total_groups: typeof data?.total_groups === 'number' ? data.total_groups : groups.length,
+      total_wasted_bytes: totalWasted,
+    };
+  },
+
+  updateFileContent: async (fileId: string, content: string): Promise<FileMetadata> => {
+    const response = await api.put<FileMetadata>(
+      `/files/${encodeURIComponent(fileId)}/content`,
+      { content }
+    );
+    return response.data;
+  },
+
+  copyFiles: async (fileIds: string[], targetPath: string): Promise<void> => {
+    await api.post('/files/copy', {
+      file_ids: fileIds,
+      target_path: targetPath,
+    });
   },
 
   isAbortError,

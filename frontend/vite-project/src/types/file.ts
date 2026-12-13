@@ -15,6 +15,21 @@ export interface FileMetadata {
   storage_backend?: 'local' | 's3' | string;
   is_e2ee?: boolean;
   pq_key_fingerprint?: string;
+  object_key?: string;
+}
+
+export interface DuplicateGroup {
+  sha256: string;
+  size: number;
+  count: number;
+  wasted_bytes: number;
+  files: FileMetadata[];
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  total_groups: number;
+  total_wasted_bytes: number;
 }
 
 export interface FileVersion {

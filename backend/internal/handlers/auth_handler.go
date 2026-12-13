@@ -351,6 +351,8 @@ func (h *AuthHandler) Disable2FA(c *gin.Context) {
 
 	if err := h.authService.Disable2FA(userID, req.Password, req.Code); err != nil {
 		switch {
+		case errors.Is(err, services.ErrTooMany2FAAttempts):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		case errors.Is(err, services.Err2FANotEnabled),
 			errors.Is(err, services.ErrInvalidPassword),
 			errors.Is(err, services.ErrInvalid2FACode):

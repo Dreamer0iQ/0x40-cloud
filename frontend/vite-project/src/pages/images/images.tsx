@@ -5,13 +5,18 @@ import type { FileMetadata } from '../../types/file';
 import styles from './images.module.scss';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
-import ManageFiles from '../../elements/manageFiles/manageFiles';
+import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
 import PhotoLightbox from '../../elements/photoLightbox/PhotoLightbox';
 import ShareModal from '../../elements/shareModal/ShareModal';
 import { useToast } from '../../contexts/toastContext';
 import { useClipboardUpload } from '../../hooks/useClipboardUpload';
+
+const isMacPlatform = (): boolean => {
+    if (typeof navigator === 'undefined') return false;
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+};
 
 interface MonthGroup {
     key: string;
@@ -135,8 +140,9 @@ export default function Images() {
     const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
     const [sharePhoto, setSharePhoto] = useState<FileMetadata | null>(null);
     const dragCounterRef = useRef(0);
-    const manageFilesRef = useRef<{ handleDroppedFiles?: (files: FileList) => void } | null>(null);
+    const manageFilesRef = useRef<ManageFilesHandle | null>(null);
     const { addToast } = useToast();
+    const pasteShortcut = isMacPlatform() ? '⌘V' : 'Ctrl+V';
 
     useEffect(() => {
         loadUser();
@@ -228,6 +234,7 @@ export default function Images() {
     const handleDragEnter = (e: React.DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
+        if (loading) return;
         dragCounterRef.current++;
         if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
             setIsDragging(true);
@@ -237,8 +244,10 @@ export default function Images() {
     const handleDragLeave = (e: React.DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
+        if (loading) return;
         dragCounterRef.current--;
-        if (dragCounterRef.current === 0) {
+        if (dragCounterRef.current <= 0) {
+            dragCounterRef.current = 0;
             setIsDragging(false);
         }
     };
@@ -254,20 +263,14 @@ export default function Images() {
         setIsDragging(false);
         dragCounterRef.current = 0;
 
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            if (manageFilesRef.current?.handleDroppedFiles) {
-                manageFilesRef.current.handleDroppedFiles(e.dataTransfer.files);
-            }
+        if (loading) return;
+
+        if (manageFilesRef.current?.handleDroppedDataTransfer) {
+            manageFilesRef.current.handleDroppedDataTransfer(e.dataTransfer);
+        } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            manageFilesRef.current?.handleDroppedFiles?.(e.dataTransfer.files);
         }
     };
-
-    if (loading) {
-        return (
-            <div className={styles.container}>
-                <FullPageLoader />
-            </div>
-        );
-    }
 
     return (
         <div
@@ -285,7 +288,7 @@ export default function Images() {
                             <path d="M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                             <path d="M20 21H4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                         </svg>
-                        <span>Отпустите файлы для загрузки</span>
+                        <span>Drop files to upload</span>
                     </div>
                 </div>
             )}
@@ -293,55 +296,61 @@ export default function Images() {
             <ToolBar>
                 <SearchBar />
                 <div className={styles.container}>
-                    <div className={styles.galleryHeader}>
-                        <div className={styles.galleryTitleGroup}>
-                            <h1>Photos</h1>
-                            {!photosLoading && (
-                                <span className={styles.totalBadge}>
-                                    {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
-                                </span>
-                            )}
-                        </div>
-                    </div>
-
-                    {photosLoading ? (
-                        <div className={styles.loaderWrap}>
-                            <DataPulseLoader width={56} height={56} />
-                        </div>
-                    ) : photos.length === 0 ? (
-                        <div className={styles.emptyState}>
-                            <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                                <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                                <circle cx="8.5" cy="8.5" r="1.5" />
-                                <polyline points="21 15 16 10 5 21" />
-                            </svg>
-                            <p>No photos yet</p>
-                            <span>Upload images, drag & drop here, or press Ctrl+V to paste a screenshot.</span>
-                        </div>
+                    {loading ? (
+                        <FullPageLoader />
                     ) : (
-                        <div className={styles.timeline}>
-                            {monthGroups.map((group) => (
-                                <section key={group.key} className={styles.monthSection}>
-                                    <div className={styles.monthHeader}>
-                                        <h2>{group.label}</h2>
-                                        <span className={styles.monthCount}>{group.items.length}</span>
-                                    </div>
-                                    <div className={styles.photoGrid}>
-                                        {group.items.map(({ file, globalIndex }) => (
-                                            <PhotoTile
-                                                key={file.id}
-                                                file={file}
-                                                onOpen={() => setLightboxIndex(globalIndex)}
-                                                onToggleStar={(e) => {
-                                                    e.stopPropagation();
-                                                    void handleToggleStar(file);
-                                                }}
-                                            />
-                                        ))}
-                                    </div>
-                                </section>
-                            ))}
-                        </div>
+                        <>
+                            <div className={styles.galleryHeader}>
+                                <div className={styles.galleryTitleGroup}>
+                                    <h1>Photos</h1>
+                                    {!photosLoading && (
+                                        <span className={styles.totalBadge}>
+                                            {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
+                                        </span>
+                                    )}
+                                </div>
+                            </div>
+
+                            {photosLoading ? (
+                                <div className={styles.loaderWrap}>
+                                    <DataPulseLoader width={56} height={56} />
+                                </div>
+                            ) : photos.length === 0 ? (
+                                <div className={styles.emptyState}>
+                                    <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                        <circle cx="8.5" cy="8.5" r="1.5" />
+                                        <polyline points="21 15 16 10 5 21" />
+                                    </svg>
+                                    <p>No photos yet</p>
+                                    <span>Upload images, drag &amp; drop here, or press {pasteShortcut} to paste a screenshot.</span>
+                                </div>
+                            ) : (
+                                <div className={styles.timeline}>
+                                    {monthGroups.map((group) => (
+                                        <section key={group.key} className={styles.monthSection}>
+                                            <div className={styles.monthHeader}>
+                                                <h2>{group.label}</h2>
+                                                <span className={styles.monthCount}>{group.items.length}</span>
+                                            </div>
+                                            <div className={styles.photoGrid}>
+                                                {group.items.map(({ file, globalIndex }) => (
+                                                    <PhotoTile
+                                                        key={file.id}
+                                                        file={file}
+                                                        onOpen={() => setLightboxIndex(globalIndex)}
+                                                        onToggleStar={(e) => {
+                                                            e.stopPropagation();
+                                                            void handleToggleStar(file);
+                                                        }}
+                                                    />
+                                                ))}
+                                            </div>
+                                        </section>
+                                    ))}
+                                </div>
+                            )}
+                        </>
                     )}
                 </div>
                 <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />

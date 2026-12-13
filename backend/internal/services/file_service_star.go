@@ -104,7 +104,7 @@ func (s *FileService) EnrichFilesWithStarred(files []models.File, userID uint) (
 		}
 	}
 
-	if len(fileIDs) > 0 {
+	if len(fileIDs) > 0 && s.starredRepo != nil {
 		starredMap, err := s.starredRepo.GetStarredMap(userID, fileIDs)
 		if err != nil {
 			return files, fmt.Errorf("failed to get starred files map: %w", err)
@@ -117,7 +117,7 @@ func (s *FileService) EnrichFilesWithStarred(files []models.File, userID uint) (
 		}
 	}
 
-	if len(folderPaths) > 0 {
+	if len(folderPaths) > 0 && s.starredFolderRepo != nil {
 		starredFolderMap, err := s.starredFolderRepo.GetStarredMap(userID, folderPaths)
 		if err != nil {
 			return files, fmt.Errorf("failed to get starred folders map: %w", err)

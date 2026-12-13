@@ -4,6 +4,8 @@ import { useNavigate } from 'react-router-dom'
 import { fileService } from '../../services/fileService'
 import { authService, USER_UPDATED_EVENT } from '../../services/authService'
 import { useTheme } from '../../contexts/ThemeContext'
+import { normalizePath } from '../../utils/pathUtils'
+import DuplicatesModal from '../duplicatesModal/DuplicatesModal'
 import type { FileMetadata } from '../../types/file'
 import type { User } from '../../types/auth'
 
@@ -19,6 +21,21 @@ type PaletteEntry =
     | { kind: 'file'; file: FileMetadata }
     | { kind: 'action'; action: QuickAction };
 
+interface SpotlightChip {
+    token: string;
+    appendSpace: boolean;
+    title: string;
+}
+
+const SPOTLIGHT_CHIPS: SpotlightChip[] = [
+    { token: 'type:pdf', appendSpace: true, title: 'Filter PDF documents' },
+    { token: 'type:image', appendSpace: true, title: 'Filter images' },
+    { token: '>10mb', appendSpace: true, title: 'Files larger than 10 MB' },
+    { token: 'is:e2ee', appendSpace: true, title: 'End-to-end encrypted files' },
+    { token: 'is:starred', appendSpace: true, title: 'Starred items' },
+    { token: 'in:', appendSpace: false, title: 'Filter inside folder, e.g. in:/Work' },
+];
+
 export default function SearchBar() {
     const [isExpanded, setIsExpanded] = useState(false)
     const [query, setQuery] = useState('')
@@ -27,8 +44,12 @@ export default function SearchBar() {
     const [showDropdown, setShowDropdown] = useState(false)
     const [activeIndex, setActiveIndex] = useState(0)
     const [user, setUser] = useState<User | null>(() => authService.getCachedUser())
+    const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+    const [duplicatesOpen, setDuplicatesOpen] = useState(false)
+
     const containerRef = useRef<HTMLDivElement>(null)
     const inputRef = useRef<HTMLInputElement>(null)
+    const accountMenuRef = useRef<HTMLDivElement>(null)
     const navigate = useNavigate()
     const { theme, toggleTheme } = useTheme()
 
@@ -58,6 +79,13 @@ export default function SearchBar() {
             { id: 'nav-images', label: 'Photos', hint: 'Photo timeline', keywords: 'images photos gallery pictures', run: () => navigate('/images') },
             { id: 'nav-shared', label: 'Shared', hint: 'Links & Drop-Boxes', keywords: 'shared links public dropbox', run: () => navigate('/shared') },
             { id: 'nav-trash', label: 'Deleted', hint: 'Trash & recovery', keywords: 'trash bin deleted recycle', run: () => navigate('/trash') },
+            {
+                id: 'action-duplicates',
+                label: 'Find duplicates (SHA-256)',
+                hint: 'Scan & reclaim duplicate storage',
+                keywords: 'duplicates sha256 cleanup bloat storage',
+                run: () => setDuplicatesOpen(true),
+            },
             { id: 'nav-settings', label: 'Settings', hint: 'Security, 2FA & WebDAV', keywords: 'settings account security 2fa password sessions webdav', run: () => navigate('/settings') },
         ];
         if (user?.role === 'admin') {
@@ -94,10 +122,56 @@ export default function SearchBar() {
         return list;
     }, [results, filteredActions]);
 
+    const queryTokensLower = useMemo(() => {
+        return query
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((t) => t.toLowerCase());
+    }, [query]);
+
+    const handleChipClick = useCallback((chip: SpotlightChip) => {
+        setQuery((prev) => {
+            const trimmed = prev.trim();
+            const parts = trimmed ? trimmed.split(/\s+/) : [];
+            const lowerToken = chip.token.toLowerCase();
+
+            if (chip.token === 'in:') {
+                const alreadyEndsWithIn = trimmed.toLowerCase().endsWith('in:');
+                if (alreadyEndsWithIn) return prev;
+                return trimmed ? `${trimmed} in:` : 'in:';
+            }
+
+            const existingIdx = parts.findIndex((p) => p.toLowerCase() === lowerToken);
+            if (existingIdx !== -1) {
+                const next = parts.filter((_, idx) => idx !== existingIdx).join(' ');
+                return next ? `${next} ` : '';
+            }
+
+            const filtered = chip.token.startsWith('type:')
+                ? parts.filter((p) => !p.toLowerCase().startsWith('type:'))
+                : parts;
+            const next = [...filtered, chip.token].join(' ');
+            return chip.appendSpace ? `${next} ` : next;
+        });
+        setIsExpanded(true);
+        setShowDropdown(true);
+        setActiveIndex(0);
+        requestAnimationFrame(() => {
+            const input = inputRef.current;
+            if (input) {
+                input.focus();
+                const len = input.value.length;
+                input.setSelectionRange(len, len);
+            }
+        });
+    }, []);
+
     useEffect(() => {
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
                 e.preventDefault();
+                setAccountMenuOpen(false);
                 setIsExpanded(true);
                 setShowDropdown(true);
                 setActiveIndex(0);
@@ -105,35 +179,49 @@ export default function SearchBar() {
                     inputRef.current?.focus();
                     inputRef.current?.select();
                 }, 40);
+            } else if (e.key === 'Escape' && accountMenuOpen) {
+                setAccountMenuOpen(false);
             }
         };
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, []);
+    }, [accountMenuOpen]);
 
     useEffect(() => {
-        if (!query.trim()) {
+        const trimmed = query.trim();
+        if (!trimmed) {
             setResults([])
             setLoading(false)
             return
         }
 
+        const controller = new AbortController();
         const timeoutId = setTimeout(async () => {
             setLoading(true)
             try {
-                const files = await fileService.searchFiles(query, 10)
-                setResults(files)
-                setShowDropdown(true)
-                setActiveIndex(0)
+                const files = await fileService.searchFiles(trimmed, 25, controller.signal)
+                if (!controller.signal.aborted) {
+                    setResults(files)
+                    setShowDropdown(true)
+                    setActiveIndex(0)
+                }
             } catch (error) {
+                if (fileService.isAbortError(error) || controller.signal.aborted) {
+                    return
+                }
                 console.error('Search failed:', error)
                 setResults([])
             } finally {
-                setLoading(false)
+                if (!controller.signal.aborted) {
+                    setLoading(false)
+                }
             }
-        }, 250)
+        }, 220)
 
-        return () => clearTimeout(timeoutId)
+        return () => {
+            clearTimeout(timeoutId)
+            controller.abort()
+        }
     }, [query])
 
     useEffect(() => {
@@ -144,11 +232,15 @@ export default function SearchBar() {
 
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
-            if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+            const target = event.target as Node;
+            if (containerRef.current && !containerRef.current.contains(target)) {
                 setShowDropdown(false)
                 if (!query) {
                     setIsExpanded(false)
                 }
+            }
+            if (accountMenuRef.current && !accountMenuRef.current.contains(target)) {
+                setAccountMenuOpen(false)
             }
         }
 
@@ -157,7 +249,18 @@ export default function SearchBar() {
     }, [query])
 
     const handleResultClick = useCallback((file: FileMetadata) => {
-        const folderPath = file.virtual_path || '/'
+        if (file.mime_type === 'inode/directory') {
+            const parentPath = normalizePath(file.virtual_path || '/');
+            const folderPath = normalizePath(
+                parentPath === '/'
+                    ? `/${file.original_name}/`
+                    : `${parentPath}${file.original_name}/`
+            );
+            navigate(`/storage?path=${encodeURIComponent(folderPath)}`);
+            closePalette();
+            return;
+        }
+        const folderPath = normalizePath(file.virtual_path || '/');
         navigate(`/storage?path=${encodeURIComponent(folderPath)}&preview=${file.id}`)
         closePalette()
     }, [navigate, closePalette])
@@ -201,11 +304,13 @@ export default function SearchBar() {
     }
 
     const handleLogout = async () => {
+        setAccountMenuOpen(false);
         await authService.logout()
         window.location.href = '/login'
     }
 
     const getFileBadge = (mimeType: string) => {
+        if (mimeType === 'inode/directory') return 'DIR'
         if (mimeType.startsWith('image/')) return 'IMG'
         if (mimeType.startsWith('video/')) return 'VID'
         if (mimeType.startsWith('audio/')) return 'AUD'
@@ -222,128 +327,307 @@ export default function SearchBar() {
         return path.replace(/^\//, '').replace(/\/$/, '').split('/').pop() || 'Root'
     }
 
+    const userInitials = useMemo(() => {
+        const name = user?.username?.trim() || user?.email?.trim() || '';
+        if (!name) return '0X';
+        return name.slice(0, 2).toUpperCase();
+    }, [user]);
+
+    const hasFoldersInResults = useMemo(
+        () => results.some((r) => r.mime_type === 'inode/directory'),
+        [results]
+    );
+    const hasRegularFilesInResults = useMemo(
+        () => results.some((r) => r.mime_type !== 'inode/directory'),
+        [results]
+    );
+    const resultsSectionLabel =
+        hasFoldersInResults && hasRegularFilesInResults
+            ? `Files & Folders (${results.length})`
+            : hasFoldersInResults
+                ? `Folders (${results.length})`
+                : `Files (${results.length})`;
+
     return (
-        <header className={styles.searchBar}>
-            <div
-                ref={containerRef}
-                className={`${styles.searchContainer} ${isExpanded ? styles.expanded : ''}`}
-            >
-                <svg
-                    className={styles.searchIcon}
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
+        <>
+            <header className={styles.searchBar}>
+                <div
+                    ref={containerRef}
+                    className={`${styles.searchContainer} ${isExpanded ? styles.expanded : ''}`}
                 >
-                    <circle cx="11" cy="11" r="8" />
-                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                </svg>
+                    <svg
+                        className={styles.searchIcon}
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                    >
+                        <circle cx="11" cy="11" r="8" />
+                        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                    </svg>
 
-                <input
-                    ref={inputRef}
-                    className={styles.searchInput}
-                    type="text"
-                    placeholder="Search files, folders, or jump to..."
-                    value={query}
-                    onChange={(e) => {
-                        setQuery(e.target.value)
-                        setShowDropdown(true)
-                        setActiveIndex(0)
-                    }}
-                    onFocus={() => {
-                        setIsExpanded(true)
-                        setShowDropdown(true)
-                    }}
-                    onKeyDown={handleInputKeyDown}
-                />
+                    <input
+                        ref={inputRef}
+                        className={styles.searchInput}
+                        type="text"
+                        placeholder="Search files, folders, or jump to..."
+                        value={query}
+                        onChange={(e) => {
+                            setQuery(e.target.value)
+                            setShowDropdown(true)
+                            setActiveIndex(0)
+                        }}
+                        onFocus={() => {
+                            setIsExpanded(true)
+                            setShowDropdown(true)
+                            setAccountMenuOpen(false)
+                        }}
+                        onKeyDown={handleInputKeyDown}
+                    />
 
-                {isExpanded ? (
-                    <kbd className={styles.keycap}>ESC</kbd>
-                ) : (
-                    <kbd className={styles.keycap}>⌘K</kbd>
-                )}
+                    {isExpanded ? (
+                        <kbd className={styles.keycap}>ESC</kbd>
+                    ) : (
+                        <kbd className={styles.keycap}>⌘K</kbd>
+                    )}
 
-                {showDropdown && isExpanded && (
-                    <div className={styles.resultsDropdown}>
-                        {loading && (
-                            <div className={styles.loadingState}>
-                                <div className={styles.spinner}></div>
-                                <span>Searching...</span>
-                            </div>
-                        )}
-
-                        {!loading && results.length > 0 && (
-                            <>
-                                <div className={styles.resultsHeader}>
-                                    Files ({results.length})
-                                </div>
-                                {results.map((file, idx) => (
-                                    <div
-                                        key={file.id}
-                                        className={`${styles.resultItem} ${activeIndex === idx ? styles.resultItemActive : ''}`}
-                                        onMouseEnter={() => setActiveIndex(idx)}
-                                        onClick={() => handleResultClick(file)}
-                                    >
-                                        <span className={styles.fileIcon}>
-                                            {getFileBadge(file.mime_type)}
-                                        </span>
-                                        <div className={styles.fileInfo}>
-                                            <span className={styles.fileName}>{file.original_name}</span>
-                                            <span className={styles.filePath}>
-                                                in {formatPath(file.virtual_path)} · {fileService.formatFileSize(file.size)}
-                                            </span>
-                                        </div>
-                                    </div>
-                                ))}
-                            </>
-                        )}
-
-                        {!loading && query.trim() && results.length === 0 && filteredActions.length === 0 && (
-                            <div className={styles.emptyState}>
-                                No files or actions found for &ldquo;{query}&rdquo;
-                            </div>
-                        )}
-
-                        {filteredActions.length > 0 && (
-                            <>
-                                <div className={styles.resultsHeader}>
-                                    Quick Actions
-                                </div>
-                                {filteredActions.map((action, aIdx) => {
-                                    const entryIdx = results.length + aIdx;
+                    {showDropdown && isExpanded && (
+                        <div className={styles.resultsDropdown}>
+                            <div className={styles.filterStrip} aria-label="Spotlight search filters">
+                                {SPOTLIGHT_CHIPS.map((chip) => {
+                                    const isActive =
+                                        chip.token === 'in:'
+                                            ? queryTokensLower.some((t) => t.startsWith('in:'))
+                                            : queryTokensLower.includes(chip.token.toLowerCase());
                                     return (
-                                        <div
-                                            key={action.id}
-                                            className={`${styles.resultItem} ${activeIndex === entryIdx ? styles.resultItemActive : ''}`}
-                                            onMouseEnter={() => setActiveIndex(entryIdx)}
-                                            onClick={() => handleActionClick(action)}
+                                        <button
+                                            key={chip.token}
+                                            type="button"
+                                            className={`${styles.filterChip} ${isActive ? styles.filterChipActive : ''}`}
+                                            title={chip.title}
+                                            onMouseDown={(e) => e.preventDefault()}
+                                            onClick={() => handleChipClick(chip)}
                                         >
-                                            <span className={styles.actionIcon}>→</span>
-                                            <div className={styles.fileInfo}>
-                                                <span className={styles.fileName}>{action.label}</span>
-                                                <span className={styles.filePath}>{action.hint}</span>
-                                            </div>
-                                        </div>
+                                            {chip.token}
+                                        </button>
                                     );
                                 })}
-                            </>
-                        )}
-                    </div>
-                )}
-            </div>
+                            </div>
 
-            <button className={styles.logoutButton} onClick={handleLogout}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                    <polyline points="16 17 21 12 16 7" />
-                    <line x1="21" y1="12" x2="9" y2="12" />
-                </svg>
-                <span>Log out</span>
-            </button>
-        </header>
+                            {loading && (
+                                <div className={styles.loadingState}>
+                                    <div className={styles.spinner}></div>
+                                    <span>Searching...</span>
+                                </div>
+                            )}
+
+                            {!loading && results.length > 0 && (
+                                <>
+                                    <div className={styles.resultsHeader}>
+                                        {resultsSectionLabel}
+                                    </div>
+                                    {results.map((file, idx) => {
+                                        const isFolder = file.mime_type === 'inode/directory';
+                                        return (
+                                            <div
+                                                key={file.id}
+                                                className={`${styles.resultItem} ${activeIndex === idx ? styles.resultItemActive : ''}`}
+                                                onMouseEnter={() => setActiveIndex(idx)}
+                                                onClick={() => handleResultClick(file)}
+                                            >
+                                                <span className={`${styles.fileIcon} ${isFolder ? styles.folderIcon : ''}`}>
+                                                    {isFolder ? (
+                                                        <svg
+                                                            width="14"
+                                                            height="14"
+                                                            viewBox="0 0 24 24"
+                                                            fill="none"
+                                                            stroke="currentColor"
+                                                            strokeWidth="2"
+                                                            strokeLinecap="round"
+                                                            strokeLinejoin="round"
+                                                            aria-hidden="true"
+                                                        >
+                                                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                                                        </svg>
+                                                    ) : (
+                                                        getFileBadge(file.mime_type)
+                                                    )}
+                                                </span>
+                                                <div className={styles.fileInfo}>
+                                                    <div className={styles.fileNameRow}>
+                                                        <span className={styles.fileName}>{file.original_name}</span>
+                                                        {isFolder && <span className={styles.dirBadge}>DIR</span>}
+                                                        {file.is_e2ee && <span className={styles.e2eeBadge}>E2EE</span>}
+                                                    </div>
+                                                    <span className={styles.filePath}>
+                                                        {isFolder
+                                                            ? `Folder in ${formatPath(file.virtual_path)}`
+                                                            : `in ${formatPath(file.virtual_path)} · ${fileService.formatFileSize(file.size)}`}
+                                                    </span>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </>
+                            )}
+
+                            {!loading && query.trim() && results.length === 0 && filteredActions.length === 0 && (
+                                <div className={styles.emptyState}>
+                                    No files or actions found for &ldquo;{query}&rdquo;
+                                </div>
+                            )}
+
+                            {filteredActions.length > 0 && (
+                                <>
+                                    <div className={styles.resultsHeader}>
+                                        Quick Actions
+                                    </div>
+                                    {filteredActions.map((action, aIdx) => {
+                                        const entryIdx = results.length + aIdx;
+                                        return (
+                                            <div
+                                                key={action.id}
+                                                className={`${styles.resultItem} ${activeIndex === entryIdx ? styles.resultItemActive : ''}`}
+                                                onMouseEnter={() => setActiveIndex(entryIdx)}
+                                                onClick={() => handleActionClick(action)}
+                                            >
+                                                <span className={styles.actionIcon}>→</span>
+                                                <div className={styles.fileInfo}>
+                                                    <span className={styles.fileName}>{action.label}</span>
+                                                    <span className={styles.filePath}>{action.hint}</span>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </>
+                            )}
+                        </div>
+                    )}
+                </div>
+
+                <div ref={accountMenuRef} className={styles.accountMenuWrap}>
+                    <button
+                        type="button"
+                        className={`${styles.accountTrigger} ${accountMenuOpen ? styles.accountTriggerOpen : ''}`}
+                        onClick={() => {
+                            setAccountMenuOpen((prev) => !prev);
+                            setShowDropdown(false);
+                        }}
+                        aria-haspopup="menu"
+                        aria-expanded={accountMenuOpen}
+                    >
+                        <span className={styles.accountAvatar} aria-hidden="true">
+                            {userInitials}
+                        </span>
+                        <span className={styles.accountName}>
+                            {user?.username || 'Account'}
+                        </span>
+                        <svg
+                            className={`${styles.accountChevron} ${accountMenuOpen ? styles.accountChevronOpen : ''}`}
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                        >
+                            <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                    </button>
+
+                    {accountMenuOpen && (
+                        <div className={styles.accountDropdown} role="menu">
+                            {user && (
+                                <>
+                                    <div className={styles.accountHeader}>
+                                        <span className={styles.accountHeaderName}>{user.username}</span>
+                                        <span className={styles.accountHeaderEmail}>{user.email}</span>
+                                    </div>
+                                    <div className={styles.menuDivider} role="separator" />
+                                </>
+                            )}
+
+                            <button
+                                type="button"
+                                role="menuitem"
+                                className={styles.menuItem}
+                                onClick={() => {
+                                    setAccountMenuOpen(false);
+                                    navigate('/settings');
+                                }}
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                    <circle cx="12" cy="12" r="3" />
+                                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                                </svg>
+                                <span>Settings</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                role="menuitem"
+                                className={styles.menuItem}
+                                onClick={() => {
+                                    setAccountMenuOpen(false);
+                                    setDuplicatesOpen(true);
+                                }}
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                </svg>
+                                <span>Find duplicates</span>
+                            </button>
+
+                            {user?.role === 'admin' && (
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    className={styles.menuItem}
+                                    onClick={() => {
+                                        setAccountMenuOpen(false);
+                                        navigate('/admin');
+                                    }}
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                    </svg>
+                                    <span>Admin Console</span>
+                                </button>
+                            )}
+
+                            <div className={styles.menuDivider} role="separator" />
+
+                            <button
+                                type="button"
+                                role="menuitem"
+                                className={`${styles.menuItem} ${styles.menuItemDanger}`}
+                                onClick={handleLogout}
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                                    <polyline points="16 17 21 12 16 7" />
+                                    <line x1="21" y1="12" x2="9" y2="12" />
+                                </svg>
+                                <span>Log out</span>
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </header>
+
+            <DuplicatesModal
+                isOpen={duplicatesOpen}
+                onClose={() => setDuplicatesOpen(false)}
+            />
+        </>
     )
 }

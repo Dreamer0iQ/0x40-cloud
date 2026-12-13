@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/gin-gonic/gin"
@@ -511,17 +514,18 @@ func (h *FileHandler) SearchFiles(c *gin.Context) {
 	}
 
 	query := c.Query("q")
-	if query == "" {
+	if strings.TrimSpace(query) == "" {
 		c.JSON(http.StatusOK, gin.H{"files": []models.File{}})
 		return
 	}
 
-	limit := 20
+	limit := repositories.DefaultSearchLimit
 	if limitParam := c.Query("limit"); limitParam != "" {
 		if parsedLimit, err := strconv.Atoi(limitParam); err == nil && parsedLimit > 0 {
 			limit = parsedLimit
 		}
 	}
+	limit = repositories.NormalizeSearchLimit(limit)
 
 	files, err := h.fileService.SearchFiles(userID, query, limit)
 	if err != nil {
@@ -533,6 +537,107 @@ func (h *FileHandler) SearchFiles(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"files": files})
+}
+
+func (h *FileHandler) GetDuplicates(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	res, err := h.fileService.FindDuplicates(userID)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
+}
+
+func (h *FileHandler) UpdateFileContent(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+
+	var content []byte
+	contentType := strings.ToLower(strings.TrimSpace(c.ContentType()))
+	if contentType == "application/json" {
+		// Allow extra overhead for JSON string escaping while bounding total memory.
+		maxBody := services.MaxTextEditSize*2 + 64*1024
+		rawBody, readErr := io.ReadAll(io.LimitReader(c.Request.Body, maxBody+1))
+		if readErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+			return
+		}
+		if int64(len(rawBody)) > maxBody {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "content exceeds maximum allowed size (10 MiB)"})
+			return
+		}
+		var req struct {
+			Content *string `json:"content"`
+		}
+		if err := json.Unmarshal(rawBody, &req); err != nil || req.Content == nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "content field is required"})
+			return
+		}
+		content = []byte(*req.Content)
+	} else {
+		rawBody, readErr := io.ReadAll(io.LimitReader(c.Request.Body, services.MaxTextEditSize+1))
+		if readErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+			return
+		}
+		if int64(len(rawBody)) > services.MaxTextEditSize {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "content exceeds maximum allowed size (10 MiB)"})
+			return
+		}
+		content = rawBody
+	}
+
+	updated, err := h.fileService.UpdateTextContent(c.Request.Context(), userID, fileID, content)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, updated)
+}
+
+func (h *FileHandler) CopyFiles(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		FileIDs    []string `json:"file_ids" binding:"required"`
+		TargetPath string   `json:"target_path"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "file_ids is required"})
+		return
+	}
+
+	copied, err := h.fileService.CopyFiles(c.Request.Context(), userID, req.FileIDs, req.TargetPath)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+	if copied == nil {
+		copied = []models.File{}
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"files":  copied,
+		"copied": len(copied),
+	})
 }
 
 func (h *FileHandler) BatchAction(c *gin.Context) {

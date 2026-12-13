@@ -16,6 +16,7 @@ import (
 
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
 )
 
@@ -709,5 +710,106 @@ func TestListAndRevokeTokensOwnerIsolation(t *testing.T) {
 	aliceAfter, err := svc.ListTokens(1)
 	if err != nil || len(aliceAfter) != 0 {
 		t.Fatalf("expected 0 active tokens after revoke, got %+v err=%v", aliceAfter, err)
+	}
+}
+
+func TestTokenService_PreviousMasterKeyAndCryptoServiceFallback(t *testing.T) {
+	ctx := context.Background()
+	masterKey1 := testMasterKey(t)
+	masterKey2 := testMasterKey(t)
+	masterKey3 := testMasterKey(t)
+
+	tokenStore := newMemAPITokenStore()
+	userStore := newMemTokenUserStore(&models.User{
+		ID:       1,
+		Username: "alice",
+		Email:    "alice@example.com",
+		Role:     models.RoleUser,
+		IsActive: true,
+	})
+
+	// 1. Issue a PAT under masterKey1.
+	svc1, err := NewTokenServiceWithStores(tokenStore, userStore, masterKey1)
+	if err != nil {
+		t.Fatalf("svc1: %v", err)
+	}
+	pat1Resp, rawPAT1, err := svc1.CreateToken(1, models.CreateAPITokenRequest{
+		Name:   "Legacy CLI Token",
+		Scopes: []string{models.ScopeFilesRead, models.ScopeDAVRead},
+	})
+	if err != nil {
+		t.Fatalf("CreateToken(v1): %v", err)
+	}
+
+	// 2. Rotate to masterKey2 WITHOUT fallback -> PAT1 is rejected.
+	svc2NoFallback, err := NewTokenServiceWithStores(tokenStore, userStore, masterKey2)
+	if err != nil {
+		t.Fatalf("svc2NoFallback: %v", err)
+	}
+	if _, err := svc2NoFallback.ValidateToken(ctx, rawPAT1); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken without fallback pepper, got %v", err)
+	}
+
+	// 3. Register ENCRYPTION_KEY_PREVIOUS directly -> PAT1 validates via ValidateToken & AuthenticateBasic!
+	if err := svc2NoFallback.SetPreviousMasterKey(masterKey1); err != nil {
+		t.Fatalf("SetPreviousMasterKey: %v", err)
+	}
+	claims, err := svc2NoFallback.ValidateToken(ctx, rawPAT1)
+	if err != nil || claims.TokenID != pat1Resp.ID || claims.UserID != 1 {
+		t.Fatalf("ValidateToken(PAT1 with previous key): claims=%+v err=%v", claims, err)
+	}
+	davClaims, err := svc2NoFallback.AuthenticateBasic(ctx, "alice", rawPAT1)
+	if err != nil || davClaims.TokenID != pat1Resp.ID {
+		t.Fatalf("AuthenticateBasic(PAT1 with previous key): claims=%+v err=%v", davClaims, err)
+	}
+
+	// 4. Issue a second PAT under masterKey2.
+	pat2Resp, rawPAT2, err := svc2NoFallback.CreateToken(1, models.CreateAPITokenRequest{
+		Name:   "V2 Token",
+		Scopes: []string{models.ScopeFilesWrite},
+	})
+	if err != nil {
+		t.Fatalf("CreateToken(v2): %v", err)
+	}
+
+	// 5. Full CryptoService multi-rotation lifecycle: K1 -> K2 -> K3, then restart with ONLY K3 (no ENCRYPTION_KEY_PREVIOUS).
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	keyStore := newMemEncryptionKeyStore()
+	settingsStore := newMemCryptoSettingsStore()
+	dataStore := newMemManifestDataStore()
+
+	cs1 := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
+	if _, _, err := cs1.BootstrapKeyRing(ctx, masterKey1, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(K1): %v", err)
+	}
+	cs2 := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
+	if _, rewrapped, err := cs2.BootstrapKeyRing(ctx, masterKey2, masterKey1); err != nil || !rewrapped {
+		t.Fatalf("BootstrapKeyRing(K1->K2): rewrapped=%v err=%v", rewrapped, err)
+	}
+	cs3 := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
+	if _, rewrapped, err := cs3.BootstrapKeyRing(ctx, masterKey3, masterKey2); err != nil || !rewrapped {
+		t.Fatalf("BootstrapKeyRing(K2->K3): rewrapped=%v err=%v", rewrapped, err)
+	}
+	// Clean restart with ONLY masterKey3 (ENCRYPTION_KEY_PREVIOUS removed from .env!).
+	csRestart := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
+	if _, rewrapped, err := csRestart.BootstrapKeyRing(ctx, masterKey3, nil); err != nil || rewrapped {
+		t.Fatalf("BootstrapKeyRing(K3 clean restart): rewrapped=%v err=%v", rewrapped, err)
+	}
+
+	svc3, err := NewTokenServiceWithStores(tokenStore, userStore, masterKey3)
+	if err != nil {
+		t.Fatalf("svc3: %v", err)
+	}
+	svc3.SetFallbackPeppers(csRestart.FallbackPATPeppers())
+
+	// BOTH PAT1 (from K1) and PAT2 (from K2) must still validate under K3!
+	if c1, err := svc3.ValidateToken(ctx, rawPAT1); err != nil || c1.TokenID != pat1Resp.ID {
+		t.Fatalf("PAT1 failed after K1->K2->K3 rotation: claims=%+v err=%v", c1, err)
+	}
+	if c2, err := svc3.ValidateToken(ctx, rawPAT2); err != nil || c2.TokenID != pat2Resp.ID {
+		t.Fatalf("PAT2 failed after K2->K3 rotation: claims=%+v err=%v", c2, err)
 	}
 }
