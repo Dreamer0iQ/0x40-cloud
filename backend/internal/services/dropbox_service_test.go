@@ -1,0 +1,616 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+)
+
+type mockQuotaProvider struct {
+	userLimit     int64
+	maxUploadSize int64
+}
+
+func (m *mockQuotaProvider) GetUserStorageLimit(uint) int64 { return m.userLimit }
+func (m *mockQuotaProvider) GetMaxUploadSize() int64        { return m.maxUploadSize }
+
+type memDropBoxStore struct {
+	mu     sync.Mutex
+	boxes  map[string]*models.DropBox
+	nextID uint
+}
+
+func newMemDropBoxStore() *memDropBoxStore {
+	return &memDropBoxStore{
+		boxes:  make(map[string]*models.DropBox),
+		nextID: 1,
+	}
+}
+
+func cloneBox(b *models.DropBox) *models.DropBox {
+	cp := *b
+	if b.MaxFiles != nil {
+		v := *b.MaxFiles
+		cp.MaxFiles = &v
+	}
+	if b.ExpiresAt != nil {
+		t := *b.ExpiresAt
+		cp.ExpiresAt = &t
+	}
+	cp.HasPassword = cp.PasswordHash != ""
+	return &cp
+}
+
+func (m *memDropBoxStore) Create(box *models.DropBox) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	box.ID = m.nextID
+	m.nextID++
+	if box.CreatedAt.IsZero() {
+		box.CreatedAt = time.Now()
+	}
+	box.UpdatedAt = box.CreatedAt
+	box.HasPassword = box.PasswordHash != ""
+	m.boxes[box.Token] = cloneBox(box)
+	return nil
+}
+
+func (m *memDropBoxStore) GetByToken(token string) (*models.DropBox, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.boxes[token]
+	if !ok {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return cloneBox(b), nil
+}
+
+func (m *memDropBoxStore) GetByUserID(userID uint) ([]models.DropBox, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []models.DropBox
+	for _, b := range m.boxes {
+		if b.UserID == userID {
+			out = append(out, *cloneBox(b))
+		}
+	}
+	return out, nil
+}
+
+func (m *memDropBoxStore) Update(box *models.DropBox) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.boxes[box.Token]; !ok {
+		return gorm.ErrRecordNotFound
+	}
+	box.UpdatedAt = time.Now()
+	box.HasPassword = box.PasswordHash != ""
+	m.boxes[box.Token] = cloneBox(box)
+	return nil
+}
+
+func (m *memDropBoxStore) Delete(token string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.boxes, token)
+	return nil
+}
+
+func (m *memDropBoxStore) TryReserveUpload(token string, fileSize int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.boxes[token]
+	if !ok || !b.IsActive {
+		return false, nil
+	}
+	if b.ExpiresAt != nil && time.Now().After(*b.ExpiresAt) {
+		return false, nil
+	}
+	if b.MaxFiles != nil && b.UploadCount >= *b.MaxFiles {
+		return false, nil
+	}
+	if b.MaxTotalSize > 0 && b.TotalUploadedBytes+fileSize > b.MaxTotalSize {
+		return false, nil
+	}
+	b.UploadCount++
+	b.TotalUploadedBytes += fileSize
+	return true, nil
+}
+
+func (m *memDropBoxStore) ReleaseUploadReservation(token string, fileSize int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.boxes[token]
+	if !ok {
+		return nil
+	}
+	if b.UploadCount > 0 {
+		b.UploadCount--
+	}
+	if b.TotalUploadedBytes >= fileSize {
+		b.TotalUploadedBytes -= fileSize
+	} else {
+		b.TotalUploadedBytes = 0
+	}
+	return nil
+}
+
+type mockDropBoxUploader struct {
+	mu              sync.Mutex
+	createdFolders  []string
+	lastUserID      uint
+	lastFilename    string
+	lastVirtualPath string
+	uploadErr       error
+}
+
+func (u *mockDropBoxUploader) CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.createdFolders = append(u.createdFolders, joinDirPath(virtualPath, folderName))
+	return &models.File{ID: uuid.New(), UserID: userID, VirtualPath: virtualPath, OriginalName: folderName, MimeType: "inode/directory"}, nil
+}
+
+func (u *mockDropBoxUploader) UploadFileWithPath(_ context.Context, userID uint, fh *multipart.FileHeader, virtualPath, _ string) (*models.File, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.lastUserID = userID
+	u.lastFilename = fh.Filename
+	u.lastVirtualPath = virtualPath
+	if u.uploadErr != nil {
+		return nil, u.uploadErr
+	}
+	return &models.File{
+		ID:           uuid.New(),
+		UserID:       userID,
+		OriginalName: fh.Filename,
+		VirtualPath:  virtualPath,
+		MimeType:     "application/pdf",
+		Size:         fh.Size,
+		CreatedAt:    time.Now(),
+	}, nil
+}
+
+func makeMultipartFileHeader(t *testing.T, filename string, content []byte) *multipart.FileHeader {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(content); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if err := req.ParseMultipartForm(10 << 20); err != nil {
+		t.Fatalf("ParseMultipartForm: %v", err)
+	}
+	_, hdr, err := req.FormFile("file")
+	if err != nil {
+		t.Fatalf("FormFile: %v", err)
+	}
+	return hdr
+}
+
+func TestDropBoxHMACAccessCookie(t *testing.T) {
+	svc := NewDropBoxService(newMemDropBoxStore(), nil, nil, "super-secret-jwt-key-for-testing")
+	otherSvc := NewDropBoxService(newMemDropBoxStore(), nil, nil, "different-secret-key")
+	shareSvc := NewShareService(nil, nil, nil, "super-secret-jwt-key-for-testing")
+
+	token := "abcdef0123456789abcdef0123456789"
+	sig := svc.SignDropBoxAccess(token)
+	if sig == "" {
+		t.Fatalf("expected non-empty HMAC signature")
+	}
+
+	if !svc.VerifyDropBoxAccess(token, sig) {
+		t.Fatalf("expected valid HMAC signature to verify")
+	}
+	if svc.VerifyDropBoxAccess("other-token", sig) {
+		t.Fatalf("expected signature for another token to fail")
+	}
+	if svc.VerifyDropBoxAccess(token, sig+"00") {
+		t.Fatalf("expected tampered signature to fail")
+	}
+	if svc.VerifyDropBoxAccess("", sig) || svc.VerifyDropBoxAccess(token, "") {
+		t.Fatalf("expected empty token or cookie value to fail")
+	}
+	if otherSvc.VerifyDropBoxAccess(token, sig) {
+		t.Fatalf("expected signature with different secret to fail")
+	}
+
+	// Domain separation: share access cookie MUST NOT unlock drop-box with identical token & secret.
+	shareSig := shareSvc.SignShareAccess(token)
+	if svc.VerifyDropBoxAccess(token, shareSig) {
+		t.Fatalf("expected domain-separated share-access HMAC to be rejected by dropbox verifier")
+	}
+}
+
+func TestBurnAfterReadShareConfigEnforcement(t *testing.T) {
+	allowTrue := true
+	allowFalse := false
+	limitFive := 5
+	limitZero := 0
+	limitNeg := -2
+
+	t.Run("burn_after_read forces limit=1 and allow_preview=false", func(t *testing.T) {
+		limit, allowPreview, err := resolveShareOptions(&limitFive, &allowTrue, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if limit == nil || *limit != 1 {
+			t.Fatalf("expected forced limit=1, got %v", limit)
+		}
+		if allowPreview {
+			t.Fatalf("expected forced allow_preview=false")
+		}
+	})
+
+	t.Run("burn_after_read overrides nil limit and default preview", func(t *testing.T) {
+		limit, allowPreview, err := resolveShareOptions(nil, nil, true)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if limit == nil || *limit != 1 {
+			t.Fatalf("expected forced limit=1, got %v", limit)
+		}
+		if allowPreview {
+			t.Fatalf("expected forced allow_preview=false")
+		}
+	})
+
+	t.Run("normal share preserves custom limit and preview setting", func(t *testing.T) {
+		limit, allowPreview, err := resolveShareOptions(&limitFive, &allowFalse, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if limit == nil || *limit != 5 {
+			t.Fatalf("expected limit=5, got %v", limit)
+		}
+		if allowPreview {
+			t.Fatalf("expected allow_preview=false")
+		}
+	})
+
+	t.Run("normal share defaults allow_preview=true and rejects non-positive limits", func(t *testing.T) {
+		limit, allowPreview, err := resolveShareOptions(nil, nil, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if limit != nil || !allowPreview {
+			t.Fatalf("expected nil limit and allow_preview=true, got limit=%v allowPreview=%v", limit, allowPreview)
+		}
+
+		if _, _, err := resolveShareOptions(&limitZero, nil, false); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for limit=0, got %v", err)
+		}
+		if _, _, err := resolveShareOptions(&limitNeg, nil, false); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for limit=-2, got %v", err)
+		}
+	})
+}
+
+func TestFormatDropBoxFilenameAndSenderSanitization(t *testing.T) {
+	t.Run("plain filename without sender", func(t *testing.T) {
+		got, err := FormatDropBoxFilename("signed-contract.pdf", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != "signed-contract.pdf" {
+			t.Fatalf("got %q, want %q", got, "signed-contract.pdf")
+		}
+	})
+
+	t.Run("sender prefix sanitized cleanly", func(t *testing.T) {
+		got, err := FormatDropBoxFilename("invoice.pdf", "  Alice / Bob\\Corp:\x00\n<Inc>  ")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.ContainsAny(got, "/\\\x00\n<>:") {
+			t.Fatalf("sanitized name still contains dangerous characters: %q", got)
+		}
+		if got != "Alice  BobCorpInc - invoice.pdf" {
+			t.Fatalf("got %q, want %q", got, "Alice  BobCorpInc - invoice.pdf")
+		}
+	})
+
+	t.Run("sender consisting only of traversal/separators ignored safely", func(t *testing.T) {
+		for _, bad := range []string{"///", "..", ".", "\x00\r\n", `\\`} {
+			got, err := FormatDropBoxFilename("doc.txt", bad)
+			if err != nil {
+				t.Fatalf("sender=%q unexpected error: %v", bad, err)
+			}
+			if got != "doc.txt" {
+				t.Fatalf("sender=%q got %q, want %q", bad, got, "doc.txt")
+			}
+		}
+	})
+
+	t.Run("sender truncated to 40 runes", func(t *testing.T) {
+		longSender := strings.Repeat("A", 80)
+		cleanSender := SanitizeDropBoxSender(longSender)
+		if utf8.RuneCountInString(cleanSender) != 40 {
+			t.Fatalf("expected 40 runes, got %d", utf8.RuneCountInString(cleanSender))
+		}
+	})
+
+	t.Run("combined sender + filename truncated to 200 runes preserving extension", func(t *testing.T) {
+		longFile := strings.Repeat("x", 190) + ".pdf"
+		got, err := FormatDropBoxFilename(longFile, "Acme Client")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if utf8.RuneCountInString(got) > 200 {
+			t.Fatalf("expected <= 200 runes, got %d", utf8.RuneCountInString(got))
+		}
+		if !strings.HasSuffix(got, ".pdf") {
+			t.Fatalf("expected .pdf extension preserved, got %q", got)
+		}
+	})
+
+	t.Run("dangerous filename rejected", func(t *testing.T) {
+		for _, bad := range []string{"", ".", "..", "../etc/passwd", "a/b.txt", "a\\b.txt", "bad\x00.txt"} {
+			if _, err := FormatDropBoxFilename(bad, "Alice"); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("filename=%q expected ErrInvalidInput, got %v", bad, err)
+			}
+		}
+	})
+}
+
+func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
+	store := newMemDropBoxStore()
+	uploader := &mockDropBoxUploader{}
+	quota := &mockQuotaProvider{maxUploadSize: 50 * 1024 * 1024} // 50 MiB global cap
+	svc := NewDropBoxService(store, uploader, quota, "test-secret")
+
+	t.Run("rejects invalid inputs", func(t *testing.T) {
+		badMaxFiles := 0
+		negSize := int64(-10)
+
+		cases := []models.CreateDropBoxRequest{
+			{Title: "   ", FolderPath: "/"},
+			{Title: strings.Repeat("t", 121), FolderPath: "/"},
+			{Title: "Valid", Description: strings.Repeat("d", 501), FolderPath: "/"},
+			{Title: "Valid", FolderPath: "/../../etc"},
+			{Title: "Valid", FolderPath: "/", MaxFiles: &badMaxFiles},
+			{Title: "Valid", FolderPath: "/", MaxFileSize: &negSize},
+			{Title: "Valid", FolderPath: "/", MaxTotalSize: &negSize},
+		}
+		for i, tc := range cases {
+			if _, err := svc.CreateDropBox(1, tc); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("case %d: expected ErrInvalidInput, got %v", i, err)
+			}
+		}
+	})
+
+	t.Run("creates dropbox with sanitized path, clamped size, bcrypt cost 12, and folder creation", func(t *testing.T) {
+		reqSize := int64(200 * 1024 * 1024) // 200 MiB -> should clamp to 50 MiB global cap
+		maxFiles := 2
+		box, err := svc.CreateDropBox(7, models.CreateDropBoxRequest{
+			Title:       "Client Docs",
+			Description: "Upload signed PDFs",
+			FolderPath:  "/Clients/Acme",
+			Password:    "S3cretPass!",
+			MaxFileSize: &reqSize,
+			MaxFiles:    &maxFiles,
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox failed: %v", err)
+		}
+		if len(box.Token) != 64 {
+			t.Fatalf("expected 64-char hex token, got len=%d", len(box.Token))
+		}
+		if box.FolderPath != "/Clients/Acme/" {
+			t.Fatalf("expected normalized folder_path /Clients/Acme/, got %q", box.FolderPath)
+		}
+		if box.MaxFileSize != 50*1024*1024 {
+			t.Fatalf("expected MaxFileSize clamped to 50 MiB, got %d", box.MaxFileSize)
+		}
+		if box.MaxTotalSize != models.DefaultDropBoxMaxTotalSize {
+			t.Fatalf("expected default MaxTotalSize 1 GiB, got %d", box.MaxTotalSize)
+		}
+		if !box.HasPassword || !box.IsActive {
+			t.Fatalf("expected HasPassword=true and IsActive=true")
+		}
+		cost, err := bcrypt.Cost([]byte(box.PasswordHash))
+		if err != nil || cost != 12 {
+			t.Fatalf("expected bcrypt cost 12, got cost=%d err=%v", cost, err)
+		}
+		if len(uploader.createdFolders) != 2 || uploader.createdFolders[0] != "/Clients/" || uploader.createdFolders[1] != "/Clients/Acme/" {
+			t.Fatalf("expected nested folders created, got %v", uploader.createdFolders)
+		}
+
+		// Public info must NOT leak folder_path or password_hash
+		pubInfo, err := svc.GetPublicDropBoxInfo(box.Token, false)
+		if err != nil {
+			t.Fatalf("GetPublicDropBoxInfo: %v", err)
+		}
+		if !pubInfo.Locked || !pubInfo.HasPassword || pubInfo.RemainingBytes != box.MaxTotalSize {
+			t.Fatalf("unexpected public info: %+v", pubInfo)
+		}
+		rawJSON, err := json.Marshal(pubInfo)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(rawJSON), "Clients") || strings.Contains(string(rawJSON), "folder_path") || strings.Contains(string(rawJSON), "password_hash") {
+			t.Fatalf("public info leaked sensitive fields: %s", string(rawJSON))
+		}
+
+		// Password verification
+		if err := svc.VerifyDropBoxPassword(box.Token, "wrong"); !errors.Is(err, ErrDropBoxInvalidPassword) {
+			t.Fatalf("expected ErrDropBoxInvalidPassword, got %v", err)
+		}
+		if err := svc.VerifyDropBoxPassword(box.Token, "S3cretPass!"); err != nil {
+			t.Fatalf("expected valid password to pass, got %v", err)
+		}
+
+		// Upload rejected while locked
+		fh := makeMultipartFileHeader(t, "contract.pdf", []byte("%PDF-1.4 hello"))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, fh, "Alice"); !errors.Is(err, ErrDropBoxLocked) {
+			t.Fatalf("expected ErrDropBoxLocked when locked, got %v", err)
+		}
+
+		// Upload succeeds when unlocked and prefixes sender
+		receipt, err := svc.UploadToDropBox(context.Background(), box.Token, true, fh, "Alice")
+		if err != nil {
+			t.Fatalf("UploadToDropBox failed: %v", err)
+		}
+		if receipt.OriginalName != "Alice - contract.pdf" {
+			t.Fatalf("expected receipt original_name 'Alice - contract.pdf', got %q", receipt.OriginalName)
+		}
+		if uploader.lastUserID != 7 || uploader.lastVirtualPath != "/Clients/Acme/" {
+			t.Fatalf("upload targeted wrong owner/folder: user=%d path=%q", uploader.lastUserID, uploader.lastVirtualPath)
+		}
+
+		// Upload failure rolls back reservation cleanly
+		uploader.uploadErr = ErrQuotaExceeded
+		fh2 := makeMultipartFileHeader(t, "second.pdf", []byte("%PDF-1.4 second"))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, true, fh2, ""); !errors.Is(err, ErrQuotaExceeded) {
+			t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+		}
+		stored, _ := store.GetByToken(box.Token)
+		if stored.UploadCount != 1 || stored.TotalUploadedBytes != fh.Size {
+			t.Fatalf("reservation was not rolled back after failure: count=%d bytes=%d", stored.UploadCount, stored.TotalUploadedBytes)
+		}
+
+		// Upload 2nd file fills max_files=2 -> subsequent GetPublicDropBoxInfo returns ErrDropBoxLimitReached
+		uploader.uploadErr = nil
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, true, fh2, ""); err != nil {
+			t.Fatalf("2nd UploadToDropBox failed: %v", err)
+		}
+		if _, err := svc.GetPublicDropBoxInfo(box.Token, true); !errors.Is(err, ErrDropBoxLimitReached) {
+			t.Fatalf("expected ErrDropBoxLimitReached after 2/2 uploads, got %v", err)
+		}
+
+		// Owner isolation on toggle & delete
+		if _, err := svc.ToggleDropBox(999, box.Token); !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("expected ErrAccessDenied for non-owner toggle, got %v", err)
+		}
+		toggled, err := svc.ToggleDropBox(7, box.Token)
+		if err != nil || toggled.IsActive {
+			t.Fatalf("expected box paused after toggle, got active=%v err=%v", toggled != nil && toggled.IsActive, err)
+		}
+		if _, err := svc.GetPublicDropBoxInfo(box.Token, true); !errors.Is(err, ErrDropBoxInactive) {
+			t.Fatalf("expected ErrDropBoxInactive when paused, got %v", err)
+		}
+		if err := svc.DeleteDropBox(999, box.Token); !errors.Is(err, ErrAccessDenied) {
+			t.Fatalf("expected ErrAccessDenied for non-owner delete, got %v", err)
+		}
+		if err := svc.DeleteDropBox(7, box.Token); err != nil {
+			t.Fatalf("DeleteDropBox failed: %v", err)
+		}
+		if _, err := svc.GetPublicDropBoxInfo(box.Token, true); !errors.Is(err, ErrDropBoxNotFound) {
+			t.Fatalf("expected ErrDropBoxNotFound after delete, got %v", err)
+		}
+	})
+
+	t.Run("expired dropbox returns ErrDropBoxExpired", func(t *testing.T) {
+		past := time.Now().Add(-1 * time.Hour)
+		box, err := svc.CreateDropBox(1, models.CreateDropBoxRequest{
+			Title:      "Expired Drop",
+			FolderPath: "/",
+			ExpiresAt:  &past,
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox: %v", err)
+		}
+		if _, err := svc.GetPublicDropBoxInfo(box.Token, false); !errors.Is(err, ErrDropBoxExpired) {
+			t.Fatalf("expected ErrDropBoxExpired, got %v", err)
+		}
+	})
+
+	t.Run("enforces max_file_size and remaining max_total_size", func(t *testing.T) {
+		maxFile := int64(10)
+		maxTotal := int64(15)
+		box, err := svc.CreateDropBox(2, models.CreateDropBoxRequest{
+			Title:        "Tight Quota Drop",
+			FolderPath:   "/",
+			MaxFileSize:  &maxFile,
+			MaxTotalSize: &maxTotal,
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox: %v", err)
+		}
+
+		// File exceeding max_file_size (12 > 10)
+		tooBig := makeMultipartFileHeader(t, "big.bin", bytes.Repeat([]byte("a"), 12))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, tooBig, ""); !errors.Is(err, ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge for >max_file_size, got %v", err)
+		}
+
+		// First upload of 8 bytes succeeds (remaining = 7)
+		okFile := makeMultipartFileHeader(t, "ok.bin", bytes.Repeat([]byte("b"), 8))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, okFile, ""); err != nil {
+			t.Fatalf("expected 8-byte upload to succeed, got %v", err)
+		}
+
+		// Second upload of 9 bytes fits max_file_size (<=10) but exceeds remaining max_total_size (8+9=17 > 15)
+		exceedsRemaining := makeMultipartFileHeader(t, "nine.bin", bytes.Repeat([]byte("c"), 9))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, exceedsRemaining, ""); !errors.Is(err, ErrFileTooLarge) {
+			t.Fatalf("expected ErrFileTooLarge when exceeding remaining capacity, got %v", err)
+		}
+
+		// Smaller upload of 7 bytes still fits exactly (8+7=15)
+		exactFit := makeMultipartFileHeader(t, "seven.bin", bytes.Repeat([]byte("d"), 7))
+		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, exactFit, ""); err != nil {
+			t.Fatalf("expected 7-byte upload to succeed, got %v", err)
+		}
+		if _, err := svc.GetPublicDropBoxInfo(box.Token, false); !errors.Is(err, ErrDropBoxLimitReached) {
+			t.Fatalf("expected ErrDropBoxLimitReached once full, got %v", err)
+		}
+	})
+
+	t.Run("atomic max_files=1 allows only one concurrent uploader", func(t *testing.T) {
+		one := 1
+		box, err := svc.CreateDropBox(3, models.CreateDropBoxRequest{
+			Title:      "Single Slot Drop",
+			FolderPath: "/",
+			MaxFiles:   &one,
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox: %v", err)
+		}
+
+		const workers = 8
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		successes := 0
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				fh := makeMultipartFileHeader(t, "race.txt", []byte("hello"))
+				if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, fh, "Tester"); err == nil {
+					mu.Lock()
+					successes++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if successes != 1 {
+			t.Fatalf("expected exactly 1 concurrent upload to succeed for max_files=1, got %d", successes)
+		}
+	})
+}

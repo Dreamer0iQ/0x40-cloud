@@ -154,6 +154,40 @@ func TestCSRFMiddleware(t *testing.T) {
 			t.Fatalf("expected 403 for http Origin against https Host, got %d", rec.Code)
 		}
 	})
+
+	t.Run("public drop-box upload allows same-origin and non-browser while blocking cross-site", func(t *testing.T) {
+		router.POST("/api/public/drop/:token/upload", func(c *gin.Context) {
+			c.JSON(http.StatusCreated, gin.H{"ok": true})
+		})
+
+		// Same-origin browser multipart upload
+		reqSame := httptest.NewRequest(http.MethodPost, "http://api.local/api/public/drop/tok123/upload", nil)
+		reqSame.Header.Set("Sec-Fetch-Site", "same-origin")
+		reqSame.Header.Set("Origin", "http://api.local")
+		recSame := httptest.NewRecorder()
+		router.ServeHTTP(recSame, reqSame)
+		if recSame.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for same-origin drop-box upload, got %d", recSame.Code)
+		}
+
+		// Non-browser client (no Origin or Sec-Fetch-Site)
+		reqCLI := httptest.NewRequest(http.MethodPost, "http://api.local/api/public/drop/tok123/upload", nil)
+		recCLI := httptest.NewRecorder()
+		router.ServeHTTP(recCLI, reqCLI)
+		if recCLI.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for non-browser drop-box upload, got %d", recCLI.Code)
+		}
+
+		// Cross-site browser request blocked
+		reqCross := httptest.NewRequest(http.MethodPost, "http://api.local/api/public/drop/tok123/upload", nil)
+		reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+		reqCross.Header.Set("Origin", "https://evil.example")
+		recCross := httptest.NewRecorder()
+		router.ServeHTTP(recCross, reqCross)
+		if recCross.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-site drop-box upload, got %d", recCross.Code)
+		}
+	})
 }
 
 func TestSecurityHeadersMiddlewareCSP(t *testing.T) {

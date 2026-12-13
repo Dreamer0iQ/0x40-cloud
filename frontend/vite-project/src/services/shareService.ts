@@ -23,6 +23,7 @@ export interface SharedFile {
     user_id: number;
     has_password?: boolean;
     allow_preview?: boolean;
+    burn_after_read?: boolean;
     downloads: number;
     limit?: number | null;
     expires_at?: string | null;
@@ -38,6 +39,7 @@ export interface PublicShareInfo {
     has_password: boolean;
     locked: boolean;
     allow_preview: boolean;
+    burn_after_read?: boolean;
     downloads: number;
     limit?: number | null;
     expires_at?: string | null;
@@ -51,6 +53,7 @@ export interface CreateShareRequest {
     limit?: number;
     expires_at?: string;
     allow_preview?: boolean;
+    burn_after_read?: boolean;
 }
 
 export interface CreateFolderShareRequest extends CreateShareRequest {

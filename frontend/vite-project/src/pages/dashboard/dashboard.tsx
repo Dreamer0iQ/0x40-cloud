@@ -8,6 +8,7 @@ import ManageFiles from '../../elements/manageFiles/manageFiles';
 import Recommendations from '../../elements/recommendations/recommendations';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import StorageWidget from '../../elements/StorageWidget/StorageWidget';
+import { useClipboardUpload } from '../../hooks/useClipboardUpload';
 
 interface DashboardProps {
     onLogout: () => void;
@@ -43,6 +44,12 @@ export default function Dashboard({ onLogout }: DashboardProps) {
         // Обновляем список файлов после загрузки
         setRefreshTrigger(prev => prev + 1);
     };
+
+    useClipboardUpload({
+        currentPath: '/',
+        onUploaded: handleFileUploaded,
+        enabled: !loading,
+    });
 
     const handleDragEnter = (e: React.DragEvent) => {
         e.preventDefault();

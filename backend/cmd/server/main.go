@@ -85,6 +85,7 @@ func main() {
 	starredRepo := repositories.NewStarredFileRepository(db)
 	starredFolderRepo := repositories.NewStarredFolderRepository(db)
 	sharedFileRepo := repositories.NewSharedFileRepository(db)
+	dropBoxRepo := repositories.NewDropBoxRepository(db)
 
 	// Services
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
@@ -121,6 +122,7 @@ func main() {
 
 	activityService := services.NewActivityService(redisClient, fileRepo)
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
+	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
 
 	// Handlers
@@ -129,6 +131,7 @@ func main() {
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
 	uploadHandler := handlers.NewUploadHandler(uploadService)
 	shareHandler := handlers.NewShareHandler(shareService, cfg.Server.CookieSecure)
+	dropBoxHandler := handlers.NewDropBoxHandler(dropBoxService, cfg.Server.CookieSecure)
 
 	// Rate limiters
 	authLimiter := middleware.RateLimitMiddleware(redisClient, "auth", 15, time.Minute)
@@ -139,7 +142,7 @@ func main() {
 	healthHandler := func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":          "ok",
-			"version":         "2.0.0",
+			"version":         "2.1.0",
 			"storage_backend": storageBackend.Name(),
 			"pqc_ready":       true,
 			"message":         "0x40 cloud API is running",
@@ -160,13 +163,17 @@ func main() {
 			auth.GET("/registration-status", authHandler.GetRegistrationStatus)
 		}
 
-		// Public Share endpoints
+		// Public Share & Drop-Box endpoints
 		public := api.Group("/public")
 		{
 			public.GET("/share/:token", publicShareLimiter, shareHandler.GetSharedFile)
 			public.POST("/share/:token/unlock", shareUnlockLimiter, shareHandler.UnlockShare)
 			public.GET("/share/:token/preview", publicShareLimiter, shareHandler.PreviewSharedFile)
 			public.GET("/share/:token/download", publicShareLimiter, shareHandler.DownloadSharedFile)
+
+			public.GET("/drop/:token", publicShareLimiter, dropBoxHandler.GetPublicDropBox)
+			public.POST("/drop/:token/unlock", shareUnlockLimiter, dropBoxHandler.UnlockDropBox)
+			public.POST("/drop/:token/upload", publicShareLimiter, dropBoxHandler.UploadToDropBox)
 		}
 
 		// Protected endpoints (authenticated users)
@@ -188,6 +195,12 @@ func main() {
 			protected.POST("/files/folder/share", shareHandler.CreateFolderShare)
 			protected.GET("/shares", shareHandler.ListShares)
 			protected.DELETE("/shares/:token", shareHandler.RevokeShare)
+
+			// Encrypted Write-Only Drop-Boxes
+			protected.POST("/dropboxes", dropBoxHandler.CreateDropBox)
+			protected.GET("/dropboxes", dropBoxHandler.ListDropBoxes)
+			protected.PATCH("/dropboxes/:token/toggle", dropBoxHandler.ToggleDropBox)
+			protected.DELETE("/dropboxes/:token", dropBoxHandler.DeleteDropBox)
 
 			// Chunked Resumable Uploads (must precede /files/:id)
 			protected.POST("/files/uploads/init", uploadHandler.InitUpload)

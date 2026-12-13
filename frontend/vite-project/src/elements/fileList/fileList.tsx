@@ -8,6 +8,7 @@ import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
 import { useToast } from '../../contexts/toastContext';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import ShareModal from '../shareModal/ShareModal';
+import DropBoxModal from '../dropBoxModal/DropBoxModal';
 
 interface FileListProps {
   refreshTrigger?: number;
@@ -79,6 +80,7 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
   const [newFileName, setNewFileName] = useState('');
   const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [dropBoxFolderPath, setDropBoxFolderPath] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchLoading, setBatchLoading] = useState(false);
 
@@ -507,6 +509,15 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                     <line x1="10" y1="14" x2="21" y2="3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
                 </button>
+                <button
+                  onClick={() => setDropBoxFolderPath(buildFolderPath(folder.original_name))}
+                  title="Create Drop-Box"
+                >
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                    <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                  </svg>
+                </button>
                 <button onClick={() => handleDelete(folder)} title="Delete">
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                     <path d="M3 6H5H21M8 6V4C8 3.46957 8.21071 2.96086 8.58579 2.58579C8.96086 2.21071 9.46957 2 10 2H14C14.5304 2 15.0391 2.21071 15.4142 2.58579C15.7893 2.96086 16 3.46957 16 4V6M19 6V20C19 20.5304 18.7893 21.0391 18.4142 21.4142C18.0391 21.7893 17.5304 22 17 22H7C6.46957 22 5.96086 21.7893 5.58579 21.4142C5.21071 21.0391 5 20.5304 5 20V6H19Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -741,6 +752,12 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
         file={shareTarget?.file ?? null}
         folderPath={shareTarget?.folderPath ?? null}
         folderName={shareTarget?.folderName ?? null}
+      />
+
+      <DropBoxModal
+        isOpen={!!dropBoxFolderPath}
+        onClose={() => setDropBoxFolderPath(null)}
+        defaultFolderPath={dropBoxFolderPath || '/'}
       />
     </div>
   );

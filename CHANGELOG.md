@@ -9,24 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Planned roadmap themes for upcoming v2.x releases:
+### Planned for `v2.2.0` — Native OS & Power-User Access
+- Scoped Personal Access Tokens (`0x40_pat_*`) with fine-grained permissions (`files:rw`, `dav:rw`, `shares:create`)
+- Built-in WebDAV gateway (`/dav/`) over Caddy HTTPS for native mounting in macOS Finder, Windows Explorer, Linux, iOS, Obsidian, and `rclone`
+- Standalone static Go CLI (`0x40`) with Unix pipe uploads (`pg_dump | 0x40 put --share --ttl 1h`) and delta sync (`0x40 sync`)
 
-### Planned for `v2.1.0` — File Experience & Productivity
-- Command Palette (`⌘K` / `Ctrl+K`) and keyboard-first navigation across folders, recent items, and actions
-- Deep search & filtering by folder, MIME type, size, date, and starred status
-- Inline text/code viewer & editor with syntax highlighting
-- WebP/AVIF thumbnail pipeline and smoother drag-and-drop / multi-select workflows
+### Planned for `v2.3.0` — Resilience, PQC Recovery & Zero Vendor Lock-in
+- Copy-on-Write file versioning (`file_versions`) + background janitor (trash auto-purge and orphaned S3 object GC)
+- Instant O(1) Master Key Rotation (DEK re-wrapping without re-uploading S3 ciphertext)
+- Post-quantum hybrid `X25519 + ML-KEM-768` (`crypto/mlkem`) encrypted manifest (`_0x40/manifest.enc`) + offline `0x40 rescue` decryptor (zero vendor lock-in without PostgreSQL)
+- Offline-key Post-Quantum Drop-Boxes and raw-ciphertext `local ↔ s3` migration tool
 
-### Planned for `v2.2.0` — Operations, Observability & Key Lifecycle
-- Prometheus `/metrics` endpoint and ready-to-use Grafana dashboard
-- Non-destructive multi-KEK rotation CLI using the `0X40V2` `kek_id` header field
-- Automated encrypted migration & backup tooling (`local` ↔ `s3`, `s3` ↔ `s3`)
-- Admin audit log stream and OIDC / SSO authentication foundation
+---
 
-### Planned for `v2.3.0` — Hybrid Post-Quantum & Zero-Knowledge Sharing
-- Hybrid `X25519+ML-KEM-768` KEK encapsulation via the frozen `0X40V2` TLV extension header (`ext_header_len`)
-- Optional client-side WebCrypto zero-knowledge public share links (fragment-key decryption in browser)
-- Lightweight WebDAV / S3 read-write gateway bridge for desktop & mobile sync clients
+## [2.1.0] - 2026-12-13
+
+Zero-friction sharing, encrypted write-only file requests, instant clipboard uploads, and a frameless photo timeline & lightbox — with `+0` extra containers and `+0` extra sidebar icons.
+
+### Added
+- **Encrypted Write-Only Drop-Boxes (File Requests)**:
+  - Create write-only upload links targeting any virtual folder (`/api/dropboxes`, managed in `/shared` under the **Drop-Boxes** tab or directly from any folder row).
+  - Public upload portal (`/drop/:token`) with drag-and-drop multi-file queue, optional password unlock (rate-limited, signed `HttpOnly` `dropbox_access_<token>` cookie), optional sender name, per-file size cap, atomic total size & file count limits, expiry, and pause/resume controls.
+  - Every uploaded file is MIME-sniffed, sanitized, encrypted on-the-fly with `0X40V2` AES-256-GCM straight into Local or S3, and thumbnailed asynchronously — uploaders never see existing folder contents.
+- **Burn-After-Read Self-Destructing Shares**:
+  - Toggle **Burn after read** in `ShareModal` to enforce `limit = 1`, disable online previews (`allow_preview = false`, `Accept-Ranges: none`), and atomically delete the share link immediately after the single download completes.
+- **`Ctrl+V` Instant Clipboard Upload + 1-Click Share Toast**:
+  - Paste screenshots or copied files anywhere in `/dashboard`, `/storage`, or `/images` (safely ignored inside text inputs) for immediate encrypted upload with a non-intrusive toast offering a **Copy Share Link (24h)** button (public links are created only on explicit click).
+- **Photo Timeline & Lightbox Gallery (`/images`)**:
+  - Frameless lazy-loaded thumbnail grid grouped cleanly by Month & Year (up to 500 images).
+  - Full-screen `PhotoLightbox` with preloaded adjacent images, keyboard navigation (`←` / `→`, `Esc`, `S` star, `L` share, `I` metadata drawer, `+`/`-`/`0` zoom), touch swipe, and HEIC support.
+
+### Security
+- Enforced `PreflightUpload` + `http.MaxBytesReader` body cap *before* multipart parsing on public Drop-Box uploads to prevent unauthenticated disk/memory DoS.
+- Patched upstream Go module vulnerabilities (`pgx/v5` **GO-2026-5004**, `quic-go` **GO-2026-5676** / **GO-2025-4233**), bringing both `govulncheck ./...` and `npm audit --omit=dev` to **0 vulnerabilities**.
+- Streamlined CI (`ci.yml`) and moved edge multi-arch container publishing to manual `workflow_dispatch`.
 
 ---
 

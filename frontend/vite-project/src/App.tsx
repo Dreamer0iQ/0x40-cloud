@@ -7,6 +7,7 @@ import Images from './pages/images/images';
 import Trash from './pages/trash/trash';
 import SharedFiles from './pages/shared/SharedFiles';
 import DownloadPage from './pages/share/DownloadPage';
+import DropBoxPage from './pages/drop/DropBoxPage';
 import Settings from './pages/settings/Settings';
 import Admin from './pages/admin/Admin';
 import ProtectedRoute from './components/ProtectedRoute';
@@ -80,6 +81,7 @@ function App() {
             } />
 
             <Route path="/share/:token" element={<DownloadPage />} />
+            <Route path="/drop/:token" element={<DropBoxPage />} />
 
             {/* Root redirect */}
             <Route path="/" element={<Navigate to="/dashboard" replace />} />

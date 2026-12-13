@@ -321,6 +321,9 @@ func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
 		if err := tx.Where("user_id = ?", userID).Delete(&models.SharedFile{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.DropBox{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFile{}).Error; err != nil {
 			return err
 		}

@@ -173,10 +173,10 @@ Run `0x40-cloud` anywhere on the host (or download standalone `linux/amd64` & `l
 
 | Release | Theme | Key Capabilities |
 | --- | --- | --- |
-| **`v2.0.0`** *(Current)* | Zero-Trust Core & S3 Gateway | Local + S3 storage, frozen `0X40V2` envelope encryption + `HKDF-SHA256`, chunked uploads, HTTP Range streaming, thumbnails, TOTP 2FA + replay guard, protected shares, Caddy 2.9 auto-HTTPS, multi-arch CI/release |
-| **`v2.1.0`** | File Experience & Productivity | Command Palette (`⌘K`), deep search/filters (type, size, folder, date), inline code/text editor, WebP/AVIF thumbnail pipeline, improved drag-and-drop & multi-select |
-| **`v2.2.0`** | Ops, Observability & Key Lifecycle | Prometheus `/metrics` + Grafana dashboard, non-destructive multi-KEK rotation CLI (`kek_id`), encrypted `local` ↔ `s3` / `s3` ↔ `s3` migration & backup tool, audit logs & OIDC/SSO foundation |
-| **`v2.3.0`** | Hybrid Post-Quantum & ZK Sharing | `0X40V2` TLV hybrid `X25519+ML-KEM-768` KEK wrapping, optional client-side WebCrypto zero-knowledge share links, lightweight WebDAV / S3 bridge |
+| **`v2.0.0`** | Zero-Trust Core & S3 Gateway | Local + S3 storage, frozen `0X40V2` envelope encryption + `HKDF-SHA256`, chunked uploads, HTTP Range streaming, thumbnails, TOTP 2FA + replay guard, protected shares, Caddy 2.9 auto-HTTPS, multi-arch release |
+| **`v2.1.0`** *(Current)* | Zero-Friction Sharing & Media UX | **Drop-Boxes** (encrypted write-only upload links with password/quotas/QR), **Burn-after-read** self-destructing links, **`Ctrl+V` Instant Upload + 1-Click 24h Share**, **Photo Timeline & Lightbox** (`←/→`, zoom, `S`/`L`/`I`) |
+| **`v2.2.0`** | Native OS & Power-User Access | Scoped Personal Access Tokens (`0x40_pat_*`), built-in **WebDAV (`/dav/`)** over Caddy HTTPS (Finder/Explorer/Obsidian/`rclone`), static Go CLI **`0x40`** (`put --share`, `sync`) |
+| **`v2.3.0`** | Resilience, PQC Recovery & Zero Lock-in | CoW file versioning + trash/S3 GC janitor, instant O(1) Master Key Rotation, hybrid **`X25519+ML-KEM-768`** encrypted S3 manifest + offline **`0x40 rescue`** decryptor, offline-key PQ Drop-Boxes, `local ↔ s3` migrator |
 
 ---
 
