@@ -3,7 +3,9 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"strings"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -181,11 +183,31 @@ func (h *DropBoxHandler) UnlockDropBox(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"unlocked": true})
 }
 
-// UploadToDropBox accepts a write-only anonymous multipart upload into an active drop-box,
-// encrypting on-the-fly directly into the owner's configured folder.
+// InitDropBoxUpload pre-allocates an object_key and short-lived HMAC upload_token
+// so browser WASM clients can encrypt files client-side with X25519 + ML-KEM-768
+// before uploading ciphertext to the Drop-Box.
+// POST /api/public/drop/:token/init
+func (h *DropBoxHandler) InitDropBoxUpload(c *gin.Context) {
+	token := c.Param("token")
+	unlocked := h.isDropBoxUnlocked(c, token)
+
+	initResp, err := h.service.InitPreEncryptedUpload(token, unlocked)
+	if err != nil {
+		writeDropBoxError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, initResp)
+}
+
+// UploadToDropBox accepts a write-only anonymous multipart upload into an active drop-box.
+// When X-0x40-PreEncrypted: 1 is set, the server validates and stores the client-side PQ
+// 0X40V2 ciphertext stream untouched without ever seeing plaintext; otherwise it encrypts
+// on-the-fly directly into the owner's configured folder.
 func (h *DropBoxHandler) UploadToDropBox(c *gin.Context) {
 	token := c.Param("token")
 	unlocked := h.isDropBoxUnlocked(c, token)
+	isPreEncrypted := strings.TrimSpace(c.GetHeader("X-0x40-PreEncrypted")) == "1"
 
 	// Enforce active/unlocked status and cap multipart body size BEFORE reading the stream.
 	box, err := h.service.PreflightUpload(token, unlocked)
@@ -195,7 +217,11 @@ func (h *DropBoxHandler) UploadToDropBox(c *gin.Context) {
 	}
 
 	if box.MaxFileSize > 0 {
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, box.MaxFileSize+dropBoxMultipartOverheadBytes)
+		maxBody := box.MaxFileSize + dropBoxMultipartOverheadBytes
+		if isPreEncrypted {
+			maxBody = crypto.EncryptedSizeWithExt(box.MaxFileSize, crypto.DefaultChunkSize, crypto.MaxExtHeaderSize) + dropBoxMultipartOverheadBytes
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBody)
 	}
 
 	fileHeader, err := c.FormFile("file")
@@ -211,7 +237,29 @@ func (h *DropBoxHandler) UploadToDropBox(c *gin.Context) {
 
 	senderName := c.PostForm("sender_name")
 
-	receipt, err := h.service.UploadToDropBox(c.Request.Context(), token, unlocked, fileHeader, senderName)
+	var receipt *models.DropBoxUploadReceipt
+	if isPreEncrypted {
+		uploadToken := strings.TrimSpace(c.PostForm("upload_token"))
+		if uploadToken == "" {
+			uploadToken = strings.TrimSpace(c.GetHeader("X-0x40-Upload-Token"))
+		}
+		originalFilename := c.PostForm("original_filename")
+		originalMime := c.PostForm("original_mime")
+		plaintextSHA256 := c.PostForm("plaintext_sha256")
+		receipt, err = h.service.UploadPreEncryptedToDropBox(
+			c.Request.Context(),
+			token,
+			unlocked,
+			uploadToken,
+			fileHeader,
+			originalFilename,
+			originalMime,
+			plaintextSHA256,
+			senderName,
+		)
+	} else {
+		receipt, err = h.service.UploadToDropBox(c.Request.Context(), token, unlocked, fileHeader, senderName)
+	}
 	if err != nil {
 		writeDropBoxError(c, err)
 		return

@@ -8,6 +8,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // UserStorageUsageRow holds aggregated file usage for a single user.
@@ -440,6 +441,13 @@ func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPre
 	return totalAffected, err
 }
 
+func replacePathPrefixExpr(tx *gorm.DB, column, newPrefix, oldPrefix string) clause.Expr {
+	if tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "sqlite" {
+		return gorm.Expr("? || substr("+column+", length(?) + 1)", newPrefix, oldPrefix)
+	}
+	return gorm.Expr("?::text || substring("+column+" from char_length(?::text) + 1)", newPrefix, oldPrefix)
+}
+
 // RenameFolderPaths atomically updates an explicit folder marker, all descendant
 // virtual_path values, starred folder paths, and folder shares inside a DB transaction.
 func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, parentPath, oldFolderName, newFolderName string) error {
@@ -461,13 +469,13 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 
 		if err := tx.Model(&models.File{}).
 			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
-			Update("virtual_path", gorm.Expr("?::text || substring(virtual_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("virtual_path", replacePathPrefixExpr(tx, "virtual_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
 		if err := tx.Model(&models.StarredFolder{}).
 			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
-			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
@@ -483,7 +491,7 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 		if err := tx.Model(&models.SharedFile{}).
 			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\' AND folder_path != ?",
 				userID, models.ShareTypeFolder, searchPattern, oldPrefix).
-			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
@@ -510,19 +518,19 @@ func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldP
 
 		if err := tx.Model(&models.File{}).
 			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
-			Update("virtual_path", gorm.Expr("?::text || substring(virtual_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("virtual_path", replacePathPrefixExpr(tx, "virtual_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
 		if err := tx.Model(&models.StarredFolder{}).
 			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
-			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
 		if err := tx.Model(&models.SharedFile{}).
 			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\'", userID, models.ShareTypeFolder, searchPattern).
-			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 

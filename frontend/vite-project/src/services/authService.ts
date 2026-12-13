@@ -10,7 +10,21 @@ import type {
     PersonalAccessToken,
     CreateTokenRequest,
     CreateTokenResponse,
+    SetupStatusResponse,
+    SetupInitRequest,
+    SetupInitResponse,
+    AuthProvidersResponse,
+    PasskeyInfo,
 } from '../types/auth';
+import {
+    isWebAuthnSupported,
+    prepareCreationOptions,
+    prepareRequestOptions,
+    serializeAuthenticationCredential,
+    serializeRegistrationCredential,
+    type CredentialCreationOptionsJSON,
+    type CredentialRequestOptionsJSON,
+} from '../utils/webauthn';
 
 export const USER_UPDATED_EVENT = '0x40-user-updated';
 
@@ -18,7 +32,123 @@ const notifyUserUpdated = (user: User | null) => {
     window.dispatchEvent(new CustomEvent(USER_UPDATED_EVENT, { detail: user }));
 };
 
+const getApiBaseUrl = (): string => {
+    const base = api.defaults.baseURL || '/api';
+    return base.endsWith('/') ? base.slice(0, -1) : base;
+};
+
 export const authService = {
+    getSetupStatus: async (): Promise<SetupStatusResponse> => {
+        const response = await api.get<SetupStatusResponse>('/setup/status');
+        return response.data;
+    },
+
+    initSetup: async (data: SetupInitRequest): Promise<User> => {
+        const response = await api.post<SetupInitResponse>('/setup/init', data);
+        if (response.data.user) {
+            authService.setCachedUser(response.data.user);
+        }
+        return response.data.user;
+    },
+
+    getAuthProviders: async (): Promise<AuthProvidersResponse> => {
+        const response = await api.get<AuthProvidersResponse>('/auth/providers');
+        return response.data;
+    },
+
+    getOIDCLoginUrl: (): string => {
+        return `${getApiBaseUrl()}/auth/oidc/login`;
+    },
+
+    forwardAuthLogin: async (): Promise<User> => {
+        const response = await api.post<{ user: User }>('/auth/forward-login');
+        if (response.data.user) {
+            authService.setCachedUser(response.data.user);
+        }
+        return response.data.user;
+    },
+
+    listPasskeys: async (): Promise<PasskeyInfo[]> => {
+        const response = await api.get<{ passkeys?: PasskeyInfo[] } | PasskeyInfo[]>('/auth/passkeys');
+        const data = response.data;
+        if (Array.isArray(data)) return data;
+        return data?.passkeys || [];
+    },
+
+    deletePasskey: async (id: string | number): Promise<void> => {
+        await api.delete(`/auth/passkeys/${encodeURIComponent(String(id))}`);
+    },
+
+    registerPasskey: async (name: string): Promise<PasskeyInfo | undefined> => {
+        if (!isWebAuthnSupported()) {
+            throw new Error('Passkeys (WebAuthn) are not supported in this browser context.');
+        }
+
+        const beginResp = await api.post<
+            (CredentialCreationOptionsJSON | { options: CredentialCreationOptionsJSON }) & {
+                ceremony_id?: string;
+            }
+        >('/auth/passkeys/register/begin');
+
+        const ceremonyId = beginResp.data?.ceremony_id;
+        const creationOptions = prepareCreationOptions(beginResp.data);
+        const credential = await navigator.credentials.create(creationOptions);
+        if (!credential || credential.type !== 'public-key') {
+            throw new Error('Browser did not return a valid passkey credential.');
+        }
+
+        const payload = serializeRegistrationCredential(credential as PublicKeyCredential);
+        const label = name.trim() || 'Passkey';
+        const finishResp = await api.post<{ passkey?: PasskeyInfo } & Partial<PasskeyInfo>>(
+            `/auth/passkeys/register/finish?name=${encodeURIComponent(label)}`,
+            payload,
+            ceremonyId
+                ? { headers: { 'X-WebAuthn-Ceremony-ID': ceremonyId } }
+                : undefined
+        );
+
+        if (finishResp.data?.passkey) {
+            return finishResp.data.passkey;
+        }
+        if (finishResp.data?.id !== undefined) {
+            return finishResp.data as PasskeyInfo;
+        }
+        return undefined;
+    },
+
+    loginWithPasskey: async (email?: string): Promise<User> => {
+        if (!isWebAuthnSupported()) {
+            throw new Error('Passkeys (WebAuthn) are not supported in this browser context.');
+        }
+
+        const trimmedEmail = email?.trim();
+        const beginResp = await api.post<
+            (CredentialRequestOptionsJSON | { options: CredentialRequestOptionsJSON }) & {
+                ceremony_id?: string;
+            }
+        >('/auth/passkeys/login/begin', trimmedEmail ? { email: trimmedEmail } : {});
+
+        const ceremonyId = beginResp.data?.ceremony_id;
+        const requestOptions = prepareRequestOptions(beginResp.data);
+        const credential = await navigator.credentials.get(requestOptions);
+        if (!credential || credential.type !== 'public-key') {
+            throw new Error('Browser did not return a valid passkey assertion.');
+        }
+
+        const payload = serializeAuthenticationCredential(credential as PublicKeyCredential);
+        const finishResp = await api.post<{ user: User }>(
+            '/auth/passkeys/login/finish',
+            payload,
+            ceremonyId
+                ? { headers: { 'X-WebAuthn-Ceremony-ID': ceremonyId } }
+                : undefined
+        );
+        if (finishResp.data.user) {
+            authService.setCachedUser(finishResp.data.user);
+        }
+        return finishResp.data.user;
+    },
+
     register: async (data: RegisterRequest): Promise<User> => {
         const response = await api.post<{ user: User }>('/auth/register', data);
         authService.setCachedUser(response.data.user);
@@ -148,3 +278,4 @@ export const authService = {
         notifyUserUpdated(null);
     },
 };
+

@@ -1071,3 +1071,59 @@
     color: var(--text-tertiary);
     line-height: 1.35;
 }
+
+/* Passkeys (WebAuthn) inline registration row */
+.passkeyAddForm {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+
+    input {
+        flex: 1;
+        min-width: 200px;
+        height: 34px;
+        padding: 0 11px;
+        border-radius: 6px;
+        border: 1px solid var(--border-secondary);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-family: inherit;
+        font-size: 13px;
+        outline: none;
+        transition: border-color 0.15s ease;
+
+        &::placeholder {
+            color: var(--text-muted);
+        }
+
+        &:hover {
+            border-color: var(--border-hover);
+        }
+
+        &:focus {
+            border-color: var(--text-primary);
+        }
+    }
+}
+
+.passkeyIconWrap {
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.passkeyRowLeft {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+

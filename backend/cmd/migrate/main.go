@@ -132,12 +132,14 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 			Env: getEnv("ENV", "production"),
 		},
 		Database: config.DatabaseConfig{
-			Host:     getEnv("DB_HOST", "localhost"),
-			Port:     getEnv("DB_PORT", "5432"),
-			User:     getEnv("DB_USER", "postgres"),
-			Password: getEnv("DB_PASSWORD", ""),
-			DBName:   getEnv("DB_NAME", "0x40_cloud"),
-			SSLMode:  getEnv("DB_SSLMODE", "disable"),
+			Driver:     getEnv("DB_DRIVER", "postgres"),
+			SQLitePath: getEnv("DB_SQLITE_PATH", "./data/0x40.db"),
+			Host:       getEnv("DB_HOST", "localhost"),
+			Port:       getEnv("DB_PORT", "5432"),
+			User:       getEnv("DB_USER", "postgres"),
+			Password:   getEnv("DB_PASSWORD", ""),
+			DBName:     getEnv("DB_NAME", "0x40_cloud"),
+			SSLMode:    getEnv("DB_SSLMODE", "disable"),
 		},
 	}
 

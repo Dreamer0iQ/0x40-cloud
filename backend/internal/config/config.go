@@ -14,28 +14,37 @@ import (
 )
 
 type Config struct {
-	Server   ServerConfig
-	Database DatabaseConfig
-	Redis    RedisConfig
-	JWT      JWTConfig
-	CORS     CORSConfig
-	Storage  StorageConfig
-	Auth     AuthConfig
+	Server      ServerConfig
+	Database    DatabaseConfig
+	Redis       RedisConfig
+	JWT         JWTConfig
+	CORS        CORSConfig
+	Storage     StorageConfig
+	Auth        AuthConfig
+	OIDC        OIDCConfig
+	ForwardAuth ForwardAuthConfig
+	WebAuthn    WebAuthnConfig
+	Metrics     MetricsConfig
+	SPA         SPAConfig
 }
 
 type ServerConfig struct {
 	Port         string
 	Env          string
 	CookieSecure string // "auto" | "true" | "false"
+	MetricsToken string
+	SPADir       string
 }
 
 type DatabaseConfig struct {
-	Host     string
-	Port     string
-	User     string
-	Password string
-	DBName   string
-	SSLMode  string
+	Driver     string // "postgres" | "sqlite"
+	SQLitePath string
+	Host       string
+	Port       string
+	User       string
+	Password   string
+	DBName     string
+	SSLMode    string
 }
 
 type RedisConfig struct {
@@ -81,6 +90,47 @@ type StorageConfig struct {
 
 type AuthConfig struct {
 	DisableRegistration bool
+}
+
+type OIDCConfig struct {
+	IssuerURL    string
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+	DisplayName  string
+	AutoRegister bool
+}
+
+func (c OIDCConfig) Enabled() bool {
+	return c.IssuerURL != "" && c.ClientID != "" && c.ClientSecret != ""
+}
+
+type ForwardAuthConfig struct {
+	Header       string
+	EmailHeader  string
+	TrustedCIDRs []string
+}
+
+func (c ForwardAuthConfig) Enabled() bool {
+	return c.Header != "" && len(c.TrustedCIDRs) > 0
+}
+
+type WebAuthnConfig struct {
+	RPDisplayName string
+	RPID          string
+	RPOrigins     []string
+}
+
+func (c WebAuthnConfig) Enabled() bool {
+	return c.RPID != ""
+}
+
+type MetricsConfig struct {
+	Token string
+}
+
+type SPAConfig struct {
+	Dir string
 }
 
 // ParseEncryptionKey parses a 256-bit (32-byte) encryption key from either
@@ -194,28 +244,41 @@ func Load() *Config {
 		}
 	}
 
-	rawOrigins := getEnv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,http://localhost")
-	origins := make([]string, 0)
-	for _, o := range strings.Split(rawOrigins, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			origins = append(origins, o)
-		}
+	dbDriver := strings.ToLower(strings.TrimSpace(getEnv("DB_DRIVER", "postgres")))
+	if dbDriver != "postgres" && dbDriver != "sqlite" {
+		log.Fatalf("CRITICAL: DB_DRIVER must be 'postgres' or 'sqlite', got %q", dbDriver)
 	}
+
+	rawOrigins := getEnv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,http://localhost")
+	origins := splitCSV(rawOrigins)
+
+	redisHost := "localhost"
+	if v, ok := os.LookupEnv("REDIS_HOST"); ok {
+		redisHost = strings.TrimSpace(v)
+	} else if strings.EqualFold(strings.TrimSpace(os.Getenv("CACHE_DRIVER")), "memory") {
+		redisHost = ""
+	}
+
+	metricsToken := strings.TrimSpace(getEnv("METRICS_TOKEN", ""))
+	spaDir := strings.TrimSpace(getEnv("SPA_DIR", ""))
 
 	return &Config{
 		Server: ServerConfig{
 			Port:         getEnv("PORT", "8080"),
 			Env:          getEnv("ENV", "development"),
 			CookieSecure: strings.ToLower(getEnv("COOKIE_SECURE", "auto")),
+			MetricsToken: metricsToken,
+			SPADir:       spaDir,
 		},
 		Database: DatabaseConfig{
-			Host:     getEnv("DB_HOST", "localhost"),
-			Port:     getEnv("DB_PORT", "5432"),
-			User:     getEnv("DB_USER", "postgres"),
-			Password: getEnv("DB_PASSWORD", ""),
-			DBName:   getEnv("DB_NAME", "0x40_cloud"),
-			SSLMode:  getEnv("DB_SSLMODE", "disable"),
+			Driver:     dbDriver,
+			SQLitePath: getEnv("DB_SQLITE_PATH", "./data/0x40.db"),
+			Host:       getEnv("DB_HOST", "localhost"),
+			Port:       getEnv("DB_PORT", "5432"),
+			User:       getEnv("DB_USER", "postgres"),
+			Password:   getEnv("DB_PASSWORD", ""),
+			DBName:     getEnv("DB_NAME", "0x40_cloud"),
+			SSLMode:    getEnv("DB_SSLMODE", "disable"),
 		},
 		JWT: JWTConfig{
 			Secret:     jwtSecret,
@@ -239,7 +302,7 @@ func Load() *Config {
 			S3:                         s3Cfg,
 		},
 		Redis: RedisConfig{
-			Host:     getEnv("REDIS_HOST", "localhost"),
+			Host:     redisHost,
 			Port:     getEnv("REDIS_PORT", "6379"),
 			Password: getEnv("REDIS_PASSWORD", ""),
 			DB:       getEnvAsInt("REDIS_DB", 0),
@@ -247,7 +310,42 @@ func Load() *Config {
 		Auth: AuthConfig{
 			DisableRegistration: getEnvAsBool("DISABLE_REGISTRATION", false),
 		},
+		OIDC: OIDCConfig{
+			IssuerURL:    strings.TrimSpace(getEnv("OIDC_ISSUER_URL", "")),
+			ClientID:     strings.TrimSpace(getEnv("OIDC_CLIENT_ID", "")),
+			ClientSecret: strings.TrimSpace(getEnv("OIDC_CLIENT_SECRET", "")),
+			RedirectURL:  strings.TrimSpace(getEnv("OIDC_REDIRECT_URL", "")),
+			DisplayName:  strings.TrimSpace(getEnv("OIDC_DISPLAY_NAME", "SSO")),
+			AutoRegister: getEnvAsBool("OIDC_AUTO_REGISTER", true),
+		},
+		ForwardAuth: ForwardAuthConfig{
+			Header:       strings.TrimSpace(getEnv("TRUSTED_PROXY_AUTH_HEADER", "")),
+			EmailHeader:  strings.TrimSpace(getEnv("TRUSTED_PROXY_EMAIL_HEADER", "")),
+			TrustedCIDRs: splitCSV(getEnv("TRUSTED_PROXY_CIDRS", "")),
+		},
+		WebAuthn: WebAuthnConfig{
+			RPDisplayName: strings.TrimSpace(getEnv("WEBAUTHN_RP_DISPLAY_NAME", "0x40 Cloud")),
+			RPID:          strings.TrimSpace(getEnv("WEBAUTHN_RP_ID", "")),
+			RPOrigins:     splitCSV(getEnv("WEBAUTHN_RP_ORIGINS", "")),
+		},
+		Metrics: MetricsConfig{
+			Token: metricsToken,
+		},
+		SPA: SPAConfig{
+			Dir: spaDir,
+		},
 	}
+}
+
+func splitCSV(raw string) []string {
+	items := make([]string, 0)
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }
 
 func getEnv(key, defaultValue string) string {

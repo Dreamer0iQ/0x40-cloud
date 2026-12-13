@@ -23,6 +23,7 @@ import DropBoxModal from '../dropBoxModal/DropBoxModal';
 import VersionHistoryModal from '../versionHistoryModal/VersionHistoryModal';
 import MoveCopyModal from '../moveCopyModal/MoveCopyModal';
 import FileInspector from '../fileInspector/FileInspector';
+import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
 
 interface FileListProps {
   refreshTrigger?: number;
@@ -249,6 +250,7 @@ export default function FileList({
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [newFileName, setNewFileName] = useState('');
   const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
+  const [decryptFile, setDecryptFile] = useState<FileMetadata | null>(null);
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [dropBoxFolderPath, setDropBoxFolderPath] = useState<string | null>(null);
   const [historyFile, setHistoryFile] = useState<FileMetadata | null>(null);
@@ -373,16 +375,14 @@ export default function FileList({
 
     lastConsumedPreviewRef.current = previewFileId;
     if (file.is_e2ee) {
-      addToast(
-        'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
-        'info'
-      );
+      setDecryptFile(file);
+      setFocusedKey(`file:${file.id}`);
     } else {
       setPreviewFile(file);
       setFocusedKey(`file:${file.id}`);
     }
     onPreviewConsumed?.();
-  }, [previewFileId, loading, files, addToast, onPreviewConsumed]);
+  }, [previewFileId, loading, files, onPreviewConsumed]);
 
   // Sorted folders & files (folders always grouped above files)
   const sortedFolders = useMemo(() => {
@@ -836,10 +836,7 @@ export default function FileList({
   const handlePreview = useCallback(
     async (file: FileMetadata) => {
       if (file.is_e2ee) {
-        addToast(
-          'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
-          'info'
-        );
+        setDecryptFile(file);
         return;
       }
       // Video, audio, images, and PDFs stream natively with HTTP Range 206 - no size cap!
@@ -856,7 +853,7 @@ export default function FileList({
       }
       setPreviewFile(file);
     },
-    [addToast, confirm, handleDownload]
+    [confirm, handleDownload]
   );
 
   const handleToggleInspectorForItem = useCallback(
@@ -963,6 +960,7 @@ export default function FileList({
       // Suppress when any local modal/menu/rename is active
       if (
         previewFile ||
+        decryptFile ||
         shareTarget ||
         dropBoxFolderPath ||
         historyFile ||
@@ -1098,6 +1096,7 @@ export default function FileList({
     loading,
     allItems,
     previewFile,
+    decryptFile,
     shareTarget,
     dropBoxFolderPath,
     historyFile,
@@ -1202,7 +1201,7 @@ export default function FileList({
       >
         {isTrash ? (
           <>
-            {!isFolder && !item.is_e2ee && (
+            {!isFolder && (
               <button
                 type="button"
                 role="menuitem"
@@ -1213,12 +1212,21 @@ export default function FileList({
                 }}
               >
                 <span className={styles.menuIcon} aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                    <circle cx="12" cy="12" r="3" />
-                  </svg>
+                  {item.is_e2ee ? (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                      <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                    </svg>
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  )}
                 </span>
-                <span className={styles.menuLabel}>Preview</span>
+                <span className={styles.menuLabel}>
+                  {item.is_e2ee ? 'Decrypt in browser' : 'Preview'}
+                </span>
               </button>
             )}
             <button
@@ -1297,6 +1305,11 @@ export default function FileList({
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                   </svg>
+                ) : item.is_e2ee ? (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                    <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                  </svg>
                 ) : (
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
@@ -1304,7 +1317,9 @@ export default function FileList({
                   </svg>
                 )}
               </span>
-              <span className={styles.menuLabel}>{isFolder ? 'Open' : 'Preview'}</span>
+              <span className={styles.menuLabel}>
+                {isFolder ? 'Open' : item.is_e2ee ? 'Decrypt in browser' : 'Preview'}
+              </span>
               <kbd className={styles.menuKbd}>↵</kbd>
             </button>
 
@@ -2397,7 +2412,15 @@ export default function FileList({
         onOpenVersions={mode !== 'trash' ? (item) => setHistoryFile(item) : undefined}
         onToggleStar={mode !== 'trash' ? (item) => void toggleStarredItem(item) : undefined}
         onDelete={(item) => void handleDelete(item)}
+        onDecryptInBrowser={(item) => setDecryptFile(item)}
       />
+
+      {decryptFile && (
+        <PQDecryptModal
+          file={decryptFile}
+          onClose={() => setDecryptFile(null)}
+        />
+      )}
 
       {previewFile && (
         <FilePreview

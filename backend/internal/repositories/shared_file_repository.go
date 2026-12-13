@@ -1,6 +1,8 @@
 package repositories
 
 import (
+	"time"
+
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -61,7 +63,7 @@ func (r *SharedFileRepository) DeleteByFileIDs(fileIDs []uuid.UUID) error {
 // is within its download limit and has not expired, eliminating TOCTOU races.
 func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error) {
 	res := r.db.Model(&models.SharedFile{}).
-		Where(`token = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > NOW())`, token).
+		Where(`token = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > ?)`, token, time.Now()).
 		UpdateColumn("downloads", gorm.Expr("downloads + 1"))
 	if res.Error != nil {
 		return false, res.Error

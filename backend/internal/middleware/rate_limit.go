@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -26,28 +27,94 @@ end
 return {current, ttl}
 `)
 
+type memRateLimitEntry struct {
+	count     int64
+	expiresAt time.Time
+}
+
+type memRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]memRateLimitEntry
+	window  time.Duration
+	lastGC  time.Time
+}
+
+func newMemRateLimiter(window time.Duration) *memRateLimiter {
+	return &memRateLimiter{
+		entries: make(map[string]memRateLimitEntry),
+		window:  window,
+		lastGC:  time.Now(),
+	}
+}
+
+func (l *memRateLimiter) hit(key string) (count int64, ttlMs int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	if len(l.entries) > 1024 && now.Sub(l.lastGC) >= l.window {
+		for k, e := range l.entries {
+			if !now.Before(e.expiresAt) {
+				delete(l.entries, k)
+			}
+		}
+		l.lastGC = now
+	}
+
+	entry, ok := l.entries[key]
+	if !ok || !now.Before(entry.expiresAt) {
+		entry = memRateLimitEntry{
+			count:     1,
+			expiresAt: now.Add(l.window),
+		}
+	} else {
+		entry.count++
+	}
+	l.entries[key] = entry
+
+	remainingMs := entry.expiresAt.Sub(now).Milliseconds()
+	if remainingMs < 1 {
+		remainingMs = 1
+	}
+	return entry.count, remainingMs
+}
+
 func RateLimitMiddleware(redisClient *redis.Client, prefix string, limit int, window time.Duration) gin.HandlerFunc {
 	windowMs := window.Milliseconds()
 	if windowMs <= 0 {
 		windowMs = 1000
 	}
 
+	var memLimiter *memRateLimiter
+	if redisClient == nil && limit > 0 && window > 0 {
+		memLimiter = newMemRateLimiter(window)
+	}
+
 	return func(c *gin.Context) {
-		if redisClient == nil || limit <= 0 || window <= 0 {
+		if limit <= 0 || window <= 0 {
 			c.Next()
 			return
 		}
 
 		key := fmt.Sprintf("ratelimit:%s:%s", prefix, c.ClientIP())
-		vals, err := rateLimitScript.Run(c.Request.Context(), redisClient, []string{key}, windowMs).Int64Slice()
-		if err != nil || len(vals) < 2 {
-			// Fail open gracefully if Redis experiences a transient error.
-			c.Next()
-			return
-		}
 
-		count := vals[0]
-		ttlMs := vals[1]
+		var (
+			count int64
+			ttlMs int64
+		)
+
+		if redisClient != nil {
+			vals, err := rateLimitScript.Run(c.Request.Context(), redisClient, []string{key}, windowMs).Int64Slice()
+			if err != nil || len(vals) < 2 {
+				// Fail open gracefully if Redis experiences a transient error.
+				c.Next()
+				return
+			}
+			count = vals[0]
+			ttlMs = vals[1]
+		} else {
+			count, ttlMs = memLimiter.hit(key)
+		}
 
 		remaining := int64(limit) - count
 		if remaining < 0 {

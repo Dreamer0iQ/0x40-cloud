@@ -1,6 +1,8 @@
 package repositories
 
 import (
+	"time"
+
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"gorm.io/gorm"
 )
@@ -56,10 +58,11 @@ func (r *DropBoxRepository) Delete(token string) error {
 // TryReserveUpload atomically reserves an upload slot and byte quota in a single SQL UPDATE,
 // enforcing is_active, expires_at, max_files, and max_total_size without TOCTOU races.
 func (r *DropBoxRepository) TryReserveUpload(token string, fileSize int64) (bool, error) {
+	now := time.Now()
 	res := r.db.Model(&models.DropBox{}).
 		Where(
-			`token = ? AND is_active = true AND (expires_at IS NULL OR expires_at > NOW()) AND (max_files IS NULL OR upload_count < max_files) AND (max_total_size <= 0 OR total_uploaded_bytes + ? <= max_total_size)`,
-			token, fileSize,
+			`token = ? AND is_active = true AND (expires_at IS NULL OR expires_at > ?) AND (max_files IS NULL OR upload_count < max_files) AND (max_total_size <= 0 OR total_uploaded_bytes + ? <= max_total_size)`,
+			token, now, fileSize,
 		).
 		Updates(map[string]any{
 			"upload_count":         gorm.Expr("upload_count + 1"),
@@ -77,7 +80,7 @@ func (r *DropBoxRepository) ReleaseUploadReservation(token string, fileSize int6
 	return r.db.Model(&models.DropBox{}).
 		Where("token = ?", token).
 		Updates(map[string]any{
-			"upload_count":         gorm.Expr("GREATEST(upload_count - 1, 0)"),
-			"total_uploaded_bytes": gorm.Expr("GREATEST(total_uploaded_bytes - ?, 0)", fileSize),
+			"upload_count":         gorm.Expr("CASE WHEN upload_count > 0 THEN upload_count - 1 ELSE 0 END"),
+			"total_uploaded_bytes": gorm.Expr("CASE WHEN total_uploaded_bytes > ? THEN total_uploaded_bytes - ? ELSE 0 END", fileSize, fileSize),
 		}).Error
 }

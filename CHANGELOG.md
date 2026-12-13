@@ -11,6 +11,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.5.0] - 2026-12-13
+
+15-second **Single-Container All-in-One** deployment (`SQLite WAL` + in-memory cache + `//go:embed` SPA + First-Run Setup Wizard), **True Browser WASM Post-Quantum E2EE** (`X25519 + ML-KEM-768` + 1-click `.0x40enc` browser decrypt + Zero-Knowledge `#key=` share links), **OIDC/SSO + ForwardAuth + Passkeys (WebAuthn)**, **Tamper-Evident Hash-Chained Audit Log**, `/readyz`, and Prometheus `/metrics`.
+
+### Added
+- **Single-Container All-in-One (`Dockerfile.aio`, `docker-compose.aio.yml`, `-tags embedspa`)**:
+  - Pure-Go **SQLite WAL** database driver (`DB_DRIVER=sqlite`, `CGO_ENABLED=0`, `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`) alongside PostgreSQL, with dialect-portable Spotlight search, Storage stats, Duplicates, Folder moves, and Share/Drop-Box atomic counters.
+  - **Zero-Redis In-Memory Cache Mode**: leaving `REDIS_HOST=""` (or `CACHE_DRIVER=memory`) seamlessly activates thread-safe in-memory rate limiting, chunked upload session tracking, 2FA challenges/lockouts, WebDAV auth lockouts, and recent activity.
+  - **`//go:embed` SPA & Auto-Bootstrapping Secrets (`entrypoint-aio.sh`)**: single binary serves the entire web UI + API + WebDAV on `:8080`, persisting auto-generated `JWT_SECRET` & `ENCRYPTION_KEY` in `/data/.0x40-secrets.env` (`chmod 600`) when unset.
+  - **First-Run Web Setup Wizard (`/setup`, `/api/setup/status`, `POST /api/setup/init`)**: atomic first-admin creation & instance configuration that permanently locks with `409 Conflict` once initialized.
+- **True Browser WebAssembly Post-Quantum & Zero-Knowledge E2EE (`0x40-crypto.wasm`)**:
+  - Compiled `backend/internal/crypto` (`0X40V2` AES-256-GCM + `X25519 + ML-KEM-768` NIST FIPS 203) to lazy-loaded WebAssembly (`0x40-crypto.wasm` + `wasm_exec.js`, strict `'wasm-unsafe-eval'` CSP).
+  - **Client-Side PQ Drop-Boxes (`POST /api/public/drop/:token/init` + `X-0x40-PreEncrypted: 1`)**: browsers encrypt uploads locally with the recipient's `0x40_pqpub_...` key before uploading; server validates the `0X40V2` header, TLV hybrid KEM, recipient fingerprint, and exact ciphertext length without ever seeing plaintext.
+  - **1-Click In-Browser `.0x40enc` Decryptor (`PQDecryptModal`)**: decrypt PQ E2EE files right inside the File Inspector or Explorer using an offline `0x40_pqsec_...` key or `recovery-kit.txt` (held strictly in tab memory), with SHA-256 verification, inline image/PDF/text preview, and local save.
+  - **Zero-Knowledge `#key=` Share Links (`POST /api/shares/zk`)**: encrypt files in-browser with a random 256-bit key stored strictly in the URL `#key=` fragment (never transmitted to the server), auto-decrypted client-side in `DownloadPage` with preview, download, password lock, and Burn-After-Read support.
+  - **Local Browser PQ Keygen**: Admin → Crypto & Maintenance now generates `X25519 + ML-KEM-768` recovery keypairs 100% locally in WebAssembly so private keys never touch the server.
+- **OIDC / SSO, Fail-Closed ForwardAuth & Passkeys (WebAuthn)**:
+  - **Pure-Go OIDC Discovery + PKCE (`S256`) + JWKS (`RS256` / `ES256`)**: works out of the box with Pocket ID, Authentik, Authelia, Keycloak, and Zitadel (`/api/auth/providers`, `/api/auth/oidc/login`, `/api/auth/oidc/callback`).
+  - **Fail-Closed Reverse-Proxy ForwardAuth (`/api/auth/forward-login`)**: validates direct TCP `RemoteAddr` against `TRUSTED_PROXY_CIDRS` (never trusting spoofable `X-Forwarded-For`) before accepting `TRUSTED_PROXY_AUTH_HEADER`.
+  - **FIDO2 / WebAuthn Passkeys (`github.com/go-webauthn/webauthn`)**: register & manage hardware keys / Touch ID / Windows Hello in Settings → Security & 2FA, and sign in passwordlessly (email-scoped or discoverable/usernameless) from `/login`.
+- **Tamper-Evident Hash-Chained Audit Log & Production Observability**:
+  - Append-only `audit_logs` table chaining every security event via `SHA-256(prev_hash || ts || actor || action || target || metadata)` with `GET /api/admin/audit`, `GET /api/admin/audit/verify`, `GET /api/auth/audit`, and a new **Audit Log** tab in Admin with 1-click cryptographic chain verification.
+  - Deep readiness probe `GET /readyz` (pings DB, Storage backend, and Redis/memory cache) and zero-dependency Prometheus exposition endpoint `GET /metrics` (guarded by `METRICS_TOKEN` or loopback/RFC1918).
+
+---
+
 ## [2.4.0] - 2026-12-13
 
 Critical reliability & security fixes, full **Dropbox × Linear** File Explorer UX, Spotlight operator search, SHA-256 Duplicate Inspector, inline CoW Markdown/code editor, and 100% air-gapped self-hosted typography (`Inter` + `JetBrains Mono`).

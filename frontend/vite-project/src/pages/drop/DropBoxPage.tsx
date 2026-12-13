@@ -3,17 +3,21 @@ import { useParams } from 'react-router-dom';
 import { dropboxService } from '../../services/dropboxService';
 import type { PublicDropBoxInfo } from '../../services/dropboxService';
 import { fileService } from '../../services/fileService';
+import { wasmCrypto } from '../../utils/wasmCrypto';
 import Logo from '../../elements/Logo/Logo';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useTheme } from '../../contexts/ThemeContext';
 import styles from './dropBoxPage.module.scss';
+
+const MAX_CLIENT_WASM_BYTES = 100 * 1024 * 1024; // 100 MiB browser RAM cap
 
 interface QueueItem {
     id: string;
     name: string;
     size: number;
     percent: number;
-    status: 'queued' | 'uploading' | 'done' | 'error';
+    status: 'queued' | 'encrypting' | 'uploading' | 'done' | 'error';
+    statusNote?: string;
     error?: string;
 }
 
@@ -107,6 +111,7 @@ export default function DropBoxPage() {
         let localUploadCount = dropBox.upload_count;
         const maxFileBytes = dropBox.max_file_size;
         const maxFilesLimit = dropBox.max_files;
+        const canClientPQ = Boolean(dropBox.is_pq_encrypted && dropBox.pq_public_key);
 
         for (const { item, file } of batch) {
             // Quick client-side pre-checks for instant feedback
@@ -151,30 +156,107 @@ export default function DropBoxPage() {
                 continue;
             }
 
-            setQueue((prev) =>
-                prev.map((q) => (q.id === item.id ? { ...q, status: 'uploading', percent: 0 } : q))
-            );
-
             try {
-                const receipt = await dropboxService.uploadToDropBox(
-                    token,
-                    file,
-                    (percent) => {
-                        setQueue((prev) =>
-                            prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
+                let receipt;
+
+                if (canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? { ...q, status: 'encrypting', percent: 0, statusNote: 'Encrypting in browser...' }
+                                : q
+                        )
+                    );
+
+                    const initRes = await dropboxService.initPreEncryptedUpload(token);
+                    const plainBytes = new Uint8Array(await file.arrayBuffer());
+                    const targetPubKey = initRes.pq_public_key || dropBox.pq_public_key!;
+                    let encResult;
+                    try {
+                        encResult = await wasmCrypto.encryptPQFile(
+                            plainBytes,
+                            targetPubKey,
+                            initRes.object_key
                         );
-                    },
-                    senderName
-                );
+                    } finally {
+                        plainBytes.fill(0);
+                    }
+
+                    const ctBuffer = new Uint8Array(encResult.ciphertext);
+                    const encryptedBlob = new Blob([ctBuffer], { type: 'application/octet-stream' });
+
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? { ...q, status: 'uploading', percent: 0, statusNote: 'Uploading ciphertext...' }
+                                : q
+                        )
+                    );
+
+                    receipt = await dropboxService.uploadPreEncryptedToDropBox(
+                        token,
+                        encryptedBlob,
+                        {
+                            uploadToken: initRes.upload_token,
+                            originalFilename: file.name,
+                            originalMime: file.type || 'application/octet-stream',
+                            plaintextSha256: encResult.plaintextSha256,
+                            plaintextSize: file.size,
+                            senderName,
+                        },
+                        (percent) => {
+                            setQueue((prev) =>
+                                prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
+                            );
+                        }
+                    );
+                } else {
+                    const fallbackNote =
+                        canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
+                            ? 'File exceeds 100 MiB browser limit — using server-side PQ encapsulation'
+                            : undefined;
+
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? { ...q, status: 'uploading', percent: 0, statusNote: fallbackNote }
+                                : q
+                        )
+                    );
+
+                    receipt = await dropboxService.uploadToDropBox(
+                        token,
+                        file,
+                        (percent) => {
+                            setQueue((prev) =>
+                                prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
+                            );
+                        },
+                        senderName
+                    );
+                }
 
                 const uploadedSize = receipt.size ?? file.size;
                 localRemaining = Math.max(0, localRemaining - uploadedSize);
                 localUploadCount += 1;
 
+                const doneNote =
+                    canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES
+                        ? 'Encrypted in browser · X25519 + ML-KEM-768'
+                        : canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
+                          ? 'Sealed server-side with recipient PQ key (>100 MiB)'
+                          : undefined;
+
                 setQueue((prev) =>
                     prev.map((q) =>
                         q.id === item.id
-                            ? { ...q, name: receipt.original_name || q.name, status: 'done', percent: 100 }
+                            ? {
+                                  ...q,
+                                  name: receipt.original_name || q.name,
+                                  status: 'done',
+                                  percent: 100,
+                                  statusNote: doneNote,
+                              }
                             : q
                     )
                 );
@@ -190,11 +272,13 @@ export default function DropBoxPage() {
                 );
             } catch (err: unknown) {
                 const msg =
-                    (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                    (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
+                        ?.error ||
+                    (err as { message?: string })?.message ||
                     'Upload failed';
                 setQueue((prev) =>
                     prev.map((q) =>
-                        q.id === item.id ? { ...q, status: 'error', error: msg } : q
+                        q.id === item.id ? { ...q, status: 'error', statusNote: undefined, error: msg } : q
                     )
                 );
             }
@@ -248,6 +332,8 @@ export default function DropBoxPage() {
         ((dropBox.max_files > 0 && dropBox.upload_count >= dropBox.max_files) ||
             (dropBox.max_total_size > 0 && dropBox.remaining_bytes <= 0));
 
+    const isClientSidePQ = Boolean(dropBox?.is_pq_encrypted && dropBox?.pq_public_key);
+
     const metaItems: string[] = [];
     if (dropBox && !dropBox.locked) {
         metaItems.push(`Max ${fileService.formatFileSize(dropBox.max_file_size)}`);
@@ -260,9 +346,11 @@ export default function DropBoxPage() {
         }
     }
 
-    const techFooterText = dropBox?.is_pq_encrypted
-        ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
-        : '0X40V2 · AES-256-GCM';
+    const techFooterText = isClientSidePQ
+        ? `WASM E2EE · X25519 + ML-KEM-768${dropBox?.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+        : dropBox?.is_pq_encrypted
+          ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+          : '0X40V2 · AES-256-GCM';
 
     return (
         <div className={styles.container}>
@@ -377,6 +465,20 @@ export default function DropBoxPage() {
                             </div>
                         </div>
 
+                        {isClientSidePQ && (
+                            <div className={styles.pqWasmBanner}>
+                                <div className={styles.pqWasmTitleRow}>
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                    </svg>
+                                    <span>Client-Side Post-Quantum E2EE · X25519 + ML-KEM-768</span>
+                                </div>
+                                <p className={styles.pqWasmSub}>
+                                    Files are encrypted in your browser via WebAssembly before upload. Even the server never sees plaintext.
+                                </p>
+                            </div>
+                        )}
+
                         <div className={styles.senderField}>
                             <label htmlFor="dropbox-sender">
                                 Your name <span className={styles.optionalTag}>(optional)</span>
@@ -440,9 +542,11 @@ export default function DropBoxPage() {
                                         {isDragging ? 'Drop files to upload' : 'Drop files here or click to browse'}
                                     </span>
                                     <span className={styles.dropZoneSub}>
-                                        {dropBox.is_pq_encrypted
-                                            ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
-                                            : 'Files are encrypted immediately. Other uploaded files remain private.'}
+                                        {isClientSidePQ
+                                            ? 'Sealed locally in your browser to the recipient’s offline PQ key (files >100 MiB fall back to server-side PQ encapsulation).'
+                                            : dropBox.is_pq_encrypted
+                                              ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
+                                              : 'Files are encrypted immediately. Other uploaded files remain private.'}
                                     </span>
                                 </>
                             )}
@@ -472,6 +576,9 @@ export default function DropBoxPage() {
                                                             Uploaded
                                                         </span>
                                                     )}
+                                                    {item.status === 'encrypting' && (
+                                                        <span className={styles.statusEncrypting}>Encrypting…</span>
+                                                    )}
                                                     {item.status === 'uploading' && (
                                                         <span className={styles.statusUploading}>{item.percent}%</span>
                                                     )}
@@ -485,13 +592,17 @@ export default function DropBoxPage() {
                                             </div>
                                             <div className={styles.queueMetaRow}>
                                                 <span className={styles.queueSize}>{fileService.formatFileSize(item.size)}</span>
-                                                {item.error && <span className={styles.queueErrorText}>{item.error}</span>}
+                                                {item.error ? (
+                                                    <span className={styles.queueErrorText}>{item.error}</span>
+                                                ) : item.statusNote ? (
+                                                    <span className={styles.queueNoteText}>{item.statusNote}</span>
+                                                ) : null}
                                             </div>
-                                            {(item.status === 'uploading' || item.status === 'done') && (
+                                            {(item.status === 'encrypting' || item.status === 'uploading' || item.status === 'done') && (
                                                 <div className={styles.progressTrack}>
                                                     <div
-                                                        className={`${styles.progressFill} ${item.status === 'done' ? styles.progressDone : ''}`}
-                                                        style={{ width: `${item.percent}%` }}
+                                                        className={`${styles.progressFill} ${item.status === 'done' ? styles.progressDone : item.status === 'encrypting' ? styles.progressEncrypting : ''}`}
+                                                        style={{ width: item.status === 'encrypting' ? '35%' : `${item.percent}%` }}
                                                     />
                                                 </div>
                                             )}
@@ -514,4 +625,5 @@ export default function DropBoxPage() {
         </div>
     );
 }
+
 

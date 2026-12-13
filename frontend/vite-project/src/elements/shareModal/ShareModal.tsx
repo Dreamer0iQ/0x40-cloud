@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
+import api from '../../api/axios';
 import { shareService } from '../../services/shareService';
 import type { SharedFile } from '../../services/shareService';
+import { wasmCrypto } from '../../utils/wasmCrypto';
 import styles from './shareModal.module.scss';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/toastContext';
@@ -16,6 +18,8 @@ interface ShareModalProps {
 
 type ExpiryPreset = '1h' | '24h' | '7d' | '30d' | 'never';
 
+const MAX_ZK_SHARE_BYTES = 100 * 1024 * 1024; // 100 MiB browser RAM cap
+
 const EXPIRY_OPTIONS: Array<{ key: ExpiryPreset; label: string; hours: number | null }> = [
     { key: '1h', label: '1h', hours: 1 },
     { key: '24h', label: '24h', hours: 24 },
@@ -24,32 +28,49 @@ const EXPIRY_OPTIONS: Array<{ key: ExpiryPreset; label: string; hours: number | 
     { key: 'never', label: 'Never', hours: null },
 ];
 
+function generateObjectUuid(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export default function ShareModal({ isOpen, onClose, file, folderPath, folderName }: ShareModalProps) {
     const [loading, setLoading] = useState(false);
+    const [zkStatus, setZkStatus] = useState<string | null>(null);
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [downloadLimit, setDownloadLimit] = useState<string>('');
     const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('never');
     const [allowPreview, setAllowPreview] = useState(true);
     const [burnAfterRead, setBurnAfterRead] = useState(false);
+    const [zeroKnowledge, setZeroKnowledge] = useState(false);
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
     const { addToast } = useToast();
 
     const isFolder = !file && !!folderPath;
+    const canUseZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
     const targetTitle = file ? file.original_name : folderName || folderPath || 'Folder';
 
     useEffect(() => {
         if (isOpen) {
             setShareUrl(null);
             setCreatedShare(null);
+            setZkStatus(null);
             setPassword('');
             setShowPassword(false);
             setDownloadLimit('');
             setExpiryPreset('never');
             setAllowPreview(true);
             setBurnAfterRead(false);
+            setZeroKnowledge(false);
             setCopied(false);
         }
     }, [isOpen, file?.id, folderPath]);
@@ -69,6 +90,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
 
     const handleSubmit = async () => {
         setLoading(true);
+        setZkStatus(null);
         try {
             const parsedLimit = downloadLimit.trim() ? parseInt(downloadLimit, 10) : undefined;
             const limit = burnAfterRead
@@ -82,6 +104,48 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             if (chosenExpiry && chosenExpiry.hours !== null) {
                 const date = new Date(Date.now() + chosenExpiry.hours * 3600 * 1000);
                 expiresAt = date.toISOString();
+            }
+
+            if (zeroKnowledge && canUseZK && file) {
+                setZkStatus('Fetching file for browser encryption...');
+                const dlResp = await api.get<ArrayBuffer>(
+                    `/files/${encodeURIComponent(file.id)}/download`,
+                    { responseType: 'arraybuffer' }
+                );
+                const plainBytes = new Uint8Array(dlResp.data);
+                const objectKey = `zk/${generateObjectUuid()}.enc`;
+
+                setZkStatus('Re-encrypting in browser via WebAssembly...');
+                let encResult;
+                try {
+                    encResult = await wasmCrypto.encryptZKFile(plainBytes, objectKey);
+                } finally {
+                    plainBytes.fill(0);
+                }
+
+                setZkStatus('Uploading encrypted ciphertext...');
+                const encryptedBlob = new Blob([new Uint8Array(encResult.ciphertext)], {
+                    type: 'application/octet-stream',
+                });
+
+                const response = await shareService.createZKShare(encryptedBlob, {
+                    object_key: objectKey,
+                    original_name: file.original_name,
+                    mime_type: file.mime_type || 'application/octet-stream',
+                    size: file.size,
+                    ...(password.trim() ? { password: password.trim() } : {}),
+                    ...(expiresAt ? { expires_at: expiresAt } : {}),
+                    ...(chosenExpiry?.hours ? { expires_in_hours: chosenExpiry.hours } : {}),
+                    ...(limit ? { download_limit: limit } : {}),
+                    allow_preview: burnAfterRead ? false : allowPreview,
+                    burn_after_read: burnAfterRead,
+                });
+
+                const url = `${window.location.origin}/share/${response.token}#key=${encodeURIComponent(encResult.keyB64)}`;
+                setCreatedShare(response);
+                setShareUrl(url);
+                addToast('Zero-Knowledge share link created', 'success');
+                return;
             }
 
             const payload = {
@@ -103,11 +167,14 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
         } catch (error: unknown) {
             console.error('Failed to create share:', error);
             const msg =
-                (error as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                (error as { response?: { data?: { error?: string } }; message?: string })?.response?.data
+                    ?.error ||
+                (error as { message?: string })?.message ||
                 'Failed to create share link';
             addToast(msg, 'error');
         } finally {
             setLoading(false);
+            setZkStatus(null);
         }
     };
 
@@ -135,6 +202,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     };
 
     const isBurnResult = !!(createdShare?.burn_after_read ?? burnAfterRead);
+    const isZkResult = !!(createdShare?.is_zk ?? (zeroKnowledge && canUseZK));
 
     return (
         <div className={styles.overlay} onClick={onClose}>
@@ -142,7 +210,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
                         <span className={styles.typeBadge}>{isFolder ? 'Folder' : 'File'}</span>
-                        <h2 title={targetTitle}>Share "{targetTitle}"</h2>
+                        <h2 title={targetTitle}>Share &ldquo;{targetTitle}&rdquo;</h2>
                     </div>
                     <button className={styles.closeButton} onClick={onClose} aria-label="Close">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -154,6 +222,27 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 {!shareUrl ? (
                     <>
                         <div className={styles.content}>
+                            {canUseZK && (
+                                <label className={`${styles.toggleRow} ${zeroKnowledge ? styles.zkRowActive : ''}`}>
+                                    <div className={styles.toggleInfo}>
+                                        <span className={styles.toggleTitle}>
+                                            Zero-Knowledge Link (<code className={styles.inlineCode}>#key=</code>)
+                                        </span>
+                                        <span className={styles.toggleDesc}>
+                                            Re-encrypts in your browser. The key stays in the URL <code className={styles.inlineCode}>#fragment</code> and is never sent to the server.
+                                        </span>
+                                    </div>
+                                    <input
+                                        type="checkbox"
+                                        checked={zeroKnowledge}
+                                        onChange={(e) => setZeroKnowledge(e.target.checked)}
+                                        disabled={loading}
+                                        className={styles.toggleInput}
+                                    />
+                                    <span className={`${styles.toggleTrack} ${styles.zkTrack}`} />
+                                </label>
+                            )}
+
                             <div className={styles.field}>
                                 <label htmlFor="share-password">Password Protection (optional)</label>
                                 <div className={styles.inputWrap}>
@@ -164,6 +253,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                         value={password}
                                         onChange={(e) => setPassword(e.target.value)}
                                         autoComplete="new-password"
+                                        disabled={loading}
                                     />
                                     {password && (
                                         <button
@@ -187,6 +277,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                             type="button"
                                             className={`${styles.presetBtn} ${expiryPreset === opt.key ? styles.presetActive : ''}`}
                                             onClick={() => setExpiryPreset(opt.key)}
+                                            disabled={loading}
                                         >
                                             {opt.label}
                                         </button>
@@ -203,6 +294,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     type="checkbox"
                                     checked={burnAfterRead}
                                     onChange={(e) => handleToggleBurnAfterRead(e.target.checked)}
+                                    disabled={loading}
                                     className={styles.toggleInput}
                                 />
                                 <span className={`${styles.toggleTrack} ${styles.burnTrack}`} />
@@ -217,28 +309,37 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     placeholder="Unlimited"
                                     value={downloadLimit}
                                     onChange={(e) => setDownloadLimit(e.target.value)}
-                                    disabled={burnAfterRead}
+                                    disabled={burnAfterRead || loading}
                                 />
                             </div>
 
-                            <label className={`${styles.toggleRow} ${burnAfterRead ? styles.toggleDisabled : ''}`}>
-                                <div className={styles.toggleInfo}>
-                                    <span className={styles.toggleTitle}>Allow Online Preview</span>
-                                    <span className={styles.toggleDesc}>Visitors can view media and documents before downloading</span>
+                            {!zeroKnowledge && (
+                                <label className={`${styles.toggleRow} ${burnAfterRead ? styles.toggleDisabled : ''}`}>
+                                    <div className={styles.toggleInfo}>
+                                        <span className={styles.toggleTitle}>Allow Online Preview</span>
+                                        <span className={styles.toggleDesc}>Visitors can view media and documents before downloading</span>
+                                    </div>
+                                    <input
+                                        type="checkbox"
+                                        checked={allowPreview}
+                                        onChange={(e) => setAllowPreview(e.target.checked)}
+                                        disabled={burnAfterRead || loading}
+                                        className={styles.toggleInput}
+                                    />
+                                    <span className={styles.toggleTrack} />
+                                </label>
+                            )}
+
+                            {zkStatus && (
+                                <div className={styles.zkStatusBar}>
+                                    <span className={styles.zkDot} aria-hidden="true" />
+                                    <span>{zkStatus}</span>
                                 </div>
-                                <input
-                                    type="checkbox"
-                                    checked={allowPreview}
-                                    onChange={(e) => setAllowPreview(e.target.checked)}
-                                    disabled={burnAfterRead}
-                                    className={styles.toggleInput}
-                                />
-                                <span className={styles.toggleTrack} />
-                            </label>
+                            )}
                         </div>
 
                         <div className={styles.actions}>
-                            <button type="button" className={styles.cancelButton} onClick={onClose}>
+                            <button type="button" className={styles.cancelButton} onClick={onClose} disabled={loading}>
                                 Cancel
                             </button>
                             <button
@@ -247,7 +348,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 onClick={handleSubmit}
                                 disabled={loading}
                             >
-                                {loading ? 'Creating...' : 'Create Link'}
+                                {loading ? (zeroKnowledge ? 'Encrypting...' : 'Creating...') : zeroKnowledge ? 'Encrypt & Create Link' : 'Create Link'}
                             </button>
                         </div>
                     </>
@@ -267,6 +368,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                         </div>
 
                         <div className={styles.metaPills}>
+                            {isZkResult && (
+                                <span className={`${styles.pill} ${styles.zkPill}`}>Zero-Knowledge (#key=)</span>
+                            )}
                             {isBurnResult && (
                                 <span className={`${styles.pill} ${styles.burnPill}`}>Burn after read</span>
                             )}
@@ -283,10 +387,18 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     Max {createdShare.limit} download{createdShare.limit === 1 ? '' : 's'}
                                 </span>
                             )}
-                            <span className={styles.pill}>
-                                {allowPreview && !isBurnResult ? 'Preview on' : 'Download only'}
-                            </span>
+                            {!isZkResult && (
+                                <span className={styles.pill}>
+                                    {allowPreview && !isBurnResult ? 'Preview on' : 'Download only'}
+                                </span>
+                            )}
                         </div>
+
+                        {isZkResult && (
+                            <p className={styles.zkNotice}>
+                                Save the full URL including <code>#key=</code>. The decryption key stays in the URL fragment and cannot be recovered by the server.
+                            </p>
+                        )}
 
                         <div className={styles.linkGroup}>
                             <input readOnly value={shareUrl} onFocus={(e) => e.currentTarget.select()} />
@@ -306,3 +418,4 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
         </div>
     );
 }
+

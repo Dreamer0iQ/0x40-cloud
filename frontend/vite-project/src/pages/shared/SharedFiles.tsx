@@ -135,9 +135,9 @@ export default function SharedFiles() {
 
     const getShareName = (share: SharedFile) => {
         if (share.share_type === 'folder') {
-            return share.folder_name || share.folder_path || 'Folder';
+            return share.folder_name || share.folder_path || share.name || 'Folder';
         }
-        return share.file?.original_name || 'Unknown file';
+        return share.file?.original_name || share.zk_file_name || share.name || 'Unknown file';
     };
 
     const copyUrl = async (url: string) => {

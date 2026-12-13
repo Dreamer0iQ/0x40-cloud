@@ -11,8 +11,11 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/glebarez/sqlite"
 	"github.com/pquerna/otp/totp"
+	"gorm.io/gorm"
 )
 
 type memAuthUserStore struct {
@@ -278,5 +281,126 @@ func TestBackupCode_PreviousEncryptionKeyAndCryptoServiceFallback(t *testing.T) 
 
 	if err := authAfterRestart.Disable2FA(1, "RotatePass!456", backupCodes[2]); err != nil {
 		t.Fatalf("expected Disable2FA to succeed using rotated legacy backup code after removing ENCRYPTION_KEY_PREVIOUS: %v", err)
+	}
+}
+
+func TestAuthService_InMemory2FAAndIssueSessionForUser(t *testing.T) {
+	ctx := context.Background()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	masterKey := makeTestMasterKey(0x77)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "super-secret-jwt-key-for-wave-b-testing-32bytes+",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: masterKey,
+		},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	// nil redisClient -> full in-memory fallback!
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+
+	pwHash, err := appcrypto.HashPassword("ValidPass!999")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "carol",
+		Email:    "carol@example.com",
+		Password: pwHash,
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("userRepo.Create: %v", err)
+	}
+
+	// 1. IssueSessionForUser creates a DB session and valid JWT token.
+	authResp, token, err := authSvc.IssueSessionForUser(user, "TestAgent/1.0", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser: %v", err)
+	}
+	if token == "" || authResp == nil || authResp.Token != token || authResp.User.Username != "carol" {
+		t.Fatalf("unexpected IssueSessionForUser response: resp=%+v token=%q", authResp, token)
+	}
+	claims, err := authSvc.ValidateSessionToken(ctx, token)
+	if err != nil || claims.UserID != user.ID || claims.Role != models.RoleAdmin {
+		t.Fatalf("ValidateSessionToken: claims=%+v err=%v", claims, err)
+	}
+
+	// Logout revokes the session both in DB and in-memory fast-path revocation cache.
+	if err := authSvc.Logout(ctx, claims.SessionID); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, token); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("expected ErrInvalidToken after Logout, got %v", err)
+	}
+
+	// 2. Enable 2FA and test full Login -> CompleteLogin2FA flow with nil Redis.
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	totpCode, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, totpCode)
+	if err != nil {
+		t.Fatalf("VerifyAndEnable2FA: %v", err)
+	}
+
+	// Login triggers 2FA challenge stored in memory.
+	loginResp, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "carol@example.com",
+		Password: "ValidPass!999",
+	}, "TestAgent/1.0", "127.0.0.1")
+	if err != nil || !loginResp.Requires2FA || loginResp.ChallengeToken == "" {
+		t.Fatalf("expected Requires2FA challenge, got resp=%+v err=%v", loginResp, err)
+	}
+
+	// Replaying the same TOTP code used during VerifyAndEnable2FA must be rejected by in-memory replay cache.
+	if _, err := authSvc.CompleteLogin2FA(ctx, loginResp.ChallengeToken, totpCode, "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("expected replayed TOTP code to fail with ErrInvalid2FACode, got %v", err)
+	}
+
+	// 4 more wrong attempts (total 5) trigger ErrTooMany2FAAttempts and invalidate the challenge.
+	for i := 0; i < 3; i++ {
+		if _, err := authSvc.CompleteLogin2FA(ctx, loginResp.ChallengeToken, "000000", "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrInvalid2FACode) {
+			t.Fatalf("bad code %d: expected ErrInvalid2FACode, got %v", i+2, err)
+		}
+	}
+	if _, err := authSvc.CompleteLogin2FA(ctx, loginResp.ChallengeToken, "000000", "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("5th bad code: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+
+	// Fresh challenge completes cleanly using a backup code and cannot be reused.
+	loginResp2, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "carol@example.com",
+		Password: "ValidPass!999",
+	}, "TestAgent/1.0", "127.0.0.1")
+	if err != nil || !loginResp2.Requires2FA {
+		t.Fatalf("Login #2: resp=%+v err=%v", loginResp2, err)
+	}
+	finalAuth, err := authSvc.CompleteLogin2FA(ctx, loginResp2.ChallengeToken, backupCodes[0], "TestAgent/1.0", "127.0.0.1")
+	if err != nil || finalAuth.Token == "" {
+		t.Fatalf("CompleteLogin2FA with backup code: resp=%+v err=%v", finalAuth, err)
+	}
+	if _, err := authSvc.CompleteLogin2FA(ctx, loginResp2.ChallengeToken, backupCodes[1], "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrInvalid2FAChallenge) {
+		t.Fatalf("reusing consumed challenge: expected ErrInvalid2FAChallenge, got %v", err)
 	}
 }

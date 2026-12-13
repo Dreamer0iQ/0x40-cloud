@@ -39,6 +39,7 @@ export interface PublicDropBoxInfo {
     has_password: boolean;
     locked: boolean;
     is_pq_encrypted?: boolean;
+    pq_public_key?: string;
     pq_fingerprint?: string;
     max_file_size: number;
     max_total_size: number;
@@ -47,6 +48,22 @@ export interface PublicDropBoxInfo {
     upload_count: number;
     expires_at?: string | null;
     created_at: string;
+}
+
+export interface DropBoxPreEncryptedInitResponse {
+    upload_token: string;
+    object_key: string;
+    pq_public_key?: string;
+    expires_at?: string;
+}
+
+export interface PreEncryptedUploadMeta {
+    uploadToken: string;
+    originalFilename: string;
+    originalMime: string;
+    plaintextSha256: string;
+    plaintextSize?: number;
+    senderName?: string;
 }
 
 export interface DropBoxUploadReceipt {
@@ -98,6 +115,63 @@ export const dropboxService = {
         return response.data;
     },
 
+    initPreEncryptedUpload: async (token: string): Promise<DropBoxPreEncryptedInitResponse> => {
+        const response = await api.post<DropBoxPreEncryptedInitResponse>(
+            `/public/drop/${encodeURIComponent(token)}/init`
+        );
+        return response.data;
+    },
+
+    uploadPreEncryptedToDropBox: async (
+        token: string,
+        encryptedBlob: Blob,
+        meta: PreEncryptedUploadMeta,
+        onProgress?: (percent: number, info?: DropBoxUploadProgress) => void,
+        signal?: AbortSignal
+    ): Promise<DropBoxUploadReceipt> => {
+        const formData = new FormData();
+        const encFilename = meta.originalFilename.endsWith('.0x40enc')
+            ? meta.originalFilename
+            : `${meta.originalFilename}.0x40enc`;
+        formData.append('file', encryptedBlob, encFilename);
+        formData.append('upload_token', meta.uploadToken);
+        formData.append('original_filename', meta.originalFilename);
+        formData.append('original_mime', meta.originalMime || 'application/octet-stream');
+        formData.append('plaintext_sha256', meta.plaintextSha256);
+        if (meta.plaintextSize !== undefined) {
+            formData.append('plaintext_size', String(meta.plaintextSize));
+        }
+        const trimmedSender = meta.senderName?.trim();
+        if (trimmedSender) {
+            formData.append('sender_name', trimmedSender.slice(0, 64));
+        }
+
+        const response = await api.post<DropBoxUploadReceipt>(
+            `/public/drop/${encodeURIComponent(token)}/upload`,
+            formData,
+            {
+                headers: {
+                    'Content-Type': 'multipart/form-data',
+                    'X-0x40-PreEncrypted': '1',
+                },
+                signal,
+                onUploadProgress: (progressEvent) => {
+                    const total = progressEvent.total || encryptedBlob.size || 1;
+                    const loaded = Math.min(progressEvent.loaded, total);
+                    const percent = Math.round((loaded * 100) / total);
+                    onProgress?.(percent, { percent, loadedBytes: loaded, totalBytes: total });
+                },
+            }
+        );
+
+        onProgress?.(100, {
+            percent: 100,
+            loadedBytes: encryptedBlob.size,
+            totalBytes: encryptedBlob.size,
+        });
+        return response.data;
+    },
+
     uploadToDropBox: async (
         token: string,
         file: File,
@@ -133,3 +207,4 @@ export const dropboxService = {
         return response.data;
     },
 };
+

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/toastContext';
+import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
 import styles from './fileInspector.module.scss';
 
 export interface FileInspectorProps {
@@ -12,6 +13,7 @@ export interface FileInspectorProps {
   onOpenVersions?: (file: FileMetadata) => void;
   onToggleStar?: (file: FileMetadata) => void;
   onDelete?: (file: FileMetadata) => void;
+  onDecryptInBrowser?: (file: FileMetadata) => void;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
@@ -156,11 +158,13 @@ export function FileInspector({
   onOpenVersions,
   onToggleStar,
   onDelete,
+  onDecryptInBrowser,
 }: FileInspectorProps) {
   const [thumbError, setThumbError] = useState(false);
   const [copiedField, setCopiedField] = useState<'sha256' | 'cli' | null>(null);
   const [versionCount, setVersionCount] = useState<number | null>(null);
   const [versionsLoading, setVersionsLoading] = useState(false);
+  const [localDecryptOpen, setLocalDecryptOpen] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const { addToast } = useToast();
 
@@ -171,6 +175,7 @@ export function FileInspector({
   useEffect(() => {
     setThumbError(false);
     setCopiedField(null);
+    setLocalDecryptOpen(false);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -453,6 +458,24 @@ export function FileInspector({
                 </div>
               </dl>
 
+              <button
+                type="button"
+                className={styles.decryptPrimaryBtn}
+                onClick={() => {
+                  if (onDecryptInBrowser) {
+                    onDecryptInBrowser(file);
+                  } else {
+                    setLocalDecryptOpen(true);
+                  }
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                  <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                </svg>
+                <span>Decrypt in browser</span>
+              </button>
+
               <div className={styles.cliBlock}>
                 <pre className={styles.cliCode}>
                   <code>{decryptCommand}</code>
@@ -508,6 +531,10 @@ export function FileInspector({
           </div>
         )}
       </aside>
+
+      {localDecryptOpen && isE2ee && (
+        <PQDecryptModal file={file} onClose={() => setLocalDecryptOpen(false)} />
+      )}
     </>
   );
 }

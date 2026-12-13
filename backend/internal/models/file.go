@@ -9,7 +9,7 @@ import (
 )
 
 type File struct {
-	ID        uuid.UUID      `gorm:"type:uuid;primary_key;default:gen_random_uuid()" json:"id"`
+	ID        uuid.UUID      `gorm:"type:uuid;primary_key" json:"id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index;index:idx_files_user_deleted_path,priority:2" json:"-"`
@@ -32,6 +32,13 @@ type File struct {
 
 	User      User `gorm:"foreignKey:UserID" json:"-"`
 	IsStarred bool `gorm:"-" json:"is_starred"`
+}
+
+func (f *File) BeforeCreate(_ *gorm.DB) error {
+	if f.ID == uuid.Nil {
+		f.ID = uuid.New()
+	}
+	return nil
 }
 
 // MarshalJSON serializes File for API responses, exposing object_key ONLY when

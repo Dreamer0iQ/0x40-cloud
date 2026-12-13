@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -165,8 +167,8 @@ func TestSpotlightQuery_ApplyToDB_GeneratedSQL(t *testing.T) {
 	if strings.Contains(sqlStr, "inode/directory") {
 		t.Fatalf("plain search must include folders, got SQL: %s", sqlStr)
 	}
-	if strings.Count(sqlStr, "original_name ILIKE") != 2 {
-		t.Fatalf("expected 2 ANDed original_name ILIKE clauses, got SQL: %s", sqlStr)
+	if strings.Count(sqlStr, "LOWER(original_name) LIKE LOWER(") != 2 {
+		t.Fatalf("expected 2 ANDed LOWER(original_name) LIKE LOWER(...) clauses, got SQL: %s", sqlStr)
 	}
 	if !strings.Contains(sqlStr, "LIMIT ") || !slices.Contains(stmt.Vars, interface{}(50)) {
 		t.Fatalf("expected default LIMIT 50, got SQL: %s, vars: %v", sqlStr, stmt.Vars)
@@ -181,8 +183,8 @@ func TestSpotlightQuery_ApplyToDB_GeneratedSQL(t *testing.T) {
 		"size >",
 		"is_e2ee =",
 		"starred_files",
-		"virtual_path ILIKE",
-		"original_name ILIKE",
+		"LOWER(virtual_path) LIKE LOWER(",
+		"LOWER(original_name) LIKE LOWER(",
 		"LIMIT ",
 	} {
 		if !strings.Contains(sql2, mustHave) {
@@ -221,6 +223,189 @@ func TestGetStorageStats_UsesSingleSQLAggregate(t *testing.T) {
 	sqlStr := stmt.SQL.String()
 	if !strings.Contains(sqlStr, "COALESCE(SUM(") || !strings.Contains(sqlStr, "AS total_used") || !strings.Contains(sqlStr, "AS trash_size") {
 		t.Fatalf("unexpected aggregate SQL: %s", sqlStr)
+	}
+}
+
+func TestFileRepository_SQLiteEndToEnd(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+		&models.AuditLog{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{
+		Username: "sqlite_tester",
+		Email:    "sqlite@example.com",
+		Password: "hashed-password",
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	fileRepo := NewFileRepository(db)
+	starRepo := NewStarredFileRepository(db)
+
+	dupHash := strings.Repeat("ab", 32)
+	pdf1 := &models.File{
+		UserID:        user.ID,
+		Filename:      "q4.pdf",
+		OriginalName:  "Q4_Financial_Report.pdf",
+		ObjectKey:     "users/1/q4.pdf",
+		VirtualPath:   "/Work/",
+		MimeType:      "application/pdf",
+		Size:          2 * 1024 * 1024, // 2 MiB
+		EncryptedSize: 2*1024*1024 + 64,
+		SHA256:        dupHash,
+		IsE2EE:        true,
+	}
+	pdf2 := &models.File{
+		UserID:        user.ID,
+		Filename:      "q4-copy.pdf",
+		OriginalName:  "Q4_Backup.pdf",
+		ObjectKey:     "users/1/q4-copy.pdf",
+		VirtualPath:   "/Archive/",
+		MimeType:      "application/pdf",
+		Size:          2 * 1024 * 1024,
+		EncryptedSize: 2*1024*1024 + 64,
+		SHA256:        dupHash,
+		IsE2EE:        false,
+	}
+	img := &models.File{
+		UserID:        user.ID,
+		Filename:      "photo.jpg",
+		OriginalName:  "Holiday_Photo.jpg",
+		ObjectKey:     "users/1/photo.jpg",
+		VirtualPath:   "/Work/Sub/",
+		MimeType:      "image/jpeg",
+		Size:          512 * 1024, // 512 KiB
+		EncryptedSize: 512*1024 + 64,
+		SHA256:        strings.Repeat("cd", 32),
+	}
+	folderMarker := &models.File{
+		UserID:        user.ID,
+		Filename:      "Work",
+		OriginalName:  "Work",
+		ObjectKey:     "",
+		VirtualPath:   "/",
+		FolderName:    "Work",
+		MimeType:      "inode/directory",
+		Size:          0,
+		EncryptedSize: 0,
+	}
+
+	for _, f := range []*models.File{pdf1, pdf2, img, folderMarker} {
+		if err := fileRepo.Create(f); err != nil {
+			t.Fatalf("fileRepo.Create(%s): %v", f.OriginalName, err)
+		}
+		if f.ID == uuid.Nil {
+			t.Fatalf("expected BeforeCreate to populate UUID for %s", f.OriginalName)
+		}
+	}
+
+	if err := starRepo.Create(&models.StarredFile{UserID: user.ID, FileID: pdf1.ID}); err != nil {
+		t.Fatalf("starRepo.Create: %v", err)
+	}
+
+	// Trashed file should count toward TrashSize, not active TotalUsed.
+	trashed := &models.File{
+		UserID:        user.ID,
+		Filename:      "old.txt",
+		OriginalName:  "Old_Note.txt",
+		ObjectKey:     "users/1/old.txt",
+		VirtualPath:   "/",
+		MimeType:      "text/plain",
+		Size:          4096,
+		EncryptedSize: 4160,
+		SHA256:        strings.Repeat("ef", 32),
+	}
+	if err := fileRepo.Create(trashed); err != nil {
+		t.Fatalf("create trashed file: %v", err)
+	}
+	if err := fileRepo.Delete(trashed.ID); err != nil {
+		t.Fatalf("soft-delete trashed file: %v", err)
+	}
+
+	// 1. Spotlight search combining ALL operators (case-insensitive on SQLite!).
+	results, err := fileRepo.SearchByName(user.ID, "type:pdf >1mb is:e2ee is:starred in:work financial", 50)
+	if err != nil {
+		t.Fatalf("SearchByName: %v", err)
+	}
+	if len(results) != 1 || results[0].ID != pdf1.ID {
+		t.Fatalf("expected only pdf1 (%s), got %d results: %+v", pdf1.ID, len(results), results)
+	}
+
+	// Case-insensitive in:Work folder match should return both pdf1 and img.
+	inWork, err := fileRepo.SearchByName(user.ID, "in:Work", 50)
+	if err != nil {
+		t.Fatalf("SearchByName(in:Work): %v", err)
+	}
+	if len(inWork) != 2 {
+		t.Fatalf("expected 2 items in /Work/, got %d", len(inWork))
+	}
+
+	// 2. GetStorageStats
+	stats, err := fileRepo.GetStorageStats(user.ID)
+	if err != nil {
+		t.Fatalf("GetStorageStats: %v", err)
+	}
+	wantTotal := pdf1.Size + pdf2.Size + img.Size
+	if stats.TotalUsed != wantTotal {
+		t.Fatalf("TotalUsed = %d, want %d", stats.TotalUsed, wantTotal)
+	}
+	if stats.DocSize != pdf1.Size+pdf2.Size {
+		t.Fatalf("DocSize = %d, want %d", stats.DocSize, pdf1.Size+pdf2.Size)
+	}
+	if stats.ImageSize != img.Size {
+		t.Fatalf("ImageSize = %d, want %d", stats.ImageSize, img.Size)
+	}
+	if stats.TrashSize != trashed.Size {
+		t.Fatalf("TrashSize = %d, want %d", stats.TrashSize, trashed.Size)
+	}
+
+	// 3. FindDuplicateFiles
+	dups, err := fileRepo.FindDuplicateFiles(user.ID)
+	if err != nil {
+		t.Fatalf("FindDuplicateFiles: %v", err)
+	}
+	if len(dups) != 2 {
+		t.Fatalf("expected 2 duplicate files, got %d", len(dups))
+	}
+	if dups[0].SHA256 != dupHash || dups[1].SHA256 != dupHash {
+		t.Fatalf("unexpected duplicate hashes: %+v", dups)
+	}
+
+	// 4. RenameFolderPaths & MoveFolderPaths on SQLite
+	if err := fileRepo.RenameFolderPaths(user.ID, "/Work/", "/Projects/", "/", "Work", "Projects"); err != nil {
+		t.Fatalf("RenameFolderPaths(sqlite): %v", err)
+	}
+	updatedPDF1, err := fileRepo.FindByID(pdf1.ID)
+	if err != nil || updatedPDF1.VirtualPath != "/Projects/" {
+		t.Fatalf("expected pdf1 path '/Projects/', got %q (err=%v)", updatedPDF1.VirtualPath, err)
+	}
+	updatedImg, err := fileRepo.FindByID(img.ID)
+	if err != nil || updatedImg.VirtualPath != "/Projects/Sub/" {
+		t.Fatalf("expected img path '/Projects/Sub/', got %q (err=%v)", updatedImg.VirtualPath, err)
+	}
+
+	if err := fileRepo.MoveFolderPaths(user.ID, "/Projects/", "/Archive/Projects/", "/", "/Archive/", "Projects"); err != nil {
+		t.Fatalf("MoveFolderPaths(sqlite): %v", err)
+	}
+	movedImg, err := fileRepo.FindByID(img.ID)
+	if err != nil || movedImg.VirtualPath != "/Archive/Projects/Sub/" {
+		t.Fatalf("expected img path '/Archive/Projects/Sub/', got %q (err=%v)", movedImg.VirtualPath, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -56,6 +57,9 @@ func writeShareError(c *gin.Context, err error) {
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrShareInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrFileTooLarge),
+		errors.Is(err, services.ErrQuotaExceeded):
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrInvalidInput):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	default:
@@ -118,6 +122,107 @@ func (h *ShareHandler) CreateFolderShare(c *gin.Context) {
 	}
 
 	share, err := h.service.CreateFolderShare(userID, req)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusCreated, share)
+}
+
+// CreateZKShare accepts a client-encrypted 0X40V2 ciphertext upload whose decryption key
+// remains strictly in the client's `#key=` URL fragment.
+// POST /api/shares/zk
+func (h *ShareHandler) CreateZKShare(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileHeader, err := c.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "encrypted file is required"})
+		return
+	}
+
+	originalName := strings.TrimSpace(c.PostForm("original_name"))
+	if originalName == "" {
+		originalName = strings.TrimSpace(c.PostForm("filename"))
+	}
+	mimeType := strings.TrimSpace(c.PostForm("mime_type"))
+	objectKey := strings.TrimSpace(c.PostForm("object_key"))
+
+	var plaintextSize int64
+	rawSize := strings.TrimSpace(c.PostForm("plaintext_size"))
+	if rawSize == "" {
+		rawSize = strings.TrimSpace(c.PostForm("size"))
+	}
+	if rawSize != "" {
+		parsedSize, parseErr := strconv.ParseInt(rawSize, 10, 64)
+		if parseErr != nil || parsedSize < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid plaintext_size"})
+			return
+		}
+		plaintextSize = parsedSize
+	}
+
+	var req models.CreateShareRequest
+	req.Password = c.PostForm("password")
+	rawLimit := strings.TrimSpace(c.PostForm("limit"))
+	if rawLimit == "" {
+		rawLimit = strings.TrimSpace(c.PostForm("download_limit"))
+	}
+	if rawLimit != "" {
+		parsedLimit, parseErr := strconv.Atoi(rawLimit)
+		if parseErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid limit"})
+			return
+		}
+		req.Limit = &parsedLimit
+	}
+	if rawExp := strings.TrimSpace(c.PostForm("expires_at")); rawExp != "" {
+		parsedExp, parseErr := time.Parse(time.RFC3339, rawExp)
+		if parseErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid expires_at timestamp (expected RFC3339)"})
+			return
+		}
+		req.ExpiresAt = &parsedExp
+	} else if rawHours := strings.TrimSpace(c.PostForm("expires_in_hours")); rawHours != "" {
+		hours, parseErr := strconv.Atoi(rawHours)
+		if parseErr != nil || hours <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid expires_in_hours"})
+			return
+		}
+		exp := time.Now().UTC().Add(time.Duration(hours) * time.Hour)
+		req.ExpiresAt = &exp
+	}
+	if rawPreview := strings.TrimSpace(c.PostForm("allow_preview")); rawPreview != "" {
+		parsedPreview, parseErr := strconv.ParseBool(rawPreview)
+		if parseErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid allow_preview"})
+			return
+		}
+		req.AllowPreview = &parsedPreview
+	}
+	if rawBurn := strings.TrimSpace(c.PostForm("burn_after_read")); rawBurn != "" {
+		parsedBurn, parseErr := strconv.ParseBool(rawBurn)
+		if parseErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid burn_after_read"})
+			return
+		}
+		req.BurnAfterRead = parsedBurn
+	}
+
+	share, err := h.service.CreateZKShare(
+		c.Request.Context(),
+		userID,
+		fileHeader,
+		originalName,
+		mimeType,
+		plaintextSize,
+		objectKey,
+		req,
+	)
 	if err != nil {
 		writeShareError(c, err)
 		return
@@ -205,8 +310,9 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"unlocked": true})
 }
 
-// PreviewSharedFile streams an inline preview (with HTTP Range 206 support) for a shared file
-// or a specific ?file_id= inside a shared folder, enforcing password unlock and allow_preview.
+// PreviewSharedFile streams an inline preview (with HTTP Range 206 support) for a shared file,
+// a Zero-Knowledge ciphertext blob, or a specific ?file_id= inside a shared folder, enforcing
+// password unlock and allow_preview.
 func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -221,33 +327,46 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		return
 	}
 
-	byteRange, hasRange, rangeErr := utils.ParseRangeHeader(c.GetHeader("Range"), target.File.Size)
+	totalSize := target.ZKCiphertextLen
+	if !target.IsZK {
+		totalSize = target.File.Size
+	}
+
+	byteRange, hasRange, rangeErr := utils.ParseRangeHeader(c.GetHeader("Range"), totalSize)
 	if rangeErr != nil {
-		c.Header("Content-Range", fmt.Sprintf("bytes */%d", target.File.Size))
+		c.Header("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
 		c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
 
-	mimeType := target.File.MimeType
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
-	c.Header("Content-Type", mimeType)
-	c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.File.OriginalName))
-	c.Header("Accept-Ranges", "bytes")
-	c.Header("X-Content-Type-Options", "nosniff")
-	if mimeType == "image/svg+xml" {
-		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	if target.IsZK {
+		c.Header("Content-Type", "application/octet-stream")
+		c.Header("X-0x40-ZK", "1")
+		c.Header("X-0x40-Object-Key", target.ZKObjectKey)
+		c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.Share.ZKFileName))
+		c.Header("Accept-Ranges", "bytes")
+		c.Header("X-Content-Type-Options", "nosniff")
+	} else {
+		mimeType := target.File.MimeType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		c.Header("Content-Type", mimeType)
+		c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.File.OriginalName))
+		c.Header("Accept-Ranges", "bytes")
+		c.Header("X-Content-Type-Options", "nosniff")
+		if mimeType == "image/svg+xml" {
+			c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+		}
 	}
 
 	if hasRange && byteRange != nil {
 		contentLen := byteRange.End - byteRange.Start + 1
-		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, target.File.Size))
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
 		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
 		c.Status(http.StatusPartialContent)
 	} else {
-		c.Header("Content-Length", strconv.FormatInt(target.File.Size, 10))
+		c.Header("Content-Length", strconv.FormatInt(totalSize, 10))
 		c.Status(http.StatusOK)
 	}
 
@@ -257,8 +376,8 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 }
 
 // DownloadSharedFile atomically increments the share download counter and streams either
-// a single file (with HTTP Range support), a specific ?file_id= inside a shared folder,
-// or the entire shared folder recursively as a ZIP archive.
+// a single file (with HTTP Range support), a raw Zero-Knowledge ciphertext blob, a specific
+// ?file_id= inside a shared folder, or the entire shared folder recursively as a ZIP archive.
 func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -273,13 +392,21 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		return
 	}
 
-	var byteRange *utils.ByteRange
-	var hasRange bool
+	var (
+		byteRange *utils.ByteRange
+		hasRange  bool
+		totalSize int64
+	)
 	if !target.IsZip {
+		if target.IsZK {
+			totalSize = target.ZKCiphertextLen
+		} else {
+			totalSize = target.File.Size
+		}
 		var rangeErr error
-		byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), target.File.Size)
+		byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), totalSize)
 		if rangeErr != nil {
-			c.Header("Content-Range", fmt.Sprintf("bytes */%d", target.File.Size))
+			c.Header("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
 			c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
@@ -304,7 +431,7 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 			Secure:   secure,
 			SameSite: http.SameSiteLaxMode,
 		})
-		// Permanently delete the share record immediately after streaming finishes.
+		// Permanently delete the share record (and ZK blob if applicable) immediately after streaming finishes.
 		defer func() {
 			if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
 				log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
@@ -328,13 +455,20 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		return
 	}
 
-	mimeType := target.File.MimeType
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
+	if target.IsZK {
+		c.Header("Content-Type", "application/octet-stream")
+		c.Header("X-0x40-ZK", "1")
+		c.Header("X-0x40-Object-Key", target.ZKObjectKey)
+		c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.Share.ZKFileName))
+	} else {
+		mimeType := target.File.MimeType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		c.Header("Content-Type", mimeType)
+		c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
 	}
 
-	c.Header("Content-Type", mimeType)
-	c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
 	if target.Share != nil && target.Share.BurnAfterRead {
 		c.Header("Accept-Ranges", "none")
 	} else {
@@ -344,11 +478,11 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 
 	if hasRange && byteRange != nil {
 		contentLen := byteRange.End - byteRange.Start + 1
-		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, target.File.Size))
+		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
 		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
 		c.Status(http.StatusPartialContent)
 	} else {
-		c.Header("Content-Length", strconv.FormatInt(target.File.Size, 10))
+		c.Header("Content-Length", strconv.FormatInt(totalSize, 10))
 		c.Status(http.StatusOK)
 	}
 

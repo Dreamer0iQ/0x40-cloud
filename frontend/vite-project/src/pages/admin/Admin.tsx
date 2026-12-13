@@ -6,9 +6,12 @@ import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { adminService } from '../../services/adminService';
 import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
+import { wasmCrypto } from '../../utils/wasmCrypto';
 import type {
     AdminStats,
     AdminUserInfo,
+    AuditLogEntry,
+    AuditVerifyResponse,
     CryptoStatusResponse,
     JanitorReport,
     ManifestSyncResponse,
@@ -21,10 +24,30 @@ import { useToast } from '../../contexts/toastContext';
 import { useConfirm } from '../../contexts/confirmContext';
 import styles from './admin.module.scss';
 
-type AdminTab = 'overview' | 'crypto';
+type AdminTab = 'overview' | 'crypto' | 'audit';
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
+const AUDIT_PAGE_SIZE = 25;
 const RESCUE_CMD = '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored';
+const AUDIT_ACTION_PRESETS = [
+    'setup.init',
+    'auth.login',
+    'auth.login_failed',
+    'auth.passkey_register',
+    'auth.passkey_login',
+    'auth.passkey_delete',
+    'auth.oidc_login',
+    'auth.forward_login',
+    'admin.update_user',
+    'admin.delete_user',
+    'admin.update_settings',
+    'admin.rotate_kek',
+    'admin.set_pq_key',
+    'file.upload',
+    'file.delete',
+    'share.create',
+    'share.zk_create',
+];
 
 function bytesToGBString(bytes: number): string {
     if (!bytes || bytes <= 0) return '0';
@@ -32,7 +55,11 @@ function bytesToGBString(bytes: number): string {
 }
 
 function extractErrorMessage(err: unknown, fallback: string): string {
-    return (err as { response?: { data?: { error?: string } } })?.response?.data?.error || fallback;
+    return (
+        (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data?.error ||
+        (err as { message?: string })?.message ||
+        fallback
+    );
 }
 
 export default function Admin() {
@@ -77,6 +104,16 @@ export default function Admin() {
     const [runningJanitor, setRunningJanitor] = useState<'dry' | 'live' | null>(null);
     const [janitorReport, setJanitorReport] = useState<JanitorReport | null>(null);
 
+    // Hash-Chained Audit Log state
+    const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
+    const [auditTotal, setAuditTotal] = useState(0);
+    const [auditOffset, setAuditOffset] = useState(0);
+    const [auditActionFilter, setAuditActionFilter] = useState('');
+    const [auditLoading, setAuditLoading] = useState(false);
+    const [auditError, setAuditError] = useState<string | null>(null);
+    const [verifyingChain, setVerifyingChain] = useState(false);
+    const [auditVerify, setAuditVerify] = useState<AuditVerifyResponse | null>(null);
+
     const loadCryptoStatus = useCallback(async () => {
         try {
             setCryptoLoading(true);
@@ -91,6 +128,28 @@ export default function Admin() {
             setCryptoLoading(false);
         }
     }, []);
+
+    const loadAuditLogs = useCallback(
+        async (offset = auditOffset, action = auditActionFilter) => {
+            try {
+                setAuditLoading(true);
+                setAuditError(null);
+                const res = await adminService.getAuditLogs({
+                    action: action || undefined,
+                    limit: AUDIT_PAGE_SIZE,
+                    offset,
+                });
+                setAuditEntries(res.entries);
+                setAuditTotal(res.total);
+            } catch (err: unknown) {
+                console.error('Failed to load audit logs:', err);
+                setAuditError(extractErrorMessage(err, 'Failed to load audit log'));
+            } finally {
+                setAuditLoading(false);
+            }
+        },
+        [auditOffset, auditActionFilter]
+    );
 
     useEffect(() => {
         const loadAll = async () => {
@@ -132,6 +191,12 @@ export default function Admin() {
             void loadCryptoStatus();
         }
     }, [activeTab, cryptoStatus, cryptoLoading, cryptoError, loadCryptoStatus]);
+
+    useEffect(() => {
+        if (activeTab === 'audit') {
+            void loadAuditLogs(auditOffset, auditActionFilter);
+        }
+    }, [activeTab, auditOffset, auditActionFilter, loadAuditLogs]);
 
     const copyText = async (text: string, label: string) => {
         try {
@@ -371,7 +436,7 @@ export default function Admin() {
             const confirmed = await confirm({
                 title: 'Replace PQ Recovery Keypair',
                 message:
-                    'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair and replace it? You should sync the manifest after saving the new recovery secret.',
+                    'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair locally in your browser and replace the public key on the server? You should sync the manifest after saving the new recovery secret.',
                 confirmLabel: 'Replace Keypair',
                 danger: true,
             });
@@ -379,15 +444,41 @@ export default function Admin() {
         }
         try {
             setGeneratingPqKey(true);
-            const keypair = await adminService.generatePQRecoveryKey();
-            setGeneratedKeypair(keypair);
-            setPqPubKeyInput(keypair.public_key);
-            addToast('Generated X25519 + ML-KEM-768 recovery keypair', 'success');
-            await loadCryptoStatus();
+            const localKeypair = await wasmCrypto.generatePQKeypair();
+            const updatedStatus = await adminService.setPQRecoveryPublicKey(localKeypair.publicKey);
+            setCryptoStatus(updatedStatus);
+            setPqPubKeyInput(localKeypair.publicKey);
+            setGeneratedKeypair({
+                public_key: localKeypair.publicKey,
+                private_key: localKeypair.privateKey,
+                fingerprint: localKeypair.fingerprint,
+            });
+            downloadRecoveryKit(localKeypair.privateKey);
+            addToast(
+                'Generated X25519 + ML-KEM-768 keypair locally in browser — only the public key was sent to the server',
+                'success'
+            );
         } catch (err: unknown) {
             addToast(extractErrorMessage(err, 'Failed to generate PQ recovery keypair'), 'error');
         } finally {
             setGeneratingPqKey(false);
+        }
+    };
+
+    const handleVerifyAuditChain = async () => {
+        try {
+            setVerifyingChain(true);
+            const result = await adminService.verifyAuditChain();
+            setAuditVerify(result);
+            if (result.valid) {
+                addToast(`Audit hash chain intact (${result.verified_count} entries verified)`, 'success');
+            } else {
+                addToast('Audit hash chain verification detected tampering!', 'error');
+            }
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to verify audit hash chain'), 'error');
+        } finally {
+            setVerifyingChain(false);
         }
     };
 
@@ -450,6 +541,14 @@ export default function Admin() {
         );
     }, [users, userFilter]);
 
+    const auditActionOptions = useMemo(() => {
+        const set = new Set<string>(AUDIT_ACTION_PRESETS);
+        for (const entry of auditEntries) {
+            if (entry.action) set.add(entry.action);
+        }
+        return Array.from(set).sort();
+    }, [auditEntries]);
+
     if (loading) {
         return (
             <div className={styles.wrapper}>
@@ -475,6 +574,11 @@ export default function Admin() {
                 ? `${fileService.formatFileSize(stats.physical_total - stats.physical_free)} / ${fileService.formatFileSize(stats.physical_total)}`
                 : 'Encrypted AES-256-GCM';
 
+    const auditStart = auditTotal === 0 ? 0 : auditOffset + 1;
+    const auditEnd = Math.min(auditOffset + auditEntries.length, auditTotal);
+    const hasPrevAuditPage = auditOffset > 0;
+    const hasNextAuditPage = auditOffset + AUDIT_PAGE_SIZE < auditTotal;
+
     return (
         <div className={styles.wrapper}>
             <ToolBar>
@@ -482,7 +586,7 @@ export default function Admin() {
                 <div className={styles.container}>
                     <header className={styles.pageHeader}>
                         <h1>Admin Panel</h1>
-                        <p>Monitor cloud storage, configure policies, manage users, and maintain cryptography.</p>
+                        <p>Monitor cloud storage, configure policies, manage users, cryptography, and audit integrity.</p>
                     </header>
 
                     <div className={styles.tabs} role="tablist" aria-label="Admin sections">
@@ -503,6 +607,15 @@ export default function Admin() {
                             onClick={() => setActiveTab('crypto')}
                         >
                             Crypto &amp; Maintenance
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'audit'}
+                            className={`${styles.tabBtn} ${activeTab === 'audit' ? styles.tabActive : ''}`}
+                            onClick={() => setActiveTab('audit')}
+                        >
+                            Audit Log
                         </button>
                     </div>
 
@@ -805,7 +918,7 @@ export default function Admin() {
                                 </div>
                             </section>
                         </div>
-                    ) : (
+                    ) : activeTab === 'crypto' ? (
                         <div className={styles.stack}>
                             {cryptoLoading && !cryptoStatus ? (
                                 <section className={styles.card}>
@@ -1026,9 +1139,16 @@ export default function Admin() {
                                                         I&apos;ve Saved It
                                                     </button>
                                                 </div>
+                                                <div className={styles.wasmLocalBadge}>
+                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                                    </svg>
+                                                    <span>
+                                                        Generated locally in your browser via WebAssembly — private key never touches the server.
+                                                    </span>
+                                                </div>
                                                 <p className={styles.secretWarn}>
-                                                    Store this private key offline right now. The server only saved the
-                                                    public key — this secret will never be shown again.
+                                                    Store this private key offline right now. Only the public key (<code>0x40_pqpub_...</code>) was uploaded to the server — this secret will never be shown again.
                                                 </p>
                                                 <code className={styles.secretCodeBlock}>
                                                     {generatedKeypair.private_key}
@@ -1069,7 +1189,7 @@ export default function Admin() {
                                                     className={styles.monoTextarea}
                                                     rows={3}
                                                     spellCheck={false}
-                                                    placeholder="Paste offline-generated 0x40_pqpub_... public key, or click Generate Keypair"
+                                                    placeholder="Paste offline-generated 0x40_pqpub_... public key, or click Generate PQ Keypair"
                                                     value={pqPubKeyInput}
                                                     onChange={(e) => setPqPubKeyInput(e.target.value)}
                                                 />
@@ -1088,7 +1208,7 @@ export default function Admin() {
                                                     onClick={() => void handleGeneratePQKeypair()}
                                                     disabled={generatingPqKey || savingPqKey}
                                                 >
-                                                    {generatingPqKey ? 'Generating...' : 'Generate Keypair'}
+                                                    {generatingPqKey ? 'Generating in browser...' : 'Generate PQ Keypair'}
                                                 </button>
                                                 {cryptoStatus.pq_recovery_configured && (
                                                     <button
@@ -1218,9 +1338,214 @@ export default function Admin() {
                                 )}
                             </section>
                         </div>
+                    ) : (
+                        <div className={styles.stack}>
+                            <section className={styles.card}>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <div className={styles.titleInline}>
+                                            <h2>Audit Log</h2>
+                                            <span className={styles.countTag}>{auditTotal}</span>
+                                        </div>
+                                        <p>
+                                            Append-only SHA-256 hash-chained log of authentication, file, and administrative events.
+                                        </p>
+                                    </div>
+
+                                    <div className={styles.auditControls}>
+                                        <select
+                                            className={styles.auditFilterSelect}
+                                            value={auditActionFilter}
+                                            aria-label="Filter by audit action"
+                                            onChange={(e) => {
+                                                setAuditActionFilter(e.target.value);
+                                                setAuditOffset(0);
+                                            }}
+                                        >
+                                            <option value="">All actions</option>
+                                            {auditActionOptions.map((act) => (
+                                                <option key={act} value={act}>
+                                                    {act}
+                                                </option>
+                                            ))}
+                                        </select>
+
+                                        <button
+                                            type="button"
+                                            className={styles.secondaryBtn}
+                                            onClick={() => void loadAuditLogs(auditOffset, auditActionFilter)}
+                                            disabled={auditLoading}
+                                        >
+                                            {auditLoading ? 'Loading...' : 'Refresh'}
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            className={styles.primaryBtn}
+                                            onClick={() => void handleVerifyAuditChain()}
+                                            disabled={verifyingChain}
+                                        >
+                                            {verifyingChain ? 'Verifying...' : 'Verify hash chain'}
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {auditVerify && (
+                                    <div
+                                        className={
+                                            auditVerify.valid
+                                                ? styles.auditVerifyValid
+                                                : styles.auditVerifyInvalid
+                                        }
+                                        role="status"
+                                    >
+                                        <div className={styles.auditVerifyLeft}>
+                                            <span
+                                                className={`${styles.dot} ${auditVerify.valid ? styles.dotSuccess : styles.dotError}`}
+                                                aria-hidden="true"
+                                            />
+                                            {auditVerify.valid ? (
+                                                <span>
+                                                    Hash chain intact · {auditVerify.verified_count}{' '}
+                                                    {auditVerify.verified_count === 1 ? 'entry' : 'entries'} verified
+                                                </span>
+                                            ) : (
+                                                <span>
+                                                    Hash chain tamper warning
+                                                    {auditVerify.broken_at_id ? ` at entry #${auditVerify.broken_at_id}` : ''}
+                                                    {auditVerify.reason || auditVerify.error
+                                                        ? ` — ${auditVerify.reason || auditVerify.error}`
+                                                        : ''}
+                                                </span>
+                                            )}
+                                        </div>
+                                        {auditVerify.valid && auditVerify.head_hash && (
+                                            <code className={styles.auditHeadHash} title={auditVerify.head_hash}>
+                                                Head: {auditVerify.head_hash.slice(0, 16)}…
+                                            </code>
+                                        )}
+                                    </div>
+                                )}
+
+                                {auditError ? (
+                                    <div className={styles.errorBanner}>
+                                        <span>{auditError}</span>
+                                        <button
+                                            type="button"
+                                            className={styles.secondaryBtn}
+                                            onClick={() => void loadAuditLogs(auditOffset, auditActionFilter)}
+                                        >
+                                            Retry
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <div className={styles.tableWrapper}>
+                                        <table className={styles.compactTable}>
+                                            <thead>
+                                                <tr>
+                                                    <th>Timestamp</th>
+                                                    <th>Actor</th>
+                                                    <th>Action</th>
+                                                    <th>Target</th>
+                                                    <th>IP Address</th>
+                                                    <th className={styles.alignRight}>Entry Hash</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {auditLoading && auditEntries.length === 0 ? (
+                                                    <tr>
+                                                        <td colSpan={6} className={styles.emptyTable}>
+                                                            Loading audit entries...
+                                                        </td>
+                                                    </tr>
+                                                ) : auditEntries.length === 0 ? (
+                                                    <tr>
+                                                        <td colSpan={6} className={styles.emptyTable}>
+                                                            No audit events recorded
+                                                            {auditActionFilter ? ` for "${auditActionFilter}"` : ''}.
+                                                        </td>
+                                                    </tr>
+                                                ) : (
+                                                    auditEntries.map((entry) => (
+                                                        <tr key={entry.id}>
+                                                            <td className={styles.tabularCell}>
+                                                                {new Date(entry.created_at).toLocaleString()}
+                                                            </td>
+                                                            <td>
+                                                                <span className={styles.userName}>
+                                                                    {entry.actor_username ||
+                                                                        (entry.actor_id ? `user #${entry.actor_id}` : 'system')}
+                                                                </span>
+                                                            </td>
+                                                            <td>
+                                                                <code className={styles.monoTag}>{entry.action}</code>
+                                                            </td>
+                                                            <td>
+                                                                <div
+                                                                    className={styles.auditTargetCell}
+                                                                    title={entry.target || ''}
+                                                                >
+                                                                    {entry.target || '—'}
+                                                                </div>
+                                                            </td>
+                                                            <td className={styles.tabularCell}>
+                                                                <code className={styles.monoInline}>
+                                                                    {entry.ip_address || '—'}
+                                                                </code>
+                                                            </td>
+                                                            <td className={styles.alignRight}>
+                                                                <button
+                                                                    type="button"
+                                                                    className={styles.hashCopyBtn}
+                                                                    title={`Click to copy full hash: ${entry.entry_hash}`}
+                                                                    onClick={() =>
+                                                                        void copyText(entry.entry_hash, 'Entry hash')
+                                                                    }
+                                                                >
+                                                                    {entry.entry_hash.slice(0, 14)}…
+                                                                </button>
+                                                            </td>
+                                                        </tr>
+                                                    ))
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )}
+
+                                <div className={styles.paginationBar}>
+                                    <span className={styles.paginationInfo}>
+                                        {auditTotal === 0
+                                            ? '0 entries'
+                                            : `Showing ${auditStart}–${auditEnd} of ${auditTotal} entries`}
+                                    </span>
+                                    <div className={styles.inlineActions}>
+                                        <button
+                                            type="button"
+                                            className={styles.smallSecondaryBtn}
+                                            disabled={!hasPrevAuditPage || auditLoading}
+                                            onClick={() =>
+                                                setAuditOffset((prev) => Math.max(0, prev - AUDIT_PAGE_SIZE))
+                                            }
+                                        >
+                                            Previous
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={styles.smallSecondaryBtn}
+                                            disabled={!hasNextAuditPage || auditLoading}
+                                            onClick={() => setAuditOffset((prev) => prev + AUDIT_PAGE_SIZE)}
+                                        >
+                                            Next
+                                        </button>
+                                    </div>
+                                </div>
+                            </section>
+                        </div>
                     )}
                 </div>
             </ToolBar>
         </div>
     );
 }
+

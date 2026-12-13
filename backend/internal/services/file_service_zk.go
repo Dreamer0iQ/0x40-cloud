@@ -1,0 +1,259 @@
+package services
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/google/uuid"
+)
+
+type exactLengthReader struct {
+	r        io.Reader
+	expected int64
+	read     int64
+}
+
+func (e *exactLengthReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := e.r.Read(p)
+	e.read += int64(n)
+	if e.read > e.expected {
+		return 0, fmt.Errorf("%w: ciphertext stream exceeds declared length %d", ErrInvalidInput, e.expected)
+	}
+	if errors.Is(err, io.EOF) && e.read != e.expected {
+		return n, fmt.Errorf("%w: truncated ciphertext stream (got %d bytes, expected %d)", ErrInvalidInput, e.read, e.expected)
+	}
+	return n, err
+}
+
+// StorePreEncryptedPQFromReader stores an already client-encrypted 0X40V2 post-quantum
+// ciphertext stream at the exact pre-allocated fileID & objectKey without ever seeing
+// plaintext. Callers must validate the 0X40V2 header, PQ TLV entries, recipient fingerprint,
+// and exact ciphertext length beforehand.
+func (s *FileService) StorePreEncryptedPQFromReader(
+	ctx context.Context,
+	userID uint,
+	fileID uuid.UUID,
+	objectKey string,
+	originalName string,
+	virtualPath string,
+	clientMime string,
+	plaintextSize int64,
+	encryptedSize int64,
+	plaintextSHA256 string,
+	pqKeyFingerprint string,
+	ciphertextReader io.Reader,
+) (*models.File, error) {
+	if fileID == uuid.Nil {
+		return nil, fmt.Errorf("%w: file_id is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(objectKey) == "" {
+		return nil, fmt.Errorf("%w: object_key is required", ErrInvalidInput)
+	}
+	if plaintextSize < 0 || encryptedSize <= 0 || ciphertextReader == nil {
+		return nil, fmt.Errorf("%w: invalid pre-encrypted ciphertext stream", ErrInvalidInput)
+	}
+
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanSHA := strings.ToLower(strings.TrimSpace(plaintextSHA256))
+	if cleanSHA != "" {
+		if len(cleanSHA) != 64 {
+			return nil, fmt.Errorf("%w: plaintext_sha256 must be 64 hex characters", ErrInvalidInput)
+		}
+		if _, decErr := hex.DecodeString(cleanSHA); decErr != nil {
+			return nil, fmt.Errorf("%w: invalid plaintext_sha256 hex", ErrInvalidInput)
+		}
+	}
+
+	if err := s.CheckUploadQuota(userID, plaintextSize); err != nil {
+		return nil, err
+	}
+
+	if _, statErr := s.storageBackend.Stat(ctx, objectKey); statErr == nil {
+		return nil, fmt.Errorf("%w: pre-allocated object key already exists", ErrInvalidInput)
+	} else if !errors.Is(statErr, storage.ErrNotFound) {
+		return nil, fmt.Errorf("failed to verify target object key: %w", statErr)
+	}
+
+	exact := &exactLengthReader{
+		r:        ciphertextReader,
+		expected: encryptedSize,
+	}
+	if err := s.storageBackend.Put(ctx, objectKey, exact, encryptedSize); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		if errors.Is(err, ErrInvalidInput) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to store pre-encrypted ciphertext: %w", err)
+	}
+	if exact.read != encryptedSize {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("%w: truncated ciphertext stream (got %d bytes, expected %d)", ErrInvalidInput, exact.read, encryptedSize)
+	}
+	var trailing [1]byte
+	if extraN, extraErr := ciphertextReader.Read(trailing[:]); extraN > 0 {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("%w: ciphertext stream contains unexpected trailing bytes", ErrInvalidInput)
+	} else if extraErr != nil && !errors.Is(extraErr, io.EOF) {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to verify ciphertext stream EOF: %w", extraErr)
+	}
+
+	mimeType := utils.DetectSafeMimeType(nil, cleanName, clientMime)
+	fileModel := &models.File{
+		ID:               fileID,
+		UserID:           userID,
+		Filename:         fileID.String() + filepath.Ext(cleanName),
+		OriginalName:     cleanName,
+		ObjectKey:        objectKey,
+		StorageBackend:   s.storageBackend.Name(),
+		VirtualPath:      cleanPath,
+		FolderName:       "",
+		SHA256:           cleanSHA,
+		MimeType:         mimeType,
+		Size:             plaintextSize,
+		EncryptedSize:    encryptedSize,
+		HasThumbnail:     false,
+		ThumbnailKey:     "",
+		IsE2EE:           true,
+		PQKeyFingerprint: strings.ToLower(strings.TrimSpace(pqKeyFingerprint)),
+	}
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
+	}
+	return fileModel, nil
+}
+
+// StoreRawCiphertext persists a client-encrypted ciphertext blob (such as a Zero-Knowledge
+// `#key=` share payload) directly to storage at objectKey without inspecting plaintext,
+// enforcing user quota against plaintextSize and verifying exact ciphertext byte length.
+func (s *FileService) StoreRawCiphertext(
+	ctx context.Context,
+	userID uint,
+	objectKey string,
+	plaintextSize int64,
+	encryptedSize int64,
+	r io.Reader,
+) error {
+	if strings.TrimSpace(objectKey) == "" {
+		return fmt.Errorf("%w: object_key is required", ErrInvalidInput)
+	}
+	if plaintextSize < 0 || encryptedSize <= 0 || r == nil {
+		return fmt.Errorf("%w: invalid ciphertext stream", ErrInvalidInput)
+	}
+
+	if err := s.CheckUploadQuota(userID, plaintextSize); err != nil {
+		return err
+	}
+
+	if _, statErr := s.storageBackend.Stat(ctx, objectKey); statErr == nil {
+		return fmt.Errorf("%w: object key already exists", ErrInvalidInput)
+	} else if !errors.Is(statErr, storage.ErrNotFound) {
+		return fmt.Errorf("failed to check existing object key: %w", statErr)
+	}
+
+	exact := &exactLengthReader{
+		r:        r,
+		expected: encryptedSize,
+	}
+	if err := s.storageBackend.Put(ctx, objectKey, exact, encryptedSize); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		if errors.Is(err, ErrInvalidInput) {
+			return err
+		}
+		return fmt.Errorf("failed to store raw ciphertext object: %w", err)
+	}
+	if exact.read != encryptedSize {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return fmt.Errorf("%w: truncated ciphertext stream (got %d bytes, expected %d)", ErrInvalidInput, exact.read, encryptedSize)
+	}
+	var trailing [1]byte
+	if extraN, extraErr := r.Read(trailing[:]); extraN > 0 {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return fmt.Errorf("%w: ciphertext stream contains unexpected trailing bytes", ErrInvalidInput)
+	} else if extraErr != nil && !errors.Is(extraErr, io.EOF) {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return fmt.Errorf("failed to verify ciphertext stream EOF: %w", extraErr)
+	}
+	return nil
+}
+
+// StatRawObjectKey returns the stored byte length of a raw ciphertext object.
+func (s *FileService) StatRawObjectKey(ctx context.Context, objectKey string) (int64, error) {
+	if strings.TrimSpace(objectKey) == "" {
+		return 0, fmt.Errorf("%w: empty object key", ErrInvalidInput)
+	}
+	size, err := s.storageBackend.Stat(ctx, objectKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return 0, ErrFileNotFound
+		}
+		return 0, fmt.Errorf("failed to stat raw object: %w", err)
+	}
+	return size, nil
+}
+
+// StreamRawObjectKey streams raw ciphertext bytes directly from storage (optionally honoring byteRange).
+func (s *FileService) StreamRawObjectKey(ctx context.Context, objectKey string, byteRange *utils.ByteRange, dst io.Writer) error {
+	if strings.TrimSpace(objectKey) == "" {
+		return fmt.Errorf("%w: empty object key", ErrInvalidInput)
+	}
+	if dst == nil {
+		return fmt.Errorf("%w: destination writer is nil", ErrInvalidInput)
+	}
+
+	var (
+		rc  io.ReadCloser
+		err error
+	)
+	if byteRange != nil {
+		length := byteRange.End - byteRange.Start + 1
+		rc, err = s.storageBackend.GetRange(ctx, objectKey, byteRange.Start, length)
+	} else {
+		rc, _, err = s.storageBackend.Get(ctx, objectKey)
+	}
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open raw ciphertext object: %w", err)
+	}
+	defer rc.Close()
+
+	if _, err := io.Copy(dst, rc); err != nil {
+		return fmt.Errorf("failed to stream raw ciphertext object: %w", err)
+	}
+	return nil
+}
+
+// DeleteRawObjectKey removes a raw ciphertext object from storage (ignoring already-missing objects).
+func (s *FileService) DeleteRawObjectKey(ctx context.Context, objectKey string) error {
+	if strings.TrimSpace(objectKey) == "" {
+		return nil
+	}
+	if err := s.storageBackend.Delete(ctx, objectKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return err
+	}
+	return nil
+}
