@@ -31,9 +31,23 @@
 ## Interface
 
 <div align="center">
-  <img src="frontend/logo/dashboard.png" alt="0x40 Cloud Dashboard" style="border-radius: 8px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);" />
-  <p><em>Minimalist, responsive file management dashboard</em></p>
+  <img src="docs/screenshots/demo.gif" alt="0x40 Cloud v2.3 Walkthrough — Dashboard, CoW Version History, Photo Timeline, Post-Quantum Key Rotation & Offline PQ Drop-Box" width="900" style="border-radius: 10px;" />
+  <p><em>Dark-first minimalist UI — encrypted S3 Dashboard, CoW Version History, Photo Timeline, O(1) KEK Rotation &amp; PQ Disaster Recovery, and Offline-Key PQ Drop-Boxes</em></p>
 </div>
+
+<details>
+<summary><strong>View Full-Resolution Screenshots (v2.3.0)</strong></summary>
+<br />
+
+| Dashboard (Encrypted S3 Gateway) | Admin — Crypto, O(1) KEK Rotation &amp; PQ Recovery |
+| :---: | :---: |
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Admin Crypto & Maintenance](docs/screenshots/admin-crypto.png) |
+
+| Copy-on-Write File Version History | Offline-Key PQ Drop-Box (`X25519 + ML-KEM-768`) |
+| :---: | :---: |
+| ![CoW File Version History](docs/screenshots/storage-versions.png) | ![Offline PQ Drop-Box](docs/screenshots/dropbox-pq.png) |
+
+</details>
 
 ---
 
