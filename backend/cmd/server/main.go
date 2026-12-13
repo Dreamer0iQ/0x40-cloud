@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -13,9 +14,11 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/webdav"
 	"github.com/gin-gonic/gin"
 )
 
@@ -80,6 +83,7 @@ func main() {
 	// Repositories
 	userRepo := repositories.NewUserRepository(db)
 	sessionRepo := repositories.NewSessionRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
 	settingsRepo := repositories.NewSettingsRepository(db)
 	fileRepo := repositories.NewFileRepository(db)
 	starredRepo := repositories.NewStarredFileRepository(db)
@@ -90,6 +94,11 @@ func main() {
 	// Services
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
+
+	tokenService, err := services.NewTokenService(tokenRepo, userRepo, cfg.Storage.EncryptionKeyBytes)
+	if err != nil {
+		log.Fatalf("Failed to initialize API token service: %v", err)
+	}
 
 	fileKEK, err := crypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, crypto.PurposeFileKEK)
 	if err != nil {
@@ -127,11 +136,31 @@ func main() {
 
 	// Handlers
 	authHandler := handlers.NewAuthHandler(authService)
+	tokenHandler := handlers.NewTokenHandler(tokenService)
 	adminHandler := handlers.NewAdminHandler(adminService)
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
 	uploadHandler := handlers.NewUploadHandler(uploadService)
 	shareHandler := handlers.NewShareHandler(shareService, cfg.Server.CookieSecure)
 	dropBoxHandler := handlers.NewDropBoxHandler(dropBoxService, cfg.Server.CookieSecure)
+
+	// Embedded WebDAV Gateway (/dav & /dav/*path) — PAT-only Basic Auth
+	davHandler := webdav.NewHandler(
+		fileService,
+		func(ctx context.Context, username, password string) (uint, bool, error) {
+			claims, err := tokenService.AuthenticateBasic(ctx, username, password)
+			if err != nil {
+				return 0, false, err
+			}
+			if !claims.HasScope(models.ScopeDAVRead) {
+				return 0, false, services.ErrAccessDenied
+			}
+			return claims.UserID, claims.HasScope(models.ScopeDAVWrite), nil
+		},
+		settingsService,
+		redisClient,
+		filepath.Join(cfg.Storage.TempUploadDir, "webdav"),
+	)
+	davHandler.RegisterRoutes(r)
 
 	// Rate limiters
 	authLimiter := middleware.RateLimitMiddleware(redisClient, "auth", 15, time.Minute)
@@ -139,12 +168,19 @@ func main() {
 	publicShareLimiter := middleware.RateLimitMiddleware(redisClient, "public_share", 60, time.Minute)
 	apiLimiter := middleware.RateLimitMiddleware(redisClient, "api", 300, time.Minute)
 
+	// Scope & session guards
+	sessionOnly := middleware.SessionOnlyMiddleware()
+	filesRead := middleware.RequireScope(models.ScopeFilesRead)
+	filesWrite := middleware.RequireScope(models.ScopeFilesWrite)
+	sharesWrite := middleware.RequireScope(models.ScopeSharesWrite)
+
 	healthHandler := func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":          "ok",
-			"version":         "2.1.0",
+			"version":         "2.2.0",
 			"storage_backend": storageBackend.Name(),
 			"pqc_ready":       true,
+			"webdav":          true,
 			"message":         "0x40 cloud API is running",
 		})
 	}
@@ -176,72 +212,79 @@ func main() {
 			public.POST("/drop/:token/upload", publicShareLimiter, dropBoxHandler.UploadToDropBox)
 		}
 
-		// Protected endpoints (authenticated users)
+		// Protected endpoints (authenticated via session cookie/JWT or Scoped PAT)
 		protected := api.Group("")
-		protected.Use(apiLimiter, middleware.AuthMiddleware(authService))
+		protected.Use(apiLimiter, middleware.AuthMiddleware(authService, tokenService))
 		{
-			// Account, Sessions & 2FA
+			// Profile (accessible to both sessions and PATs for `0x40 whoami`)
 			protected.GET("/auth/me", authHandler.GetMe)
-			protected.POST("/auth/change-password", authHandler.ChangePassword)
-			protected.GET("/auth/sessions", authHandler.ListSessions)
-			protected.DELETE("/auth/sessions/:id", authHandler.RevokeSession)
-			protected.DELETE("/auth/sessions", authHandler.RevokeOtherSessions)
-			protected.POST("/auth/2fa/setup", authHandler.Setup2FA)
-			protected.POST("/auth/2fa/verify", authHandler.Verify2FA)
-			protected.POST("/auth/2fa/disable", authHandler.Disable2FA)
+
+			// Security-sensitive account controls (session-only — PATs strictly forbidden)
+			protected.POST("/auth/change-password", sessionOnly, authHandler.ChangePassword)
+			protected.GET("/auth/sessions", sessionOnly, authHandler.ListSessions)
+			protected.DELETE("/auth/sessions/:id", sessionOnly, authHandler.RevokeSession)
+			protected.DELETE("/auth/sessions", sessionOnly, authHandler.RevokeOtherSessions)
+			protected.POST("/auth/2fa/setup", sessionOnly, authHandler.Setup2FA)
+			protected.POST("/auth/2fa/verify", sessionOnly, authHandler.Verify2FA)
+			protected.POST("/auth/2fa/disable", sessionOnly, authHandler.Disable2FA)
+
+			// Scoped Personal Access Tokens (session-only)
+			protected.POST("/auth/tokens", sessionOnly, tokenHandler.CreateToken)
+			protected.GET("/auth/tokens", sessionOnly, tokenHandler.ListTokens)
+			protected.DELETE("/auth/tokens/:id", sessionOnly, tokenHandler.RevokeToken)
 
 			// Share management
-			protected.POST("/files/:id/share", shareHandler.CreateShare)
-			protected.POST("/files/folder/share", shareHandler.CreateFolderShare)
-			protected.GET("/shares", shareHandler.ListShares)
-			protected.DELETE("/shares/:token", shareHandler.RevokeShare)
+			protected.POST("/files/:id/share", sharesWrite, shareHandler.CreateShare)
+			protected.POST("/files/folder/share", sharesWrite, shareHandler.CreateFolderShare)
+			protected.GET("/shares", sharesWrite, shareHandler.ListShares)
+			protected.DELETE("/shares/:token", sharesWrite, shareHandler.RevokeShare)
 
 			// Encrypted Write-Only Drop-Boxes
-			protected.POST("/dropboxes", dropBoxHandler.CreateDropBox)
-			protected.GET("/dropboxes", dropBoxHandler.ListDropBoxes)
-			protected.PATCH("/dropboxes/:token/toggle", dropBoxHandler.ToggleDropBox)
-			protected.DELETE("/dropboxes/:token", dropBoxHandler.DeleteDropBox)
+			protected.POST("/dropboxes", sharesWrite, dropBoxHandler.CreateDropBox)
+			protected.GET("/dropboxes", sharesWrite, dropBoxHandler.ListDropBoxes)
+			protected.PATCH("/dropboxes/:token/toggle", sharesWrite, dropBoxHandler.ToggleDropBox)
+			protected.DELETE("/dropboxes/:token", sharesWrite, dropBoxHandler.DeleteDropBox)
 
 			// Chunked Resumable Uploads (must precede /files/:id)
-			protected.POST("/files/uploads/init", uploadHandler.InitUpload)
-			protected.PUT("/files/uploads/:upload_id/chunks/:index", uploadHandler.UploadChunk)
-			protected.GET("/files/uploads/:upload_id/status", uploadHandler.GetUploadStatus)
-			protected.POST("/files/uploads/:upload_id/complete", uploadHandler.CompleteUpload)
-			protected.DELETE("/files/uploads/:upload_id", uploadHandler.CancelUpload)
+			protected.POST("/files/uploads/init", filesWrite, uploadHandler.InitUpload)
+			protected.PUT("/files/uploads/:upload_id/chunks/:index", filesWrite, uploadHandler.UploadChunk)
+			protected.GET("/files/uploads/:upload_id/status", filesWrite, uploadHandler.GetUploadStatus)
+			protected.POST("/files/uploads/:upload_id/complete", filesWrite, uploadHandler.CompleteUpload)
+			protected.DELETE("/files/uploads/:upload_id", filesWrite, uploadHandler.CancelUpload)
 
 			// File & Folder routes (static routes before :id)
-			protected.POST("/files/upload", fileHandler.Upload)
-			protected.GET("/files/storage", fileHandler.GetStorageStats)
-			protected.GET("/files", fileHandler.GetUserFiles)
-			protected.GET("/files/by-path", fileHandler.GetFilesByPath)
-			protected.GET("/files/recent", fileHandler.GetRecentFiles)
-			protected.GET("/files/suggested", fileHandler.GetSuggestedFiles)
-			protected.GET("/files/images", fileHandler.GetImages)
-			protected.GET("/files/starred", fileHandler.GetStarredFiles)
-			protected.GET("/files/search", fileHandler.SearchFiles)
-			protected.GET("/files/trash", fileHandler.GetDeletedFiles)
-			protected.DELETE("/files/trash", fileHandler.EmptyTrash)
-			protected.GET("/files/download-folder", fileHandler.DownloadFolder)
-			protected.POST("/files/folder", fileHandler.CreateFolder)
-			protected.PATCH("/files/folder/rename", fileHandler.RenameFolder)
-			protected.DELETE("/files/folder", fileHandler.DeleteFolder)
-			protected.POST("/files/folder/star", fileHandler.ToggleStarredFolder)
-			protected.POST("/files/batch", fileHandler.BatchAction)
-			protected.POST("/files/batch/download", fileHandler.BatchDownload)
+			protected.POST("/files/upload", filesWrite, fileHandler.Upload)
+			protected.GET("/files/storage", filesRead, fileHandler.GetStorageStats)
+			protected.GET("/files", filesRead, fileHandler.GetUserFiles)
+			protected.GET("/files/by-path", filesRead, fileHandler.GetFilesByPath)
+			protected.GET("/files/recent", filesRead, fileHandler.GetRecentFiles)
+			protected.GET("/files/suggested", filesRead, fileHandler.GetSuggestedFiles)
+			protected.GET("/files/images", filesRead, fileHandler.GetImages)
+			protected.GET("/files/starred", filesRead, fileHandler.GetStarredFiles)
+			protected.GET("/files/search", filesRead, fileHandler.SearchFiles)
+			protected.GET("/files/trash", filesRead, fileHandler.GetDeletedFiles)
+			protected.DELETE("/files/trash", filesWrite, fileHandler.EmptyTrash)
+			protected.GET("/files/download-folder", filesRead, fileHandler.DownloadFolder)
+			protected.POST("/files/folder", filesWrite, fileHandler.CreateFolder)
+			protected.PATCH("/files/folder/rename", filesWrite, fileHandler.RenameFolder)
+			protected.DELETE("/files/folder", filesWrite, fileHandler.DeleteFolder)
+			protected.POST("/files/folder/star", filesWrite, fileHandler.ToggleStarredFolder)
+			protected.POST("/files/batch", filesWrite, fileHandler.BatchAction)
+			protected.POST("/files/batch/download", filesRead, fileHandler.BatchDownload)
 
 			// Per-file routes
-			protected.POST("/files/:id/star", fileHandler.ToggleStarred)
-			protected.GET("/files/:id/download", fileHandler.DownloadFile)
-			protected.GET("/files/:id/thumbnail", fileHandler.GetThumbnail)
-			protected.PATCH("/files/:id/rename", fileHandler.RenameFile)
-			protected.PATCH("/files/:id/move", fileHandler.MoveFile)
-			protected.DELETE("/files/:id", fileHandler.DeleteFile)
-			protected.POST("/files/:id/restore", fileHandler.RestoreFile)
-			protected.DELETE("/files/:id/permanent", fileHandler.DeleteFilePermanently)
+			protected.POST("/files/:id/star", filesWrite, fileHandler.ToggleStarred)
+			protected.GET("/files/:id/download", filesRead, fileHandler.DownloadFile)
+			protected.GET("/files/:id/thumbnail", filesRead, fileHandler.GetThumbnail)
+			protected.PATCH("/files/:id/rename", filesWrite, fileHandler.RenameFile)
+			protected.PATCH("/files/:id/move", filesWrite, fileHandler.MoveFile)
+			protected.DELETE("/files/:id", filesWrite, fileHandler.DeleteFile)
+			protected.POST("/files/:id/restore", filesWrite, fileHandler.RestoreFile)
+			protected.DELETE("/files/:id/permanent", filesWrite, fileHandler.DeleteFilePermanently)
 
-			// Admin routes
+			// Admin routes (session-only + admin role)
 			admin := protected.Group("/admin")
-			admin.Use(middleware.AdminMiddleware())
+			admin.Use(sessionOnly, middleware.AdminMiddleware())
 			{
 				admin.GET("/stats", adminHandler.GetStats)
 				admin.GET("/users", adminHandler.ListUsers)
@@ -253,7 +296,7 @@ func main() {
 		}
 	}
 
-	// Periodic cleanup of expired sessions
+	// Periodic cleanup of expired sessions and expired API tokens
 	go func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
@@ -267,6 +310,11 @@ func main() {
 				} else if deleted > 0 {
 					log.Printf("Cleaned up %d expired sessions", deleted)
 				}
+				if deleted, err := tokenRepo.DeleteExpired(); err != nil {
+					log.Printf("Warning: expired API token cleanup failed: %v", err)
+				} else if deleted > 0 {
+					log.Printf("Cleaned up %d expired API tokens", deleted)
+				}
 			}
 		}
 	}()
@@ -279,7 +327,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("🚀 0x40 Cloud v2 starting on :%s (env=%s, storage=%s)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name())
+		log.Printf("🚀 0x40 Cloud v2.2.0 starting on :%s (env=%s, storage=%s, webdav=/dav/)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name())
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Server failed: %v", err)
 		}

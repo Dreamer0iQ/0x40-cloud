@@ -210,7 +210,8 @@
         color: var(--text-secondary);
     }
 
-    input {
+    input,
+    select {
         width: 100%;
         padding: 10px 12px;
         border-radius: 10px;
@@ -506,3 +507,307 @@
         cursor: not-allowed;
     }
 }
+
+.pillDanger {
+    background: rgba(255, 59, 48, 0.12);
+    border-color: rgba(255, 59, 48, 0.35);
+    color: var(--accent-error);
+}
+
+.cardHeaderInline {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.monoBadge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-secondary);
+}
+
+.infoNote {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.5;
+
+    code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12px;
+        padding: 2px 6px;
+        border-radius: 6px;
+        background: var(--bg-tertiary);
+        color: var(--text-primary);
+    }
+}
+
+.quickStartSection {
+    border-top: 1px solid var(--border-primary);
+    padding-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.quickStartHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.subTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0;
+}
+
+.snippetTabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    flex-wrap: wrap;
+}
+
+.snippetTabBtn {
+    padding: 6px 11px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+
+    &:hover {
+        color: var(--text-primary);
+    }
+
+    &.snippetTabActive {
+        background: var(--bg-primary);
+        border-color: var(--border-secondary);
+        color: var(--text-primary);
+    }
+}
+
+.snippetBox {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.snippetItem {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.snippetLabel {
+    font-size: 12px;
+    color: var(--text-tertiary);
+}
+
+.snippetRow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.snippetCode {
+    flex: 1;
+    min-width: 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    overflow-x: auto;
+    white-space: nowrap;
+}
+
+.copyBtnSm {
+    padding: 8px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.2s;
+
+    &:hover {
+        border-color: var(--accent-primary);
+        color: var(--accent-primary);
+    }
+}
+
+.tokenRevealBanner {
+    padding: 16px;
+    border-radius: 12px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.tokenRevealHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.tokenRevealTitle {
+    font-size: 14px;
+    font-weight: 600;
+    color: #f59e0b;
+
+    :global([data-theme="light"]) & {
+        color: #b45309;
+    }
+}
+
+.tokenRevealWarn {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.dismissBtn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+
+    &:hover {
+        border-color: var(--border-hover);
+        color: var(--text-primary);
+    }
+}
+
+.scopesGrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 10px;
+}
+
+.scopePill {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-secondary);
+    cursor: pointer;
+    transition: border-color 0.2s, background 0.2s;
+
+    &:hover {
+        border-color: var(--border-hover);
+    }
+
+    &.scopePillActive {
+        border-color: rgba(0, 96, 255, 0.55);
+        background: rgba(0, 96, 255, 0.08);
+    }
+
+    input[type="checkbox"] {
+        width: 15px;
+        height: 15px;
+        margin-top: 2px;
+        accent-color: var(--accent-primary);
+        flex-shrink: 0;
+        cursor: pointer;
+    }
+}
+
+.scopePillBody {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.scopeName {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.scopeDesc {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    line-height: 1.35;
+}
+
+.divider {
+    height: 1px;
+    background: var(--border-primary);
+    margin: 4px 0;
+}
+
+.tokensListHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.tokenPrefix {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-secondary);
+}
+
+.tokenScopesRow {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+}
+
+.scopeTag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-secondary);
+}
+

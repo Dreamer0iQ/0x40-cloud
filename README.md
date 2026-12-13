@@ -169,13 +169,33 @@ Run `0x40-cloud` anywhere on the host (or download standalone `linux/amd64` & `l
 
 ---
 
+## Native Drive (WebDAV) & `0x40` CLI
+
+Create a Scoped Personal Access Token (`0x40_pat_*`) in **Settings → API & WebDAV**:
+
+* **Mount as a Native Drive (WebDAV)**: Connect macOS Finder (`Cmd+K`), Windows Explorer, Linux GNOME/Dolphin, Obsidian, or `rclone` to `https://cloud.example.com/dav/` using your email/username and a `dav:write` (or `dav:read`) token as password. Main account passwords are never accepted for WebDAV.
+* **Standalone Static CLI (`0x40`)**: Download prebuilt zero-dependency binaries (`linux`/`darwin`/`windows`) from [GitHub Releases](https://github.com/Dreamer0iQ/0x40-cloud/releases):
+
+```bash
+# Authenticate once (saved with chmod 0600)
+0x40 login --url https://cloud.example.com --token 0x40_pat_...
+
+# Pipe backups straight into encrypted S3 with a 1-hour self-destructing link
+pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn
+
+# Fast SHA-256 delta sync of a local folder
+0x40 sync ./Documents /Documents --dry-run
+```
+
+---
+
 ## Roadmap
 
 | Release | Theme | Key Capabilities |
 | --- | --- | --- |
 | **`v2.0.0`** | Zero-Trust Core & S3 Gateway | Local + S3 storage, frozen `0X40V2` envelope encryption + `HKDF-SHA256`, chunked uploads, HTTP Range streaming, thumbnails, TOTP 2FA + replay guard, protected shares, Caddy 2.9 auto-HTTPS, multi-arch release |
-| **`v2.1.0`** *(Current)* | Zero-Friction Sharing & Media UX | **Drop-Boxes** (encrypted write-only upload links with password/quotas/QR), **Burn-after-read** self-destructing links, **`Ctrl+V` Instant Upload + 1-Click 24h Share**, **Photo Timeline & Lightbox** (`←/→`, zoom, `S`/`L`/`I`) |
-| **`v2.2.0`** | Native OS & Power-User Access | Scoped Personal Access Tokens (`0x40_pat_*`), built-in **WebDAV (`/dav/`)** over Caddy HTTPS (Finder/Explorer/Obsidian/`rclone`), static Go CLI **`0x40`** (`put --share`, `sync`) |
+| **`v2.1.0`** | Zero-Friction Sharing & Media UX | **Drop-Boxes** (encrypted write-only upload links with password/quotas/QR), **Burn-after-read** self-destructing links, **`Ctrl+V` Instant Upload + 1-Click 24h Share**, **Photo Timeline & Lightbox** (`←/→`, zoom, `S`/`L`/`I`) |
+| **`v2.2.0`** *(Current)* | Native OS & Power-User Access | **Scoped Personal Access Tokens (`0x40_pat_*`)**, built-in **WebDAV (`/dav/`)** over Caddy HTTPS (Finder/Explorer/Obsidian/`rclone`), zero-dependency static Go CLI **`0x40`** (`put --share --burn`, `sync`) |
 | **`v2.3.0`** | Resilience, PQC Recovery & Zero Lock-in | CoW file versioning + trash/S3 GC janitor, instant O(1) Master Key Rotation, hybrid **`X25519+ML-KEM-768`** encrypted S3 manifest + offline **`0x40 rescue`** decryptor, offline-key PQ Drop-Boxes, `local ↔ s3` migrator |
 
 ---
