@@ -18,7 +18,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o server ./cmd/server
 
 # Stage 2: Runtime
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk --no-cache add ca-certificates tzdata wget su-exec
 
