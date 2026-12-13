@@ -114,6 +114,16 @@ func (a *App) Run(args []string) error {
 		return a.cmdShare(args[1:])
 	case "sync":
 		return a.cmdSync(args[1:])
+	case "versions":
+		return a.cmdVersions(args[1:])
+	case "restore":
+		return a.cmdRestore(args[1:])
+	case "keygen":
+		return a.cmdKeygen(args[1:])
+	case "decrypt":
+		return a.cmdDecrypt(args[1:])
+	case "rescue":
+		return a.cmdRescue(args[1:])
 	case "version", "-v", "--version":
 		fmt.Fprintf(a.Stdout, "0x40 %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)
 		return nil
@@ -126,7 +136,7 @@ func (a *App) Run(args []string) error {
 }
 
 func (a *App) printHelp() {
-	fmt.Fprintf(a.Stdout, `0x40 Cloud CLI (%s) — zero-dependency client for self-hosted 0x40 Cloud
+	fmt.Fprintf(a.Stdout, `0x40 Cloud CLI (%s) — zero-dependency client & offline PQ rescue tool for 0x40 Cloud
 
 Usage:
   0x40 <command> [arguments] [flags]
@@ -153,8 +163,9 @@ Commands:
              --limit <N>         Maximum download count for share link
              --password <pw>     Protect share link with a password
 
-  get      <remote-path-or-uuid> [local-file | -]
-           Download a file to local-file, current directory, or stdout ("-")
+  get      [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -]
+           Download a file to local-file, current directory, or stdout ("-").
+           When --pq-key is supplied for a Post-Quantum E2EE file, decrypts on-the-fly.
 
   rm       <remote-path-or-uuid> [--folder]
            Delete a file (or folder when --folder is specified)
@@ -164,6 +175,22 @@ Commands:
 
   sync     <local-dir> <remote-dir> [--delete] [--dry-run]
            Recursively sync local-dir to remote-dir using SHA-256 comparison
+
+  versions <remote-path-or-uuid>
+           List historical CoW versions of a file
+
+  restore  <remote-path-or-uuid> <version-id>
+           Restore a historical CoW file version as the current version
+
+Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required):
+  keygen   [--out <file>]
+           Generate a hybrid X25519 + ML-KEM-768 keypair locally (writes 0600 Recovery Kit with --out)
+
+  decrypt  --key <0x40_pqsec_...|file> --object-key <key> <input> <output>
+           Decrypt a downloaded .0x40enc Post-Quantum E2EE Drop-Box file locally
+
+  rescue   --source <dir> --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <name>] [--versions]
+           Offline disaster recovery: decrypt _0x40/manifest.enc and restore/verify all files from storage
 
   version  Print CLI version
   help     Show this help message
@@ -177,6 +204,9 @@ Examples:
   0x40 login --url https://cloud.example.com --token 0x40_pat_...
   pg_dump mydb | 0x40 put - /backups/db.sql --share --ttl 1h --burn
   0x40 sync ./photos /photos --delete
+  0x40 keygen --out ./0x40-recovery-kit.txt
+  0x40 get --pq-key ./0x40-recovery-kit.txt /dropbox/secret.pdf ./secret.pdf
+  0x40 rescue --source ./s3-dump --key ./0x40-recovery-kit.txt --out ./restored --versions
 `, Version)
 }
 

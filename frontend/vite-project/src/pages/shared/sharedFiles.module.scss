@@ -359,6 +359,25 @@
     color: #F59E0B;
 }
 
+.pqBadge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.35px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+}
+
+.fpBadge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-tertiary);
+}
+
 .lockBadge {
     display: inline-flex;
     align-items: center;

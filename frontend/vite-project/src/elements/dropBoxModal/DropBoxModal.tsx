@@ -56,6 +56,8 @@ export default function DropBoxModal({
     const [maxFileSize, setMaxFileSize] = useState<number>(100 * MB);
     const [maxTotalSize, setMaxTotalSize] = useState<number>(1 * GB);
     const [maxFiles, setMaxFiles] = useState<string>('');
+    const [pqSectionOpen, setPqSectionOpen] = useState(false);
+    const [pqPublicKey, setPqPublicKey] = useState('');
     const [createdDropBox, setCreatedDropBox] = useState<DropBox | null>(null);
     const [dropUrl, setDropUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
@@ -76,6 +78,8 @@ export default function DropBoxModal({
             setMaxFileSize(100 * MB);
             setMaxTotalSize(1 * GB);
             setMaxFiles('');
+            setPqSectionOpen(false);
+            setPqPublicKey('');
             setCreatedDropBox(null);
             setDropUrl(null);
             setCopied(false);
@@ -112,6 +116,12 @@ export default function DropBoxModal({
             return;
         }
 
+        const trimmedPqKey = pqPublicKey.trim();
+        if (trimmedPqKey && !trimmedPqKey.startsWith('0x40_pqpub_')) {
+            addToast('Post-Quantum public key must start with "0x40_pqpub_"', 'warning');
+            return;
+        }
+
         setLoading(true);
         try {
             const parsedMaxFiles = maxFiles.trim() ? parseInt(maxFiles, 10) : undefined;
@@ -130,6 +140,7 @@ export default function DropBoxModal({
                 ...(description.trim() ? { description: description.trim() } : {}),
                 folder_path: normalizedFolder,
                 ...(password.trim() ? { password: password.trim() } : {}),
+                ...(trimmedPqKey ? { pq_public_key: trimmedPqKey } : {}),
                 max_file_size: maxFileSize,
                 max_total_size: maxTotalSize,
                 ...(validMaxFiles ? { max_files: validMaxFiles } : {}),
@@ -314,6 +325,52 @@ export default function DropBoxModal({
                                     onChange={(e) => setMaxFiles(e.target.value)}
                                 />
                             </div>
+
+                            <div className={styles.collapsibleBox}>
+                                <button
+                                    type="button"
+                                    className={styles.collapsibleHeader}
+                                    onClick={() => setPqSectionOpen((prev) => !prev)}
+                                    aria-expanded={pqSectionOpen}
+                                >
+                                    <span className={styles.collapsibleTitle}>
+                                        <span>Post-Quantum Offline Key (optional)</span>
+                                        {pqPublicKey.trim() && (
+                                            <span className={styles.pqConfiguredTag}>PQ</span>
+                                        )}
+                                    </span>
+                                    <svg
+                                        className={`${styles.chevron} ${pqSectionOpen ? styles.chevronOpen : ''}`}
+                                        width="16"
+                                        height="16"
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        strokeWidth="2"
+                                        strokeLinecap="round"
+                                        strokeLinejoin="round"
+                                    >
+                                        <polyline points="6 9 12 15 18 9" />
+                                    </svg>
+                                </button>
+                                {pqSectionOpen && (
+                                    <div className={styles.collapsibleBody}>
+                                        <textarea
+                                            id="dropbox-pq-key"
+                                            className={styles.monoTextarea}
+                                            rows={3}
+                                            spellCheck={false}
+                                            placeholder="0x40_pqpub_..."
+                                            value={pqPublicKey}
+                                            onChange={(e) => setPqPublicKey(e.target.value)}
+                                        />
+                                        <p className={styles.helperNote}>
+                                            Generate offline with: <code>0x40 keygen</code> — files are encrypted with
+                                            X25519 + ML-KEM-768; the server never holds the private key.
+                                        </p>
+                                    </div>
+                                )}
+                            </div>
                         </div>
 
                         <div className={styles.actions}>
@@ -342,6 +399,12 @@ export default function DropBoxModal({
 
                         <div className={styles.metaPills}>
                             <span className={styles.pill}>{createdDropBox?.folder_path || folderPath}</span>
+                            {createdDropBox?.is_pq_encrypted && (
+                                <span className={styles.pqPill}>
+                                    PQ E2EE · X25519 + ML-KEM-768
+                                    {createdDropBox.pq_fingerprint ? ` · fp:${createdDropBox.pq_fingerprint}` : ''}
+                                </span>
+                            )}
                             {createdDropBox?.has_password && (
                                 <span className={styles.pill}>Password protected</span>
                             )}

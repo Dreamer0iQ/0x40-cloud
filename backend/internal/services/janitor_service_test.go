@@ -1,0 +1,414 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+type memJanitorFileStore struct {
+	mu       sync.Mutex
+	files    map[uuid.UUID]models.File
+	versions map[uuid.UUID][]models.FileVersion
+}
+
+func newMemJanitorFileStore() *memJanitorFileStore {
+	return &memJanitorFileStore{
+		files:    make(map[uuid.UUID]models.File),
+		versions: make(map[uuid.UUID][]models.FileVersion),
+	}
+}
+
+func (m *memJanitorFileStore) FindTrashedOlderThan(cutoff time.Time) ([]models.File, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []models.File
+	for _, f := range m.files {
+		if f.DeletedAt.Valid && f.DeletedAt.Time.Before(cutoff) {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+func (m *memJanitorFileStore) DeletePermanently(id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	delete(m.files, id)
+	delete(m.versions, id)
+	return nil
+}
+
+func (m *memJanitorFileStore) ListAllReferencedKeys() (map[string]struct{}, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	keys := make(map[string]struct{})
+	for _, f := range m.files {
+		if f.ObjectKey != "" {
+			keys[f.ObjectKey] = struct{}{}
+		}
+		if f.ThumbnailKey != "" {
+			keys[f.ThumbnailKey] = struct{}{}
+		}
+	}
+	for _, vs := range m.versions {
+		for _, v := range vs {
+			if v.ObjectKey != "" {
+				keys[v.ObjectKey] = struct{}{}
+			}
+			if v.ThumbnailKey != "" {
+				keys[v.ThumbnailKey] = struct{}{}
+			}
+		}
+	}
+	return keys, nil
+}
+
+func (m *memJanitorFileStore) FindByFileID(fileID uuid.UUID) ([]models.FileVersion, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	vs := m.versions[fileID]
+	out := make([]models.FileVersion, len(vs))
+	copy(out, vs)
+	return out, nil
+}
+
+type mockExpiredCounterStore struct {
+	mu     sync.Mutex
+	count  int64
+	called int
+}
+
+func (m *mockExpiredCounterStore) DeleteExpired() (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.called++
+	return m.count, nil
+}
+
+// manifestInjectingBackend wraps a real storage.Backend and deliberately injects
+// _0x40/manifest.enc during List calls to prove JanitorService enforces defense-in-depth.
+type manifestInjectingBackend struct {
+	storage.Backend
+	manifestAge time.Time
+}
+
+func (b *manifestInjectingBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	if err := fn(storage.ObjectInfo{
+		Key:          ManifestObjectKey,
+		Size:         4096,
+		LastModified: b.manifestAge,
+	}); err != nil {
+		return err
+	}
+	return b.Backend.List(ctx, prefix, fn)
+}
+
+func putLocalObjectWithAge(t *testing.T, baseDir string, backend *storage.LocalBackend, key string, data []byte, modTime time.Time) {
+	t.Helper()
+	if err := backend.Put(context.Background(), key, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("Put(%s): %v", key, err)
+	}
+	fullPath := filepath.Join(baseDir, filepath.FromSlash(key))
+	if err := os.Chtimes(fullPath, modTime, modTime); err != nil {
+		t.Fatalf("Chtimes(%s): %v", key, err)
+	}
+}
+
+func assertObjectExists(t *testing.T, backend storage.Backend, key string, wantExists bool) {
+	t.Helper()
+	_, err := backend.Stat(context.Background(), key)
+	if wantExists && err != nil {
+		t.Fatalf("expected object %q to exist, got err=%v", key, err)
+	}
+	if !wantExists && !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected object %q to be deleted (ErrNotFound), got err=%v", key, err)
+	}
+}
+
+func TestJanitorService_TrashAutoPurge_DryRunAndExecute(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	backend, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	store := newMemJanitorFileStore()
+
+	// 1. Expired trashed file (deleted 40 days ago, retention 30 days) with thumbnail + 2 versions.
+	expiredID := uuid.New()
+	expiredObj := "users/1/expired.enc"
+	expiredThumb := "thumbs/1/expired.enc"
+	v1Obj := "users/1/expired-v1.enc"
+	v1Thumb := "thumbs/1/expired-v1.enc"
+	v2Obj := "users/1/expired-v2.enc"
+
+	expiredData := bytes.Repeat([]byte("a"), 1200)
+	expiredThumbData := bytes.Repeat([]byte("b"), 300)
+	v1Data := bytes.Repeat([]byte("c"), 800)
+	v1ThumbData := bytes.Repeat([]byte("d"), 200)
+	v2Data := bytes.Repeat([]byte("e"), 500)
+
+	oldTime := now.Add(-40 * 24 * time.Hour)
+	putLocalObjectWithAge(t, baseDir, backend, expiredObj, expiredData, oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, expiredThumb, expiredThumbData, oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, v1Obj, v1Data, oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, v1Thumb, v1ThumbData, oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, v2Obj, v2Data, oldTime)
+
+	store.files[expiredID] = models.File{
+		ID:           expiredID,
+		UserID:       1,
+		ObjectKey:    expiredObj,
+		ThumbnailKey: expiredThumb,
+		DeletedAt:    gorm.DeletedAt{Time: oldTime, Valid: true},
+	}
+	store.versions[expiredID] = []models.FileVersion{
+		{ID: uuid.New(), FileID: expiredID, UserID: 1, VersionNumber: 1, ObjectKey: v1Obj, ThumbnailKey: v1Thumb},
+		{ID: uuid.New(), FileID: expiredID, UserID: 1, VersionNumber: 2, ObjectKey: v2Obj},
+	}
+
+	// 2. Recent trashed file (deleted 5 days ago — must be preserved).
+	recentTrashedID := uuid.New()
+	recentObj := "users/1/recent-trash.enc"
+	putLocalObjectWithAge(t, baseDir, backend, recentObj, []byte("recent trash"), now.Add(-5*24*time.Hour))
+	store.files[recentTrashedID] = models.File{
+		ID:        recentTrashedID,
+		UserID:    1,
+		ObjectKey: recentObj,
+		DeletedAt: gorm.DeletedAt{Time: now.Add(-5 * 24 * time.Hour), Valid: true},
+	}
+
+	// 3. Active non-deleted file (must be preserved).
+	activeID := uuid.New()
+	activeObj := "users/1/active.enc"
+	putLocalObjectWithAge(t, baseDir, backend, activeObj, []byte("active file"), now.Add(-60*24*time.Hour))
+	store.files[activeID] = models.File{
+		ID:        activeID,
+		UserID:    1,
+		ObjectKey: activeObj,
+	}
+
+	retention := 30
+	janitor := NewJanitorServiceWithStores(backend, store, store, nil, nil, func() int { return retention }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+
+	// Disabled retention (0) must purge nothing even in live mode.
+	retention = 0
+	disabledReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(retention=0): %v", err)
+	}
+	if disabledReport.TrashedPurged != 0 || disabledReport.BytesReclaimed != 0 {
+		t.Fatalf("expected no purge when retention=0, got %+v", disabledReport)
+	}
+	assertObjectExists(t, backend, expiredObj, true)
+
+	// Re-enable 30-day retention and run dry-run first.
+	retention = 30
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if !dryReport.DryRun || dryReport.TrashedPurged != 0 || dryReport.BytesReclaimed != 0 {
+		t.Fatalf("expected dry-run not to purge files, got %+v", dryReport)
+	}
+	assertObjectExists(t, backend, expiredObj, true)
+	assertObjectExists(t, backend, v1Obj, true)
+
+	// Now execute live purge.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	expectedReclaimed := int64(len(expiredData) + len(expiredThumbData) + len(v1Data) + len(v1ThumbData) + len(v2Data))
+	if liveReport.DryRun {
+		t.Fatalf("expected DryRun=false")
+	}
+	if liveReport.TrashedPurged != 1 {
+		t.Fatalf("expected TrashedPurged=1, got %d", liveReport.TrashedPurged)
+	}
+	if liveReport.BytesReclaimed != expectedReclaimed {
+		t.Fatalf("expected BytesReclaimed=%d, got %d", expectedReclaimed, liveReport.BytesReclaimed)
+	}
+
+	// Expired file & all its versions and thumbnails must be removed from both DB and storage.
+	if _, exists := store.files[expiredID]; exists {
+		t.Fatalf("expected expired file removed from DB")
+	}
+	assertObjectExists(t, backend, expiredObj, false)
+	assertObjectExists(t, backend, expiredThumb, false)
+	assertObjectExists(t, backend, v1Obj, false)
+	assertObjectExists(t, backend, v1Thumb, false)
+	assertObjectExists(t, backend, v2Obj, false)
+
+	// Recent trashed file & active file must still exist.
+	if _, exists := store.files[recentTrashedID]; !exists {
+		t.Fatalf("expected recent trashed file preserved in DB")
+	}
+	assertObjectExists(t, backend, recentObj, true)
+	assertObjectExists(t, backend, activeObj, true)
+}
+
+func TestJanitorService_OrphanGC_GracePeriodAndManifestProtection(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	backend, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-48 * time.Hour)
+	recentTime := now.Add(-2 * time.Hour)
+	ancientTime := now.Add(-90 * 24 * time.Hour)
+
+	store := newMemJanitorFileStore()
+
+	// Referenced objects (old, must NEVER be deleted).
+	activeID := uuid.New()
+	refFileKey := "users/1/ref-active.enc"
+	refThumbKey := "thumbs/1/ref-active.enc"
+	refVersionKey := "users/1/ref-version.enc"
+	putLocalObjectWithAge(t, baseDir, backend, refFileKey, []byte("referenced active"), oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, refThumbKey, []byte("referenced thumb"), oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, refVersionKey, []byte("referenced version"), oldTime)
+
+	store.files[activeID] = models.File{
+		ID:           activeID,
+		UserID:       1,
+		ObjectKey:    refFileKey,
+		ThumbnailKey: refThumbKey,
+	}
+	store.versions[activeID] = []models.FileVersion{
+		{ID: uuid.New(), FileID: activeID, UserID: 1, VersionNumber: 1, ObjectKey: refVersionKey},
+	}
+
+	// Unreferenced old orphans under users/ and thumbs/ (MUST be detected and deleted).
+	orphanUserKey := "users/1/orphan-old.enc"
+	orphanThumbKey := "thumbs/1/orphan-old.enc"
+	orphanUserData := bytes.Repeat([]byte("x"), 2048)
+	orphanThumbData := bytes.Repeat([]byte("y"), 512)
+	putLocalObjectWithAge(t, baseDir, backend, orphanUserKey, orphanUserData, oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, orphanThumbKey, orphanThumbData, now.Add(-30*time.Hour))
+
+	// Unreferenced recent object inside 24h grace period (MUST be preserved).
+	recentOrphanKey := "users/1/inflight-recent.enc"
+	putLocalObjectWithAge(t, baseDir, backend, recentOrphanKey, []byte("in-flight upload"), recentTime)
+
+	// Reserved _0x40/manifest.enc and extra _0x40/ metadata (NOT in DB referenced map, ancient mtime — MUST NEVER be touched!).
+	manifestData := []byte("0X40PQEN-sealed-manifest-bytes")
+	extraMetaKey := "_0x40/extra-state.enc"
+	putLocalObjectWithAge(t, baseDir, backend, ManifestObjectKey, manifestData, ancientTime)
+	putLocalObjectWithAge(t, baseDir, backend, extraMetaKey, []byte("reserved metadata"), ancientTime)
+
+	// Wrap backend with manifestInjectingBackend to prove even if List emits _0x40/manifest.enc, it is strictly skipped!
+	wrappedBackend := &manifestInjectingBackend{
+		Backend:     backend,
+		manifestAge: ancientTime,
+	}
+
+	janitor := NewJanitorServiceWithStores(wrappedBackend, store, store, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+
+	// Dry-run: discovers the 2 old orphans without deleting anything.
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if !dryReport.DryRun || dryReport.OrphansFound != 2 || dryReport.OrphansDeleted != 0 || dryReport.BytesReclaimed != 0 {
+		t.Fatalf("unexpected dry-run orphan report: %+v", dryReport)
+	}
+	assertObjectExists(t, backend, orphanUserKey, true)
+	assertObjectExists(t, backend, orphanThumbKey, true)
+	assertObjectExists(t, backend, ManifestObjectKey, true)
+
+	// Live run: deletes ONLY the 2 old orphans and preserves everything else.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	wantReclaimed := int64(len(orphanUserData) + len(orphanThumbData))
+	if liveReport.OrphansFound != 2 || liveReport.OrphansDeleted != 2 || liveReport.BytesReclaimed != wantReclaimed {
+		t.Fatalf("unexpected live orphan report: %+v (want reclaimed=%d)", liveReport, wantReclaimed)
+	}
+
+	assertObjectExists(t, backend, orphanUserKey, false)
+	assertObjectExists(t, backend, orphanThumbKey, false)
+	assertObjectExists(t, backend, refFileKey, true)
+	assertObjectExists(t, backend, refThumbKey, true)
+	assertObjectExists(t, backend, refVersionKey, true)
+	assertObjectExists(t, backend, recentOrphanKey, true)
+	assertObjectExists(t, backend, ManifestObjectKey, true)
+	assertObjectExists(t, backend, extraMetaKey, true)
+}
+
+func TestJanitorService_ExpiredSessionsTokensAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	store := newMemJanitorFileStore()
+	sessions := &mockExpiredCounterStore{count: 4}
+	tokens := &mockExpiredCounterStore{count: 2}
+
+	janitor := NewJanitorServiceWithStores(backend, store, store, sessions, tokens, func() int { return 30 }, 0)
+
+	// Default grace period should be 24h when 0 is supplied.
+	if janitor.orphanGracePeriod != defaultOrphanGracePeriod {
+		t.Fatalf("expected default grace period %v, got %v", defaultOrphanGracePeriod, janitor.orphanGracePeriod)
+	}
+
+	// Dry-run must not invoke DeleteExpired on sessions or tokens.
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if dryReport.ExpiredSessionsDeleted != 0 || dryReport.ExpiredTokensDeleted != 0 || sessions.called != 0 || tokens.called != 0 {
+		t.Fatalf("dry-run unexpectedly deleted expired sessions/tokens: report=%+v sessions.called=%d tokens.called=%d",
+			dryReport, sessions.called, tokens.called)
+	}
+
+	// Live run invokes DeleteExpired on both stores.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	if liveReport.ExpiredSessionsDeleted != 4 || liveReport.ExpiredTokensDeleted != 2 {
+		t.Fatalf("unexpected expired cleanup counts: %+v", liveReport)
+	}
+	if sessions.called != 1 || tokens.called != 1 {
+		t.Fatalf("expected each store called once, got sessions=%d tokens=%d", sessions.called, tokens.called)
+	}
+
+	// Verify concurrent Run calls serialize cleanly under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := janitor.Run(ctx, true); err != nil {
+				t.Errorf("concurrent Run failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}

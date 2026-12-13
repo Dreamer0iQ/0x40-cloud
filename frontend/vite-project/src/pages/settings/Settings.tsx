@@ -385,7 +385,7 @@ export default function Settings() {
                             className={`${styles.tabBtn} ${activeTab === '2fa' ? styles.tabActive : ''}`}
                             onClick={() => setActiveTab('2fa')}
                         >
-                            Two-Factor Auth
+                            Security &amp; 2FA
                             {user?.totp_enabled && <span className={styles.dotGreen} />}
                         </button>
                         <button
@@ -659,6 +659,60 @@ export default function Settings() {
                                     </form>
                                 </section>
                             )}
+
+                            <section className={styles.card}>
+                                <div className={styles.cardHeaderInline}>
+                                    <h3 className={styles.cardTitle}>Cryptographic Posture</h3>
+                                    <span className={styles.monoBadge}>0X40V2</span>
+                                </div>
+                                <p className={styles.cardDesc}>
+                                    Files are encrypted at rest with per-file AES-256-GCM keys wrapped by versioned server KEKs. Drop-Boxes configured with an offline PQ public key are sealed directly to your key — the server never holds the private key.
+                                </p>
+
+                                <div className={styles.postureBar}>
+                                    TLS: X25519MLKEM768 · At-Rest: AES-256-GCM (0X40V2) · Hybrid KEM: X25519 + ML-KEM-768
+                                </div>
+
+                                <div className={styles.snippetBox}>
+                                    <div className={styles.snippetItem}>
+                                        <span className={styles.snippetLabel}>
+                                            Generate an offline post-quantum keypair (for PQ Drop-Boxes &amp; recovery)
+                                        </span>
+                                        <div className={styles.snippetRow}>
+                                            <code className={styles.snippetCode}>0x40 keygen</code>
+                                            <button
+                                                type="button"
+                                                className={styles.copyBtnSm}
+                                                onClick={() => copyText('0x40 keygen', 'keygen command')}
+                                            >
+                                                Copy
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div className={styles.snippetItem}>
+                                        <span className={styles.snippetLabel}>
+                                            Decrypt &amp; restore storage offline without a running server
+                                        </span>
+                                        <div className={styles.snippetRow}>
+                                            <code className={styles.snippetCode}>
+                                                0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored
+                                            </code>
+                                            <button
+                                                type="button"
+                                                className={styles.copyBtnSm}
+                                                onClick={() =>
+                                                    copyText(
+                                                        '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored',
+                                                        'rescue command'
+                                                    )
+                                                }
+                                            >
+                                                Copy
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </section>
                         </div>
                     )}
 

@@ -15,9 +15,11 @@ All files and thumbnails stored by 0x40 Cloud v2 — whether on local disk or in
 
 | HKDF Domain Label | Derived Key Purpose |
 | --- | --- |
-| `file-kek` | Master Key-Encrypting-Key (KEK) used to wrap per-file random 256-bit DEKs in `0X40V2` object headers |
+| `file-kek` | Legacy `KEKID = 0` Key-Encrypting-Key used to wrap per-file random 256-bit DEKs in `0X40V2` headers |
+| `kek-wrap` | Wraps versioned random 256-bit storage KEKs (`encryption_keys`) in PostgreSQL for O(1) Master Key Rotation |
 | `totp-secret` | Encrypts user RFC 6238 TOTP 2FA secrets at rest in PostgreSQL (`AES-256-GCM` + contextual AAD) |
 | `backup-pepper` | Secret key for `HMAC-SHA256` hashing of one-time 2FA recovery backup codes |
+| `pat-pepper` | Secret key for `HMAC-SHA256` hashing of scoped Personal Access Tokens (`0x40_pat_*`) |
 | `manifest` | Dedicated key domain for authenticated encrypted metadata and backup manifests |
 
 ### Frozen `0X40V2` Object Stream Format
@@ -32,46 +34,47 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
   * `wrapped_dek` (`48 B`, offset `28..76`): 32-byte random per-file DEK encrypted with `AES-256-GCM` + 16-byte tag
   * `base_nonce` (`12 B`, offset `76..88`): random 96-bit base nonce combined deterministically with chunk sequence index
   * `plaintext_size` (`8 B`, offset `88..96`): exact unencrypted file length (prevents silent truncation or trailing-data injection)
-  * `kek_id` (`4 B`, offset `96..100`): `uint32` key-rotation identifier binding the object to the KEK version that wrapped its DEK (enabling non-destructive multi-KEK rotation)
-  * `ext_header_len` (`4 B`, offset `100..104`): `uint32` length of an optional trailing **TLV (`Type || Length || Value`) extension block** (`0` bytes in v2.0, capped at 64 KiB; reserved for hybrid `X25519+ML-KEM-768` KEK encapsulation in v2.3)
+  * `kek_id` (`4 B`, offset `96..100`): `uint32` key-rotation identifier binding the object to the KEK version that wrapped its DEK (enabling non-destructive O(1) multi-KEK rotation)
+  * `ext_header_len` (`4 B`, offset `100..104`): `uint32` length of an optional trailing **TLV (`Type || Length || Value`) extension block** (`0` bytes for standard files, capped at 64 KiB; carries `0x0001` `X25519+ML-KEM-768` KEM ciphertext and `0x0002` recipient fingerprint for offline-key PQ Drop-Boxes)
   * `reserved` (`24 B`, offset `104..128`): zero-padded reserved bytes for future compatibility
 * **Full-Header AAD**:
-  * When wrapping the per-file DEK, **all unencrypted header metadata fields** (`version`, `chunk_size`, `flags`, `base_nonce`, `plaintext_size`, `kek_id`, `ext_header_len`, and any TLV extension bytes) together with the opaque object storage key (`users/<uid>/<uuid>.enc`) are bound into the `AES-256-GCM` Additional Authenticated Data (AAD).
+  * When wrapping the per-file DEK, **all unencrypted header metadata fields** (`version`, `chunk_size`, `flags`, `base_nonce`, `plaintext_size`, `kek_id`, `ext_header_len`, and SHA-256 of any TLV extension bytes) together with the opaque object storage key (`users/<uid>/<uuid>.enc`) are bound into the `AES-256-GCM` Additional Authenticated Data (AAD).
   * Any bit-flip, version downgrade, `kek_id` swap, extension tampering, or cross-object header transplant fails tag verification before the DEK is released.
 
 ### Chunked `AES-256-GCM` & Authenticated Range Decryption
 * Plaintext streams are partitioned into fixed **64 KiB chunks** (`DefaultChunkSize = 64 * 1024`), each encrypted with the file's unique DEK and a chunk-specific nonce derived from `base_nonce` + chunk index, producing a **16-byte GCM authentication tag** per chunk.
 * Per-chunk AAD cryptographically binds the object storage key, chunk index, and final-chunk flag — preventing reordering, duplication, truncation, splicing, or cross-file chunk substitution.
-* **Authenticated `HTTP 206 Partial Content` Streaming**: Seeking video/audio or serving range requests parses and authenticates the `0X40V2` header, unwraps the DEK, fetches only the required ciphertext chunks from disk or S3 (`GetRange`), verifies every chunk's GCM tag, and streams only the requested bytes in constant memory.
+* **Authenticated `HTTP 206 Partial Content` Streaming**: Seeking video/audio or serving range requests parses and authenticates the `0X40V2` header, selects the matching `kek_id` from the live `KeyRing` in O(1), unwraps the DEK, fetches only the required ciphertext chunks from disk or S3 (`GetRange`), verifies every chunk's GCM tag, and streams only the requested bytes in constant memory.
 * **Plaintext Integrity**: A streaming SHA-256 digest of plaintext is computed during upload and stored in metadata.
-* **Hidden Storage Keys**: `ObjectKey`, `ThumbnailKey`, password hashes, and backup-code digests are marked `json:"-"` and never serialized to API responses.
+* **Hidden Storage Keys**: `ObjectKey`, `ThumbnailKey`, password hashes, wrapped KEKs, and backup-code digests are marked `json:"-"` and never serialized to API responses.
 
 ---
 
 ## 2. Post-Quantum Cryptography Posture
 
-0x40 Cloud takes an honest, standards-based approach to Post-Quantum Cryptography (PQC):
+0x40 Cloud takes an honest, standards-based approach to Post-Quantum Cryptography (PQC) built strictly on Go 1.26 standard library primitives (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`):
 
 | Protection Layer | Algorithm / Primitive | Status | Practical Guarantee |
 | --- | --- | --- | --- |
-| **In Transit (Client ↔ Caddy)** | `TLS 1.3 X25519MLKEM768` (Go 1.26 / Caddy 2.9 stdlib) | **Active in v2.0** | Hybrid classical + ML-KEM-768 key exchange mitigates Harvest-Now-Decrypt-Later (HNDL) traffic interception when paired with modern browsers/clients. |
-| **At Rest (Symmetric Data)** | `AES-256-GCM` (256-bit DEKs) + `HKDF-SHA256` | **Active in v2.0** | Retains a ~128-bit effective security level against Grover's quantum search algorithm (NIST-recommended symmetric strength). |
-| **At Rest (Hybrid KEK Encapsulation)** | `0X40V2` TLV extension header (`ext_header_len`) | **Hook Frozen in v2.0 → Planned for v2.3** | Authenticated TLV space is frozen in the v2.0 header format so `X25519+ML-KEM-768` hybrid KEK wrapping can be enabled in v2.3 without migrating or breaking existing v2 objects. |
+| **In Transit (Client ↔ Caddy)** | `TLS 1.3 X25519MLKEM768` (Go 1.26 / Caddy 2.9 stdlib) | **Active** | Hybrid classical + ML-KEM-768 key exchange mitigates Harvest-Now-Decrypt-Later (HNDL) traffic interception when paired with modern browsers/clients. |
+| **At Rest (Symmetric Data)** | `AES-256-GCM` (256-bit DEKs) + `HKDF-SHA256` | **Active** | Retains a ~128-bit effective security level against Grover's quantum search algorithm (NIST-recommended symmetric strength). |
+| **Disaster Recovery Manifest (`_0x40/manifest.enc`)** | Hybrid `X25519 + ML-KEM-768` (NIST FIPS 203) + `AES-256-GCM` (`0X40PQEN`) | **Active in v2.3** | A single ~1.2 KiB hybrid PQ envelope seals the gzip-compressed catalog and all KEKs under an offline public key (`0x40_pqpub_...`). `0x40 rescue` recovers all files from raw S3/local storage without PostgreSQL. |
+| **Offline-Key PQ Drop-Boxes** | `0X40V2` `FlagE2EE \| FlagExtHeader` + TLV `X25519 + ML-KEM-768` | **Active in v2.3** | Anonymous uploads are encapsulated directly to the owner's offline hybrid public key; the private key (`0x40_pqsec_...`) never touches the server, so even a full VPS compromise cannot decrypt received files. |
 
-*Note: Server-held symmetric encryption protects against compromised disks, S3 buckets, and passive storage leaks. If the live host itself is compromised while running, an attacker with access to process memory or `.env` can access `ENCRYPTION_KEY`.*
+*Note: Standard server-managed files use server-held symmetric KEKs to enable web previews, thumbnails, search, and WebDAV, protecting against compromised disks, S3 buckets, and passive storage leaks. Only `FlagE2EE` offline-key PQ Drop-Box files remain undecryptable if the live VPS host itself is compromised while running.*
 
 ---
 
 ## 3. Authentication, 2FA, Session Revocation & Request Hardening
 
-### Credentials, Timing-Oracle Defense & Cookies
-* Passwords are salted and hashed with `bcrypt` and never logged or serialized.
-* **Login Timing-Oracle Defense**: When authentication is attempted for a non-existent user, the backend executes a constant-time dummy `bcrypt` comparison against a precomputed hash so response latency does not leak whether an account exists.
+### Credentials, Argon2id, Timing-Oracle Defense & Cookies
+* Passwords (user accounts, password-protected share links, and Drop-Boxes) are hashed with memory-hard **Argon2id** (RFC 9106 / OWASP profile: `m=65536` / 64 MiB, `t=3`, `p=1`, 128-bit random salt, 256-bit key, bounded concurrency semaphore to prevent OOM DoS) and verified via `subtle.ConstantTimeCompare`. Legacy `bcrypt` hashes from v1/v2.0–v2.2 remain verifiable and are transparently upgraded to Argon2id on the user's next successful login.
+* **Login Timing-Oracle Defense**: When authentication is attempted for a non-existent user, the backend executes a full dummy **Argon2id** verification against a precomputed hash so response latency does not leak whether an account exists.
 * **Atomic First-Admin Lock**: Initial system bootstrap acquires a database-level atomic lock/serialized transaction before checking user count and assigning the `admin` role, eliminating race conditions where concurrent first-registration requests could create multiple admins or hijack administrative privileges.
 * Session tokens are signed JWTs (`JWT_SECRET`, minimum 32 characters; `install.sh` generates 48 random bytes via `openssl rand -base64 48`) stored in **`HttpOnly`**, `SameSite` cookies. `COOKIE_SECURE=auto` (default) sets the `Secure` flag whenever TLS or `X-Forwarded-Proto: https` is detected.
 
 ### CSRF Protection (`Sec-Fetch-Site` Guard & CORS)
-* All cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) are protected by a **`Sec-Fetch-Site` CSRF guard** that rejects `cross-site` requests from modern browsers, layered on top of strict `CORS` origin allow-listing (`ALLOWED_ORIGINS`) and `SameSite` cookies.
+* All cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) are protected by a **`Sec-Fetch-Site` CSRF guard** that rejects `cross-site` requests from modern browsers, layered on top of strict `CORS` origin allow-listing (`ALLOWED_ORIGINS`) and `SameSite` cookies. Cookie-less Bearer PAT and `/dav/*` WebDAV Basic Auth endpoints bypass cookie CSRF while enforcing explicit token scopes.
 
 ### Stateful Session Revocation
 * Every login persists a `Session` record in PostgreSQL keyed by the JWT `jti` UUID alongside client IP, User-Agent, and last-seen metadata.

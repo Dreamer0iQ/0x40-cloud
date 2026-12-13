@@ -667,7 +667,9 @@ func TestDeriveSubkey(t *testing.T) {
 		PurposeFileKEK,
 		PurposeTOTPSecret,
 		PurposeBackupPepper,
+		PurposePATPepper,
 		PurposeManifest,
+		PurposeKEKWrap,
 	}
 
 	derived := make(map[string][]byte, len(purposes))
@@ -723,4 +725,412 @@ func TestDeriveSubkey(t *testing.T) {
 			t.Fatalf("DeriveSubkey(purpose=%q): expected ErrInvalidPurpose, got %v", badPurpose, err)
 		}
 	}
+}
+
+func TestTLVEncodeParse(t *testing.T) {
+	// Empty slice round-trip.
+	emptyEncoded, err := EncodeTLV(nil)
+	if err != nil {
+		t.Fatalf("EncodeTLV(nil) failed: %v", err)
+	}
+	if len(emptyEncoded) != 0 {
+		t.Fatalf("expected empty encoded TLV, got %d bytes", len(emptyEncoded))
+	}
+	emptyParsed, err := ParseTLV(emptyEncoded)
+	if err != nil || len(emptyParsed) != 0 {
+		t.Fatalf("ParseTLV(empty) failed: entries=%v err=%v", emptyParsed, err)
+	}
+
+	// Multiple entries round-trip.
+	want := []TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: mustRandomBytes(t, HybridKEMCiphertextSize)},
+		{Type: TLVTypeRecipientFP, Value: mustRandomBytes(t, 8)},
+		{Type: 0x1234, Value: []byte{}},
+	}
+	encoded, err := EncodeTLV(want)
+	if err != nil {
+		t.Fatalf("EncodeTLV failed: %v", err)
+	}
+	if len(encoded) != (4+HybridKEMCiphertextSize)+(4+8)+(4+0) {
+		t.Fatalf("encoded len=%d, unexpected", len(encoded))
+	}
+
+	got, err := ParseTLV(encoded)
+	if err != nil {
+		t.Fatalf("ParseTLV failed: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("parsed count=%d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Type != want[i].Type || !bytes.Equal(got[i].Value, want[i].Value) {
+			t.Fatalf("entry %d mismatch", i)
+		}
+	}
+
+	// Strict bounds checks: truncated header, truncated value, trailing garbage.
+	for _, bad := range [][]byte{
+		{0x00},
+		{0x00, 0x01},
+		{0x00, 0x01, 0x00},
+		{0x00, 0x01, 0x00, 0x05, 0xAA, 0xBB}, // declares 5 bytes, only 2 present
+		append(append([]byte(nil), encoded...), 0xFF),          // 1 trailing byte
+		append(append([]byte(nil), encoded...), 0x00, 0x01, 0), // 3 trailing bytes
+	} {
+		if _, err := ParseTLV(bad); !errors.Is(err, ErrInvalidHeader) {
+			t.Fatalf("ParseTLV(%x): expected ErrInvalidHeader, got %v", bad, err)
+		}
+	}
+
+	// Oversized value / total length rejected.
+	if _, err := EncodeTLV([]TLVEntry{{Type: 1, Value: make([]byte, 65536)}}); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader for value > uint16 max, got %v", err)
+	}
+	if _, err := EncodeTLV([]TLVEntry{
+		{Type: 1, Value: make([]byte, 40000)},
+		{Type: 2, Value: make([]byte, 30000)},
+	}); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader when total exceeds MaxExtHeaderSize, got %v", err)
+	}
+}
+
+func TestMultiKEKEpochsAndKeyRingStreams(t *testing.T) {
+	k0 := mustRandomBytes(t, 32)
+	k1 := mustRandomBytes(t, 32)
+	k2 := mustRandomBytes(t, 32)
+
+	kr, err := NewKeyRing(0, k0)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	type epochStream struct {
+		kekID     uint32
+		objectKey string
+		plain     []byte
+		cipher    []byte
+	}
+
+	var streams []epochStream
+
+	// Epoch 0 via EncryptStreamWithKEK.
+	plain0 := mustRandomBytes(t, DefaultChunkSize+777)
+	var buf0 bytes.Buffer
+	if _, _, err := EncryptStreamWithKEK(k0, 0, "users/1/epoch0.enc", int64(len(plain0)), bytes.NewReader(plain0), &buf0); err != nil {
+		t.Fatalf("EncryptStreamWithKEK(0): %v", err)
+	}
+	streams = append(streams, epochStream{kekID: 0, objectKey: "users/1/epoch0.enc", plain: plain0, cipher: buf0.Bytes()})
+
+	// Rotate to KEK 1 and encrypt via EncryptStreamWithKeyRing.
+	if err := kr.Add(1, k1, true); err != nil {
+		t.Fatalf("kr.Add(1): %v", err)
+	}
+	plain1 := mustRandomBytes(t, DefaultChunkSize*2+13)
+	var buf1 bytes.Buffer
+	if _, _, err := EncryptStreamWithKeyRing(kr, "users/1/epoch1.enc", int64(len(plain1)), bytes.NewReader(plain1), &buf1); err != nil {
+		t.Fatalf("EncryptStreamWithKeyRing(1): %v", err)
+	}
+	streams = append(streams, epochStream{kekID: 1, objectKey: "users/1/epoch1.enc", plain: plain1, cipher: buf1.Bytes()})
+
+	// Rotate to KEK 2 and encrypt via EncryptStreamWithKEK.
+	if err := kr.Add(2, k2, true); err != nil {
+		t.Fatalf("kr.Add(2): %v", err)
+	}
+	plain2 := mustRandomBytes(t, 4096)
+	var buf2 bytes.Buffer
+	if _, _, err := EncryptStreamWithKEK(k2, 2, "users/1/epoch2.enc", int64(len(plain2)), bytes.NewReader(plain2), &buf2); err != nil {
+		t.Fatalf("EncryptStreamWithKEK(2): %v", err)
+	}
+	streams = append(streams, epochStream{kekID: 2, objectKey: "users/1/epoch2.enc", plain: plain2, cipher: buf2.Bytes()})
+
+	// All epochs (0, 1, 2) must inspect, full-decrypt, and range-decrypt seamlessly via KeyRing.
+	for _, s := range streams {
+		meta, err := ParseHeaderMetadata(s.cipher[:HeaderSize])
+		if err != nil {
+			t.Fatalf("epoch %d: ParseHeaderMetadata failed: %v", s.kekID, err)
+		}
+		if meta.KEKID != s.kekID {
+			t.Fatalf("epoch %d: meta.KEKID=%d, want %d", s.kekID, meta.KEKID, s.kekID)
+		}
+		if meta.Flags != 0 {
+			t.Fatalf("epoch %d: meta.Flags=0x%04x, want 0", s.kekID, meta.Flags)
+		}
+
+		var decBuf bytes.Buffer
+		if err := DecryptStreamWithKeyRing(kr, s.objectKey, bytes.NewReader(s.cipher), &decBuf); err != nil {
+			t.Fatalf("epoch %d: DecryptStreamWithKeyRing failed: %v", s.kekID, err)
+		}
+		if !bytes.Equal(decBuf.Bytes(), s.plain) {
+			t.Fatalf("epoch %d: plaintext mismatch", s.kekID)
+		}
+
+		hdr, dek, err := ReadHeaderWithKeyRing(kr, s.objectKey, s.cipher[:HeaderSize], nil)
+		if err != nil {
+			t.Fatalf("epoch %d: ReadHeaderWithKeyRing failed: %v", s.kekID, err)
+		}
+		start := int64(17)
+		end := int64(len(s.plain) - 19)
+		cOff, cLen, sChunk, eChunk, skip := CipherRangeForPlainRange(hdr, start, end)
+		var rangeOut bytes.Buffer
+		if err := DecryptChunkRange(hdr, dek, s.objectKey, sChunk, eChunk, skip, end-start+1, bytes.NewReader(s.cipher[cOff:cOff+cLen]), &rangeOut); err != nil {
+			t.Fatalf("epoch %d: DecryptChunkRange failed: %v", s.kekID, err)
+		}
+		if !bytes.Equal(rangeOut.Bytes(), s.plain[start:end+1]) {
+			t.Fatalf("epoch %d: range plaintext mismatch", s.kekID)
+		}
+	}
+
+	// Unknown KEKID returns ErrUnknownKEKID.
+	krOnlyZero, err := NewKeyRing(0, k0)
+	if err != nil {
+		t.Fatalf("NewKeyRing(only 0): %v", err)
+	}
+	if _, _, err := ReadHeaderWithKeyRing(krOnlyZero, streams[2].objectKey, streams[2].cipher[:HeaderSize], nil); !errors.Is(err, ErrUnknownKEKID) {
+		t.Fatalf("ReadHeaderWithKeyRing unknown KEKID: expected ErrUnknownKEKID, got %v", err)
+	}
+	var out bytes.Buffer
+	if err := DecryptStreamWithKeyRing(krOnlyZero, streams[2].objectKey, bytes.NewReader(streams[2].cipher), &out); !errors.Is(err, ErrUnknownKEKID) {
+		t.Fatalf("DecryptStreamWithKeyRing unknown KEKID: expected ErrUnknownKEKID, got %v", err)
+	}
+
+	// Tampering KEKID in header (pointing epoch 1 stream at valid KEK 2) must fail GCM AAD authentication.
+	tampered := append([]byte(nil), streams[1].cipher...)
+	binary.BigEndian.PutUint32(tampered[96:100], 2)
+	if _, _, err := ReadHeaderWithKeyRing(kr, streams[1].objectKey, tampered[:HeaderSize], nil); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("tampered KEKID: expected ErrAuthFailed, got %v", err)
+	}
+}
+
+func TestPQStreamEncryptDecryptAndRange(t *testing.T) {
+	priv, pub, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	wrongPriv, _, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair(wrong): %v", err)
+	}
+
+	kek := mustRandomBytes(t, 32)
+	kr, err := NewKeyRing(0, kek)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	objectKey := "users/42/pq-secret-document.enc"
+	const expectedPQExtLen = (4 + HybridKEMCiphertextSize) + (4 + 8) // 1138 bytes
+
+	sizes := []int{
+		0,
+		1,
+		DefaultChunkSize - 1,
+		DefaultChunkSize,
+		DefaultChunkSize + 1,
+		150 * 1024, // >128 KiB multi-chunk
+	}
+
+	for _, sz := range sizes {
+		plain := mustRandomBytes(t, sz)
+		var encBuf bytes.Buffer
+
+		encSize, gotSHA, err := EncryptStreamPQ(pub, objectKey, int64(sz), bytes.NewReader(plain), &encBuf)
+		if err != nil {
+			t.Fatalf("size=%d: EncryptStreamPQ failed: %v", sz, err)
+		}
+
+		wantEncSize := EncryptedSizeWithExt(int64(sz), DefaultChunkSize, expectedPQExtLen)
+		if encSize != wantEncSize {
+			t.Fatalf("size=%d: encSize=%d, want %d", sz, encSize, wantEncSize)
+		}
+		if int64(encBuf.Len()) != wantEncSize {
+			t.Fatalf("size=%d: written=%d, want %d", sz, encBuf.Len(), wantEncSize)
+		}
+		if gotSHA != sha256HexOf(plain) {
+			t.Fatalf("size=%d: sha256 mismatch", sz)
+		}
+
+		cipherBytes := encBuf.Bytes()
+
+		// Verify fixed header metadata.
+		meta, err := ParseHeaderMetadata(cipherBytes[:HeaderSize])
+		if err != nil {
+			t.Fatalf("size=%d: ParseHeaderMetadata failed: %v", sz, err)
+		}
+		if meta.Flags != FlagE2EE|FlagExtHeader {
+			t.Fatalf("size=%d: flags=0x%04x, want 0x%04x", sz, meta.Flags, FlagE2EE|FlagExtHeader)
+		}
+		if meta.KEKID != 0 {
+			t.Fatalf("size=%d: KEKID=%d, want 0", sz, meta.KEKID)
+		}
+		if meta.ExtHeaderLen != expectedPQExtLen {
+			t.Fatalf("size=%d: ExtHeaderLen=%d, want %d", sz, meta.ExtHeaderLen, expectedPQExtLen)
+		}
+		if meta.PlaintextSize != uint64(sz) {
+			t.Fatalf("size=%d: PlaintextSize=%d, want %d", sz, meta.PlaintextSize, sz)
+		}
+
+		// Verify TLV contents.
+		extBytes := cipherBytes[HeaderSize : HeaderSize+expectedPQExtLen]
+		tlvs, err := ParseTLV(extBytes)
+		if err != nil {
+			t.Fatalf("size=%d: ParseTLV failed: %v", sz, err)
+		}
+		if len(tlvs) != 2 || tlvs[0].Type != TLVTypeHybridKEM || len(tlvs[0].Value) != HybridKEMCiphertextSize || tlvs[1].Type != TLVTypeRecipientFP || len(tlvs[1].Value) != 8 {
+			t.Fatalf("size=%d: unexpected TLV structure: %+v", sz, tlvs)
+		}
+		wantFP := pub.FingerprintBytes()
+		if !bytes.Equal(tlvs[1].Value, wantFP[:]) {
+			t.Fatalf("size=%d: TLV recipient fingerprint mismatch", sz)
+		}
+
+		// Server KeyRing decryption must reject PQ E2EE streams with ErrE2EEFile.
+		if _, _, err := ReadHeaderWithKeyRing(kr, objectKey, cipherBytes[:HeaderSize], extBytes); !errors.Is(err, ErrE2EEFile) {
+			t.Fatalf("size=%d: ReadHeaderWithKeyRing expected ErrE2EEFile, got %v", sz, err)
+		}
+		var krOut bytes.Buffer
+		if err := DecryptStreamWithKeyRing(kr, objectKey, bytes.NewReader(cipherBytes), &krOut); !errors.Is(err, ErrE2EEFile) {
+			t.Fatalf("size=%d: DecryptStreamWithKeyRing expected ErrE2EEFile, got %v", sz, err)
+		}
+
+		// Full PQ decryption (including 1-byte streaming reader for larger file).
+		var decBuf bytes.Buffer
+		var reader io.Reader = bytes.NewReader(cipherBytes)
+		if sz == DefaultChunkSize+1 {
+			reader = iotest.OneByteReader(reader)
+		}
+		if err := DecryptStreamPQ(priv, objectKey, reader, &decBuf); err != nil {
+			t.Fatalf("size=%d: DecryptStreamPQ failed: %v", sz, err)
+		}
+		if !bytes.Equal(decBuf.Bytes(), plain) {
+			t.Fatalf("size=%d: DecryptStreamPQ plaintext mismatch", sz)
+		}
+
+		// Wrong PQ key must fail with ErrAuthFailed.
+		var wrongOut bytes.Buffer
+		if err := DecryptStreamPQ(wrongPriv, objectKey, bytes.NewReader(cipherBytes), &wrongOut); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("size=%d: DecryptStreamPQ(wrongPriv) expected ErrAuthFailed, got %v", sz, err)
+		}
+		if _, _, err := ReadHeaderPQ(wrongPriv, objectKey, cipherBytes[:HeaderSize], extBytes); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("size=%d: ReadHeaderPQ(wrongPriv) expected ErrAuthFailed, got %v", sz, err)
+		}
+
+		// Wrong objectKey must fail with ErrAuthFailed.
+		if err := DecryptStreamPQ(priv, "users/99/wrong.enc", bytes.NewReader(cipherBytes), &wrongOut); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("size=%d: DecryptStreamPQ(wrong objectKey) expected ErrAuthFailed, got %v", sz, err)
+		}
+
+		// Range decryption on PQ stream via ReadHeaderPQ + CipherRangeForPlainRange + DecryptChunkRange.
+		if sz > 0 {
+			hdr, dek, err := ReadHeaderPQ(priv, objectKey, cipherBytes[:HeaderSize], extBytes)
+			if err != nil {
+				t.Fatalf("size=%d: ReadHeaderPQ failed: %v", sz, err)
+			}
+
+			testRanges := [][2]int64{
+				{0, 0},
+				{int64(sz) - 1, int64(sz) - 1},
+				{0, int64(sz) - 1},
+			}
+			if sz > DefaultChunkSize+100 {
+				testRanges = append(testRanges,
+					[2]int64{DefaultChunkSize - 50, DefaultChunkSize + 50},
+					[2]int64{DefaultChunkSize, int64(sz) - 1},
+				)
+			}
+
+			for _, r := range testRanges {
+				start, end := r[0], r[1]
+				cOff, cLen, sChunk, eChunk, skip := CipherRangeForPlainRange(hdr, start, end)
+				if cOff < int64(HeaderSize)+int64(expectedPQExtLen) || cOff+cLen > int64(len(cipherBytes)) {
+					t.Fatalf("size=%d range [%d,%d]: bad cipher bounds [%d,%d)", sz, start, end, cOff, cOff+cLen)
+				}
+				var rangeOut bytes.Buffer
+				if err := DecryptChunkRange(hdr, dek, objectKey, sChunk, eChunk, skip, end-start+1, bytes.NewReader(cipherBytes[cOff:cOff+cLen]), &rangeOut); err != nil {
+					t.Fatalf("size=%d range [%d,%d]: DecryptChunkRange failed: %v", sz, start, end, err)
+				}
+				if !bytes.Equal(rangeOut.Bytes(), plain[start:end+1]) {
+					t.Fatalf("size=%d range [%d,%d]: range output mismatch", sz, start, end)
+				}
+			}
+		}
+	}
+
+	// Tampered KEM TLV & tampered fingerprint TLV & trailing byte checks.
+	plain := mustRandomBytes(t, DefaultChunkSize+200)
+	var encBuf bytes.Buffer
+	if _, _, err := EncryptStreamPQ(pub, objectKey, int64(len(plain)), bytes.NewReader(plain), &encBuf); err != nil {
+		t.Fatalf("EncryptStreamPQ: %v", err)
+	}
+	cipherBytes := encBuf.Bytes()
+
+	t.Run("tampered KEM TLV byte", func(t *testing.T) {
+		bad := append([]byte(nil), cipherBytes...)
+		bad[HeaderSize+20] ^= 0x01
+		var out bytes.Buffer
+		if err := DecryptStreamPQ(priv, objectKey, bytes.NewReader(bad), &out); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected ErrAuthFailed, got %v", err)
+		}
+	})
+
+	t.Run("tampered FP TLV byte", func(t *testing.T) {
+		bad := append([]byte(nil), cipherBytes...)
+		bad[HeaderSize+expectedPQExtLen-1] ^= 0x01
+		var out bytes.Buffer
+		if err := DecryptStreamPQ(priv, objectKey, bytes.NewReader(bad), &out); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("expected ErrAuthFailed, got %v", err)
+		}
+	})
+
+	t.Run("trailing byte on PQ stream", func(t *testing.T) {
+		bad := append(append([]byte(nil), cipherBytes...), 0x00)
+		var out bytes.Buffer
+		if err := DecryptStreamPQ(priv, objectKey, bytes.NewReader(bad), &out); !errors.Is(err, ErrTrailingData) {
+			t.Fatalf("expected ErrTrailingData, got %v", err)
+		}
+	})
+
+	t.Run("non-E2EE stream rejected by DecryptStreamPQ and ReadHeaderPQ", func(t *testing.T) {
+		var stdBuf bytes.Buffer
+		if _, _, err := EncryptStream(kek, objectKey, int64(len(plain)), bytes.NewReader(plain), &stdBuf); err != nil {
+			t.Fatalf("EncryptStream: %v", err)
+		}
+		if _, _, err := ReadHeaderPQ(priv, objectKey, stdBuf.Bytes()[:HeaderSize], nil); !errors.Is(err, ErrUnsupportedFormat) {
+			t.Fatalf("ReadHeaderPQ on standard stream: expected ErrUnsupportedFormat, got %v", err)
+		}
+		var out bytes.Buffer
+		if err := DecryptStreamPQ(priv, objectKey, bytes.NewReader(stdBuf.Bytes()), &out); !errors.Is(err, ErrUnsupportedFormat) {
+			t.Fatalf("DecryptStreamPQ on standard stream: expected ErrUnsupportedFormat, got %v", err)
+		}
+	})
+
+	t.Run("PQ stream without optional RecipientFP TLV still decrypts and rejects wrong key", func(t *testing.T) {
+		wrapKey, kemCT, err := EncapsulateHybrid(pub, PQStreamKEMContext)
+		if err != nil {
+			t.Fatalf("EncapsulateHybrid: %v", err)
+		}
+		defer clear(wrapKey)
+
+		extOnlyKEM, err := EncodeTLV([]TLVEntry{
+			{Type: TLVTypeHybridKEM, Value: kemCT},
+			{Type: 0x9999, Value: []byte("future-ext")}, // unknown TLV ignored for forward compat
+		})
+		if err != nil {
+			t.Fatalf("EncodeTLV: %v", err)
+		}
+
+		streamBytes := buildTestStreamWithExt(t, wrapKey, objectKey, 0, FlagE2EE|FlagExtHeader, extOnlyKEM, plain)
+
+		var out bytes.Buffer
+		if err := DecryptStreamPQ(priv, objectKey, bytes.NewReader(streamBytes), &out); err != nil {
+			t.Fatalf("DecryptStreamPQ without FP TLV failed: %v", err)
+		}
+		if !bytes.Equal(out.Bytes(), plain) {
+			t.Fatal("plaintext mismatch")
+		}
+
+		var wrongOut bytes.Buffer
+		if err := DecryptStreamPQ(wrongPriv, objectKey, bytes.NewReader(streamBytes), &wrongOut); !errors.Is(err, ErrAuthFailed) {
+			t.Fatalf("wrongPriv without FP TLV: expected ErrAuthFailed, got %v", err)
+		}
+	})
 }

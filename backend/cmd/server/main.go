@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
-	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -86,6 +85,8 @@ func main() {
 	tokenRepo := repositories.NewAPITokenRepository(db)
 	settingsRepo := repositories.NewSettingsRepository(db)
 	fileRepo := repositories.NewFileRepository(db)
+	fileVersionRepo := repositories.NewFileVersionRepository(db)
+	encryptionKeyRepo := repositories.NewEncryptionKeyRepository(db)
 	starredRepo := repositories.NewStarredFileRepository(db)
 	starredFolderRepo := repositories.NewStarredFolderRepository(db)
 	sharedFileRepo := repositories.NewSharedFileRepository(db)
@@ -100,14 +101,31 @@ func main() {
 		log.Fatalf("Failed to initialize API token service: %v", err)
 	}
 
-	fileKEK, err := crypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, crypto.PurposeFileKEK)
+	cryptoService := services.NewCryptoService(
+		encryptionKeyRepo,
+		settingsRepo,
+		userRepo,
+		fileRepo,
+		fileVersionRepo,
+		storageBackend,
+	)
+	keyRing, rewrapped, err := cryptoService.BootstrapKeyRing(
+		ctx,
+		cfg.Storage.EncryptionKeyBytes,
+		cfg.Storage.PreviousEncryptionKeyBytes,
+	)
 	if err != nil {
-		log.Fatalf("Failed to derive file encryption subkey: %v", err)
+		log.Fatalf("Failed to bootstrap encryption key ring: %v", err)
 	}
-	defer clear(fileKEK)
+	activeKEKID, activeKEK := keyRing.Active()
+	if rewrapped {
+		log.Println("✓ O(1) Master Key rotation completed — all KEK versions & TOTP secrets re-wrapped (you may now remove ENCRYPTION_KEY_PREVIOUS from .env)")
+	}
+	log.Printf("✓ Encryption KeyRing ready (active KEK ID=%d, total versions=%d)", activeKEKID, len(keyRing.IDs()))
 
-	thumbnailService, err := services.NewThumbnailService(storageBackend, fileKEK)
+	thumbnailService, err := services.NewThumbnailServiceWithKeyRing(storageBackend, keyRing)
 	if err != nil {
+		clear(activeKEK)
 		log.Fatalf("Failed to initialize thumbnail service: %v", err)
 	}
 
@@ -116,13 +134,16 @@ func main() {
 		starredRepo,
 		starredFolderRepo,
 		storageBackend,
-		fileKEK,
+		activeKEK,
 		settingsService,
 		thumbnailService,
 	)
+	clear(activeKEK)
 	if err != nil {
 		log.Fatalf("Failed to initialize file service: %v", err)
 	}
+	fileService.SetKeyRing(keyRing)
+	fileService.SetVersionRepository(fileVersionRepo)
 
 	uploadService, err := services.NewUploadService(redisClient, fileService, settingsService, cfg.Storage.TempUploadDir)
 	if err != nil {
@@ -133,11 +154,21 @@ func main() {
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
+	janitorService := services.NewJanitorService(
+		storageBackend,
+		fileRepo,
+		fileVersionRepo,
+		sessionRepo,
+		tokenRepo,
+		settingsService.GetTrashRetentionDays,
+		24*time.Hour,
+	)
 
 	// Handlers
 	authHandler := handlers.NewAuthHandler(authService)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
 	adminHandler := handlers.NewAdminHandler(adminService)
+	cryptoAdminHandler := handlers.NewCryptoAdminHandler(cryptoService, janitorService)
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
 	uploadHandler := handlers.NewUploadHandler(uploadService)
 	shareHandler := handlers.NewShareHandler(shareService, cfg.Server.CookieSecure)
@@ -177,9 +208,11 @@ func main() {
 	healthHandler := func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"status":          "ok",
-			"version":         "2.2.0",
+			"version":         "2.3.0",
 			"storage_backend": storageBackend.Name(),
 			"pqc_ready":       true,
+			"pqc_hybrid_kem":  "X25519+ML-KEM-768",
+			"argon2id":        true,
 			"webdav":          true,
 			"message":         "0x40 cloud API is running",
 		})
@@ -282,6 +315,12 @@ func main() {
 			protected.POST("/files/:id/restore", filesWrite, fileHandler.RestoreFile)
 			protected.DELETE("/files/:id/permanent", filesWrite, fileHandler.DeleteFilePermanently)
 
+			// CoW File Version History routes
+			protected.GET("/files/:id/versions", filesRead, fileHandler.ListVersions)
+			protected.GET("/files/:id/versions/:version_id/download", filesRead, fileHandler.DownloadVersion)
+			protected.POST("/files/:id/versions/:version_id/restore", filesWrite, fileHandler.RestoreVersion)
+			protected.DELETE("/files/:id/versions/:version_id", filesWrite, fileHandler.DeleteVersion)
+
 			// Admin routes (session-only + admin role)
 			admin := protected.Group("/admin")
 			admin.Use(sessionOnly, middleware.AdminMiddleware())
@@ -292,6 +331,14 @@ func main() {
 				admin.DELETE("/users/:id", adminHandler.DeleteUser)
 				admin.GET("/settings", adminHandler.GetSettings)
 				admin.PATCH("/settings", adminHandler.UpdateSettings)
+
+				// Cryptography, O(1) KEK rotation, PQ Disaster Recovery & Storage Janitor
+				admin.GET("/crypto/status", cryptoAdminHandler.GetCryptoStatus)
+				admin.POST("/crypto/rotate-kek", cryptoAdminHandler.RotateKEK)
+				admin.POST("/crypto/pq-recovery/generate", cryptoAdminHandler.GeneratePQRecoveryKey)
+				admin.PUT("/crypto/pq-recovery/public-key", cryptoAdminHandler.SetPQRecoveryPublicKey)
+				admin.POST("/crypto/manifest/sync", cryptoAdminHandler.SyncManifest)
+				admin.POST("/maintenance/janitor", cryptoAdminHandler.RunJanitor)
 			}
 		}
 	}
@@ -319,6 +366,33 @@ func main() {
 		}
 	}()
 
+	// Periodic storage janitor (trash auto-purge + orphan GC) & PQ recovery manifest sync
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				bgCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+				if report, err := janitorService.Run(bgCtx, false); err != nil {
+					log.Printf("Warning: background janitor failed: %v", err)
+				} else if report.TrashedPurged > 0 || report.OrphansDeleted > 0 {
+					log.Printf("Janitor completed: purged %d trashed files, deleted %d orphaned objects (%d bytes reclaimed)",
+						report.TrashedPurged, report.OrphansDeleted, report.BytesReclaimed)
+				}
+				if syncRes, err := cryptoService.SyncManifest(bgCtx); err != nil && !errors.Is(err, services.ErrPQRecoveryNotConfigured) {
+					log.Printf("Warning: background PQ manifest sync failed: %v", err)
+				} else if err == nil {
+					log.Printf("✓ Synced PQ recovery manifest %s (%d files, %d versions, %d bytes)",
+						syncRes.ObjectKey, syncRes.FilesCount, syncRes.VersionsCount, syncRes.Size)
+				}
+				cancel()
+			}
+		}
+	}()
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Server.Port,
 		Handler:           r,
@@ -327,7 +401,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("🚀 0x40 Cloud v2.2.0 starting on :%s (env=%s, storage=%s, webdav=/dav/)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name())
+		log.Printf("🚀 0x40 Cloud v2.3.0 starting on :%s (env=%s, storage=%s, webdav=/dav/, active_kek=%d)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name(), activeKEKID)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Server failed: %v", err)
 		}

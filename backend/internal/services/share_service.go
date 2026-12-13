@@ -13,11 +13,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -101,6 +101,9 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 			AllowPreview:  req.AllowPreview,
 			BurnAfterRead: req.BurnAfterRead,
 		})
+	}
+	if file.IsE2EE {
+		return nil, fmt.Errorf("%w: offline PQ-encrypted files cannot be shared via web links", ErrInvalidInput)
 	}
 
 	limit, allowPreview, err := resolveShareOptions(req.Limit, req.AllowPreview, req.BurnAfterRead)
@@ -321,7 +324,7 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 	return info, nil
 }
 
-// VerifySharePassword checks password against the share's bcrypt hash.
+// VerifySharePassword checks password against the share's Argon2id (or legacy bcrypt) hash.
 func (s *ShareService) VerifySharePassword(token, password string) error {
 	share, err := s.loadActiveShare(token)
 	if err != nil {
@@ -330,7 +333,8 @@ func (s *ShareService) VerifySharePassword(token, password string) error {
 	if share.PasswordHash == "" {
 		return nil
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(share.PasswordHash), []byte(password)); err != nil {
+	ok, _, err := crypto.VerifyPassword(share.PasswordHash, password)
+	if err != nil || !ok {
 		return ErrShareInvalidPassword
 	}
 	return nil
@@ -355,6 +359,9 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 		if fileID != nil && *fileID != share.File.ID {
 			return nil, ErrFileNotFound
 		}
+		if share.File.IsE2EE {
+			return nil, fmt.Errorf("%w: offline PQ-encrypted files cannot be shared via web links", ErrInvalidInput)
+		}
 		return &PublicShareTarget{
 			Share: share,
 			File:  share.File,
@@ -377,6 +384,9 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 		}
 		if !strings.HasPrefix(normalizeDirPath(file.VirtualPath), folderPrefix) {
 			return nil, ErrFileNotFound
+		}
+		if file.IsE2EE {
+			return nil, fmt.Errorf("%w: offline PQ-encrypted files cannot be shared via web links", ErrInvalidInput)
 		}
 		return &PublicShareTarget{
 			Share: share,
@@ -497,11 +507,14 @@ func hashOptionalPassword(password string) (string, error) {
 	if password == "" {
 		return "", nil
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := crypto.HashPassword(password)
 	if err != nil {
+		if errors.Is(err, crypto.ErrPasswordTooLong) {
+			return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
 		return "", fmt.Errorf("failed to hash share password: %w", err)
 	}
-	return string(hash), nil
+	return hash, nil
 }
 
 func generateToken(length int) (string, error) {

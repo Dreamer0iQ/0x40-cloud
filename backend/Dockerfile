@@ -15,7 +15,8 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o server ./cmd/server \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o 0x40-migrate ./cmd/migrate
 
 # Stage 2: Runtime
 FROM alpine:3.21
@@ -27,6 +28,7 @@ WORKDIR /app
 RUN adduser -D -u 1000 appuser
 
 COPY --from=builder /app/server .
+COPY --from=builder /app/0x40-migrate .
 COPY entrypoint.sh .
 RUN chmod +x entrypoint.sh
 

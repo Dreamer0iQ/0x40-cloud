@@ -3,6 +3,7 @@ package repositories
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
@@ -274,6 +275,9 @@ func (r *FileRepository) Restore(id uuid.UUID) error {
 
 func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("file_id = ?", id).Delete(&models.FileVersion{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("file_id = ?", id).Delete(&models.SharedFile{}).Error; err != nil {
 			return err
 		}
@@ -299,6 +303,9 @@ func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 		ids := make([]uuid.UUID, len(deleted))
 		for i, f := range deleted {
 			ids[i] = f.ID
+		}
+		if err := tx.Where("file_id IN ?", ids).Delete(&models.FileVersion{}).Error; err != nil {
+			return err
 		}
 		if err := tx.Where("file_id IN ?", ids).Delete(&models.SharedFile{}).Error; err != nil {
 			return err
@@ -334,6 +341,9 @@ func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
 			return err
 		}
 		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFolder{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.FileVersion{}).Error; err != nil {
 			return err
 		}
 		return tx.Unscoped().Where("user_id = ?", userID).Delete(&models.File{}).Error
@@ -551,6 +561,18 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 	}
 	stats.TrashSize = trashResult.TotalSize
 
+	var versionsResult struct {
+		TotalSize int64
+	}
+	err = r.db.Model(&models.FileVersion{}).
+		Select("COALESCE(SUM(size), 0) AS total_size").
+		Where("user_id = ?", userID).
+		Scan(&versionsResult).Error
+	if err != nil {
+		return nil, err
+	}
+	stats.VersionsSize = versionsResult.TotalSize
+
 	return stats, nil
 }
 
@@ -580,4 +602,81 @@ func (r *FileRepository) GetAllUsersStorageUsage() ([]UserStorageUsageRow, error
 		return nil, err
 	}
 	return rows, nil
+}
+
+// FindTrashedOlderThan returns soft-deleted files whose deleted_at timestamp is earlier than cutoff.
+func (r *FileRepository) FindTrashedOlderThan(cutoff time.Time) ([]models.File, error) {
+	var files []models.File
+	err := r.db.Unscoped().
+		Where("deleted_at IS NOT NULL AND deleted_at < ?", cutoff).
+		Order("deleted_at ASC").
+		Find(&files).Error
+	return files, err
+}
+
+// FindAllActiveForManifest returns all non-deleted regular files in deterministic order for manifest generation.
+func (r *FileRepository) FindAllActiveForManifest() ([]models.File, error) {
+	var files []models.File
+	err := r.db.Where("mime_type != ?", "inode/directory").
+		Order("user_id ASC, virtual_path ASC, original_name ASC").
+		Find(&files).Error
+	return files, err
+}
+
+// ListAllReferencedKeys collects all non-empty object_key and thumbnail_key values
+// referenced by files (including soft-deleted trashed files) and file_versions.
+func (r *FileRepository) ListAllReferencedKeys() (map[string]struct{}, error) {
+	type keyRow struct {
+		ObjectKey    string
+		ThumbnailKey string
+	}
+
+	keys := make(map[string]struct{})
+
+	var fileRows []keyRow
+	if err := r.db.Unscoped().Model(&models.File{}).
+		Select("object_key, thumbnail_key").
+		Find(&fileRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range fileRows {
+		if row.ObjectKey != "" {
+			keys[row.ObjectKey] = struct{}{}
+		}
+		if row.ThumbnailKey != "" {
+			keys[row.ThumbnailKey] = struct{}{}
+		}
+	}
+
+	var versionRows []keyRow
+	if err := r.db.Model(&models.FileVersion{}).
+		Select("object_key, thumbnail_key").
+		Find(&versionRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range versionRows {
+		if row.ObjectKey != "" {
+			keys[row.ObjectKey] = struct{}{}
+		}
+		if row.ThumbnailKey != "" {
+			keys[row.ThumbnailKey] = struct{}{}
+		}
+	}
+
+	return keys, nil
+}
+
+// FindExistingRegularFile finds the latest non-deleted non-directory file matching
+// (user_id, virtual_path, original_name).
+func (r *FileRepository) FindExistingRegularFile(userID uint, virtualPath, originalName string) (*models.File, error) {
+	virtualPath = normalizeDirPath(virtualPath)
+	var file models.File
+	err := r.db.Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type != ?",
+		userID, virtualPath, originalName, "inode/directory").
+		Order("updated_at DESC, created_at DESC").
+		First(&file).Error
+	if err != nil {
+		return nil, err
+	}
+	return &file, nil
 }

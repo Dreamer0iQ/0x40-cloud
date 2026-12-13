@@ -15,6 +15,7 @@ const (
 	PurposeBackupPepper = "backup-pepper"
 	PurposePATPepper    = "pat-pepper"
 	PurposeManifest     = "manifest"
+	PurposeKEKWrap      = "kek-wrap"
 
 	hkdfSalt = "0x40-cloud-v2-hkdf-salt"
 )

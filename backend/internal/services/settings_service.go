@@ -11,10 +11,15 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 )
 
-const settingsCacheTTL = 10 * time.Second
+const (
+	settingsCacheTTL          = 10 * time.Second
+	defaultTrashRetentionDays = 30
+	defaultMaxVersionsPerFile = 10
+	maxAllowedVersionsPerFile = 100
+)
 
 // SettingsService manages dynamic runtime settings backed by SettingsRepository
-// with fallback to static configuration, and implements QuotaProvider.
+// with fallback to static configuration, and implements QuotaProvider and VersionSettingsProvider.
 type SettingsService struct {
 	settingsRepo *repositories.SettingsRepository
 	userRepo     *repositories.UserRepository
@@ -25,8 +30,11 @@ type SettingsService struct {
 	cachedAt time.Time
 }
 
-// Compile-time check that SettingsService implements QuotaProvider.
-var _ QuotaProvider = (*SettingsService)(nil)
+// Compile-time checks that SettingsService implements QuotaProvider and VersionSettingsProvider.
+var (
+	_ QuotaProvider           = (*SettingsService)(nil)
+	_ VersionSettingsProvider = (*SettingsService)(nil)
+)
 
 func NewSettingsService(
 	settingsRepo *repositories.SettingsRepository,
@@ -41,10 +49,32 @@ func NewSettingsService(
 }
 
 func (s *SettingsService) defaults() models.SystemSettingsDTO {
+	if s.cfg == nil {
+		return models.SystemSettingsDTO{
+			TrashRetentionDays: defaultTrashRetentionDays,
+			MaxVersionsPerFile: defaultMaxVersionsPerFile,
+		}
+	}
+
+	trashRetentionDays := s.cfg.Storage.TrashRetentionDays
+	if trashRetentionDays < 0 {
+		trashRetentionDays = defaultTrashRetentionDays
+	}
+
+	maxVersionsPerFile := s.cfg.Storage.MaxVersionsPerFile
+	if maxVersionsPerFile < 0 {
+		maxVersionsPerFile = defaultMaxVersionsPerFile
+	}
+	if maxVersionsPerFile > maxAllowedVersionsPerFile {
+		maxVersionsPerFile = maxAllowedVersionsPerFile
+	}
+
 	return models.SystemSettingsDTO{
 		DisableRegistration: s.cfg.Auth.DisableRegistration,
 		DefaultStorageLimit: s.cfg.Storage.Limit,
 		MaxUploadSize:       s.cfg.Storage.MaxUploadSize,
+		TrashRetentionDays:  trashRetentionDays,
+		MaxVersionsPerFile:  maxVersionsPerFile,
 	}
 }
 
@@ -76,6 +106,14 @@ func (s *SettingsService) loadSettings() (models.SystemSettingsDTO, error) {
 			case models.SettingMaxUploadSize:
 				if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
 					dto.MaxUploadSize = val
+				}
+			case models.SettingTrashRetentionDays:
+				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 {
+					dto.TrashRetentionDays = val
+				}
+			case models.SettingMaxVersionsPerFile:
+				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 && val <= maxAllowedVersionsPerFile {
+					dto.MaxVersionsPerFile = val
 				}
 			}
 		}
@@ -116,6 +154,12 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 	if req.MaxUploadSize != nil && *req.MaxUploadSize <= 0 {
 		return nil, fmt.Errorf("%w: max_upload_size must be greater than 0", ErrInvalidInput)
 	}
+	if req.TrashRetentionDays != nil && *req.TrashRetentionDays < 0 {
+		return nil, fmt.Errorf("%w: trash_retention_days must be 0 or greater", ErrInvalidInput)
+	}
+	if req.MaxVersionsPerFile != nil && (*req.MaxVersionsPerFile < 0 || *req.MaxVersionsPerFile > maxAllowedVersionsPerFile) {
+		return nil, fmt.Errorf("%w: max_versions_per_file must be between 0 and %d", ErrInvalidInput, maxAllowedVersionsPerFile)
+	}
 
 	if req.DisableRegistration != nil {
 		if err := s.settingsRepo.Set(models.SettingDisableRegistration, strconv.FormatBool(*req.DisableRegistration)); err != nil {
@@ -132,15 +176,53 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 			return nil, err
 		}
 	}
+	if req.TrashRetentionDays != nil {
+		if err := s.settingsRepo.Set(models.SettingTrashRetentionDays, strconv.Itoa(*req.TrashRetentionDays)); err != nil {
+			return nil, err
+		}
+	}
+	if req.MaxVersionsPerFile != nil {
+		if err := s.settingsRepo.Set(models.SettingMaxVersionsPerFile, strconv.Itoa(*req.MaxVersionsPerFile)); err != nil {
+			return nil, err
+		}
+	}
 
 	s.invalidateCache()
 	return s.GetSettings()
 }
 
+// GetRawSetting fetches an arbitrary system_settings value directly by key.
+// Returns ("", nil) if the key is not set.
+func (s *SettingsService) GetRawSetting(key string) (string, error) {
+	if s.settingsRepo == nil {
+		return "", nil
+	}
+	row, err := s.settingsRepo.Get(key)
+	if err != nil {
+		return "", err
+	}
+	if row == nil {
+		return "", nil
+	}
+	return row.Value, nil
+}
+
+// SetRawSetting persists an arbitrary system_settings key/value and invalidates the settings cache.
+func (s *SettingsService) SetRawSetting(key, value string) error {
+	if s.settingsRepo == nil {
+		return fmt.Errorf("settings repository is not configured")
+	}
+	if err := s.settingsRepo.Set(key, value); err != nil {
+		return err
+	}
+	s.invalidateCache()
+	return nil
+}
+
 func (s *SettingsService) IsRegistrationDisabled() bool {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.cfg.Auth.DisableRegistration
+		return s.defaults().DisableRegistration
 	}
 	return dto.DisableRegistration
 }
@@ -148,7 +230,7 @@ func (s *SettingsService) IsRegistrationDisabled() bool {
 func (s *SettingsService) GetDefaultStorageLimit() int64 {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.cfg.Storage.Limit
+		return s.defaults().DefaultStorageLimit
 	}
 	return dto.DefaultStorageLimit
 }
@@ -170,7 +252,26 @@ func (s *SettingsService) GetUserStorageLimit(userID uint) int64 {
 func (s *SettingsService) GetMaxUploadSize() int64 {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.cfg.Storage.MaxUploadSize
+		return s.defaults().MaxUploadSize
 	}
 	return dto.MaxUploadSize
+}
+
+// GetTrashRetentionDays returns the configured trash auto-purge retention window in days (0 = disabled).
+func (s *SettingsService) GetTrashRetentionDays() int {
+	dto, err := s.loadSettings()
+	if err != nil {
+		return s.defaults().TrashRetentionDays
+	}
+	return dto.TrashRetentionDays
+}
+
+// GetMaxVersionsPerFile implements VersionSettingsProvider and returns the maximum retained
+// copy-on-write versions per file (0 = disabled).
+func (s *SettingsService) GetMaxVersionsPerFile() int {
+	dto, err := s.loadSettings()
+	if err != nil {
+		return s.defaults().MaxVersionsPerFile
+	}
+	return dto.MaxVersionsPerFile
 }

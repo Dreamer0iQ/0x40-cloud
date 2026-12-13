@@ -313,6 +313,13 @@ export default function DropBoxPage() {
                             )}
                         </div>
 
+                        {dropBox.is_pq_encrypted && (
+                            <div className={styles.pqPill}>
+                                Offline PQ Key · X25519 + ML-KEM-768
+                                {dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}
+                            </div>
+                        )}
+
                         {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
 
                         <form className={styles.unlockForm} onSubmit={handleUnlock}>
@@ -330,13 +337,26 @@ export default function DropBoxPage() {
                         </form>
 
                         <footer className={styles.techFooter}>
-                            Encrypted on upload · 0X40V2 AES-256-GCM
+                            {dropBox.is_pq_encrypted
+                                ? 'Encrypted on upload · 0X40V2 AES-256-GCM · Offline PQ Key'
+                                : 'Encrypted on upload · 0X40V2 AES-256-GCM'}
                         </footer>
                     </div>
                 ) : (
                     <div className={styles.uploadCard}>
                         <div className={styles.uploadHeader}>
-                            <span className={styles.badge}>Write-Only Drop-Box</span>
+                            <div className={styles.badgeRow}>
+                                <span className={styles.badge}>Write-Only Drop-Box</span>
+                                {dropBox.is_pq_encrypted && (
+                                    <span
+                                        className={styles.pqPill}
+                                        title="Encrypted with recipient's offline X25519 + ML-KEM-768 public key"
+                                    >
+                                        Offline PQ Key · X25519 + ML-KEM-768
+                                        {dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}
+                                    </span>
+                                )}
+                            </div>
                             <h1>{dropBox.title}</h1>
                             {dropBox.description && (
                                 <p className={styles.description}>{dropBox.description}</p>
@@ -423,7 +443,9 @@ export default function DropBoxPage() {
                                         {isDragging ? 'Drop files to upload' : 'Drop files here or click to select'}
                                     </span>
                                     <span className={styles.dropZoneSub}>
-                                        Files are encrypted immediately. You will not see other uploaded files.
+                                        {dropBox.is_pq_encrypted
+                                            ? 'Files are sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
+                                            : 'Files are encrypted immediately. You will not see other uploaded files.'}
                                     </span>
                                 </>
                             )}
@@ -484,7 +506,11 @@ export default function DropBoxPage() {
                                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                             </svg>
-                            <span>Encrypted on upload · 0X40V2 AES-256-GCM</span>
+                            <span>
+                                {dropBox.is_pq_encrypted
+                                    ? `Offline PQ Key · X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}`
+                                    : 'Encrypted on upload · 0X40V2 AES-256-GCM'}
+                            </span>
                         </footer>
                     </div>
                 )}

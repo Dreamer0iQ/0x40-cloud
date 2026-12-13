@@ -25,6 +25,10 @@ const (
 	FlagExtHeader    uint16 = 1 << 1
 	MaxExtHeaderSize uint32 = 64 * 1024
 
+	// Extended header TLV entry types.
+	TLVTypeHybridKEM   uint16 = 0x0001
+	TLVTypeRecipientFP uint16 = 0x0002
+
 	keySize         = 32
 	nonceSize       = 12
 	wrappedDEKSize  = keySize + GCMTagSize // 48 bytes
@@ -42,7 +46,66 @@ var (
 	ErrSizeMismatch      = errors.New("crypto: plaintext size mismatch")
 	ErrTrailingData      = errors.New("crypto: unexpected trailing data in stream")
 	ErrInvalidRange      = errors.New("crypto: invalid decrypt chunk range")
+	ErrE2EEFile          = errors.New("crypto: file is encrypted with an offline E2EE/PQ key")
+	ErrUnknownKEKID      = errors.New("crypto: unknown KEK ID")
 )
+
+// TLVEntry represents a single Type-Length-Value item in the extended 0X40V2 header.
+type TLVEntry struct {
+	Type  uint16
+	Value []byte
+}
+
+// EncodeTLV encodes TLV entries into the wire format:
+// repeated [type uint16 BE | length uint16 BE | value (length bytes)].
+func EncodeTLV(entries []TLVEntry) ([]byte, error) {
+	total := 0
+	for i, e := range entries {
+		if len(e.Value) > math.MaxUint16 {
+			return nil, fmt.Errorf("%w: TLV entry %d value length %d exceeds uint16 max", ErrInvalidHeader, i, len(e.Value))
+		}
+		entryLen := 4 + len(e.Value)
+		if entryLen > int(MaxExtHeaderSize)-total {
+			return nil, fmt.Errorf("%w: encoded TLV exceeds max extended header size %d", ErrInvalidHeader, MaxExtHeaderSize)
+		}
+		total += entryLen
+	}
+	out := make([]byte, total)
+	off := 0
+	for _, e := range entries {
+		binary.BigEndian.PutUint16(out[off:off+2], e.Type)
+		binary.BigEndian.PutUint16(out[off+2:off+4], uint16(len(e.Value)))
+		off += 4
+		off += copy(out[off:], e.Value)
+	}
+	return out, nil
+}
+
+// ParseTLV decodes a TLV byte sequence with strict bounds checking, rejecting
+// truncated headers, truncated values, and trailing bytes.
+func ParseTLV(data []byte) ([]TLVEntry, error) {
+	var entries []TLVEntry
+	off := 0
+	for off < len(data) {
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("%w: truncated TLV entry header at offset %d", ErrInvalidHeader, off)
+		}
+		t := binary.BigEndian.Uint16(data[off : off+2])
+		l := int(binary.BigEndian.Uint16(data[off+2 : off+4]))
+		off += 4
+		if len(data)-off < l {
+			return nil, fmt.Errorf("%w: truncated TLV value for type 0x%04x (expected %d bytes, got %d)", ErrInvalidHeader, t, l, len(data)-off)
+		}
+		val := make([]byte, l)
+		copy(val, data[off:off+l])
+		entries = append(entries, TLVEntry{
+			Type:  t,
+			Value: val,
+		})
+		off += l
+	}
+	return entries, nil
+}
 
 type StreamHeader struct {
 	Version       uint16
@@ -79,11 +142,40 @@ func EncryptedSizeWithExt(plaintextSize int64, chunkSize uint32, extHeaderLen ui
 }
 
 // EncryptStream encrypts plaintextSize bytes from src into dst using v2 envelope
-// chunked AES-256-GCM encryption bound to objectKey. It simultaneously computes the
-// plaintext SHA-256 hex digest and verifies that src yields exactly plaintextSize bytes.
+// chunked AES-256-GCM encryption bound to objectKey with KEKID=0. It simultaneously
+// computes the plaintext SHA-256 hex digest and verifies that src yields exactly plaintextSize bytes.
 func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (encryptedSize int64, sha256Hex string, err error) {
-	if len(kek) != keySize {
+	return EncryptStreamWithKEK(kek, 0, objectKey, plaintextSize, src, dst)
+}
+
+// EncryptStreamWithKEK encrypts plaintextSize bytes from src into dst using v2 envelope
+// chunked AES-256-GCM encryption bound to objectKey and tagged with kekID in hdr[96:100]
+// and authenticated via buildHeaderAAD.
+func EncryptStreamWithKEK(kek []byte, kekID uint32, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (encryptedSize int64, sha256Hex string, err error) {
+	return encryptStreamInternal(kek, kekID, 0, nil, objectKey, plaintextSize, src, dst)
+}
+
+// EncryptStreamWithKeyRing encrypts plaintextSize bytes from src into dst using the
+// currently active KEK and KEKID from kr.
+func EncryptStreamWithKeyRing(kr *KeyRing, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (int64, string, error) {
+	if kr == nil {
 		return 0, "", ErrInvalidKey
+	}
+	kekID, kek := kr.Active()
+	if len(kek) != keySize {
+		clear(kek)
+		return 0, "", ErrInvalidKey
+	}
+	defer clear(kek)
+	return EncryptStreamWithKEK(kek, kekID, objectKey, plaintextSize, src, dst)
+}
+
+// EncryptStreamPQ encrypts plaintextSize bytes from src into dst as a 0X40V2 stream
+// protected by a hybrid X25519 + ML-KEM-768 encapsulation to recipientPub stored in
+// the extended TLV header (FlagE2EE | FlagExtHeader).
+func EncryptStreamPQ(recipientPub *HybridPublicKey, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (encryptedSize int64, sha256Hex string, err error) {
+	if recipientPub == nil || recipientPub.x25519 == nil || recipientPub.mlkem == nil {
+		return 0, "", ErrInvalidPQKey
 	}
 	if plaintextSize < 0 {
 		return 0, "", fmt.Errorf("%w: negative plaintext size %d", ErrSizeMismatch, plaintextSize)
@@ -95,7 +187,46 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 		return 0, "", errors.New("crypto: source reader is nil")
 	}
 
-	kekGCM, err := newAESGCM(kek)
+	wrapKey, kemCT, err := EncapsulateHybrid(recipientPub, PQStreamKEMContext)
+	if err != nil {
+		return 0, "", err
+	}
+	defer clear(wrapKey)
+
+	fp := recipientPub.FingerprintBytes()
+	extHeader, err := EncodeTLV([]TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: kemCT},
+		{Type: TLVTypeRecipientFP, Value: fp[:]},
+	})
+	if err != nil {
+		return 0, "", err
+	}
+
+	return encryptStreamInternal(wrapKey, 0, FlagE2EE|FlagExtHeader, extHeader, objectKey, plaintextSize, src, dst)
+}
+
+func encryptStreamInternal(wrapKey []byte, kekID uint32, flags uint16, extHeader []byte, objectKey string, plaintextSize int64, src io.Reader, dst io.Writer) (encryptedSize int64, sha256Hex string, err error) {
+	if len(wrapKey) != keySize {
+		return 0, "", ErrInvalidKey
+	}
+	if plaintextSize < 0 {
+		return 0, "", fmt.Errorf("%w: negative plaintext size %d", ErrSizeMismatch, plaintextSize)
+	}
+	if dst == nil {
+		return 0, "", errors.New("crypto: destination writer is nil")
+	}
+	if plaintextSize > 0 && src == nil {
+		return 0, "", errors.New("crypto: source reader is nil")
+	}
+	if len(extHeader) > int(MaxExtHeaderSize) {
+		return 0, "", fmt.Errorf("%w: extended header length %d exceeds max %d", ErrInvalidHeader, len(extHeader), MaxExtHeaderSize)
+	}
+	extHeaderLen := uint32(len(extHeader))
+	if (extHeaderLen > 0) != ((flags & FlagExtHeader) != 0) {
+		return 0, "", fmt.Errorf("%w: inconsistent FlagExtHeader (0x%04x) and extHeaderLen (%d)", ErrInvalidHeader, flags, extHeaderLen)
+	}
+
+	kekGCM, err := newAESGCM(wrapKey)
 	if err != nil {
 		return 0, "", err
 	}
@@ -116,12 +247,13 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 		return 0, "", fmt.Errorf("crypto: generate base nonce: %w", err)
 	}
 
-	const (
-		flags        uint16 = 0
-		kekID        uint32 = 0
-		extHeaderLen uint32 = 0
-	)
-	aad := buildHeaderAAD(objectKey, StreamVersion, DefaultChunkSize, flags, baseNonce, uint64(plaintextSize), kekID, extHeaderLen, nil)
+	var extHeaderHash []byte
+	if extHeaderLen > 0 {
+		sum := sha256.Sum256(extHeader)
+		extHeaderHash = sum[:]
+	}
+
+	aad := buildHeaderAAD(objectKey, StreamVersion, DefaultChunkSize, flags, baseNonce, uint64(plaintextSize), kekID, extHeaderLen, extHeaderHash)
 	wrappedDEK := kekGCM.Seal(nil, headerNonce[:], dek, aad)
 	if len(wrappedDEK) != wrappedDEKSize {
 		return 0, "", errors.New("crypto: unexpected wrapped DEK length")
@@ -151,13 +283,23 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 		if err := writeAll(dst, hdr[:]); err != nil {
 			return 0, "", fmt.Errorf("crypto: write header: %w", err)
 		}
-		return int64(HeaderSize), hex.EncodeToString(hasher.Sum(nil)), nil
+		if extHeaderLen > 0 {
+			if err := writeAll(dst, extHeader); err != nil {
+				return 0, "", fmt.Errorf("crypto: write extended header: %w", err)
+			}
+		}
+		return int64(HeaderSize) + int64(extHeaderLen), hex.EncodeToString(hasher.Sum(nil)), nil
 	}
 
 	if err := writeAll(dst, hdr[:]); err != nil {
 		return 0, "", fmt.Errorf("crypto: write header: %w", err)
 	}
-	written := int64(HeaderSize)
+	if extHeaderLen > 0 {
+		if err := writeAll(dst, extHeader); err != nil {
+			return 0, "", fmt.Errorf("crypto: write extended header: %w", err)
+		}
+	}
+	written := int64(HeaderSize) + int64(extHeaderLen)
 
 	dekGCM, err := newAESGCM(dek)
 	if err != nil {
@@ -205,6 +347,12 @@ func EncryptStream(kek []byte, objectKey string, plaintextSize int64, src io.Rea
 	return written, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
+// ParseHeaderMetadata parses and validates the fixed 128-byte 0X40V2 header without
+// unwrapping the DEK, allowing callers to inspect Flags, KEKID, and ExtHeaderLen first.
+func ParseHeaderMetadata(headerBytes []byte) (*StreamHeader, error) {
+	return parseHeaderFields(headerBytes)
+}
+
 // ReadHeader validates a 128-byte v2 stream header (with ExtHeaderLen == 0) and unwraps
 // the 32-byte DEK using kek and objectKey.
 func ReadHeader(kek []byte, objectKey string, headerBytes []byte) (*StreamHeader, []byte, error) {
@@ -229,6 +377,54 @@ func ReadHeaderWithExt(kek []byte, objectKey string, headerBytes []byte, extHead
 		return nil, nil, err
 	}
 
+	return h, dek, nil
+}
+
+// ReadHeaderWithKeyRing parses a 128-byte 0X40V2 header, rejects offline E2EE files with
+// ErrE2EEFile, selects the KEK matching h.KEKID from kr (returning ErrUnknownKEKID if absent),
+// and unwraps the 32-byte DEK.
+func ReadHeaderWithKeyRing(kr *KeyRing, objectKey string, headerBytes, extHeaderBytes []byte) (*StreamHeader, []byte, error) {
+	if kr == nil {
+		return nil, nil, ErrInvalidKey
+	}
+
+	h, err := parseHeaderFields(headerBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if h.Flags&FlagE2EE != 0 {
+		return nil, nil, ErrE2EEFile
+	}
+
+	kek, ok := kr.Key(h.KEKID)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %d", ErrUnknownKEKID, h.KEKID)
+	}
+	defer clear(kek)
+
+	dek, err := unwrapHeaderDEK(kek, objectKey, h, extHeaderBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return h, dek, nil
+}
+
+// ReadHeaderPQ validates a 128-byte 0X40V2 header and extended TLV header for a PQ E2EE stream,
+// decapsulates the hybrid X25519 + ML-KEM-768 ciphertext using recipientPriv, and unwraps the DEK.
+func ReadHeaderPQ(recipientPriv *HybridPrivateKey, objectKey string, headerBytes, extHeaderBytes []byte) (*StreamHeader, []byte, error) {
+	if recipientPriv == nil || recipientPriv.x25519 == nil || recipientPriv.mlkem == nil {
+		return nil, nil, ErrInvalidPQKey
+	}
+
+	h, err := parseHeaderFields(headerBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	dek, err := unwrapHeaderPQ(recipientPriv, objectKey, h, extHeaderBytes)
+	if err != nil {
+		return nil, nil, err
+	}
 	return h, dek, nil
 }
 
@@ -317,6 +513,66 @@ func unwrapHeaderDEK(kek []byte, objectKey string, h *StreamHeader, extHeaderByt
 	return dek, nil
 }
 
+func unwrapHeaderPQ(recipientPriv *HybridPrivateKey, objectKey string, h *StreamHeader, extHeaderBytes []byte) ([]byte, error) {
+	if h.Flags&FlagE2EE == 0 {
+		return nil, fmt.Errorf("%w: stream is not E2EE/PQ encrypted", ErrUnsupportedFormat)
+	}
+	if h.Flags&FlagExtHeader == 0 || h.ExtHeaderLen == 0 {
+		return nil, fmt.Errorf("%w: PQ stream missing extended TLV header", ErrInvalidHeader)
+	}
+	if uint32(len(extHeaderBytes)) != h.ExtHeaderLen {
+		return nil, fmt.Errorf("%w: extended header length mismatch (expected %d, got %d)", ErrInvalidHeader, h.ExtHeaderLen, len(extHeaderBytes))
+	}
+
+	entries, err := ParseTLV(extHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		kemCT      []byte
+		hasKEM     bool
+		recipFP    []byte
+		hasRecipFP bool
+	)
+	for _, entry := range entries {
+		switch entry.Type {
+		case TLVTypeHybridKEM:
+			if hasKEM {
+				return nil, fmt.Errorf("%w: duplicate hybrid KEM TLV entry", ErrInvalidHeader)
+			}
+			kemCT = entry.Value
+			hasKEM = true
+		case TLVTypeRecipientFP:
+			if hasRecipFP {
+				return nil, fmt.Errorf("%w: duplicate recipient fingerprint TLV entry", ErrInvalidHeader)
+			}
+			recipFP = entry.Value
+			hasRecipFP = true
+		}
+	}
+	if !hasKEM {
+		return nil, fmt.Errorf("%w: missing hybrid KEM TLV entry", ErrInvalidHeader)
+	}
+	if hasRecipFP {
+		if len(recipFP) != 8 {
+			return nil, fmt.Errorf("%w: invalid recipient fingerprint TLV length %d", ErrInvalidHeader, len(recipFP))
+		}
+		wantFP := recipientPriv.Public().FingerprintBytes()
+		if !bytes.Equal(recipFP, wantFP[:]) {
+			return nil, fmt.Errorf("%w: recipient key fingerprint mismatch", ErrAuthFailed)
+		}
+	}
+
+	wrapKey, err := DecapsulateHybrid(recipientPriv, kemCT, PQStreamKEMContext)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(wrapKey)
+
+	return unwrapHeaderDEK(wrapKey, objectKey, h, extHeaderBytes)
+}
+
 // DecryptStream reads a complete v2 encrypted stream from src, authenticates and decrypts
 // every chunk, writes plaintext to dst, and verifies that no trailing bytes remain in src.
 func DecryptStream(kek []byte, objectKey string, src io.Reader, dst io.Writer) error {
@@ -351,6 +607,98 @@ func DecryptStream(kek []byte, objectKey string, src io.Reader, dst io.Writer) e
 	}
 	defer clear(dek)
 
+	return decryptChunks(h, dek, objectKey, src, dst)
+}
+
+// DecryptStreamWithKeyRing reads a complete 0X40V2 encrypted stream from src, rejects
+// offline E2EE files with ErrE2EEFile, selects the KEK for h.KEKID from kr, and decrypts
+// every chunk to dst while verifying no trailing bytes remain in src.
+func DecryptStreamWithKeyRing(kr *KeyRing, objectKey string, src io.Reader, dst io.Writer) error {
+	if kr == nil {
+		return ErrInvalidKey
+	}
+	if src == nil || dst == nil {
+		return errors.New("crypto: source or destination is nil")
+	}
+
+	var hdrBuf [HeaderSize]byte
+	if _, err := io.ReadFull(src, hdrBuf[:]); err != nil {
+		return fmt.Errorf("crypto: read header: %w", err)
+	}
+
+	h, err := parseHeaderFields(hdrBuf[:])
+	if err != nil {
+		return err
+	}
+	if h.Flags&FlagE2EE != 0 {
+		return ErrE2EEFile
+	}
+
+	var extHeaderBytes []byte
+	if h.ExtHeaderLen > 0 {
+		extHeaderBytes = make([]byte, h.ExtHeaderLen)
+		if _, err := io.ReadFull(src, extHeaderBytes); err != nil {
+			return fmt.Errorf("crypto: read extended header: %w", err)
+		}
+	}
+
+	kek, ok := kr.Key(h.KEKID)
+	if !ok {
+		return fmt.Errorf("%w: %d", ErrUnknownKEKID, h.KEKID)
+	}
+	defer clear(kek)
+
+	dek, err := unwrapHeaderDEK(kek, objectKey, h, extHeaderBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(dek)
+
+	return decryptChunks(h, dek, objectKey, src, dst)
+}
+
+// DecryptStreamPQ reads a complete PQ E2EE 0X40V2 stream from src, decapsulates the
+// hybrid X25519 + ML-KEM-768 TLV header using recipientPriv, unwraps the DEK, and
+// authenticates/decrypts every chunk to dst while verifying no trailing bytes remain.
+func DecryptStreamPQ(recipientPriv *HybridPrivateKey, objectKey string, src io.Reader, dst io.Writer) error {
+	if recipientPriv == nil || recipientPriv.x25519 == nil || recipientPriv.mlkem == nil {
+		return ErrInvalidPQKey
+	}
+	if src == nil || dst == nil {
+		return errors.New("crypto: source or destination is nil")
+	}
+
+	var hdrBuf [HeaderSize]byte
+	if _, err := io.ReadFull(src, hdrBuf[:]); err != nil {
+		return fmt.Errorf("crypto: read header: %w", err)
+	}
+
+	h, err := parseHeaderFields(hdrBuf[:])
+	if err != nil {
+		return err
+	}
+	if h.Flags&FlagE2EE == 0 {
+		return fmt.Errorf("%w: stream is not E2EE/PQ encrypted", ErrUnsupportedFormat)
+	}
+	if h.Flags&FlagExtHeader == 0 || h.ExtHeaderLen == 0 {
+		return fmt.Errorf("%w: PQ stream missing extended TLV header", ErrInvalidHeader)
+	}
+
+	extHeaderBytes := make([]byte, h.ExtHeaderLen)
+	if _, err := io.ReadFull(src, extHeaderBytes); err != nil {
+		return fmt.Errorf("crypto: read extended header: %w", err)
+	}
+
+	dek, err := unwrapHeaderPQ(recipientPriv, objectKey, h, extHeaderBytes)
+	if err != nil {
+		return err
+	}
+	defer clear(dek)
+
+	return decryptChunks(h, dek, objectKey, src, dst)
+}
+
+func decryptChunks(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
 	if h.PlaintextSize == 0 {
 		return ensureStreamEOF(src)
 	}

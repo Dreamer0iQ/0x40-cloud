@@ -74,17 +74,18 @@ flowchart LR
 
 ---
 
-## Post-Quantum Ready (Honest Posture)
+## Post-Quantum Cryptography (Honest Posture)
 
-We do not use marketing buzzwords like "quantum-proof." Instead, 0x40 Cloud ships standardized protections available today and freezes a clean authenticated binary hook for tomorrow:
+We do not use marketing buzzwords like "quantum-proof." Instead, 0x40 Cloud ships standardized protections built exclusively on **Go 1.26 stdlib** (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`) and **Caddy 2.9**:
 
 | Layer | Mechanism | Status | Security Property |
 | --- | --- | --- | --- |
-| **In Transit** | `TLS 1.3 X25519MLKEM768` (Caddy 2.9 / Go 1.26 stdlib) | **Active in v2.0** | Protects live traffic against Harvest-Now-Decrypt-Later (HNDL) capture using hybrid classical + ML-KEM-768 key exchange. |
-| **At Rest (Symmetric)** | `AES-256-GCM` per-file DEKs + `HKDF-SHA256` | **Active in v2.0** | 256-bit symmetric keys retain an effective **128-bit post-quantum security margin** under Grover's algorithm. |
-| **At Rest (Hybrid KEK Hook)** | `0X40V2` authenticated TLV extension header (`ext_header_len`) | **Hook Frozen in v2.0 → Active in v2.3** | Reserves an authenticated TLV payload inside every object header for hybrid `X25519+ML-KEM-768` KEK wrapping without breaking existing v2 blobs. |
+| **In Transit** | `TLS 1.3 X25519MLKEM768` (Caddy 2.9 / Go 1.26 stdlib) | **Active** | Protects live traffic against Harvest-Now-Decrypt-Later (HNDL) capture using hybrid classical + ML-KEM-768 key exchange. |
+| **At Rest (Symmetric)** | `AES-256-GCM` per-file DEKs + `HKDF-SHA256` + O(1) Key Rotation | **Active** | 256-bit symmetric keys retain an effective **128-bit post-quantum security margin** under Grover's algorithm; instant KEK rotation without re-uploading S3 blobs. |
+| **Disaster Recovery (`_0x40/manifest.enc`)** | Hybrid `X25519 + ML-KEM-768` (`0X40PQEN`) + `0x40 rescue` | **Active in v2.3** | One ~1.2 KiB hybrid PQ envelope seals the encrypted catalog & KEKs under an offline public key — full S3/local recovery with **zero PostgreSQL**. |
+| **Offline-Key PQ Drop-Boxes** | `0X40V2` `FlagE2EE \| FlagExtHeader` + TLV `X25519 + ML-KEM-768` | **Active in v2.3** | Anonymous uploads are encrypted directly to an offline hybrid public key; even a full VPS compromise cannot decrypt received files. |
 
-Read the complete cryptographic specification and threat model in **[SECURITY.md](SECURITY.md)**.
+Read the complete cryptographic specification, **Argon2id** password hashing profile, and threat model in **[SECURITY.md](SECURITY.md)**.
 
 ---
 
@@ -185,6 +186,15 @@ pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn
 
 # Fast SHA-256 delta sync of a local folder
 0x40 sync ./Documents /Documents --dry-run
+
+# Generate an offline X25519 + ML-KEM-768 recovery keypair locally
+0x40 keygen --out recovery-kit.txt
+
+# Offline disaster recovery from raw S3/local ciphertext (zero PostgreSQL required)
+0x40 rescue --source ./storage-backup --key recovery-kit.txt --out ./restored --versions
+
+# Migrate raw 0X40V2 ciphertext between Local Disk and S3 (no ENCRYPTION_KEY needed)
+docker compose exec backend ./0x40-migrate --direction local-to-s3 --dry-run
 ```
 
 ---
@@ -195,8 +205,8 @@ pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn
 | --- | --- | --- |
 | **`v2.0.0`** | Zero-Trust Core & S3 Gateway | Local + S3 storage, frozen `0X40V2` envelope encryption + `HKDF-SHA256`, chunked uploads, HTTP Range streaming, thumbnails, TOTP 2FA + replay guard, protected shares, Caddy 2.9 auto-HTTPS, multi-arch release |
 | **`v2.1.0`** | Zero-Friction Sharing & Media UX | **Drop-Boxes** (encrypted write-only upload links with password/quotas/QR), **Burn-after-read** self-destructing links, **`Ctrl+V` Instant Upload + 1-Click 24h Share**, **Photo Timeline & Lightbox** (`←/→`, zoom, `S`/`L`/`I`) |
-| **`v2.2.0`** *(Current)* | Native OS & Power-User Access | **Scoped Personal Access Tokens (`0x40_pat_*`)**, built-in **WebDAV (`/dav/`)** over Caddy HTTPS (Finder/Explorer/Obsidian/`rclone`), zero-dependency static Go CLI **`0x40`** (`put --share --burn`, `sync`) |
-| **`v2.3.0`** | Resilience, PQC Recovery & Zero Lock-in | CoW file versioning + trash/S3 GC janitor, instant O(1) Master Key Rotation, hybrid **`X25519+ML-KEM-768`** encrypted S3 manifest + offline **`0x40 rescue`** decryptor, offline-key PQ Drop-Boxes, `local ↔ s3` migrator |
+| **`v2.2.0`** | Native OS & Power-User Access | **Scoped Personal Access Tokens (`0x40_pat_*`)**, built-in **WebDAV (`/dav/`)** over Caddy HTTPS (Finder/Explorer/Obsidian/`rclone`), zero-dependency static Go CLI **`0x40`** (`put --share --burn`, `sync`) |
+| **`v2.3.0`** *(Current)* | Resilience, PQC Recovery & Zero Lock-in | **Argon2id** password hardening (transparent bcrypt upgrade), CoW **file versioning** + **Janitor** (trash auto-purge & orphan GC), instant **O(1) key rotation**, hybrid **`X25519 + ML-KEM-768`** encrypted manifest (`_0x40/manifest.enc`) + offline **`0x40 rescue`**, **offline-key PQ Drop-Boxes**, and raw-ciphertext **`0x40-migrate`** (`local ↔ s3`) |
 
 ---
 

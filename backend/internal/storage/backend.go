@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 )
@@ -16,6 +17,13 @@ var (
 	ErrInvalidRange = errors.New("storage: invalid byte range")
 )
 
+// ObjectInfo describes a stored object returned by Backend.List.
+type ObjectInfo struct {
+	Key          string
+	Size         int64
+	LastModified time.Time
+}
+
 // Backend defines the object storage abstraction implemented by LocalBackend and S3Backend.
 type Backend interface {
 	Name() string
@@ -25,6 +33,7 @@ type Backend interface {
 	GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	Stat(ctx context.Context, key string) (int64, error)
 	Delete(ctx context.Context, key string) error
+	List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error
 	DiskUsage(ctx context.Context) (total int64, free int64, available bool)
 	HealthCheck(ctx context.Context) error
 }
@@ -68,4 +77,46 @@ func cleanObjectKey(key string) (string, error) {
 	}
 
 	return strings.Join(parts, "/"), nil
+}
+
+// cleanListPrefix validates and normalizes a listing prefix.
+// Empty prefix (or "/") returns "" to list all objects. A single leading slash
+// is stripped, while backslashes, control characters, empty intermediate path
+// segments, and "." or ".." traversal segments are rejected with ErrInvalidKey.
+func cleanListPrefix(prefix string) (string, error) {
+	if prefix == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(prefix, '\\') {
+		return "", fmt.Errorf("%w: backslash not allowed", ErrInvalidKey)
+	}
+	for _, r := range prefix {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: control character not allowed", ErrInvalidKey)
+		}
+	}
+
+	trimmed := strings.TrimPrefix(prefix, "/")
+	if trimmed == "" {
+		return "", nil
+	}
+
+	hasTrailingSlash := strings.HasSuffix(trimmed, "/")
+	body := trimmed
+	if hasTrailingSlash {
+		body = strings.TrimSuffix(trimmed, "/")
+	}
+
+	parts := strings.Split(body, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return "", fmt.Errorf("%w: invalid prefix segment %q", ErrInvalidKey, part)
+		}
+	}
+
+	normalized := strings.Join(parts, "/")
+	if hasTrailingSlash {
+		normalized += "/"
+	}
+	return normalized, nil
 }

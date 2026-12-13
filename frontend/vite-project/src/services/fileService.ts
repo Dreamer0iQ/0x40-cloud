@@ -4,6 +4,7 @@ import type {
   FileUploadResponse,
   FileListResponse,
   FileMetadata,
+  FileVersionsResponse,
   StorageStats,
   ChunkUploadInitResponse,
   ChunkUploadProgressResponse,
@@ -448,6 +449,34 @@ export const fileService = {
   createFolder: async (path: string, name: string): Promise<FileMetadata> => {
     const response = await api.post('/files/folder', { path, name });
     return response.data.folder;
+  },
+
+  listVersions: async (fileId: string): Promise<FileVersionsResponse> => {
+    const response = await api.get<FileVersionsResponse>(
+      `/files/${encodeURIComponent(fileId)}/versions`
+    );
+    return response.data;
+  },
+
+  restoreVersion: async (fileId: string, versionId: string): Promise<FileMetadata> => {
+    const response = await api.post<FileMetadata>(
+      `/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`
+    );
+    return response.data;
+  },
+
+  deleteVersion: async (fileId: string, versionId: string): Promise<void> => {
+    await api.delete(
+      `/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}`
+    );
+  },
+
+  getVersionDownloadUrl: (fileId: string, versionId: string): string => {
+    return `${getApiBaseUrl()}/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/download`;
+  },
+
+  downloadVersion: (fileId: string, versionId: string, filename: string): void => {
+    triggerBrowserDownload(fileService.getVersionDownloadUrl(fileId, versionId), filename);
   },
 
   isAbortError,

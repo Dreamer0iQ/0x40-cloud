@@ -328,6 +328,14 @@ export default function SharedFiles() {
                                                 <span className={styles.itemName} title={db.title}>
                                                     {db.title}
                                                 </span>
+                                                {db.is_pq_encrypted && (
+                                                    <span
+                                                        className={styles.pqBadge}
+                                                        title="X25519 + ML-KEM-768 offline key"
+                                                    >
+                                                        PQ
+                                                    </span>
+                                                )}
                                                 {db.has_password && (
                                                     <span className={styles.lockBadge} title="Password protected">
                                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
@@ -341,6 +349,14 @@ export default function SharedFiles() {
                                                 <span className={styles.pathBadge} title={db.folder_path}>
                                                     {db.folder_path}
                                                 </span>
+                                                {db.is_pq_encrypted && db.pq_fingerprint && (
+                                                    <span
+                                                        className={styles.fpBadge}
+                                                        title={`Offline PQ key fingerprint: ${db.pq_fingerprint}`}
+                                                    >
+                                                        fp:{db.pq_fingerprint}
+                                                    </span>
+                                                )}
                                                 {db.description && (
                                                     <span className={styles.dropDesc} title={db.description}>
                                                         {db.description}

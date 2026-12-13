@@ -14,19 +14,18 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
 const (
-	dropBoxBcryptCost        = 12
-	dropBoxMaxTitleRunes     = 120
-	dropBoxMaxDescRunes      = 500
-	dropBoxMaxSenderRunes    = 40
-	dropBoxMaxCombinedRunes  = 200
+	dropBoxMaxTitleRunes    = 120
+	dropBoxMaxDescRunes     = 500
+	dropBoxMaxSenderRunes   = 40
+	dropBoxMaxCombinedRunes = 200
 )
 
 var (
@@ -51,7 +50,8 @@ type DropBoxStore interface {
 
 // DropBoxFileUploader defines the file service operations required by DropBoxService.
 type DropBoxFileUploader interface {
-	UploadFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error)
+	UploadDropBoxFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error)
+	UploadPQFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string, recipientPub *crypto.HybridPublicKey) (*models.File, error)
 	CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error)
 }
 
@@ -143,6 +143,18 @@ func (s *DropBoxService) CreateDropBox(userID uint, req models.CreateDropBoxRequ
 		maxFiles = &v
 	}
 
+	var pqPublicKey, pqFingerprint string
+	var isPQEncrypted bool
+	if trimmedPQKey := strings.TrimSpace(req.PQPublicKey); trimmedPQKey != "" {
+		pub, parseErr := crypto.ParseHybridPublicKey(trimmedPQKey)
+		if parseErr != nil {
+			return nil, fmt.Errorf("%w: invalid pq_public_key: %v", ErrInvalidInput, parseErr)
+		}
+		pqPublicKey = pub.String()
+		pqFingerprint = pub.Fingerprint()
+		isPQEncrypted = true
+	}
+
 	passwordHash, err := hashDropBoxPassword(req.Password)
 	if err != nil {
 		return nil, err
@@ -172,13 +184,33 @@ func (s *DropBoxService) CreateDropBox(userID uint, req models.CreateDropBoxRequ
 		TotalUploadedBytes: 0,
 		IsActive:           true,
 		ExpiresAt:          req.ExpiresAt,
+		PQPublicKey:        pqPublicKey,
+		IsPQEncrypted:      isPQEncrypted,
+		PQFingerprint:      pqFingerprint,
 	}
 
 	if err := s.repo.Create(box); err != nil {
 		return nil, fmt.Errorf("failed to create drop-box: %w", err)
 	}
+	enrichDropBoxPQFields(box)
 
 	return box, nil
+}
+
+func enrichDropBoxPQFields(box *models.DropBox) {
+	if box == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(box.PQPublicKey)
+	if trimmed == "" {
+		box.IsPQEncrypted = false
+		box.PQFingerprint = ""
+		return
+	}
+	box.IsPQEncrypted = true
+	if pub, err := crypto.ParseHybridPublicKey(trimmed); err == nil {
+		box.PQFingerprint = pub.Fingerprint()
+	}
 }
 
 func (s *DropBoxService) ensureFolderExists(userID uint, folderPath string) error {
@@ -210,6 +242,9 @@ func (s *DropBoxService) ListUserDropBoxes(userID uint) ([]models.DropBox, error
 	if boxes == nil {
 		return []models.DropBox{}, nil
 	}
+	for i := range boxes {
+		enrichDropBoxPQFields(&boxes[i])
+	}
 	return boxes, nil
 }
 
@@ -229,6 +264,7 @@ func (s *DropBoxService) ToggleDropBox(userID uint, token string) (*models.DropB
 	if err := s.repo.Update(box); err != nil {
 		return nil, fmt.Errorf("failed to toggle drop-box: %w", err)
 	}
+	enrichDropBoxPQFields(box)
 	return box, nil
 }
 
@@ -294,6 +330,7 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 	if err != nil {
 		return nil, err
 	}
+	enrichDropBoxPQFields(box)
 
 	hasPassword := box.PasswordHash != ""
 	locked := hasPassword && !unlocked
@@ -312,6 +349,8 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 		Description:    box.Description,
 		HasPassword:    hasPassword,
 		Locked:         locked,
+		IsPQEncrypted:  box.IsPQEncrypted,
+		PQFingerprint:  box.PQFingerprint,
 		MaxFileSize:    box.MaxFileSize,
 		MaxTotalSize:   box.MaxTotalSize,
 		RemainingBytes: remainingBytes,
@@ -322,7 +361,7 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 	}, nil
 }
 
-// VerifyDropBoxPassword validates a password against the drop-box bcrypt hash.
+// VerifyDropBoxPassword validates a password against the drop-box Argon2id (or legacy bcrypt) hash.
 func (s *DropBoxService) VerifyDropBoxPassword(token, password string) error {
 	box, err := s.loadActiveDropBox(token)
 	if err != nil {
@@ -331,7 +370,8 @@ func (s *DropBoxService) VerifyDropBoxPassword(token, password string) error {
 	if box.PasswordHash == "" {
 		return nil
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(box.PasswordHash), []byte(password)); err != nil {
+	ok, _, err := crypto.VerifyPassword(box.PasswordHash, password)
+	if err != nil || !ok {
 		return ErrDropBoxInvalidPassword
 	}
 	return nil
@@ -351,7 +391,8 @@ func (s *DropBoxService) PreflightUpload(token string, unlocked bool) (*models.D
 }
 
 // UploadToDropBox enforces access, file size, atomic quota reservation, filename sanitization,
-// on-the-fly encryption into the owner's target folder, and rollback on failure.
+// on-the-fly encryption into the owner's target folder (using offline PQ KEM when configured),
+// and rollback on failure.
 func (s *DropBoxService) UploadToDropBox(
 	ctx context.Context,
 	token string,
@@ -375,6 +416,14 @@ func (s *DropBoxService) UploadToDropBox(
 		return nil, fmt.Errorf("%w: max file size for this drop-box is %d bytes", ErrFileTooLarge, box.MaxFileSize)
 	}
 
+	var recipientPub *crypto.HybridPublicKey
+	if trimmedPQKey := strings.TrimSpace(box.PQPublicKey); trimmedPQKey != "" {
+		recipientPub, err = crypto.ParseHybridPublicKey(trimmedPQKey)
+		if err != nil {
+			return nil, fmt.Errorf("drop-box has invalid pq_public_key: %w", err)
+		}
+	}
+
 	finalName, err := FormatDropBoxFilename(fileHeader.Filename, senderName)
 	if err != nil {
 		return nil, err
@@ -391,7 +440,12 @@ func (s *DropBoxService) UploadToDropBox(
 	headerCopy := *fileHeader
 	headerCopy.Filename = finalName
 
-	uploaded, err := s.fileService.UploadFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "")
+	var uploaded *models.File
+	if recipientPub != nil {
+		uploaded, err = s.fileService.UploadPQFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "", recipientPub)
+	} else {
+		uploaded, err = s.fileService.UploadDropBoxFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "")
+	}
 	if err != nil {
 		if relErr := s.repo.ReleaseUploadReservation(token, fileHeader.Size); relErr != nil {
 			log.Printf("Warning: failed to release drop-box %s upload reservation: %v", token, relErr)
@@ -515,12 +569,12 @@ func hashDropBoxPassword(password string) (string, error) {
 	if password == "" {
 		return "", nil
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), dropBoxBcryptCost)
+	hash, err := crypto.HashPassword(password)
 	if err != nil {
-		if errors.Is(err, bcrypt.ErrPasswordTooLong) {
-			return "", fmt.Errorf("%w: password must be at most 72 bytes", ErrInvalidInput)
+		if errors.Is(err, crypto.ErrPasswordTooLong) {
+			return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 		return "", fmt.Errorf("failed to hash drop-box password: %w", err)
 	}
-	return string(hash), nil
+	return hash, nil
 }

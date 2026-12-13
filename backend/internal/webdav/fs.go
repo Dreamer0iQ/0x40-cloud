@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -110,7 +111,7 @@ func mapServiceErr(err error) error {
 		return os.ErrNotExist
 	case errors.Is(err, services.ErrFolderExists):
 		return os.ErrExist
-	case errors.Is(err, services.ErrAccessDenied):
+	case errors.Is(err, services.ErrAccessDenied), errors.Is(err, crypto.ErrE2EEFile):
 		return os.ErrPermission
 	case errors.Is(err, services.ErrInvalidInput):
 		return os.ErrInvalid

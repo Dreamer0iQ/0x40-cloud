@@ -89,12 +89,72 @@ export interface SystemSettings {
     disable_registration: boolean;
     default_storage_limit: number;
     max_upload_size: number;
+    trash_retention_days?: number;
+    max_versions_per_file?: number;
 }
 
 export interface UpdateSystemSettingsRequest {
     disable_registration?: boolean;
     default_storage_limit?: number;
     max_upload_size?: number;
+    trash_retention_days?: number;
+    max_versions_per_file?: number;
+}
+
+export interface EncryptionKeyInfo {
+    kek_id: number;
+    is_active: boolean;
+    created_at: string;
+    rotated_at?: string | null;
+}
+
+export interface CryptoStatusResponse {
+    tls_pqc_group: string;
+    at_rest_cipher: string;
+    hybrid_kem: string;
+    active_kek_id: number;
+    total_kek_versions: number;
+    kek_versions: EncryptionKeyInfo[];
+    pq_recovery_configured: boolean;
+    pq_recovery_fingerprint?: string;
+    pq_recovery_public_key?: string;
+    manifest_exists: boolean;
+    manifest_size: number;
+    manifest_updated_at?: string | null;
+}
+
+export interface RotateKEKResponse {
+    active_kek_id: number;
+    created_at: string;
+}
+
+export interface PQKeypairGenerateResponse {
+    public_key: string;
+    private_key: string;
+    fingerprint: string;
+}
+
+export interface ManifestSyncResponse {
+    object_key: string;
+    size: number;
+    files_count: number;
+    versions_count: number;
+    keks_count: number;
+    synced_at: string;
+    fingerprint: string;
+}
+
+export interface JanitorReport {
+    dry_run: boolean;
+    trashed_purged: number;
+    orphans_found: number;
+    orphans_deleted: number;
+    bytes_reclaimed: number;
+    expired_shares_deleted: number;
+    expired_tokens_deleted: number;
+    expired_sessions_deleted: number;
+    duration_ms: number;
+    ran_at: string;
 }
 
 export type TokenScope =

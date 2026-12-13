@@ -80,6 +80,7 @@ type StorageStats struct {
 	DocSize        int64  `json:"doc_size"`
 	OtherSize      int64  `json:"other_size"`
 	TrashSize      int64  `json:"trash_size"`
+	VersionsSize   int64  `json:"versions_size"`
 	Limit          int64  `json:"limit"`
 	PhysicalTotal  int64  `json:"physical_total"`
 	PhysicalFree   int64  `json:"physical_free"`
@@ -88,21 +89,55 @@ type StorageStats struct {
 
 // FileItem matches backend models.File JSON representation.
 type FileItem struct {
+	ID               string    `json:"id"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	UserID           uint      `json:"user_id"`
+	Filename         string    `json:"filename"`
+	OriginalName     string    `json:"original_name"`
+	StorageBackend   string    `json:"storage_backend"`
+	VirtualPath      string    `json:"virtual_path"`
+	FolderName       string    `json:"folder_name"`
+	SHA256           string    `json:"sha256"`
+	MimeType         string    `json:"mime_type"`
+	Size             int64     `json:"size"`
+	EncryptedSize    int64     `json:"encrypted_size"`
+	HasThumbnail     bool      `json:"has_thumbnail"`
+	IsStarred        bool      `json:"is_starred"`
+	IsE2EE           bool      `json:"is_e2ee"`
+	PQKeyFingerprint string    `json:"pq_key_fingerprint,omitempty"`
+}
+
+// FileVersion matches backend models.FileVersion JSON representation.
+type FileVersion struct {
 	ID             string    `json:"id"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	FileID         string    `json:"file_id"`
 	UserID         uint      `json:"user_id"`
-	Filename       string    `json:"filename"`
-	OriginalName   string    `json:"original_name"`
+	VersionNumber  int       `json:"version_number"`
 	StorageBackend string    `json:"storage_backend"`
-	VirtualPath    string    `json:"virtual_path"`
-	FolderName     string    `json:"folder_name"`
 	SHA256         string    `json:"sha256"`
 	MimeType       string    `json:"mime_type"`
 	Size           int64     `json:"size"`
 	EncryptedSize  int64     `json:"encrypted_size"`
-	HasThumbnail   bool      `json:"has_thumbnail"`
-	IsStarred      bool      `json:"is_starred"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// FileVersionsResponse matches GET /api/files/:id/versions.
+type FileVersionsResponse struct {
+	FileID   string        `json:"file_id"`
+	Current  *FileItem     `json:"current,omitempty"`
+	Versions []FileVersion `json:"versions"`
+}
+
+// DownloadStream wraps a file download HTTP stream together with response metadata,
+// including v2.3.0 Post-Quantum E2EE headers.
+type DownloadStream struct {
+	Body          io.ReadCloser
+	Filename      string
+	ContentLength int64
+	IsE2EE        bool
+	ObjectKey     string
+	PQFingerprint string
 }
 
 // IsDir reports whether the item represents a folder.
@@ -724,22 +759,22 @@ func detectFileMimeType(file *os.File, filename string) string {
 	return "application/octet-stream"
 }
 
-// OpenDownload opens GET /api/files/:id/download and returns the body stream,
-// suggested filename from Content-Disposition (if present), and Content-Length (-1 if unknown).
-func (c *Client) OpenDownload(fileID string) (io.ReadCloser, string, int64, error) {
+// OpenDownloadStream opens GET /api/files/:id/download and returns the body stream
+// together with Content-Disposition filename, Content-Length, and v2.3.0 E2EE headers.
+func (c *Client) OpenDownloadStream(fileID string) (*DownloadStream, error) {
 	dlPath := fmt.Sprintf("/api/files/%s/download", url.PathEscape(fileID))
 	req, err := c.newRequest(http.MethodGet, dlPath, nil)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, err
 	}
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, "", 0, fmt.Errorf("download request failed: %w", err)
+		return nil, fmt.Errorf("download request failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		return nil, "", 0, parseAPIError(resp)
+		return nil, parseAPIError(resp)
 	}
 
 	suggestedName := ""
@@ -751,7 +786,24 @@ func (c *Client) OpenDownload(fileID string) (io.ReadCloser, string, int64, erro
 		}
 	}
 
-	return resp.Body, suggestedName, resp.ContentLength, nil
+	return &DownloadStream{
+		Body:          resp.Body,
+		Filename:      suggestedName,
+		ContentLength: resp.ContentLength,
+		IsE2EE:        strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-0x40-E2EE")), "true"),
+		ObjectKey:     strings.TrimSpace(resp.Header.Get("X-0x40-Object-Key")),
+		PQFingerprint: strings.TrimSpace(resp.Header.Get("X-0x40-PQ-Fingerprint")),
+	}, nil
+}
+
+// OpenDownload opens GET /api/files/:id/download and returns the body stream,
+// suggested filename from Content-Disposition (if present), and Content-Length (-1 if unknown).
+func (c *Client) OpenDownload(fileID string) (io.ReadCloser, string, int64, error) {
+	dl, err := c.OpenDownloadStream(fileID)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	return dl.Body, dl.Filename, dl.ContentLength, nil
 }
 
 // DownloadFile streams a remote file by ID directly into dst.
@@ -805,6 +857,29 @@ func (c *Client) CreateFolderShare(req CreateFolderShareRequest) (*SharedFile, e
 		return nil, err
 	}
 	return &share, nil
+}
+
+// ListFileVersions calls GET /api/files/:id/versions and returns historical CoW versions.
+func (c *Client) ListFileVersions(fileID string) (*FileVersionsResponse, error) {
+	verPath := fmt.Sprintf("/api/files/%s/versions", url.PathEscape(fileID))
+	var resp FileVersionsResponse
+	if err := c.doJSON(http.MethodGet, verPath, nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Versions == nil {
+		resp.Versions = []FileVersion{}
+	}
+	return &resp, nil
+}
+
+// RestoreFileVersion calls POST /api/files/:id/versions/:version_id/restore and returns the restored file.
+func (c *Client) RestoreFileVersion(fileID, versionID string) (*FileItem, error) {
+	restorePath := fmt.Sprintf("/api/files/%s/versions/%s/restore", url.PathEscape(fileID), url.PathEscape(versionID))
+	var restored FileItem
+	if err := c.doJSON(http.MethodPost, restorePath, nil, &restored); err != nil {
+		return nil, err
+	}
+	return &restored, nil
 }
 
 // ResolveRemoteTarget accepts either a UUID or a human virtual path like "/backups/db.sql".

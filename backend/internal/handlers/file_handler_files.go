@@ -2,10 +2,13 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
@@ -104,6 +107,41 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 
 	if file.MimeType == "inode/directory" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot download folder directly; use download-folder endpoint"})
+		return
+	}
+
+	// Offline-key PQ/E2EE files are never decrypted by the server; always stream raw
+	// 0X40V2 ciphertext as an attachment with metadata headers for local `0x40 decrypt`.
+	if file.IsE2EE {
+		if h.activityService != nil {
+			go func(uid uint, fid uuid.UUID) {
+				if recErr := h.activityService.RecordActivity(context.Background(), uid, fid, services.ActivityDownload); recErr != nil {
+					log.Printf("Warning: failed to record %s activity: %v", services.ActivityDownload, recErr)
+				}
+			}(userID, fileID)
+		}
+
+		encFilename := file.OriginalName
+		if !strings.HasSuffix(encFilename, ".0x40enc") {
+			encFilename += ".0x40enc"
+		}
+
+		c.Header("X-0x40-E2EE", "true")
+		c.Header("X-0x40-Object-Key", file.ObjectKey)
+		if file.PQKeyFingerprint != "" {
+			c.Header("X-0x40-PQ-Fingerprint", file.PQKeyFingerprint)
+		}
+		c.Header("Content-Type", "application/octet-stream")
+		c.Header("Content-Disposition", utils.FormatContentDisposition(false, encFilename))
+		c.Header("X-Content-Type-Options", "nosniff")
+		if file.EncryptedSize > 0 {
+			c.Header("Content-Length", strconv.FormatInt(file.EncryptedSize, 10))
+		}
+		c.Status(http.StatusOK)
+
+		if err := h.fileService.StreamRawObject(c.Request.Context(), file, c.Writer); err != nil {
+			log.Printf("Warning: stream raw E2EE file %s failed: %v", file.ID, err)
+		}
 		return
 	}
 
@@ -562,4 +600,149 @@ func (h *FileHandler) BatchDownload(c *gin.Context) {
 	if err := h.fileService.DownloadBatchAsZip(c.Request.Context(), userID, ids, c.Writer); err != nil {
 		log.Printf("Warning: batch download failed: %v", err)
 	}
+}
+
+func writeVersionServiceError(c *gin.Context, err error) {
+	if errors.Is(err, services.ErrVersionNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		return
+	}
+	writeFileServiceError(c, err)
+}
+
+func formatVersionDownloadName(originalName string, versionNumber int) string {
+	ext := filepath.Ext(originalName)
+	stem := strings.TrimSuffix(originalName, ext)
+	if stem == "" {
+		return fmt.Sprintf("%s-v%d", originalName, versionNumber)
+	}
+	return fmt.Sprintf("%s-v%d%s", stem, versionNumber, ext)
+}
+
+func (h *FileHandler) ListVersions(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+
+	file, versions, err := h.fileService.ListFileVersions(fileID, userID)
+	if err != nil {
+		writeVersionServiceError(c, err)
+		return
+	}
+	if versions == nil {
+		versions = []models.FileVersion{}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"file_id": file.ID,
+		"current": gin.H{
+			"original_name": file.OriginalName,
+			"size":          file.Size,
+			"sha256":        file.SHA256,
+			"mime_type":     file.MimeType,
+			"updated_at":    file.UpdatedAt,
+		},
+		"versions": versions,
+	})
+}
+
+func (h *FileHandler) DownloadVersion(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+	versionID, err := uuid.Parse(c.Param("version_id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version ID"})
+		return
+	}
+
+	file, version, err := h.fileService.GetFileVersion(fileID, versionID, userID)
+	if err != nil {
+		writeVersionServiceError(c, err)
+		return
+	}
+
+	mimeType := version.MimeType
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	downloadName := formatVersionDownloadName(file.OriginalName, version.VersionNumber)
+
+	c.Header("Content-Type", mimeType)
+	c.Header("Content-Disposition", utils.FormatContentDisposition(false, downloadName))
+	c.Header("Content-Length", strconv.FormatInt(version.Size, 10))
+	c.Header("X-Content-Type-Options", "nosniff")
+	if mimeType == "image/svg+xml" {
+		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	}
+	c.Status(http.StatusOK)
+
+	if err := h.fileService.StreamFileVersion(c.Request.Context(), version, c.Writer); err != nil {
+		log.Printf("Warning: stream file version %s (file %s) failed: %v", version.ID, file.ID, err)
+	}
+}
+
+func (h *FileHandler) RestoreVersion(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+	versionID, err := uuid.Parse(c.Param("version_id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version ID"})
+		return
+	}
+
+	updated, err := h.fileService.RestoreFileVersion(c.Request.Context(), fileID, versionID, userID)
+	if err != nil {
+		writeVersionServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, updated)
+}
+
+func (h *FileHandler) DeleteVersion(c *gin.Context) {
+	userID, ok := extractUserID(c)
+	if !ok {
+		return
+	}
+
+	fileID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+	versionID, err := uuid.Parse(c.Param("version_id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid version ID"})
+		return
+	}
+
+	if err := h.fileService.DeleteFileVersion(c.Request.Context(), fileID, versionID, userID); err != nil {
+		writeVersionServiceError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "version deleted"})
 }

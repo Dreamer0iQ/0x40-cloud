@@ -31,6 +31,9 @@ type DropBox struct {
 	TotalUploadedBytes int64      `gorm:"not null;default:0" json:"total_uploaded_bytes"`
 	IsActive           bool       `gorm:"not null;default:true" json:"is_active"`
 	ExpiresAt          *time.Time `json:"expires_at"` // nil means never expires
+	PQPublicKey        string     `gorm:"column:pq_public_key;type:text;default:''" json:"pq_public_key,omitempty"`
+	IsPQEncrypted      bool       `gorm:"-" json:"is_pq_encrypted"`
+	PQFingerprint      string     `gorm:"-" json:"pq_fingerprint,omitempty"`
 
 	User User `gorm:"foreignKey:UserID" json:"-"`
 }
@@ -48,6 +51,7 @@ type CreateDropBoxRequest struct {
 	MaxTotalSize *int64     `json:"max_total_size"`
 	MaxFiles     *int       `json:"max_files"`
 	ExpiresAt    *time.Time `json:"expires_at"`
+	PQPublicKey  string     `json:"pq_public_key"`
 }
 
 // PublicDropBoxInfo is the sanitized public view of a Drop-Box.
@@ -58,6 +62,8 @@ type PublicDropBoxInfo struct {
 	Description    string     `json:"description"`
 	HasPassword    bool       `json:"has_password"`
 	Locked         bool       `json:"locked"`
+	IsPQEncrypted  bool       `json:"is_pq_encrypted"`
+	PQFingerprint  string     `json:"pq_fingerprint,omitempty"`
 	MaxFileSize    int64      `json:"max_file_size"`
 	MaxTotalSize   int64      `json:"max_total_size"`
 	RemainingBytes int64      `json:"remaining_bytes"`

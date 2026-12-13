@@ -21,11 +21,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/crypto/bcrypt"
 )
 
 const (
-	BcryptCost             = 12
 	twoFAChallengeTTL      = 5 * time.Minute
 	twoFAMaxAttempts       = 5
 	totpReplayTTL          = 90 * time.Second
@@ -36,16 +34,12 @@ const (
 )
 
 var (
-	// Precomputed valid cost-12 bcrypt hash used to equalize login response timing
-	// when a submitted email does not match any existing user account.
-	dummyBcryptHash []byte
-
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
 	ErrEmailAlreadyExists   = errors.New("user with this email already exists")
 	ErrUsernameAlreadyTaken = errors.New("username already taken")
-	ErrPasswordTooLong      = errors.New("password must be at most 72 bytes")
+	ErrPasswordTooLong      = errors.New("password must be at most 1024 bytes")
 	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
 	ErrInvalid2FACode       = errors.New("invalid 2FA code")
 	ErrTooMany2FAAttempts   = errors.New("too many failed 2FA attempts")
@@ -57,14 +51,6 @@ var (
 	ErrUserNotFound         = errors.New("user not found")
 	ErrInvalidToken         = errors.New("invalid or expired token")
 )
-
-func init() {
-	hash, err := bcrypt.GenerateFromPassword([]byte("0x40-dummy-timing-guard"), BcryptCost)
-	if err != nil {
-		panic(fmt.Sprintf("auth: failed to generate dummy bcrypt hash: %v", err))
-	}
-	dummyBcryptHash = hash
-}
 
 type SessionClaims struct {
 	UserID    uint
@@ -260,16 +246,25 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 		return nil, err
 	}
 	if user == nil {
-		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password))
+		appcrypto.DummyVerifyPassword(req.Password)
 		return nil, ErrInvalidCredentials
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
+	ok, needsRehash, err := appcrypto.VerifyPassword(user.Password, req.Password)
+	if err != nil || !ok {
 		return nil, ErrInvalidCredentials
 	}
 
 	if !user.IsActive {
 		return nil, ErrAccountDeactivated
+	}
+
+	// Transparently upgrade legacy bcrypt or older Argon2id hashes on successful login.
+	if needsRehash {
+		if upgraded, hashErr := hashPassword(req.Password); hashErr == nil {
+			user.Password = upgraded
+			_ = s.userRepo.Update(user)
+		}
 	}
 
 	if user.TOTPEnabled {
@@ -557,7 +552,7 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 		return ErrUserNotFound
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.CurrentPassword)); err != nil {
+	if ok, _, verifyErr := appcrypto.VerifyPassword(user.Password, req.CurrentPassword); verifyErr != nil || !ok {
 		return ErrInvalidPassword
 	}
 
@@ -698,7 +693,7 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 		return Err2FANotEnabled
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+	if ok, _, verifyErr := appcrypto.VerifyPassword(user.Password, password); verifyErr != nil || !ok {
 		return ErrInvalidPassword
 	}
 
@@ -882,14 +877,14 @@ func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.Us
 }
 
 func hashPassword(password string) (string, error) {
-	hashed, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
+	hashed, err := appcrypto.HashPassword(password)
 	if err != nil {
-		if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+		if errors.Is(err, appcrypto.ErrPasswordTooLong) {
 			return "", ErrPasswordTooLong
 		}
 		return "", fmt.Errorf("failed to hash password: %w", err)
 	}
-	return string(hashed), nil
+	return hashed, nil
 }
 
 func generateRandomHex(numBytes int) (string, error) {
