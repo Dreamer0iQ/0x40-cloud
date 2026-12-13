@@ -9,16 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned for `v2.2.0` — Native OS & Power-User Access
-- Scoped Personal Access Tokens (`0x40_pat_*`) with fine-grained permissions (`files:rw`, `dav:rw`, `shares:create`)
-- Built-in WebDAV gateway (`/dav/`) over Caddy HTTPS for native mounting in macOS Finder, Windows Explorer, Linux, iOS, Obsidian, and `rclone`
-- Standalone static Go CLI (`0x40`) with Unix pipe uploads (`pg_dump | 0x40 put --share --ttl 1h`) and delta sync (`0x40 sync`)
-
 ### Planned for `v2.3.0` — Resilience, PQC Recovery & Zero Vendor Lock-in
 - Copy-on-Write file versioning (`file_versions`) + background janitor (trash auto-purge and orphaned S3 object GC)
 - Instant O(1) Master Key Rotation (DEK re-wrapping without re-uploading S3 ciphertext)
 - Post-quantum hybrid `X25519 + ML-KEM-768` (`crypto/mlkem`) encrypted manifest (`_0x40/manifest.enc`) + offline `0x40 rescue` decryptor (zero vendor lock-in without PostgreSQL)
 - Offline-key Post-Quantum Drop-Boxes and raw-ciphertext `local ↔ s3` migration tool
+
+---
+
+## [2.2.0] - 2026-12-13
+
+Native OS drive mounting via WebDAV, scoped Personal Access Tokens, and a zero-dependency standalone Go CLI (`0x40`) — with `+0` extra containers and `+0` extra sidebar icons.
+
+### Added
+- **Scoped Personal Access Tokens (`0x40_pat_*`)**:
+  - Manage scoped API tokens in `/settings` → **API & WebDAV** (`/api/auth/tokens`) with granular scopes (`files:read`, `files:write`, `shares:write`, `dav:read`, `dav:write`) and optional expiration.
+  - Plaintext tokens are displayed once on creation and stored exclusively as `HMAC-SHA256` hashes keyed by an `HKDF-SHA256` subkey (`pat-pepper`), verified in constant time.
+  - Defense-in-depth `SessionOnlyMiddleware` & `RequireScope` middleware strictly prohibit PATs from accessing `/api/auth/2fa/*`, `/api/auth/change-password`, `/api/auth/sessions*`, `/api/auth/tokens*`, or `/api/admin/*`.
+- **Embedded WebDAV Gateway (`/dav/`)**:
+  - Mount `0x40-cloud` natively as a drive in macOS Finder, Windows Explorer, Linux GNOME/Dolphin, iOS Files, Obsidian, and `rclone` over Caddy HTTPS (`flush_interval -1`).
+  - Authenticates strictly via HTTP Basic Auth using a Scoped PAT (`dav:read` / `dav:write` — main account password is never accepted) with per-IP Redis failed-auth rate limiting and per-user isolated lock namespaces.
+  - O(1) memory `Seek`/`Read` over `0X40V2` encrypted files via a 256 KiB sliding decrypted range window (supporting HTTP `Range 206` over WebDAV) and transparent on-the-fly encryption on `PUT` directly to Local or S3.
+- **Standalone Static Go CLI (`0x40`)**:
+  - Pure Go standard library (`cli/`, zero external dependencies, ~5.9 MiB static binary), cross-compiled in GitHub Releases for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
+  - Commands: `login`, `whoami`, `ls`, `mkdir`, `put` (resumable chunked uploads >5 MiB + Unix stdin piping `pg_dump db | 0x40 put - /backups/db.sql --share --ttl 1h --burn`), `get`, `rm`, `share`, and `sync` (SHA-256 delta sync with `--delete` and `--dry-run`).
+
+### Fixed
+- Pinned `actions/setup-go` in `ci.yml` and `release.yml` to `go-version: "1.26"` (latest `1.26.x` security patch release) so `govulncheck ./...` passes cleanly in CI.
 
 ---
 

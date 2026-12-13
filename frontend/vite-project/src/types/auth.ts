@@ -96,3 +96,32 @@ export interface UpdateSystemSettingsRequest {
     default_storage_limit?: number;
     max_upload_size?: number;
 }
+
+export type TokenScope =
+    | 'files:read'
+    | 'files:write'
+    | 'shares:write'
+    | 'dav:read'
+    | 'dav:write';
+
+export interface PersonalAccessToken {
+    id: string;
+    name: string;
+    prefix: string;
+    scopes: TokenScope[];
+    last_used_at?: string | null;
+    expires_at?: string | null;
+    created_at: string;
+}
+
+export interface CreateTokenRequest {
+    name: string;
+    scopes: TokenScope[];
+    expires_in_days?: number;
+}
+
+export interface CreateTokenResponse {
+    token: PersonalAccessToken;
+    raw_token: string;
+}
+

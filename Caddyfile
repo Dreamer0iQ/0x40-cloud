@@ -21,9 +21,9 @@
 	@https protocol https
 	header @https Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
-	# Backend API & health check — streaming enabled, long timeouts for large transfers
+	# Backend API, WebDAV gateway & health check — streaming enabled, long timeouts for large transfers
 	@api {
-		path /api /api/* /health
+		path /api /api/* /dav /dav/* /health
 	}
 	handle @api {
 		reverse_proxy backend:8080 {

@@ -137,6 +137,16 @@ func (s *FileService) getMaxUploadSize() int64 {
 	return s.quotaProvider.GetMaxUploadSize()
 }
 
+// GetMaxUploadSize returns the configured global maximum upload size in bytes (0 means unlimited).
+func (s *FileService) GetMaxUploadSize() int64 {
+	return s.getMaxUploadSize()
+}
+
+// StorageBackend returns the underlying object storage backend.
+func (s *FileService) StorageBackend() storage.Backend {
+	return s.storageBackend
+}
+
 // CheckUploadQuota validates that a file of size bytes fits within max upload size and user quota.
 func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
 	if size < 0 {
@@ -308,6 +318,274 @@ func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *mode
 			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
 		}
 	}()
+}
+
+func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
+	if s.thumbnailService == nil || file == nil || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
+		return
+	}
+	fileCopy := *file
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		thumbKey, err := s.thumbnailService.GenerateForFile(bgCtx, &fileCopy)
+		if err != nil {
+			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
+			return
+		}
+		if err := s.fileRepo.UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
+			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
+		}
+	}()
+}
+
+// FindByFullPath resolves a virtual path (e.g. "/", "/Docs", "/Docs/report.pdf") to its
+// file or folder record. For "/", it returns (nil, true, nil).
+func (s *FileService) FindByFullPath(userID uint, fullPath string) (*models.File, bool, error) {
+	cleaned, err := utils.SanitizePath(fullPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if cleaned == "/" {
+		return nil, true, nil
+	}
+
+	parentDir, baseName := path.Split(cleaned)
+	if baseName == "" {
+		return nil, false, fmt.Errorf("%w: invalid path", ErrInvalidInput)
+	}
+
+	entries, err := s.fileRepo.FindByUserIDAndPath(userID, normalizeDirPath(parentDir))
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to lookup path %q: %w", cleaned, err)
+	}
+
+	var matchedFile *models.File
+	for i := range entries {
+		if entries[i].OriginalName != baseName {
+			continue
+		}
+		if entries[i].MimeType == "inode/directory" {
+			cp := entries[i]
+			return &cp, true, nil
+		}
+		if matchedFile == nil || entries[i].UpdatedAt.After(matchedFile.UpdatedAt) {
+			cp := entries[i]
+			matchedFile = &cp
+		}
+	}
+	if matchedFile != nil {
+		return matchedFile, false, nil
+	}
+	return nil, false, ErrFileNotFound
+}
+
+// MoveFolder moves an explicit or implicit virtual folder and all of its descendants to newParentPath.
+func (s *FileService) MoveFolder(userID uint, folderPath, newParentPath string) (string, error) {
+	oldParent, folderName, oldPrefix, err := splitFolderPath(folderPath)
+	if err != nil {
+		return "", err
+	}
+
+	cleanNewParent, err := utils.SanitizePath(newParentPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanNewParent = normalizeDirPath(cleanNewParent)
+
+	newPrefix := joinDirPath(cleanNewParent, folderName)
+	if oldParent == cleanNewParent {
+		return newPrefix, nil
+	}
+	if strings.HasPrefix(cleanNewParent, oldPrefix) {
+		return "", fmt.Errorf("%w: cannot move a folder into itself", ErrInvalidInput)
+	}
+
+	exists, err := s.fileRepo.FolderExists(userID, oldParent, folderName, oldPrefix)
+	if err != nil {
+		return "", fmt.Errorf("failed to check source folder existence: %w", err)
+	}
+	if !exists {
+		return "", ErrFolderNotFound
+	}
+
+	targetExists, err := s.fileRepo.FolderExists(userID, cleanNewParent, folderName, newPrefix)
+	if err != nil {
+		return "", fmt.Errorf("failed to check target folder collision: %w", err)
+	}
+	if targetExists {
+		return "", ErrFolderExists
+	}
+
+	if err := s.fileRepo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanNewParent, folderName); err != nil {
+		return "", fmt.Errorf("failed to move folder: %w", err)
+	}
+
+	return newPrefix, nil
+}
+
+// ReplaceOrUploadStream encrypts and stores a file stream at fullVirtualDir/filename using
+// 0X40V2 envelope AES-256-GCM encryption. If a regular file with the exact same name already
+// exists in fullVirtualDir, its storage quota contribution is credited during quota checks
+// and the old DB record and encrypted storage object(s) are cleaned up after the new version
+// is persisted.
+func (s *FileService) ReplaceOrUploadStream(
+	ctx context.Context,
+	userID uint,
+	fullVirtualDir string,
+	filename string,
+	size int64,
+	src io.ReadSeeker,
+) (*models.File, error) {
+	cleanName, err := utils.SanitizeFilename(filename)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(fullVirtualDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if size > 0 && src == nil {
+		return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+	}
+
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+
+	entries, err := s.fileRepo.FindByUserIDAndPath(userID, cleanPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing files at %q: %w", cleanPath, err)
+	}
+
+	var existingFiles []models.File
+	var reclaimedBytes int64
+	for _, entry := range entries {
+		if entry.OriginalName != cleanName {
+			continue
+		}
+		if entry.MimeType == "inode/directory" {
+			return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+		}
+		existingFiles = append(existingFiles, entry)
+		reclaimedBytes += entry.Size
+	}
+
+	if limit := s.getUserStorageLimit(userID); limit > 0 {
+		stats, err := s.fileRepo.GetStorageStats(userID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check storage quota: %w", err)
+		}
+		netUsed := stats.TotalUsed + stats.TrashSize - reclaimedBytes
+		if netUsed < 0 {
+			netUsed = 0
+		}
+		if netUsed+size > limit {
+			return nil, ErrQuotaExceeded
+		}
+	}
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to seek upload stream: %w", err)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to rewind upload stream: %w", err)
+		}
+		plainReader = src
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, "")
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+	expectedEncSize := crypto.EncryptedSize(size, crypto.DefaultChunkSize)
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize int64
+		sha256  string
+		err     error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, encErr := crypto.EncryptStream(s.kek, objectKey, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, expectedEncSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	fileModel := &models.File{
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String() + filepath.Ext(cleanName),
+		OriginalName:   cleanName,
+		ObjectKey:      objectKey,
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     "",
+		SHA256:         encRes.sha256,
+		MimeType:       mimeType,
+		Size:           size,
+		EncryptedSize:  encRes.encSize,
+		HasThumbnail:   false,
+		ThumbnailKey:   "",
+	}
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save file metadata: %w", err)
+	}
+
+	if len(existingFiles) > 0 {
+		replaced := make([]models.File, 0, len(existingFiles))
+		for _, oldFile := range existingFiles {
+			if err := s.fileRepo.DeletePermanently(oldFile.ID); err != nil {
+				log.Printf("Warning: failed to remove replaced file record %s: %v", oldFile.ID, err)
+				continue
+			}
+			replaced = append(replaced, oldFile)
+		}
+		if len(replaced) > 0 {
+			s.deletePhysicalObjects(context.Background(), replaced)
+		}
+	}
+
+	s.triggerAsyncThumbnailGeneration(fileModel)
+
+	return fileModel, nil
 }
 
 func (s *FileService) UploadFile(ctx context.Context, userID uint, fileHeader *multipart.FileHeader) (*models.File, error) {

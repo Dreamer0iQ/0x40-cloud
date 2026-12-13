@@ -7,6 +7,9 @@ import type {
     SessionInfo,
     Setup2FAResponse,
     Verify2FAResponse,
+    PersonalAccessToken,
+    CreateTokenRequest,
+    CreateTokenResponse,
 } from '../types/auth';
 
 export const USER_UPDATED_EVENT = '0x40-user-updated';
@@ -101,6 +104,20 @@ export const authService = {
             code,
         });
         return response.data;
+    },
+
+    listTokens: async (): Promise<PersonalAccessToken[]> => {
+        const response = await api.get<{ tokens: PersonalAccessToken[] }>('/auth/tokens');
+        return response.data.tokens || [];
+    },
+
+    createToken: async (req: CreateTokenRequest): Promise<CreateTokenResponse> => {
+        const response = await api.post<CreateTokenResponse>('/auth/tokens', req);
+        return response.data;
+    },
+
+    revokeToken: async (id: string): Promise<void> => {
+        await api.delete(`/auth/tokens/${encodeURIComponent(id)}`);
     },
 
     isAuthenticated: async (): Promise<boolean> => {

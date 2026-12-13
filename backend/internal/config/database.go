@@ -48,6 +48,7 @@ func runMigrations(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&models.User{},
 		&models.Session{},
+		&models.APIToken{},
 		&models.SystemSetting{},
 		&models.File{},
 		&models.StarredFile{},

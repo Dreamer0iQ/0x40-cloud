@@ -188,6 +188,20 @@ func TestCSRFMiddleware(t *testing.T) {
 			t.Fatalf("expected 403 for cross-site drop-box upload, got %d", recCross.Code)
 		}
 	})
+
+	t.Run("WebDAV /dav routes bypass cookie CSRF check", func(t *testing.T) {
+		router.PUT("/dav/*filepath", func(c *gin.Context) {
+			c.Status(http.StatusCreated)
+		})
+		req := httptest.NewRequest(http.MethodPut, "http://api.local/dav/notes.txt", nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		req.Header.Set("Origin", "https://evil.example")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 for WebDAV PUT, got %d", rec.Code)
+		}
+	})
 }
 
 func TestSecurityHeadersMiddlewareCSP(t *testing.T) {

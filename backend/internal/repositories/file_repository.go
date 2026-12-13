@@ -318,6 +318,12 @@ func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 
 func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("user_id = ?", userID).Delete(&models.APIToken{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.Session{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("user_id = ?", userID).Delete(&models.SharedFile{}).Error; err != nil {
 			return err
 		}

@@ -26,7 +26,7 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 			return
 		}
 
-		if hasBearerAuth(c) {
+		if hasBearerAuth(c) || isWebDAVPath(c) {
 			c.Next()
 			return
 		}
@@ -61,6 +61,14 @@ func hasBearerAuth(c *gin.Context) bool {
 		return false
 	}
 	return strings.EqualFold(authHeader[:7], "Bearer ") && strings.TrimSpace(authHeader[7:]) != ""
+}
+
+func isWebDAVPath(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	p := c.Request.URL.Path
+	return p == "/dav" || strings.HasPrefix(p, "/dav/")
 }
 
 func normalizeOrigin(raw string) (string, bool) {

@@ -21,10 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
+      - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version: "1.26"
           cache-dependency-path: backend/go.sum
 
       - name: Vet, test (race) & build backend
@@ -39,20 +39,27 @@ jobs:
         working-directory: ./backend
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-  management:
-    name: Management TUI (Go)
+  cli-and-management:
+    name: CLI & Management TUI (Go)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
+      - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
+          go-version: "1.26"
           cache-dependency-path: management/go.sum
 
-      - name: Vet, test (race) & build management
+      - name: Vet, test (race) & build 0x40 CLI
+        working-directory: ./cli
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -trimpath -o /tmp/0x40 .
+
+      - name: Vet, test (race) & build management TUI
         working-directory: ./management
         run: |
           go vet ./...

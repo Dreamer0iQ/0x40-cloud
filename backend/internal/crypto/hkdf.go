@@ -13,6 +13,7 @@ const (
 	PurposeFileKEK      = "file-kek"
 	PurposeTOTPSecret   = "totp-secret"
 	PurposeBackupPepper = "backup-pepper"
+	PurposePATPepper    = "pat-pepper"
 	PurposeManifest     = "manifest"
 
 	hkdfSalt = "0x40-cloud-v2-hkdf-salt"

@@ -1,0 +1,961 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	ChunkUploadThreshold int64 = 5 * 1024 * 1024 // 5 MiB: files > 5 MiB use resumable chunked upload
+	DefaultChunkSize     int64 = 5 * 1024 * 1024 // 5 MiB chunks
+	MaxChunkRetries            = 3
+	ZeroUUID                   = "00000000-0000-0000-0000-000000000000"
+)
+
+// ProgressFunc receives cumulative bytes transferred and total expected bytes (-1 if unknown).
+type ProgressFunc func(transferred, total int64)
+
+// APIError represents an HTTP error response from the 0x40 Cloud API.
+type APIError struct {
+	StatusCode int
+	Message    string
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("API error (%d): %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("API error (%d): %s", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+func isAPIStatus(err error, status int) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == status
+}
+
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= 500
+	}
+	return true
+}
+
+// User matches backend models.UserResponse from GET /api/auth/me.
+type User struct {
+	ID           uint      `json:"id"`
+	Username     string    `json:"username"`
+	Email        string    `json:"email"`
+	Role         string    `json:"role"`
+	IsActive     bool      `json:"is_active"`
+	StorageLimit int64     `json:"storage_limit"`
+	TOTPEnabled  bool      `json:"totp_enabled"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+// StorageStats matches backend models.StorageStats from GET /api/files/storage.
+type StorageStats struct {
+	TotalUsed      int64  `json:"total_used"`
+	ImageSize      int64  `json:"image_size"`
+	VideoSize      int64  `json:"video_size"`
+	AudioSize      int64  `json:"audio_size"`
+	DocSize        int64  `json:"doc_size"`
+	OtherSize      int64  `json:"other_size"`
+	TrashSize      int64  `json:"trash_size"`
+	Limit          int64  `json:"limit"`
+	PhysicalTotal  int64  `json:"physical_total"`
+	PhysicalFree   int64  `json:"physical_free"`
+	StorageBackend string `json:"storage_backend"`
+}
+
+// FileItem matches backend models.File JSON representation.
+type FileItem struct {
+	ID             string    `json:"id"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	UserID         uint      `json:"user_id"`
+	Filename       string    `json:"filename"`
+	OriginalName   string    `json:"original_name"`
+	StorageBackend string    `json:"storage_backend"`
+	VirtualPath    string    `json:"virtual_path"`
+	FolderName     string    `json:"folder_name"`
+	SHA256         string    `json:"sha256"`
+	MimeType       string    `json:"mime_type"`
+	Size           int64     `json:"size"`
+	EncryptedSize  int64     `json:"encrypted_size"`
+	HasThumbnail   bool      `json:"has_thumbnail"`
+	IsStarred      bool      `json:"is_starred"`
+}
+
+// IsDir reports whether the item represents a folder.
+func (f FileItem) IsDir() bool {
+	return f.MimeType == "inode/directory"
+}
+
+// FullPath returns the normalized virtual path + original name (e.g. "/backups/db.sql").
+func (f FileItem) FullPath() string {
+	dir := normalizeDirPath(f.VirtualPath)
+	if f.OriginalName == "" {
+		return dir
+	}
+	return dir + strings.TrimPrefix(f.OriginalName, "/")
+}
+
+// CreateShareRequest matches backend models.CreateShareRequest.
+type CreateShareRequest struct {
+	Password      string     `json:"password,omitempty"`
+	Limit         *int       `json:"limit,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	AllowPreview  *bool      `json:"allow_preview,omitempty"`
+	BurnAfterRead bool       `json:"burn_after_read,omitempty"`
+}
+
+// CreateFolderShareRequest matches backend models.CreateFolderShareRequest.
+type CreateFolderShareRequest struct {
+	Path          string     `json:"path"`
+	Password      string     `json:"password,omitempty"`
+	Limit         *int       `json:"limit,omitempty"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	AllowPreview  *bool      `json:"allow_preview,omitempty"`
+	BurnAfterRead bool       `json:"burn_after_read,omitempty"`
+}
+
+// SharedFile matches backend models.SharedFile JSON representation.
+type SharedFile struct {
+	ID            uint       `json:"id"`
+	Token         string     `json:"token"`
+	ShareType     string     `json:"share_type"`
+	FileID        *string    `json:"file_id,omitempty"`
+	FolderPath    string     `json:"folder_path,omitempty"`
+	FolderName    string     `json:"folder_name,omitempty"`
+	HasPassword   bool       `json:"has_password"`
+	AllowPreview  bool       `json:"allow_preview"`
+	BurnAfterRead bool       `json:"burn_after_read"`
+	Downloads     int        `json:"downloads"`
+	Limit         *int       `json:"limit"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type InitUploadRequest struct {
+	Filename    string `json:"filename"`
+	Size        int64  `json:"size"`
+	MimeType    string `json:"mime_type"`
+	VirtualPath string `json:"virtual_path"`
+	FolderName  string `json:"folder_name,omitempty"`
+	ChunkSize   int64  `json:"chunk_size"`
+}
+
+type UploadStatusResponse struct {
+	UploadID       string `json:"upload_id"`
+	ChunkSize      int64  `json:"chunk_size"`
+	TotalChunks    int    `json:"total_chunks"`
+	UploadedChunks []int  `json:"uploaded_chunks"`
+}
+
+type ChunkUploadResponse struct {
+	ChunkIndex    int `json:"chunk_index"`
+	UploadedCount int `json:"uploaded_count"`
+	TotalChunks   int `json:"total_chunks"`
+}
+
+// Client communicates with a 0x40 Cloud server over HTTP(S) using Bearer token auth.
+type Client struct {
+	BaseURL        string
+	Token          string
+	HTTPClient     *http.Client
+	ChunkSize      int64
+	ChunkThreshold int64
+	RetryBaseDelay time.Duration
+	UserAgent      string
+}
+
+// DefaultHTTPClient returns an http.Client suitable for streaming large uploads/downloads.
+func DefaultHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Minute,
+	}
+	return &http.Client{Transport: transport}
+}
+
+// NewClient constructs a validated 0x40 API client.
+func NewClient(baseURL, token string, httpClient *http.Client) (*Client, error) {
+	normURL, err := NormalizeServerURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return nil, errors.New("authentication token is required")
+	}
+	if httpClient == nil {
+		httpClient = DefaultHTTPClient()
+	}
+	return &Client{
+		BaseURL:        normURL,
+		Token:          token,
+		HTTPClient:     httpClient,
+		ChunkSize:      DefaultChunkSize,
+		ChunkThreshold: ChunkUploadThreshold,
+		RetryBaseDelay: 500 * time.Millisecond,
+		UserAgent:      "0x40-cli/" + Version,
+	}, nil
+}
+
+func (c *Client) chunkSize() int64 {
+	if c.ChunkSize > 0 {
+		return c.ChunkSize
+	}
+	return DefaultChunkSize
+}
+
+func (c *Client) chunkThreshold() int64 {
+	if c.ChunkThreshold > 0 {
+		return c.ChunkThreshold
+	}
+	return ChunkUploadThreshold
+}
+
+func (c *Client) retryBaseDelay() time.Duration {
+	if c.RetryBaseDelay > 0 {
+		return c.RetryBaseDelay
+	}
+	return 500 * time.Millisecond
+}
+
+func (c *Client) newRequest(method, apiPath string, body io.Reader) (*http.Request, error) {
+	fullURL := c.BaseURL + apiPath
+	req, err := http.NewRequest(method, fullURL, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	return req, nil
+}
+
+func parseAPIError(resp *http.Response) error {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	bodyText := strings.TrimSpace(string(raw))
+
+	var payload struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	msg := ""
+	if len(raw) > 0 && json.Unmarshal(raw, &payload) == nil {
+		if payload.Error != "" {
+			msg = payload.Error
+		} else if payload.Message != "" {
+			msg = payload.Message
+		}
+	}
+	if msg == "" {
+		if bodyText != "" {
+			msg = bodyText
+		} else {
+			msg = http.StatusText(resp.StatusCode)
+		}
+	}
+	return &APIError{
+		StatusCode: resp.StatusCode,
+		Message:    msg,
+		Body:       bodyText,
+	}
+}
+
+func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		encoded, err := json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("failed to marshal request JSON: %w", err)
+		}
+		bodyReader = bytes.NewReader(encoded)
+	}
+
+	req, err := c.newRequest(method, apiPath, bodyReader)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("request %s %s failed: %w", method, apiPath, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return parseAPIError(resp)
+	}
+
+	if dst != nil {
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			return fmt.Errorf("failed to decode JSON response from %s %s: %w", method, apiPath, err)
+		}
+	}
+	return nil
+}
+
+// GetMe calls GET /api/auth/me and returns the authenticated user profile.
+func (c *Client) GetMe() (*User, error) {
+	var user User
+	if err := c.doJSON(http.MethodGet, "/api/auth/me", nil, &user); err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// GetStorageStats calls GET /api/files/storage and returns storage usage and backend info.
+func (c *Client) GetStorageStats() (*StorageStats, error) {
+	var stats StorageStats
+	if err := c.doJSON(http.MethodGet, "/api/files/storage", nil, &stats); err != nil {
+		return nil, err
+	}
+	return &stats, nil
+}
+
+// ListByPath calls GET /api/files/by-path?path=<path>.
+func (c *Client) ListByPath(remotePath string) ([]FileItem, error) {
+	clean, err := sanitizeVirtualPath(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	q.Set("path", normalizeDirPath(clean))
+
+	var resp struct {
+		Files []FileItem `json:"files"`
+	}
+	if err := c.doJSON(http.MethodGet, "/api/files/by-path?"+q.Encode(), nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Files == nil {
+		return []FileItem{}, nil
+	}
+	return resp.Files, nil
+}
+
+// GetAllFiles calls GET /api/files and returns all non-deleted files and folder markers.
+func (c *Client) GetAllFiles() ([]FileItem, error) {
+	var resp struct {
+		Files []FileItem `json:"files"`
+	}
+	if err := c.doJSON(http.MethodGet, "/api/files", nil, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Files == nil {
+		return []FileItem{}, nil
+	}
+	return resp.Files, nil
+}
+
+// CreateFolder calls POST /api/files/folder to create a single folder under parentPath.
+func (c *Client) CreateFolder(parentPath, name string) (*FileItem, error) {
+	cleanParent, err := sanitizeVirtualPath(parentPath)
+	if err != nil {
+		return nil, err
+	}
+	cleanName, err := sanitizeFilename(name)
+	if err != nil {
+		return nil, err
+	}
+
+	reqBody := struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}{
+		Path: normalizeDirPath(cleanParent),
+		Name: cleanName,
+	}
+
+	var resp struct {
+		Folder FileItem `json:"folder"`
+	}
+	if err := c.doJSON(http.MethodPost, "/api/files/folder", reqBody, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Folder, nil
+}
+
+// EnsureFolderPath creates each missing segment of remotePath (e.g. "/a/b/c").
+// Existing folders (HTTP 409 Conflict) are ignored cleanly. Returns created=true if
+// the final leaf segment was newly created.
+func (c *Client) EnsureFolderPath(remotePath string) (created bool, err error) {
+	clean, err := sanitizeVirtualPath(remotePath)
+	if err != nil {
+		return false, err
+	}
+	trimmed := strings.Trim(clean, "/")
+	if trimmed == "" {
+		return false, nil
+	}
+
+	segments := strings.Split(trimmed, "/")
+	cur := "/"
+	for i, seg := range segments {
+		_, createErr := c.CreateFolder(cur, seg)
+		if createErr != nil {
+			if isAPIStatus(createErr, http.StatusConflict) {
+				if i == len(segments)-1 {
+					created = false
+				}
+			} else {
+				return false, fmt.Errorf("failed to create folder %s%s: %w", cur, seg, createErr)
+			}
+		} else if i == len(segments)-1 {
+			created = true
+		}
+		cur = cur + seg + "/"
+	}
+	return created, nil
+}
+
+type progressReader struct {
+	r      io.Reader
+	base   int64
+	read   int64
+	total  int64
+	notify ProgressFunc
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.read += int64(n)
+		if p.notify != nil {
+			p.notify(p.base+p.read, p.total)
+		}
+	}
+	return n, err
+}
+
+// UploadFile uploads file using chunked resumable upload if size > ChunkThreshold,
+// or direct multipart upload otherwise.
+func (c *Client) UploadFile(file *os.File, filename, virtualPath string, size int64, progress ProgressFunc) (*FileItem, error) {
+	if size > c.chunkThreshold() {
+		return c.UploadFileChunked(filename, virtualPath, file, size, progress)
+	}
+	return c.UploadFileDirect(filename, virtualPath, file, size, progress)
+}
+
+// UploadFileDirect streams a multipart upload to POST /api/files/upload (used for files <= 5 MiB).
+func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, error) {
+	cleanName, err := sanitizeFilename(filename)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath, err := sanitizeVirtualPath(virtualPath)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		var wErr error
+		defer func() {
+			if wErr != nil {
+				_ = pw.CloseWithError(wErr)
+			} else {
+				_ = pw.Close()
+			}
+			writeErrCh <- wErr
+		}()
+
+		if err := mw.WriteField("virtual_path", cleanPath); err != nil {
+			wErr = err
+			return
+		}
+		part, err := mw.CreateFormFile("file", cleanName)
+		if err != nil {
+			wErr = err
+			return
+		}
+		var src io.Reader = r
+		if progress != nil {
+			src = &progressReader{r: r, total: size, notify: progress}
+		}
+		if _, err := io.Copy(part, src); err != nil {
+			wErr = err
+			return
+		}
+		if err := mw.Close(); err != nil {
+			wErr = err
+			return
+		}
+	}()
+
+	req, err := c.newRequest(http.MethodPost, "/api/files/upload", pr)
+	if err != nil {
+		_ = pr.Close()
+		<-writeErrCh
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		_ = pr.Close()
+		wErr := <-writeErrCh
+		if wErr != nil {
+			return nil, fmt.Errorf("direct upload failed: %w", wErr)
+		}
+		return nil, fmt.Errorf("direct upload request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	_ = pr.Close()
+	wErr := <-writeErrCh
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp)
+	}
+	if wErr != nil {
+		return nil, fmt.Errorf("direct upload body stream error: %w", wErr)
+	}
+
+	var uploaded FileItem
+	if err := json.NewDecoder(resp.Body).Decode(&uploaded); err != nil {
+		return nil, fmt.Errorf("failed to decode upload response: %w", err)
+	}
+	if progress != nil && size >= 0 {
+		progress(size, size)
+	}
+	return &uploaded, nil
+}
+
+// UploadFileChunked performs a resumable chunked upload via:
+//   - POST /api/files/uploads/init
+//   - PUT  /api/files/uploads/:upload_id/chunks/:index (with retries on transient failures)
+//   - POST /api/files/uploads/:upload_id/complete
+func (c *Client) UploadFileChunked(filename, virtualPath string, file *os.File, size int64, progress ProgressFunc) (*FileItem, error) {
+	cleanName, err := sanitizeFilename(filename)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath, err := sanitizeVirtualPath(virtualPath)
+	if err != nil {
+		return nil, err
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	mimeType := detectFileMimeType(file, cleanName)
+	initReq := InitUploadRequest{
+		Filename:    cleanName,
+		Size:        size,
+		MimeType:    mimeType,
+		VirtualPath: cleanPath,
+		ChunkSize:   c.chunkSize(),
+	}
+
+	var status UploadStatusResponse
+	if err := c.doJSON(http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
+		return nil, fmt.Errorf("failed to initialize chunked upload: %w", err)
+	}
+	if status.UploadID == "" || status.TotalChunks <= 0 || status.ChunkSize <= 0 {
+		return nil, errors.New("server returned invalid chunked upload session")
+	}
+
+	uploadedSet := make(map[int]bool, len(status.UploadedChunks))
+	for _, idx := range status.UploadedChunks {
+		uploadedSet[idx] = true
+	}
+
+	buf := make([]byte, status.ChunkSize)
+	for i := 0; i < status.TotalChunks; i++ {
+		if uploadedSet[i] {
+			continue
+		}
+
+		offset := int64(i) * status.ChunkSize
+		chunkLen := status.ChunkSize
+		if size == 0 {
+			chunkLen = 0
+		} else if offset+chunkLen > size {
+			chunkLen = size - offset
+		}
+		if chunkLen < 0 {
+			chunkLen = 0
+		}
+
+		chunkData := buf[:chunkLen]
+		if chunkLen > 0 {
+			sr := io.NewSectionReader(file, offset, chunkLen)
+			if _, err := io.ReadFull(sr, chunkData); err != nil {
+				c.cancelUploadBestEffort(status.UploadID)
+				return nil, fmt.Errorf("failed to read chunk %d from file: %w", i, err)
+			}
+		}
+
+		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, offset, size, progress); err != nil {
+			c.cancelUploadBestEffort(status.UploadID)
+			return nil, fmt.Errorf("failed to upload chunk %d/%d: %w", i+1, status.TotalChunks, err)
+		}
+	}
+
+	var completed FileItem
+	completePath := fmt.Sprintf("/api/files/uploads/%s/complete", url.PathEscape(status.UploadID))
+	if err := c.doJSON(http.MethodPost, completePath, nil, &completed); err != nil {
+		return nil, fmt.Errorf("failed to complete chunked upload: %w", err)
+	}
+
+	if progress != nil && size >= 0 {
+		progress(size, size)
+	}
+	return &completed, nil
+}
+
+func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, baseOffset, totalSize int64, progress ProgressFunc) error {
+	chunkPath := fmt.Sprintf("/api/files/uploads/%s/chunks/%d", url.PathEscape(uploadID), index)
+	var lastErr error
+
+	for attempt := 0; attempt <= MaxChunkRetries; attempt++ {
+		if attempt > 0 {
+			delay := c.retryBaseDelay() * (1 << (attempt - 1))
+			time.Sleep(delay)
+		}
+
+		var body io.Reader = bytes.NewReader(data)
+		if progress != nil {
+			body = &progressReader{
+				r:      body,
+				base:   baseOffset,
+				total:  totalSize,
+				notify: progress,
+			}
+		}
+
+		req, err := c.newRequest(http.MethodPut, chunkPath, body)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept", "application/json")
+		req.ContentLength = int64(len(data))
+
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if isRetryableError(err) {
+				continue
+			}
+			return err
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			return nil
+		}
+
+		apiErr := parseAPIError(resp)
+		_ = resp.Body.Close()
+		lastErr = apiErr
+		if isRetryableError(apiErr) {
+			continue
+		}
+		return apiErr
+	}
+
+	return lastErr
+}
+
+func (c *Client) cancelUploadBestEffort(uploadID string) {
+	cancelPath := fmt.Sprintf("/api/files/uploads/%s", url.PathEscape(uploadID))
+	_ = c.doJSON(http.MethodDelete, cancelPath, nil, nil)
+}
+
+func detectFileMimeType(file *os.File, filename string) string {
+	if ext := filepath.Ext(filename); ext != "" {
+		if byExt := mime.TypeByExtension(ext); byExt != "" {
+			if mediaType, _, err := mime.ParseMediaType(byExt); err == nil && mediaType != "" {
+				return mediaType
+			}
+			return byExt
+		}
+	}
+	if file != nil {
+		var sample [512]byte
+		n, err := file.ReadAt(sample[:], 0)
+		if n > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			return http.DetectContentType(sample[:n])
+		}
+	}
+	return "application/octet-stream"
+}
+
+// OpenDownload opens GET /api/files/:id/download and returns the body stream,
+// suggested filename from Content-Disposition (if present), and Content-Length (-1 if unknown).
+func (c *Client) OpenDownload(fileID string) (io.ReadCloser, string, int64, error) {
+	dlPath := fmt.Sprintf("/api/files/%s/download", url.PathEscape(fileID))
+	req, err := c.newRequest(http.MethodGet, dlPath, nil)
+	if err != nil {
+		return nil, "", 0, err
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("download request failed: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return nil, "", 0, parseAPIError(resp)
+	}
+
+	suggestedName := ""
+	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		if _, params, err := mime.ParseMediaType(cd); err == nil {
+			if fn := strings.TrimSpace(params["filename"]); fn != "" {
+				suggestedName = fn
+			}
+		}
+	}
+
+	return resp.Body, suggestedName, resp.ContentLength, nil
+}
+
+// DownloadFile streams a remote file by ID directly into dst.
+func (c *Client) DownloadFile(fileID string, dst io.Writer) error {
+	rc, _, _, err := c.OpenDownload(fileID)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+
+	if _, err := io.Copy(dst, rc); err != nil {
+		return fmt.Errorf("failed to download file %s: %w", fileID, err)
+	}
+	return nil
+}
+
+// DeleteFile calls DELETE /api/files/:id.
+func (c *Client) DeleteFile(fileID string) error {
+	delPath := fmt.Sprintf("/api/files/%s", url.PathEscape(fileID))
+	return c.doJSON(http.MethodDelete, delPath, nil, nil)
+}
+
+// DeleteFolder calls DELETE /api/files/folder?path=<path>.
+func (c *Client) DeleteFolder(remotePath string) error {
+	clean, err := sanitizeVirtualPath(remotePath)
+	if err != nil {
+		return err
+	}
+	if clean == "/" {
+		return errors.New("cannot delete root directory")
+	}
+	q := url.Values{}
+	q.Set("path", clean)
+	return c.doJSON(http.MethodDelete, "/api/files/folder?"+q.Encode(), nil, nil)
+}
+
+// CreateShare calls POST /api/files/:id/share.
+func (c *Client) CreateShare(fileID string, req CreateShareRequest) (*SharedFile, error) {
+	sharePath := fmt.Sprintf("/api/files/%s/share", url.PathEscape(fileID))
+	var share SharedFile
+	if err := c.doJSON(http.MethodPost, sharePath, req, &share); err != nil {
+		return nil, err
+	}
+	return &share, nil
+}
+
+// CreateFolderShare calls POST /api/files/folder/share.
+func (c *Client) CreateFolderShare(req CreateFolderShareRequest) (*SharedFile, error) {
+	var share SharedFile
+	if err := c.doJSON(http.MethodPost, "/api/files/folder/share", req, &share); err != nil {
+		return nil, err
+	}
+	return &share, nil
+}
+
+// ResolveRemoteTarget accepts either a UUID or a human virtual path like "/backups/db.sql".
+// For paths, it lists the parent directory via ListByPath and locates the matching entry.
+func (c *Client) ResolveRemoteTarget(remotePathOrUUID string) (*FileItem, error) {
+	raw := strings.TrimSpace(remotePathOrUUID)
+	if raw == "" {
+		return nil, errors.New("remote target path or UUID is required")
+	}
+
+	if isUUID(raw) {
+		return &FileItem{ID: strings.ToLower(raw)}, nil
+	}
+
+	preferDir := strings.HasSuffix(raw, "/")
+	clean, err := sanitizeVirtualPath(raw)
+	if err != nil {
+		return nil, err
+	}
+	if clean == "/" {
+		return nil, errors.New("cannot target root directory '/'")
+	}
+
+	trimmed := strings.TrimSuffix(clean, "/")
+	lastSlash := strings.LastIndex(trimmed, "/")
+	if lastSlash < 0 {
+		return nil, fmt.Errorf("invalid remote path: %s", remotePathOrUUID)
+	}
+
+	parentDir := normalizeDirPath(trimmed[:lastSlash+1])
+	baseName := trimmed[lastSlash+1:]
+	if baseName == "" {
+		return nil, fmt.Errorf("invalid remote path: %s", remotePathOrUUID)
+	}
+
+	items, err := c.ListByPath(parentDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list remote directory %s: %w", parentDir, err)
+	}
+
+	var matched *FileItem
+	for i := range items {
+		item := items[i]
+		if item.OriginalName != baseName {
+			continue
+		}
+		if matched == nil {
+			copyItem := item
+			matched = &copyItem
+			continue
+		}
+		// Prefer dir if trailing slash was given; otherwise prefer non-dir file, then newest.
+		if preferDir && item.IsDir() && !matched.IsDir() {
+			copyItem := item
+			matched = &copyItem
+			continue
+		}
+		if !preferDir && !item.IsDir() && matched.IsDir() {
+			copyItem := item
+			matched = &copyItem
+			continue
+		}
+		if item.UpdatedAt.After(matched.UpdatedAt) || item.CreatedAt.After(matched.CreatedAt) {
+			copyItem := item
+			matched = &copyItem
+		}
+	}
+
+	if matched == nil {
+		return nil, fmt.Errorf("remote target not found: %s", remotePathOrUUID)
+	}
+	return matched, nil
+}
+
+// --- Path & identifier utilities ---
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func sanitizeVirtualPath(inputPath string) (string, error) {
+	if inputPath == "" {
+		return "/", nil
+	}
+	if !utf8.ValidString(inputPath) {
+		return "", errors.New("invalid path: not valid UTF-8")
+	}
+	if strings.ContainsRune(inputPath, '\\') || strings.ContainsAny(inputPath, "<>:\"|?*") {
+		return "", fmt.Errorf("invalid path %q: contains forbidden characters", inputPath)
+	}
+	for _, r := range inputPath {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("invalid path %q: contains control characters", inputPath)
+		}
+	}
+	for _, seg := range strings.Split(inputPath, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid path %q: path traversal is not allowed", inputPath)
+		}
+	}
+	cleaned := path.Clean("/" + inputPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("invalid path %q", inputPath)
+	}
+	return cleaned, nil
+}
+
+func normalizeDirPath(p string) string {
+	if p == "" || p == "/" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+func sanitizeFilename(name string) (string, error) {
+	if !utf8.ValidString(name) {
+		return "", errors.New("invalid filename: not valid UTF-8")
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return "", fmt.Errorf("invalid filename %q", name)
+		}
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "", fmt.Errorf("invalid filename %q", name)
+	}
+	if utf8.RuneCountInString(trimmed) > 255 {
+		return "", fmt.Errorf("invalid filename %q: exceeds 255 characters", name)
+	}
+	return trimmed, nil
+}
