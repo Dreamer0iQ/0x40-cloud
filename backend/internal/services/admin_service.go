@@ -270,6 +270,13 @@ func (s *AdminService) UpdateSettings(req *models.UpdateSystemSettingsRequest) (
 	return s.settingsService.UpdateSettings(req)
 }
 
+func (s *AdminService) GetPublicBranding() models.PublicBrandingDTO {
+	if s.settingsService == nil {
+		return models.PublicBrandingDTO{InstanceName: models.DefaultInstanceName}
+	}
+	return s.settingsService.GetPublicBranding()
+}
+
 func (s *AdminService) revokeAllUserSessions(ctx context.Context, userID uint) error {
 	if s.sessionRepo == nil {
 		return nil

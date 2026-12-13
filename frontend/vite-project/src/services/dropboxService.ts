@@ -68,10 +68,16 @@ export interface PreEncryptedUploadMeta {
 
 export interface DropBoxUploadReceipt {
     id: string;
+    receipt_id?: string;
     original_name: string;
     size: number;
     mime_type: string;
     created_at: string;
+    received_at?: string;
+    sha256?: string;
+    is_pq_encrypted?: boolean;
+    pq_fingerprint?: string;
+    receipt_signature?: string;
 }
 
 export interface DropBoxUploadProgress {

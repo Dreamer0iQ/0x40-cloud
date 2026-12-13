@@ -11,13 +11,19 @@ import (
 )
 
 type AdminHandler struct {
-	adminService *services.AdminService
+	adminService        *services.AdminService
+	notificationService *services.NotificationService
 }
 
 func NewAdminHandler(adminService *services.AdminService) *AdminHandler {
 	return &AdminHandler{
 		adminService: adminService,
 	}
+}
+
+// SetNotificationService attaches an optional NotificationService for admin test alerts.
+func (h *AdminHandler) SetNotificationService(ns *services.NotificationService) {
+	h.notificationService = ns
 }
 
 func (h *AdminHandler) GetStats(c *gin.Context) {
@@ -134,4 +140,29 @@ func (h *AdminHandler) UpdateSettings(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, settings)
+}
+
+// GetPublicBranding serves safe public instance branding metadata (GET /api/public/branding).
+func (h *AdminHandler) GetPublicBranding(c *gin.Context) {
+	c.JSON(http.StatusOK, h.adminService.GetPublicBranding())
+}
+
+// SendTestNotification dispatches a synchronous test alert across configured notification channels
+// (POST /api/admin/notifications/test).
+func (h *AdminHandler) SendTestNotification(c *gin.Context) {
+	if h.notificationService == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "notification service is not configured"})
+		return
+	}
+
+	if err := h.notificationService.SendTest(c.Request.Context()); err != nil {
+		if errors.Is(err, services.ErrInvalidInput) || errors.Is(err, services.ErrSSRFBlocked) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "test notification sent"})
 }

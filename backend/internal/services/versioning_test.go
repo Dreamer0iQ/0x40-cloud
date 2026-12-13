@@ -388,6 +388,103 @@ func (r *memFileRepo) FindExistingRegularFile(userID uint, virtualPath, original
 	return &cp, nil
 }
 
+func (r *memFileRepo) FindExactMatchBySHA256AndSize(userID uint, sha256Hex string, size int64) (*models.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sha256Hex = strings.ToLower(strings.TrimSpace(sha256Hex))
+	if sha256Hex == "" || size <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	var matches []models.File
+	for _, f := range r.files {
+		if f.UserID == userID && !f.DeletedAt.Valid && !f.IsE2EE && f.ObjectKey != "" &&
+			f.MimeType != "inode/directory" && f.SHA256 == sha256Hex && f.Size == size {
+			matches = append(matches, *f)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if !matches[i].UpdatedAt.Equal(matches[j].UpdatedAt) {
+			return matches[i].UpdatedAt.After(matches[j].UpdatedAt)
+		}
+		return matches[i].CreatedAt.After(matches[j].CreatedAt)
+	})
+	cp := matches[0]
+	return &cp, nil
+}
+
+func (r *memFileRepo) FindMediaTimeline(userID uint, mediaType string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]models.File, int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if limit <= 0 {
+		limit = 60
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	var all []models.File
+	for _, f := range r.files {
+		if f.UserID != userID || f.DeletedAt.Valid {
+			continue
+		}
+		m := strings.ToLower(f.MimeType)
+		switch mt {
+		case "image", "images":
+			if !strings.HasPrefix(m, "image/") {
+				continue
+			}
+		case "video", "videos":
+			if !strings.HasPrefix(m, "video/") {
+				continue
+			}
+		default:
+			if !strings.HasPrefix(m, "image/") && !strings.HasPrefix(m, "video/") {
+				continue
+			}
+		}
+		all = append(all, *f)
+	}
+	total := int64(len(all))
+
+	effTime := func(f models.File) time.Time {
+		if f.TakenAt != nil {
+			return f.TakenAt.UTC()
+		}
+		return f.CreatedAt.UTC()
+	}
+	sort.Slice(all, func(i, j int) bool {
+		ti, tj := effTime(all[i]), effTime(all[j])
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return all[i].ID.String() > all[j].ID.String()
+	})
+
+	var filtered []models.File
+	for _, f := range all {
+		if cursorTime != nil {
+			ct := cursorTime.UTC()
+			ft := effTime(f)
+			if ft.After(ct) {
+				continue
+			}
+			if ft.Equal(ct) {
+				if cursorID == nil || f.ID.String() >= cursorID.String() {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, f)
+		if len(filtered) >= limit {
+			break
+		}
+	}
+	return filtered, total, nil
+}
+
 func (r *memFileRepo) FolderExists(uint, string, string, string) (bool, error) { return false, nil }
 
 func (r *memFileRepo) FindDeletedByUserID(userID uint) ([]models.File, error) {

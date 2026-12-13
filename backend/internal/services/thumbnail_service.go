@@ -12,28 +12,48 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/exif"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
 	maxThumbnailDimension   = 480
 	thumbnailJPEGQuality    = 80
 	maxThumbnailSourceBytes = 64 * 1024 * 1024 // 64 MiB source cap
-	maxThumbnailHeaderPeek  = 256 * 1024       // 256 KiB header peek for DecodeConfig
+	maxThumbnailHeaderPeek  = 256 * 1024       // 256 KiB header peek for DecodeConfig & EXIF
 	maxThumbnailPixels      = 64_000_000       // 64 MP decompression bomb cap
 	maxThumbnailSide        = 20_000
+	minThumbnailWorkers     = 2
+	maxThumbnailWorkers     = 8
+	sharedThumbWorkTimeout  = 60 * time.Second
 )
 
 type ThumbnailService struct {
 	storageBackend storage.Backend
 	keyRing        *crypto.KeyRing
+	sem            chan struct{}
+	sf             singleflight.Group
+}
+
+func defaultThumbnailWorkerCount() int {
+	n := runtime.NumCPU()
+	if n < minThumbnailWorkers {
+		return minThumbnailWorkers
+	}
+	if n > maxThumbnailWorkers {
+		return maxThumbnailWorkers
+	}
+	return n
 }
 
 func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*ThumbnailService, error) {
@@ -50,7 +70,8 @@ func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*Thumbnail
 	return NewThumbnailServiceWithKeyRing(storageBackend, kr)
 }
 
-// NewThumbnailServiceWithKeyRing constructs a ThumbnailService backed by a multi-epoch KeyRing.
+// NewThumbnailServiceWithKeyRing constructs a ThumbnailService backed by a multi-epoch KeyRing
+// with a bounded worker pool and singleflight request coalescing.
 func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *crypto.KeyRing) (*ThumbnailService, error) {
 	if storageBackend == nil {
 		return nil, errors.New("thumbnail: storage backend is nil")
@@ -68,7 +89,27 @@ func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *cry
 	return &ThumbnailService{
 		storageBackend: storageBackend,
 		keyRing:        keyRing,
+		sem:            make(chan struct{}, defaultThumbnailWorkerCount()),
 	}, nil
+}
+
+func (s *ThumbnailService) acquireSlot(ctx context.Context) error {
+	if s.sem == nil {
+		return nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *ThumbnailService) releaseSlot() {
+	if s.sem == nil {
+		return
+	}
+	<-s.sem
 }
 
 // IsSupportedImageMime reports whether ThumbnailService can decode the MIME type.
@@ -81,15 +122,27 @@ func (s *ThumbnailService) IsSupportedImageMime(mimeType string) bool {
 	}
 }
 
-// GenerateThumbnail decodes a JPEG/PNG/GIF/WebP image from src, scales it proportionally
-// to at most 480px on its longest side using CatmullRom resampling, encodes as JPEG (q=80),
-// encrypts it with crypto.EncryptStreamWithKeyRing, and stores it at thumbs/<userID>/<fileID>.jpg.enc.
+// GenerateThumbnail decodes a JPEG/PNG/GIF/WebP image from src, auto-rotates according
+// to JPEG EXIF orientation (1-8), scales it proportionally to at most 480px on its longest
+// side using CatmullRom resampling, encodes as JPEG (q=80), encrypts it with
+// crypto.EncryptStreamWithKeyRing, and stores it at thumbs/<userID>/<fileID>.jpg.enc.
 func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
 	if src == nil {
 		return "", errors.New("thumbnail: source reader is nil")
 	}
+	if err := s.acquireSlot(ctx); err != nil {
+		return "", err
+	}
+	defer s.releaseSlot()
+	return s.generateThumbnailUnlocked(ctx, userID, fileID, src)
+}
 
-	// Peek header bytes to validate dimensions before full decode (decompression bomb protection).
+func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
+	if src == nil {
+		return "", errors.New("thumbnail: source reader is nil")
+	}
+
+	// Peek header bytes to validate dimensions and parse EXIF orientation before full decode.
 	headBuf := make([]byte, maxThumbnailHeaderPeek)
 	n, readErr := io.ReadFull(src, headBuf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -109,6 +162,11 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 		}
 	}
 
+	orientation := 1
+	if meta, exifErr := exif.Parse(bytes.NewReader(head)); exifErr == nil && meta != nil && meta.Orientation >= 1 && meta.Orientation <= 8 {
+		orientation = meta.Orientation
+	}
+
 	remainingLimit := int64(maxThumbnailSourceBytes) - int64(len(head))
 	if remainingLimit < 0 {
 		remainingLimit = 0
@@ -120,15 +178,23 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 		return "", fmt.Errorf("thumbnail: failed to decode image: %w", err)
 	}
 
+	rawBounds := img.Bounds()
+	rawW := rawBounds.Dx()
+	rawH := rawBounds.Dy()
+	if rawW <= 0 || rawH <= 0 {
+		return "", errors.New("thumbnail: decoded image has zero dimensions")
+	}
+	if rawW > maxThumbnailSide || rawH > maxThumbnailSide || int64(rawW)*int64(rawH) > maxThumbnailPixels {
+		return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", rawW, rawH)
+	}
+
+	if orientation > 1 {
+		img = applyEXIFOrientation(img, orientation)
+	}
+
 	srcBounds := img.Bounds()
 	srcW := srcBounds.Dx()
 	srcH := srcBounds.Dy()
-	if srcW <= 0 || srcH <= 0 {
-		return "", errors.New("thumbnail: decoded image has zero dimensions")
-	}
-	if srcW > maxThumbnailSide || srcH > maxThumbnailSide || int64(srcW)*int64(srcH) > maxThumbnailPixels {
-		return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", srcW, srcH)
-	}
 
 	dstW, dstH := srcW, srcH
 	if srcW > maxThumbnailDimension || srcH > maxThumbnailDimension {
@@ -170,9 +236,84 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 	return thumbKey, nil
 }
 
+// applyEXIFOrientation applies standard EXIF orientation transforms 1-8 before thumbnail scaling.
+func applyEXIFOrientation(src image.Image, orientation int) image.Image {
+	if src == nil || orientation <= 1 || orientation > 8 {
+		return src
+	}
+
+	b := src.Bounds()
+	w := b.Dx()
+	h := b.Dy()
+	minX := b.Min.X
+	minY := b.Min.Y
+
+	switch orientation {
+	case 2: // Flip horizontal
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(w-1-x, y, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 3: // Rotate 180°
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(w-1-x, h-1-y, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 4: // Flip vertical
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(x, h-1-y, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 5: // Transpose (flip horizontal + rotate 270° CW)
+		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(y, x, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 6: // Rotate 90° CW
+		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(h-1-y, x, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 7: // Transverse (flip horizontal + rotate 90° CW)
+		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(h-1-y, w-1-x, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	case 8: // Rotate 270° CW (90° CCW)
+		dst := image.NewNRGBA(image.Rect(0, 0, h, w))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				dst.Set(y, w-1-x, src.At(minX+x, minY+y))
+			}
+		}
+		return dst
+	default:
+		return src
+	}
+}
+
 // GenerateForFile decrypts file from storageBackend and generates its encrypted thumbnail.
-// Each generated thumbnail receives a unique immutable storage key so copy-on-write file
-// versions never alias or clobber one another's thumbnail objects.
+// Concurrent requests for the same object are coalesced via singleflight and bounded by
+// the thumbnail worker semaphore to prevent memory exhaustion. Each generated thumbnail
+// receives a unique immutable storage key so copy-on-write file versions never alias.
 func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.File) (string, error) {
 	if file == nil || file.ObjectKey == "" {
 		return "", errors.New("thumbnail: invalid file record")
@@ -186,38 +327,63 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 	if file.Size <= 0 || file.Size > maxThumbnailSourceBytes {
 		return "", fmt.Errorf("thumbnail: image size %d outside allowed range", file.Size)
 	}
-
-	rc, _, err := s.storageBackend.Get(ctx, file.ObjectKey)
-	if err != nil {
-		return "", fmt.Errorf("thumbnail: failed to read source object: %w", err)
-	}
-	defer rc.Close()
-
-	pr, pw := io.Pipe()
-	decErrCh := make(chan error, 1)
-	go func() {
-		decErr := crypto.DecryptStreamWithKeyRing(s.keyRing, file.ObjectKey, rc, pw)
-		_ = pw.CloseWithError(decErr)
-		decErrCh <- decErr
-	}()
-
-	thumbKey, genErr := s.GenerateThumbnail(ctx, file.UserID, uuid.New(), pr)
-	if genErr == nil {
-		// Drain remaining bytes so DecryptStreamWithKeyRing verifies authentication tags through EOF.
-		_, _ = io.Copy(io.Discard, pr)
-	}
-	_ = pr.Close()
-
-	decErr := <-decErrCh
-	if genErr != nil {
-		return "", genErr
-	}
-	if decErr != nil {
-		_ = s.storageBackend.Delete(context.Background(), thumbKey)
-		return "", fmt.Errorf("thumbnail: source stream decryption failed: %w", decErr)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
-	return thumbKey, nil
+	sfKey := fmt.Sprintf("%d:%s", file.UserID, file.ObjectKey)
+	ch := s.sf.DoChan(sfKey, func() (any, error) {
+		workCtx, cancel := context.WithTimeout(context.Background(), sharedThumbWorkTimeout)
+		defer cancel()
+
+		if err := s.acquireSlot(workCtx); err != nil {
+			return "", err
+		}
+		defer s.releaseSlot()
+
+		rc, _, err := s.storageBackend.Get(workCtx, file.ObjectKey)
+		if err != nil {
+			return "", fmt.Errorf("thumbnail: failed to read source object: %w", err)
+		}
+		defer rc.Close()
+
+		pr, pw := io.Pipe()
+		decErrCh := make(chan error, 1)
+		go func() {
+			decErr := crypto.DecryptStreamWithKeyRing(s.keyRing, file.ObjectKey, rc, pw)
+			_ = pw.CloseWithError(decErr)
+			decErrCh <- decErr
+		}()
+
+		thumbKey, genErr := s.generateThumbnailUnlocked(workCtx, file.UserID, uuid.New(), pr)
+		if genErr == nil {
+			// Drain remaining bytes so DecryptStreamWithKeyRing verifies authentication tags through EOF.
+			_, _ = io.Copy(io.Discard, pr)
+		}
+		_ = pr.Close()
+
+		decErr := <-decErrCh
+		if genErr != nil {
+			return "", genErr
+		}
+		if decErr != nil {
+			_ = s.storageBackend.Delete(context.Background(), thumbKey)
+			return "", fmt.Errorf("thumbnail: source stream decryption failed: %w", decErr)
+		}
+
+		return thumbKey, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		key, _ := res.Val.(string)
+		return key, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 // GetThumbnail decrypts the stored thumbnail for file and streams it to dst.

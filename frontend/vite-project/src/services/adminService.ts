@@ -5,6 +5,7 @@ import type {
     UpdateAdminUserRequest,
     SystemSettings,
     UpdateSystemSettingsRequest,
+    PublicBranding,
     CryptoStatusResponse,
     RotateKEKResponse,
     PQKeypairGenerateResponse,
@@ -42,6 +43,16 @@ export const adminService = {
 
     updateSettings: async (data: UpdateSystemSettingsRequest): Promise<SystemSettings> => {
         const response = await api.patch<SystemSettings>('/admin/settings', data);
+        return response.data;
+    },
+
+    getPublicBranding: async (): Promise<PublicBranding> => {
+        const response = await api.get<PublicBranding>('/public/branding');
+        return response.data;
+    },
+
+    sendTestNotification: async (): Promise<{ message: string }> => {
+        const response = await api.post<{ message: string }>('/admin/notifications/test');
         return response.data;
     },
 

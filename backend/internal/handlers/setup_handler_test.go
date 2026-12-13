@@ -95,7 +95,7 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 	if err := json.Unmarshal(wStatus1.Body.Bytes(), &statusBefore); err != nil {
 		t.Fatalf("unmarshal status: %v", err)
 	}
-	if statusBefore["needs_setup"] != true || statusBefore["db_driver"] != "sqlite" || statusBefore["storage_backend"] != "local" || statusBefore["version"] != "2.5.0" {
+	if statusBefore["needs_setup"] != true || statusBefore["db_driver"] != "sqlite" || statusBefore["storage_backend"] != "local" || statusBefore["version"] != AppVersion {
 		t.Fatalf("unexpected pre-setup status: %+v", statusBefore)
 	}
 

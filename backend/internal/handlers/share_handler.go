@@ -45,7 +45,8 @@ func writeShareError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrShareNotFound),
 		errors.Is(err, services.ErrFileNotFound),
-		errors.Is(err, services.ErrFolderNotFound):
+		errors.Is(err, services.ErrFolderNotFound),
+		errors.Is(err, services.ErrThumbnailNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrShareExpired),
 		errors.Is(err, services.ErrShareLimitReached):
@@ -168,6 +169,7 @@ func (h *ShareHandler) CreateZKShare(c *gin.Context) {
 
 	var req models.CreateShareRequest
 	req.Password = c.PostForm("password")
+	req.SenderNote = c.PostForm("sender_note")
 	rawLimit := strings.TrimSpace(c.PostForm("limit"))
 	if rawLimit == "" {
 		rawLimit = strings.TrimSpace(c.PostForm("download_limit"))
@@ -489,4 +491,29 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	if err := h.service.StreamTarget(c.Request.Context(), target, byteRange, c.Writer); err != nil {
 		log.Printf("Warning: download shared file %s failed: %v", token, err)
 	}
+}
+
+// ThumbnailSharedFile streams the decrypted JPEG thumbnail for an image inside an active,
+// unlocked, preview-enabled public file or folder share.
+// GET /api/public/share/:token/thumbnail/:file_id
+func (h *ShareHandler) ThumbnailSharedFile(c *gin.Context) {
+	token := c.Param("token")
+	fileID, err := uuid.Parse(c.Param("file_id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid file ID"})
+		return
+	}
+	unlocked := h.isShareUnlocked(c, token)
+
+	thumbBytes, err := h.service.GetSharedFileThumbnail(c.Request.Context(), token, fileID, unlocked)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+
+	c.Header("Content-Type", "image/jpeg")
+	c.Header("Content-Length", strconv.Itoa(len(thumbBytes)))
+	c.Header("Cache-Control", "private, max-age=300")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Data(http.StatusOK, "image/jpeg", thumbBytes)
 }

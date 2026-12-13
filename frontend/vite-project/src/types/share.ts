@@ -22,6 +22,7 @@ export interface SharedFile {
     has_password?: boolean;
     allow_preview?: boolean;
     burn_after_read?: boolean;
+    sender_note?: string;
     is_zk?: boolean;
     zk_object_key?: string;
     zk_file_name?: string;
@@ -44,6 +45,9 @@ export interface PublicShareInfo {
     locked: boolean;
     allow_preview: boolean;
     burn_after_read?: boolean;
+    sender_note?: string;
+    instance_name?: string;
+    instance_tagline?: string;
     is_zk?: boolean;
     zk_object_key?: string;
     downloads: number;
@@ -60,6 +64,7 @@ export interface CreateShareRequest {
     expires_at?: string;
     allow_preview?: boolean;
     burn_after_read?: boolean;
+    sender_note?: string;
 }
 
 export interface CreateFolderShareRequest extends CreateShareRequest {
@@ -77,4 +82,5 @@ export interface CreateZKShareMeta {
     download_limit?: number;
     allow_preview?: boolean;
     burn_after_read?: boolean;
+    sender_note?: string;
 }

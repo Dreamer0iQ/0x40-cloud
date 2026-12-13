@@ -51,6 +51,10 @@ func (h *UploadHandler) InitUpload(c *gin.Context) {
 		return
 	}
 
+	if status.Deduplicated {
+		c.JSON(http.StatusOK, status)
+		return
+	}
 	c.JSON(http.StatusCreated, status)
 }
 

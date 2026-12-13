@@ -93,6 +93,7 @@ type DropBoxService struct {
 	fileService   DropBoxFileUploader
 	quotaProvider QuotaProvider
 	jwtSecret     string
+	notifier      Notifier
 }
 
 func NewDropBoxService(
@@ -107,6 +108,32 @@ func NewDropBoxService(
 		quotaProvider: quotaProvider,
 		jwtSecret:     jwtSecret,
 	}
+}
+
+// SetNotifier attaches an optional non-blocking notifier for drop-box upload alerts.
+func (s *DropBoxService) SetNotifier(notifier Notifier) {
+	s.notifier = notifier
+}
+
+// ResolveOGMetadata returns safe OpenGraph title/description for a public drop-box token.
+// For password-protected drop-boxes, it NEVER leaks private titles or descriptions.
+func (s *DropBoxService) ResolveOGMetadata(token string) (title, description string, ok bool) {
+	box, err := s.loadActiveDropBox(token)
+	if err != nil {
+		return "", "", false
+	}
+	if box.PasswordHash != "" {
+		return "Protected File Request", "Password-protected encrypted file request.", true
+	}
+	title = strings.TrimSpace(box.Title)
+	if title == "" {
+		title = "Encrypted File Request"
+	}
+	description = strings.TrimSpace(box.Description)
+	if description == "" {
+		description = "Encrypted write-only file request."
+	}
+	return title, description, true
 }
 
 func (s *DropBoxService) CreateDropBox(userID uint, req models.CreateDropBoxRequest) (*models.DropBox, error) {
@@ -619,13 +646,9 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, err
 	}
 
-	return &models.DropBoxUploadReceipt{
-		ID:           uploaded.ID,
-		OriginalName: uploaded.OriginalName,
-		Size:         uploaded.Size,
-		MimeType:     uploaded.MimeType,
-		CreatedAt:    uploaded.CreatedAt,
-	}, nil
+	receipt := s.buildUploadReceipt(box, uploaded, plaintextSHA256, true, box.PQFingerprint)
+	s.notifyUpload(box, receipt)
+	return receipt, nil
 }
 
 // UploadToDropBox enforces access, file size, atomic quota reservation, filename sanitization,
@@ -679,7 +702,9 @@ func (s *DropBoxService) UploadToDropBox(
 	headerCopy.Filename = finalName
 
 	var uploaded *models.File
+	var pqFP string
 	if recipientPub != nil {
+		pqFP = recipientPub.Fingerprint()
 		uploaded, err = s.fileService.UploadPQFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "", recipientPub)
 	} else {
 		uploaded, err = s.fileService.UploadDropBoxFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "")
@@ -691,13 +716,102 @@ func (s *DropBoxService) UploadToDropBox(
 		return nil, err
 	}
 
-	return &models.DropBoxUploadReceipt{
-		ID:           uploaded.ID,
-		OriginalName: uploaded.OriginalName,
-		Size:         uploaded.Size,
-		MimeType:     uploaded.MimeType,
-		CreatedAt:    uploaded.CreatedAt,
-	}, nil
+	receipt := s.buildUploadReceipt(box, uploaded, uploaded.SHA256, recipientPub != nil, pqFP)
+	s.notifyUpload(box, receipt)
+	return receipt, nil
+}
+
+const dropBoxReceiptMACPrefix = "dropbox-receipt-v1:"
+
+func (s *DropBoxService) signUploadReceipt(boxToken string, r *models.DropBoxUploadReceipt) string {
+	payload := fmt.Sprintf(
+		"%s|%s|%s|%s|%d|%s|%s|%t|%s",
+		r.ReceiptID,
+		boxToken,
+		r.ID.String(),
+		r.OriginalName,
+		r.Size,
+		r.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		r.SHA256,
+		r.IsPQEncrypted,
+		r.PQFingerprint,
+	)
+	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac.Write([]byte(dropBoxReceiptMACPrefix + payload))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in constant time.
+func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *models.DropBoxUploadReceipt) bool {
+	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
+		return false
+	}
+	expected := s.signUploadReceipt(boxToken, receipt)
+	return hmac.Equal([]byte(expected), []byte(receipt.ReceiptSignature))
+}
+
+func (s *DropBoxService) buildUploadReceipt(
+	box *models.DropBox,
+	uploaded *models.File,
+	sha256Hex string,
+	isPQ bool,
+	pqFingerprint string,
+) *models.DropBoxUploadReceipt {
+	receivedAt := uploaded.CreatedAt.UTC()
+	if receivedAt.IsZero() {
+		receivedAt = time.Now().UTC()
+	}
+
+	sha := strings.TrimSpace(sha256Hex)
+	if sha == "" {
+		sha = strings.TrimSpace(uploaded.SHA256)
+	}
+	fp := strings.TrimSpace(pqFingerprint)
+	if fp == "" {
+		fp = strings.TrimSpace(uploaded.PQKeyFingerprint)
+	}
+	if fp == "" && box != nil {
+		fp = strings.TrimSpace(box.PQFingerprint)
+	}
+	pqEnabled := isPQ || uploaded.IsE2EE || (box != nil && box.IsPQEncrypted)
+
+	boxToken := ""
+	if box != nil {
+		boxToken = box.Token
+	}
+
+	receipt := &models.DropBoxUploadReceipt{
+		ID:            uploaded.ID,
+		ReceiptID:     "rcpt_" + uuid.New().String(),
+		OriginalName:  uploaded.OriginalName,
+		Size:          uploaded.Size,
+		MimeType:      uploaded.MimeType,
+		CreatedAt:     uploaded.CreatedAt,
+		ReceivedAt:    receivedAt,
+		SHA256:        sha,
+		IsPQEncrypted: pqEnabled,
+		PQFingerprint: fp,
+	}
+	receipt.ReceiptSignature = s.signUploadReceipt(boxToken, receipt)
+	return receipt
+}
+
+func (s *DropBoxService) notifyUpload(box *models.DropBox, receipt *models.DropBoxUploadReceipt) {
+	if s.notifier == nil || box == nil || receipt == nil {
+		return
+	}
+	s.notifier.Notify(
+		"dropbox.upload",
+		fmt.Sprintf("New upload to Drop-Box %q", box.Title),
+		fmt.Sprintf("File %q (%d bytes) was uploaded to Drop-Box %q.", receipt.OriginalName, receipt.Size, box.Title),
+		map[string]any{
+			"dropbox_title":   box.Title,
+			"filename":        receipt.OriginalName,
+			"size":            receipt.Size,
+			"receipt_id":      receipt.ReceiptID,
+			"is_pq_encrypted": receipt.IsPQEncrypted,
+		},
+	)
 }
 
 func (s *DropBoxService) classifyReservationFailure(token string, fileSize int64) error {

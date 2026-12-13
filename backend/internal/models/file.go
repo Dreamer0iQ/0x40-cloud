@@ -30,6 +30,16 @@ type File struct {
 	IsE2EE           bool   `gorm:"column:is_e2ee;not null;default:false" json:"is_e2ee"`
 	PQKeyFingerprint string `gorm:"column:pq_key_fingerprint;size:32;default:''" json:"pq_key_fingerprint,omitempty"`
 
+	TakenAt      *time.Time `gorm:"index" json:"taken_at,omitempty"`
+	CameraMake   string     `gorm:"size:128;default:''" json:"camera_make,omitempty"`
+	CameraModel  string     `gorm:"size:128;default:''" json:"camera_model,omitempty"`
+	MediaWidth   int        `gorm:"not null;default:0" json:"media_width,omitempty"`
+	MediaHeight  int        `gorm:"not null;default:0" json:"media_height,omitempty"`
+	Orientation  int        `gorm:"not null;default:0" json:"orientation,omitempty"`
+	GPSLat       *float64   `json:"gps_lat,omitempty"`
+	GPSLon       *float64   `json:"gps_lon,omitempty"`
+	IsCompressed bool       `gorm:"not null;default:false" json:"is_compressed,omitempty"`
+
 	User      User `gorm:"foreignKey:UserID" json:"-"`
 	IsStarred bool `gorm:"-" json:"is_starred"`
 }
@@ -56,6 +66,13 @@ func (f File) MarshalJSON() ([]byte, error) {
 		out.E2EEObjectKey = f.ObjectKey
 	}
 	return json.Marshal(out)
+}
+
+type MediaTimelineResponse struct {
+	Files      []File `json:"files"`
+	NextCursor string `json:"next_cursor,omitempty"`
+	HasMore    bool   `json:"has_more"`
+	Total      int64  `json:"total"`
 }
 
 type DuplicateGroup struct {

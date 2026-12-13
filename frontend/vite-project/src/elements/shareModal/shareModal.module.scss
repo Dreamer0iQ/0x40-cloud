@@ -110,14 +110,15 @@
         color: var(--text-secondary);
     }
 
-    input {
+    input,
+    textarea {
         width: 100%;
-        height: 36px;
         padding: 0 11px;
         border-radius: 6px;
         border: 1px solid var(--border-secondary);
         background-color: var(--bg-primary);
         color: var(--text-primary);
+        font-family: inherit;
         font-size: 13.5px;
         outline: none;
         transition: border-color 0.15s ease;
@@ -135,6 +136,31 @@
             cursor: not-allowed;
         }
     }
+
+    input {
+        height: 36px;
+    }
+
+    textarea {
+        padding: 9px 11px;
+        min-height: 68px;
+        resize: vertical;
+        line-height: 1.45;
+    }
+}
+
+.labelRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.charCount {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
 }
 
 .inputWrap {

@@ -12,6 +12,8 @@ import type {
   BatchActionType,
   BatchActionResponse,
   DuplicatesResponse,
+  MediaTimelineFilter,
+  MediaTimelineResponse,
 } from '../types/file';
 
 const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -446,6 +448,41 @@ export const fileService = {
   getImages: async (limit: number = 50): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>(`/files/images?limit=${limit}`);
     return response.data.files || [];
+  },
+
+  getMediaTimeline: async (
+    type: MediaTimelineFilter = 'all',
+    cursor?: string,
+    limit: number = 60
+  ): Promise<MediaTimelineResponse> => {
+    const params: Record<string, string | number> = { type, limit };
+    if (cursor) {
+      params.cursor = cursor;
+    }
+    try {
+      const response = await api.get<MediaTimelineResponse>('/files/media', { params });
+      const data = response.data || { files: [], has_more: false };
+      const files = Array.isArray(data.files) ? data.files : [];
+      const nextCursor = data.next_cursor || undefined;
+      return {
+        files,
+        next_cursor: nextCursor,
+        has_more: typeof data.has_more === 'boolean' ? data.has_more : Boolean(nextCursor),
+        total: typeof data.total === 'number' ? data.total : undefined,
+      };
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 404 && !cursor) {
+        const fallback = await fileService.getImages(limit);
+        const filtered =
+          type === 'video'
+            ? fallback.filter((f) => (f.mime_type || '').toLowerCase().startsWith('video/'))
+            : type === 'image'
+              ? fallback.filter((f) => (f.mime_type || '').toLowerCase().startsWith('image/'))
+              : fallback;
+        return { files: filtered, has_more: false, total: filtered.length };
+      }
+      throw err;
+    }
   },
 
   moveFile: async (fileId: string, newPath: string): Promise<void> => {

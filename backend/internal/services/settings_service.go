@@ -2,9 +2,12 @@ package services
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -16,24 +19,36 @@ const (
 	defaultTrashRetentionDays = 30
 	defaultMaxVersionsPerFile = 10
 	maxAllowedVersionsPerFile = 100
+	maxInstanceNameRunes      = 80
+	maxInstanceTaglineRunes   = 160
+	maxSettingURLLen          = 512
+	maxSettingSecretLen       = 256
+	maxSettingTopicLen        = 128
 )
 
+type settingsSnapshot struct {
+	dto    models.SystemSettingsDTO
+	notify NotificationConfig
+}
+
 // SettingsService manages dynamic runtime settings backed by SettingsRepository
-// with fallback to static configuration, and implements QuotaProvider and VersionSettingsProvider.
+// with fallback to static configuration, and implements QuotaProvider, VersionSettingsProvider,
+// BrandingProvider, and NotificationConfigProvider.
 type SettingsService struct {
 	settingsRepo *repositories.SettingsRepository
 	userRepo     *repositories.UserRepository
 	cfg          *config.Config
 
 	mu       sync.RWMutex
-	cached   *models.SystemSettingsDTO
+	cached   *settingsSnapshot
 	cachedAt time.Time
 }
 
-// Compile-time checks that SettingsService implements QuotaProvider and VersionSettingsProvider.
+// Compile-time checks that SettingsService implements required provider interfaces.
 var (
-	_ QuotaProvider           = (*SettingsService)(nil)
-	_ VersionSettingsProvider = (*SettingsService)(nil)
+	_ QuotaProvider              = (*SettingsService)(nil)
+	_ VersionSettingsProvider    = (*SettingsService)(nil)
+	_ NotificationConfigProvider = (*SettingsService)(nil)
 )
 
 func NewSettingsService(
@@ -48,84 +63,125 @@ func NewSettingsService(
 	}
 }
 
-func (s *SettingsService) defaults() models.SystemSettingsDTO {
-	if s.cfg == nil {
-		return models.SystemSettingsDTO{
-			TrashRetentionDays: defaultTrashRetentionDays,
-			MaxVersionsPerFile: defaultMaxVersionsPerFile,
+func (s *SettingsService) defaults() settingsSnapshot {
+	dto := models.SystemSettingsDTO{
+		TrashRetentionDays: defaultTrashRetentionDays,
+		MaxVersionsPerFile: defaultMaxVersionsPerFile,
+		InstanceName:       models.DefaultInstanceName,
+		InstanceTagline:    "",
+	}
+	if s.cfg != nil {
+		trashRetentionDays := s.cfg.Storage.TrashRetentionDays
+		if trashRetentionDays < 0 {
+			trashRetentionDays = defaultTrashRetentionDays
 		}
-	}
 
-	trashRetentionDays := s.cfg.Storage.TrashRetentionDays
-	if trashRetentionDays < 0 {
-		trashRetentionDays = defaultTrashRetentionDays
-	}
+		maxVersionsPerFile := s.cfg.Storage.MaxVersionsPerFile
+		if maxVersionsPerFile < 0 {
+			maxVersionsPerFile = defaultMaxVersionsPerFile
+		}
+		if maxVersionsPerFile > maxAllowedVersionsPerFile {
+			maxVersionsPerFile = maxAllowedVersionsPerFile
+		}
 
-	maxVersionsPerFile := s.cfg.Storage.MaxVersionsPerFile
-	if maxVersionsPerFile < 0 {
-		maxVersionsPerFile = defaultMaxVersionsPerFile
+		dto.DisableRegistration = s.cfg.Auth.DisableRegistration
+		dto.DefaultStorageLimit = s.cfg.Storage.Limit
+		dto.MaxUploadSize = s.cfg.Storage.MaxUploadSize
+		dto.TrashRetentionDays = trashRetentionDays
+		dto.MaxVersionsPerFile = maxVersionsPerFile
 	}
-	if maxVersionsPerFile > maxAllowedVersionsPerFile {
-		maxVersionsPerFile = maxAllowedVersionsPerFile
-	}
-
-	return models.SystemSettingsDTO{
-		DisableRegistration: s.cfg.Auth.DisableRegistration,
-		DefaultStorageLimit: s.cfg.Storage.Limit,
-		MaxUploadSize:       s.cfg.Storage.MaxUploadSize,
-		TrashRetentionDays:  trashRetentionDays,
-		MaxVersionsPerFile:  maxVersionsPerFile,
+	return settingsSnapshot{
+		dto: dto,
+		notify: NotificationConfig{
+			InstanceName: dto.InstanceName,
+		},
 	}
 }
 
-func (s *SettingsService) loadSettings() (models.SystemSettingsDTO, error) {
+func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 	s.mu.RLock()
 	if s.cached != nil && time.Since(s.cachedAt) < settingsCacheTTL {
-		dto := *s.cached
+		snap := *s.cached
 		s.mu.RUnlock()
-		return dto, nil
+		return snap, nil
 	}
 	s.mu.RUnlock()
 
-	dto := s.defaults()
+	snap := s.defaults()
 	if s.settingsRepo != nil {
 		rows, err := s.settingsRepo.GetAll()
 		if err != nil {
-			return dto, err
+			return snap, err
 		}
 		for _, row := range rows {
 			switch row.Key {
 			case models.SettingDisableRegistration:
 				if val, err := strconv.ParseBool(row.Value); err == nil {
-					dto.DisableRegistration = val
+					snap.dto.DisableRegistration = val
 				}
 			case models.SettingDefaultStorageLimit:
 				if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
-					dto.DefaultStorageLimit = val
+					snap.dto.DefaultStorageLimit = val
 				}
 			case models.SettingMaxUploadSize:
 				if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
-					dto.MaxUploadSize = val
+					snap.dto.MaxUploadSize = val
 				}
 			case models.SettingTrashRetentionDays:
 				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 {
-					dto.TrashRetentionDays = val
+					snap.dto.TrashRetentionDays = val
 				}
 			case models.SettingMaxVersionsPerFile:
 				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 && val <= maxAllowedVersionsPerFile {
-					dto.MaxVersionsPerFile = val
+					snap.dto.MaxVersionsPerFile = val
 				}
+			case models.SettingInstanceName:
+				if name := strings.TrimSpace(row.Value); name != "" {
+					snap.dto.InstanceName = name
+					snap.notify.InstanceName = name
+				}
+			case models.SettingInstanceTagline:
+				snap.dto.InstanceTagline = strings.TrimSpace(row.Value)
+			case models.SettingWebhookURL:
+				val := strings.TrimSpace(row.Value)
+				snap.dto.WebhookURL = val
+				snap.notify.WebhookURL = val
+			case models.SettingWebhookSecret:
+				val := strings.TrimSpace(row.Value)
+				snap.notify.WebhookSecret = val
+				snap.dto.WebhookSecretConfigured = val != ""
+			case models.SettingTelegramBotToken:
+				val := strings.TrimSpace(row.Value)
+				snap.notify.TelegramBotToken = val
+				snap.dto.TelegramBotConfigured = val != ""
+			case models.SettingTelegramChatID:
+				val := strings.TrimSpace(row.Value)
+				snap.dto.TelegramChatID = val
+				snap.notify.TelegramChatID = val
+			case models.SettingNtfyURL:
+				val := strings.TrimSpace(row.Value)
+				snap.dto.NtfyURL = val
+				snap.notify.NtfyURL = val
+			case models.SettingNtfyTopic:
+				val := strings.TrimSpace(row.Value)
+				snap.dto.NtfyTopic = val
+				snap.notify.NtfyTopic = val
 			}
 		}
 	}
 
 	s.mu.Lock()
-	copyDTO := dto
-	s.cached = &copyDTO
+	copySnap := snap
+	s.cached = &copySnap
 	s.cachedAt = time.Now()
 	s.mu.Unlock()
 
-	return dto, nil
+	return snap, nil
+}
+
+func (s *SettingsService) loadSettings() (models.SystemSettingsDTO, error) {
+	snap, err := s.loadSnapshot()
+	return snap.dto, err
 }
 
 func (s *SettingsService) invalidateCache() {
@@ -141,6 +197,53 @@ func (s *SettingsService) GetSettings() (*models.SystemSettingsDTO, error) {
 		return nil, err
 	}
 	return &dto, nil
+}
+
+// GetPublicBranding returns safe unauthenticated instance branding metadata.
+func (s *SettingsService) GetPublicBranding() models.PublicBrandingDTO {
+	if s == nil {
+		return models.PublicBrandingDTO{InstanceName: models.DefaultInstanceName}
+	}
+	dto, err := s.loadSettings()
+	if err != nil {
+		return models.PublicBrandingDTO{InstanceName: models.DefaultInstanceName}
+	}
+	name := strings.TrimSpace(dto.InstanceName)
+	if name == "" {
+		name = models.DefaultInstanceName
+	}
+	return models.PublicBrandingDTO{
+		InstanceName:    name,
+		InstanceTagline: dto.InstanceTagline,
+	}
+}
+
+// GetNotificationConfig implements NotificationConfigProvider, returning resolved alert channel config
+// (including server-side secrets, never exposed to DTOs).
+func (s *SettingsService) GetNotificationConfig() NotificationConfig {
+	if s == nil {
+		return NotificationConfig{InstanceName: models.DefaultInstanceName}
+	}
+	snap, err := s.loadSnapshot()
+	if err != nil {
+		return NotificationConfig{InstanceName: models.DefaultInstanceName}
+	}
+	return snap.notify
+}
+
+func validateOptionalHTTPURL(raw, fieldName string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxSettingURLLen {
+		return "", fmt.Errorf("%w: %s exceeds maximum length (%d)", ErrInvalidInput, fieldName, maxSettingURLLen)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("%w: %s must be a valid http:// or https:// URL", ErrInvalidInput, fieldName)
+	}
+	return trimmed, nil
 }
 
 func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest) (*models.SystemSettingsDTO, error) {
@@ -159,6 +262,80 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 	}
 	if req.MaxVersionsPerFile != nil && (*req.MaxVersionsPerFile < 0 || *req.MaxVersionsPerFile > maxAllowedVersionsPerFile) {
 		return nil, fmt.Errorf("%w: max_versions_per_file must be between 0 and %d", ErrInvalidInput, maxAllowedVersionsPerFile)
+	}
+
+	var (
+		instanceName    *string
+		instanceTagline *string
+		webhookURL      *string
+		webhookSecret   *string
+		telegramToken   *string
+		telegramChatID  *string
+		ntfyURL         *string
+		ntfyTopic       *string
+	)
+
+	if req.InstanceName != nil {
+		v := strings.TrimSpace(*req.InstanceName)
+		if utf8.RuneCountInString(v) > maxInstanceNameRunes {
+			return nil, fmt.Errorf("%w: instance_name must be at most %d characters", ErrInvalidInput, maxInstanceNameRunes)
+		}
+		if v == "" {
+			v = models.DefaultInstanceName
+		}
+		instanceName = &v
+	}
+	if req.InstanceTagline != nil {
+		v := strings.TrimSpace(*req.InstanceTagline)
+		if utf8.RuneCountInString(v) > maxInstanceTaglineRunes {
+			return nil, fmt.Errorf("%w: instance_tagline must be at most %d characters", ErrInvalidInput, maxInstanceTaglineRunes)
+		}
+		instanceTagline = &v
+	}
+	if req.WebhookURL != nil {
+		v, err := validateOptionalHTTPURL(*req.WebhookURL, "webhook_url")
+		if err != nil {
+			return nil, err
+		}
+		webhookURL = &v
+	}
+	if req.WebhookSecret != nil {
+		v := strings.TrimSpace(*req.WebhookSecret)
+		if len(v) > maxSettingSecretLen {
+			return nil, fmt.Errorf("%w: webhook_secret exceeds maximum length", ErrInvalidInput)
+		}
+		webhookSecret = &v
+	}
+	if req.TelegramBotToken != nil {
+		v := strings.TrimSpace(*req.TelegramBotToken)
+		if len(v) > maxSettingSecretLen {
+			return nil, fmt.Errorf("%w: telegram_bot_token exceeds maximum length", ErrInvalidInput)
+		}
+		telegramToken = &v
+	}
+	if req.TelegramChatID != nil {
+		v := strings.TrimSpace(*req.TelegramChatID)
+		if len(v) > maxSettingTopicLen {
+			return nil, fmt.Errorf("%w: telegram_chat_id exceeds maximum length", ErrInvalidInput)
+		}
+		telegramChatID = &v
+	}
+	if req.NtfyURL != nil {
+		v, err := validateOptionalHTTPURL(*req.NtfyURL, "ntfy_url")
+		if err != nil {
+			return nil, err
+		}
+		ntfyURL = &v
+	}
+	if req.NtfyTopic != nil {
+		v := strings.Trim(strings.TrimSpace(*req.NtfyTopic), "/")
+		if len(v) > maxSettingTopicLen {
+			return nil, fmt.Errorf("%w: ntfy_topic exceeds maximum length", ErrInvalidInput)
+		}
+		if strings.ContainsAny(v, " \t\r\n/\\") || strings.Contains(v, "..") {
+			return nil, fmt.Errorf("%w: ntfy_topic contains invalid characters", ErrInvalidInput)
+		}
+		ntfyTopic = &v
 	}
 
 	if req.DisableRegistration != nil {
@@ -183,6 +360,46 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 	}
 	if req.MaxVersionsPerFile != nil {
 		if err := s.settingsRepo.Set(models.SettingMaxVersionsPerFile, strconv.Itoa(*req.MaxVersionsPerFile)); err != nil {
+			return nil, err
+		}
+	}
+	if instanceName != nil {
+		if err := s.settingsRepo.Set(models.SettingInstanceName, *instanceName); err != nil {
+			return nil, err
+		}
+	}
+	if instanceTagline != nil {
+		if err := s.settingsRepo.Set(models.SettingInstanceTagline, *instanceTagline); err != nil {
+			return nil, err
+		}
+	}
+	if webhookURL != nil {
+		if err := s.settingsRepo.Set(models.SettingWebhookURL, *webhookURL); err != nil {
+			return nil, err
+		}
+	}
+	if webhookSecret != nil {
+		if err := s.settingsRepo.Set(models.SettingWebhookSecret, *webhookSecret); err != nil {
+			return nil, err
+		}
+	}
+	if telegramToken != nil {
+		if err := s.settingsRepo.Set(models.SettingTelegramBotToken, *telegramToken); err != nil {
+			return nil, err
+		}
+	}
+	if telegramChatID != nil {
+		if err := s.settingsRepo.Set(models.SettingTelegramChatID, *telegramChatID); err != nil {
+			return nil, err
+		}
+	}
+	if ntfyURL != nil {
+		if err := s.settingsRepo.Set(models.SettingNtfyURL, *ntfyURL); err != nil {
+			return nil, err
+		}
+	}
+	if ntfyTopic != nil {
+		if err := s.settingsRepo.Set(models.SettingNtfyTopic, *ntfyTopic); err != nil {
 			return nil, err
 		}
 	}
@@ -222,7 +439,7 @@ func (s *SettingsService) SetRawSetting(key, value string) error {
 func (s *SettingsService) IsRegistrationDisabled() bool {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.defaults().DisableRegistration
+		return s.defaults().dto.DisableRegistration
 	}
 	return dto.DisableRegistration
 }
@@ -230,7 +447,7 @@ func (s *SettingsService) IsRegistrationDisabled() bool {
 func (s *SettingsService) GetDefaultStorageLimit() int64 {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.defaults().DefaultStorageLimit
+		return s.defaults().dto.DefaultStorageLimit
 	}
 	return dto.DefaultStorageLimit
 }
@@ -252,7 +469,7 @@ func (s *SettingsService) GetUserStorageLimit(userID uint) int64 {
 func (s *SettingsService) GetMaxUploadSize() int64 {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.defaults().MaxUploadSize
+		return s.defaults().dto.MaxUploadSize
 	}
 	return dto.MaxUploadSize
 }
@@ -261,7 +478,7 @@ func (s *SettingsService) GetMaxUploadSize() int64 {
 func (s *SettingsService) GetTrashRetentionDays() int {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.defaults().TrashRetentionDays
+		return s.defaults().dto.TrashRetentionDays
 	}
 	return dto.TrashRetentionDays
 }
@@ -271,7 +488,7 @@ func (s *SettingsService) GetTrashRetentionDays() int {
 func (s *SettingsService) GetMaxVersionsPerFile() int {
 	dto, err := s.loadSettings()
 	if err != nil {
-		return s.defaults().MaxVersionsPerFile
+		return s.defaults().dto.MaxVersionsPerFile
 	}
 	return dto.MaxVersionsPerFile
 }

@@ -16,36 +16,40 @@
 
 ---
 
-## Highlights (v2)
+## Highlights (v2.6)
 
-* **Frozen `0X40V2` Envelope Encryption (`AES-256-GCM` + `HKDF-SHA256`)**: Every object gets a random 256-bit Data Encryption Key (DEK) wrapped by an HKDF-derived KEK inside an authenticated 128-byte header with full-header AAD, `kek_id` key-rotation metadata, and a TLV extension hook (`ext_header_len`) for future hybrid PQC wrapping. Streams in 64 KiB authenticated chunks with constant memory and `HTTP 206` Range seeking.
-* **Local Disk & Zero-Trust S3 Gateway**: Store encrypted blobs locally or connect **AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud Object Storage, Selectel**, or any S3-compatible bucket. Files are encrypted *before* leaving your server under opaque `users/<uid>/<uuid>.enc` keys.
-* **Resumable Chunked Uploads**: Reliably upload multi-gigabyte files with resumable chunk sessions and configurable upload limits (5 GiB default).
-* **Automatic HTTPS & Zero Exposed Internal Ports**: Fronted by **Caddy 2.9** with automatic Let's Encrypt / ZeroSSL TLS, HTTP/3, TLS 1.3 (`X25519MLKEM768`), HSTS, CSP, and zero exposed Postgres/Redis/Backend host ports.
-* **Hardened Auth, TOTP 2FA & Session Control**: RFC 6238 TOTP 2FA with replay protection and `HMAC-SHA256` one-time backup codes, login timing-oracle defense, atomic first-admin lock, `Sec-Fetch-Site` CSRF guard, and live PostgreSQL + Redis session revocation.
-* **Fast File Experience & Protected Sharing**: Folder hierarchy, recursive folder ZIP streaming, server-side encrypted image thumbnails, inline previews (images, HEIC, video, audio, PDF, Markdown, DOCX, XLSX), batch actions, trash/starred views, and **file & folder share links** with optional passwords, expiry, download limits, and preview toggles.
-* **Admin Panel & Interactive Management TUI**: Manage users, quotas, and registration lock from the web Admin UI or the interactive `0x40-cloud` terminal dashboard (`linux/amd64` & `linux/arm64`).
+* **15-Second Single-Container All-in-One (`Dockerfile.aio` / `docker-compose.aio.yml`)**: Run the entire cloud in **1 container** (`SQLite WAL` + in-memory cache + `//go:embed` SPA + auto-persisted secrets + First-Run Web Setup Wizard), or scale horizontally with PostgreSQL 16 + Redis 7 + Caddy 2.9.
+* **True Browser WebAssembly Post-Quantum & Zero-Knowledge E2EE (`0x40-crypto.wasm`)**: Compiled directly from Go 1.26 stdlib (`X25519 + ML-KEM-768` NIST FIPS 203 + `0X40V2` AES-256-GCM) for **client-side PQ Drop-Boxes** (server never sees plaintext), **1-click in-browser `.0x40enc` decryption**, **Zero-Knowledge `#key=` share links**, and **local browser PQ keypair generation**.
+* **Hyper-Fast Zero-Trust S3 Engine**: Connect **AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud Object Storage, Selectel**, or Local Disk with **adaptive Zstd compression** before encryption (`FlagCompressed`), **1-RTT Range 206** via 128B header LRU cache, **pre-upload SHA-256 instant dedup**, **S3 batch `DeleteObjects`**, and a bounded `singleflight` thumbnail pool.
+* **Dropbox × Linear File Explorer & Spotlight Search**: Sortable List / 4-column Grid view, full keyboard navigation (`↑/↓`, `Enter`, `Space`, `F2`, `i`, `Del`, `⌘A`), right-click context menus, **File Inspector**, **Move / Copy modal**, **Inline CoW Markdown/code editor**, **Spotlight operator search** (`type:pdf`, `>10mb`, `is:e2ee`, `is:starred`, `in:<folder>`), **SHA-256 Duplicate Inspector**, and 100% air-gapped self-hosted typography (`Inter` + `JetBrains Mono`).
+* **Pro Photos Timeline & Branded Public Galleries**: Pure-Go EXIF parser (`taken_at`, camera, GPS, portrait auto-rotate), Photos + Videos cursor-paginated infinite timeline, Lightbox EXIF drawer & multi-select curation, **Public Folder Photo Galleries** with sender notes, custom instance branding, dynamic OpenGraph tags, signed Drop-Box receipts, and **Webhook / ntfy / Telegram** alerts.
+* **Modern Zero-Trust Auth & Tamper-Evident Auditing**: **Passkeys (FIDO2 / WebAuthn)**, **OIDC / SSO** (Pocket ID, Authentik, Authelia, Keycloak), fail-closed **ForwardAuth**, Argon2id password hashing, TOTP 2FA + backup codes, scoped **Personal Access Tokens**, **WebDAV (`/dav/`)**, **Hash-Chained Audit Log** with 1-click integrity verify, `/readyz`, and Prometheus `/metrics`.
+* **Power-User CLI (`0x40 v2.6`)**: **`0x40 bisync --watch`** (3-way SHA-256 bidirectional sync + `.0x40ignore` + stat-cache), zero-`/tmp` streaming `stdin` (`pg_dump | 0x40 put -`), **`0x40 rescue --s3`** (zero-server offline S3 disaster recovery via pure-Go SigV4), `0x40 share --copy`, `completion bash|zsh|fish`, and global `--json`.
 
 ---
 
 ## Interface
 
 <div align="center">
-  <img src="docs/screenshots/demo.gif" alt="0x40 Cloud v2.3 Walkthrough — Dashboard, CoW Version History, Photo Timeline, Post-Quantum Key Rotation & Offline PQ Drop-Box" width="900" style="border-radius: 10px;" />
-  <p><em>Dark-first minimalist UI — encrypted S3 Dashboard, CoW Version History, Photo Timeline, O(1) KEK Rotation &amp; PQ Disaster Recovery, and Offline-Key PQ Drop-Boxes</em></p>
+  <img src="docs/screenshots/demo.gif" alt="0x40 Cloud v2.6 Walkthrough — Explorer, File Inspector, Photo Timeline, Post-Quantum Key Rotation & Browser WASM PQ Drop-Box" width="900" style="border-radius: 10px;" />
+  <p><em>Vercel × Dropbox minimalist UI — Explorer with List/Grid &amp; File Inspector, Spotlight Search, Pro Photo Timeline, O(1) KEK Rotation, Hash-Chained Audit Log &amp; Browser WASM PQ Drop-Boxes</em></p>
 </div>
 
 <details>
-<summary><strong>View Full-Resolution Screenshots (v2.3.0)</strong></summary>
+<summary><strong>View Full-Resolution Screenshots</strong></summary>
 <br />
+
+| Explorer + File Inspector (`X25519 + ML-KEM-768`) | Branded Public Photo Gallery &amp; Sender Notes |
+| :---: | :---: |
+| ![Explorer &amp; File Inspector](docs/screenshots/explorer-inspector.png) | ![Public Photo Gallery](docs/screenshots/public-gallery.png) |
+
+| Admin — Tamper-Evident Hash-Chained Audit Log | Browser WASM Post-Quantum Drop-Box (`X25519 + ML-KEM-768`) |
+| :---: | :---: |
+| ![Hash-Chained Audit Log](docs/screenshots/audit-log.png) | ![Browser WASM PQ Drop-Box](docs/screenshots/dropbox-pq.png) |
 
 | Dashboard (Encrypted S3 Gateway) | Admin — Crypto, O(1) KEK Rotation &amp; PQ Recovery |
 | :---: | :---: |
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Admin Crypto & Maintenance](docs/screenshots/admin-crypto.png) |
-
-| Copy-on-Write File Version History | Offline-Key PQ Drop-Box (`X25519 + ML-KEM-768`) |
-| :---: | :---: |
-| ![CoW File Version History](docs/screenshots/storage-versions.png) | ![Offline PQ Drop-Box](docs/screenshots/dropbox-pq.png) |
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Admin Crypto &amp; Maintenance](docs/screenshots/admin-crypto.png) |
 
 </details>
 
@@ -53,38 +57,37 @@
 
 ## How 0x40 Cloud v2 Compares
 
-| Feature | **0x40 Cloud v2** | Nextcloud | FileBrowser | Seafile |
+| Feature | **0x40 Cloud v2.6** | Nextcloud | FileBrowser | Seafile |
 | --- | --- | --- | --- | --- |
-| **Core Focus** | Zero-trust personal cloud & S3 gateway | Full groupware suite (calendar, mail, apps) | Lightweight local filesystem browser | Sync-centric team file server |
-| **Typical Idle RAM** | **~80–150 MB** (Go + Caddy + PG/Redis) | 600 MB–2+ GB (PHP/Apache/DB) | ~20–40 MB (single binary) | 300–600 MB (C/Python/MySQL) |
-| **Zero-Trust Encryption at Rest** | **Default on** (`0X40V2` per-file AES-256-GCM + AAD) | Optional plugin (complex key recovery) | None built-in | Per-library opt-in |
-| **Native Encrypted S3 Gateway** | **Built-in** (AWS, R2, MinIO, B2, Yandex, Selectel) | External storage app (plaintext or SSE) | None | Pro edition only |
-| **Auto-HTTPS Out of the Box** | **Built-in** (Caddy 2.9, HTTP/3, TLS 1.3 PQ) | Manual reverse proxy | Manual reverse proxy | Manual reverse proxy |
-| **Range Streaming & Chunked Uploads** | **Built-in** (constant-memory encrypted `HTTP 206`) | Supported | Direct disk only | Block-based sync |
-| **TOTP 2FA, Sessions & Protected Shares** | **Built-in** (TOTP replay guard, password/limit shares) | Via apps | Basic user auth | Supported |
-| **Multi-Arch (`amd64` / `arm64`)** | **Native** (Docker + standalone TUI binaries) | Yes | Yes | Partial (arm64 community) |
+| **Core Focus** | Zero-trust personal cloud &amp; S3 gateway | Full groupware suite (calendar, mail, apps) | Lightweight local filesystem browser | Sync-centric team file server |
+| **Deployment** | **1-Container AIO** (SQLite WAL) **OR** Full HA (PG + Redis + Caddy) | Multi-container PHP/Apache/DB | Single binary | Multi-service C/Python/MySQL |
+| **Typical Idle RAM** | **~35–60 MB (AIO)** / ~100 MB (Full Stack) | 600 MB–2+ GB | ~20–40 MB | 300–600 MB |
+| **Zero-Trust Encryption &amp; Browser PQ E2EE** | **Default on** (`0X40V2` + Zstd + Browser WASM `X25519 + ML-KEM-768` + ZK `#key=`) | Optional plugin (complex key recovery) | None built-in | Per-library opt-in |
+| **Native Encrypted S3 Gateway** | **Built-in** (1-RTT Range 206, Dedup, Batch Delete, Offline `rescue --s3`) | External storage app (plaintext or SSE) | None | Pro edition only |
+| **Auth &amp; Compliance** | **Passkeys, OIDC/SSO, ForwardAuth, 2FA, Argon2id, Hash-Chained Audit Log** | Via apps | Basic user auth | Supported |
+| **Sync &amp; Drive Mounting** | **Embedded WebDAV + `0x40 bisync --watch` + Resumable CLI** | Desktop client + WebDAV | Web only | Proprietary client |
 
 ---
 
 ## Architecture
 
-All internal services communicate exclusively over the isolated `0x40-network` Docker bridge; only **Caddy 2.9** binds host ports `80` and `443`.
+Run either the **Single-Container All-in-One** (`SQLite WAL` + in-memory cache + embedded SPA on `:8080`) or the full production stack behind **Caddy 2.9** (isolated `0x40-network`, zero exposed internal ports):
 
 ```mermaid
 flowchart LR
-    Client["Browser / Client"] -->|"HTTPS :443 / HTTP/3 (TLS 1.3 X25519MLKEM768)"| Caddy["Caddy 2.9 Reverse Proxy"]
-    Caddy -->|"/* (Static SPA)"| Frontend["Frontend SPA (React 19 / Unprivileged Nginx :8080)"]
-    Caddy -->|"/api/*, /health (Streaming)"| Backend["Go 1.26 API (:8080)"]
-    Backend -->|"Metadata (SCRAM-SHA-256)"| Postgres["PostgreSQL 16"]
-    Backend -->|"Sessions, Replay & Rate Limits"| Redis["Redis 7"]
-    Backend -->|"0X40V2 AES-256-GCM Ciphertext"| Storage["Encrypted Storage (Local Disk OR S3: AWS / R2 / MinIO / B2 / Yandex / Selectel)"]
+    Client["Browser (WASM X25519+ML-KEM-768) / 0x40 CLI / WebDAV"] -->|"HTTPS :443 / HTTP/3 (TLS 1.3 X25519MLKEM768)"| Caddy["Caddy 2.9 Reverse Proxy"]
+    Caddy -->|"/* (Static SPA + Self-Hosted Fonts + WASM)"| Frontend["Frontend SPA (React 19 / Unprivileged Nginx :8080)"]
+    Caddy -->|"/api/*, /dav/*, /health, /readyz"| Backend["Go 1.26 API + WebDAV (:8080)"]
+    Backend -->|"Metadata & Hash-Chained Audit"| DB["PostgreSQL 16 OR Pure-Go SQLite WAL"]
+    Backend -->|"Rate Limits, Uploads & Sessions"| Cache["Redis 7 OR In-Memory Cache"]
+    Backend -->|"0X40V2 AES-256-GCM (+ Adaptive Zstd) Ciphertext"| Storage["Encrypted Storage (Local Disk OR S3: AWS / R2 / MinIO / B2 / Yandex / Selectel)"]
 ```
 
-* **[Backend](backend)**: Go 1.26 REST API with frozen `0X40V2` streaming envelope encryption, `HKDF-SHA256` key derivation, resumable uploads, authenticated HTTP Range streaming, TOTP 2FA, session revocation, protected shares, and admin APIs.
-* **[Frontend](frontend/vite-project)**: React 19 + TypeScript 5 + Vite 7 SPA served by non-root unprivileged Nginx on internal port `8080`.
+* **[Backend](backend)**: Go 1.26 REST API + WebDAV (`/dav/`) with `0X40V2` streaming envelope encryption, adaptive Zstd, 128B Header LRU Cache, pure-Go EXIF, OIDC/Passkeys/ForwardAuth, Hash-Chained Audit Log, `/readyz`, `/metrics`, and optional `-tags embedspa` AIO mode.
+* **[Browser WASM Crypto](backend/cmd/wasm-crypto)**: Shared `backend/internal/crypto` compiled to lazy-loaded `0x40-crypto.wasm` (`X25519 + ML-KEM-768` + ZK `#key=` encryption/decryption).
+* **[Frontend](frontend/vite-project)**: React 19 + TypeScript 5 + Vite 7 SPA with self-hosted `Inter` &amp; `JetBrains Mono` fonts.
+* **[Standalone CLI](cli)**: `0x40` (`bisync --watch`, `put`, `get`, `share --copy`, `versions`, `decrypt`, `rescue --s3`, `completion`, `--json`).
 * **[Management TUI](management)**: Interactive Go terminal utility (`0x40-cloud`) built with Charmbracelet `huh`.
-* **[Caddyfile](Caddyfile)**: Caddy 2.9 gateway with automatic Let's Encrypt HTTPS, CSP & security headers, and unbuffered streaming (`flush_interval -1`).
-* **PostgreSQL 16 & Redis 7**: Internal-only metadata database (`scram-sha-256`) and password-authenticated session/rate-limit/replay cache.
 
 ---
 
@@ -95,9 +98,9 @@ We do not use marketing buzzwords like "quantum-proof." Instead, 0x40 Cloud ship
 | Layer | Mechanism | Status | Security Property |
 | --- | --- | --- | --- |
 | **In Transit** | `TLS 1.3 X25519MLKEM768` (Caddy 2.9 / Go 1.26 stdlib) | **Active** | Protects live traffic against Harvest-Now-Decrypt-Later (HNDL) capture using hybrid classical + ML-KEM-768 key exchange. |
-| **At Rest (Symmetric)** | `AES-256-GCM` per-file DEKs + `HKDF-SHA256` + O(1) Key Rotation | **Active** | 256-bit symmetric keys retain an effective **128-bit post-quantum security margin** under Grover's algorithm; instant KEK rotation without re-uploading S3 blobs. |
-| **Disaster Recovery (`_0x40/manifest.enc`)** | Hybrid `X25519 + ML-KEM-768` (`0X40PQEN`) + `0x40 rescue` | **Active in v2.3** | One ~1.2 KiB hybrid PQ envelope seals the encrypted catalog & KEKs under an offline public key — full S3/local recovery with **zero PostgreSQL**. |
-| **Offline-Key PQ Drop-Boxes** | `0X40V2` `FlagE2EE \| FlagExtHeader` + TLV `X25519 + ML-KEM-768` | **Active in v2.3** | Anonymous uploads are encrypted directly to an offline hybrid public key; even a full VPS compromise cannot decrypt received files. |
+| **At Rest (Symmetric)** | `AES-256-GCM` per-file DEKs + Adaptive Zstd + `HKDF-SHA256` + O(1) Key Rotation | **Active** | 256-bit symmetric keys retain an effective **128-bit post-quantum security margin** under Grover's algorithm; instant KEK rotation without re-uploading S3 blobs. |
+| **Browser WASM PQ E2EE** | `0x40-crypto.wasm` (`X25519 + ML-KEM-768` + `0X40V2` TLV + ZK `#key=`) | **Active in v2.5+** | Client-side browser encryption for PQ Drop-Boxes, 1-click in-browser `.0x40enc` decryption, local browser PQ keygen, and Zero-Knowledge `#key=` links — server never sees plaintext or private keys. |
+| **Offline Disaster Recovery** | `_0x40/manifest.enc` (`0X40PQEN`) + `0x40 rescue --s3` | **Active in v2.6** | One ~1.2 KiB hybrid PQ envelope seals the encrypted catalog &amp; KEKs under an offline public key — full S3/local recovery with **zero running server and zero database**. |
 
 Read the complete cryptographic specification, **Argon2id** password hashing profile, and threat model in **[SECURITY.md](SECURITY.md)**.
 
@@ -105,7 +108,18 @@ Read the complete cryptographic specification, **Argon2id** password hashing pro
 
 ## Quick Start
 
-### 1. One-Command Interactive Installer (Recommended)
+### 1. 15-Second Single-Container All-in-One (Zero External DB / Redis)
+
+```bash
+git clone https://github.com/Dreamer0iQ/0x40-cloud.git
+cd 0x40-cloud
+docker compose -f docker-compose.aio.yml up -d
+# Open http://localhost:8080 to complete the First-Run Setup Wizard!
+```
+
+Runs everything (embedded SPA, Go API, WebDAV, pure-Go SQLite WAL, in-memory cache, and auto-persisted secrets in `/data/.0x40-secrets.env`) inside **1 container** on port `8080`. Add `S3_*` env vars anytime to back it with R2 / AWS S3 / MinIO / B2.
+
+### 2. Full Production Stack (Caddy Auto-HTTPS + PostgreSQL 16 + Redis 7)
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/refs/heads/main/install.sh)
@@ -113,11 +127,11 @@ bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/refs/hea
 
 The installer automatically:
 1. Checks/installs Docker and clones `0x40-cloud`.
-2. Generates cryptographically strong secrets (`ENCRYPTION_KEY` 256-bit 64-char hex, `JWT_SECRET` 48-byte base64, random `DB_PASSWORD` & `REDIS_PASSWORD`) and locks `.env` to `chmod 600`.
+2. Generates cryptographically strong secrets (`ENCRYPTION_KEY` 256-bit 64-char hex, `JWT_SECRET` 48-byte base64, random `DB_PASSWORD` &amp; `REDIS_PASSWORD`) and locks `.env` to `chmod 600`.
 3. Walks you through **Domain (automatic HTTPS)** vs HTTP mode and **Storage Backend (`local` vs `s3`)**.
 4. Hardens `./backend/storage` (`1000:1000`, `chmod 700`) and installs the global `0x40-cloud` command.
 
-### 2. Manual Docker Compose Setup
+### 3. Manual Docker Compose Setup
 
 ```bash
 git clone https://github.com/Dreamer0iQ/0x40-cloud.git

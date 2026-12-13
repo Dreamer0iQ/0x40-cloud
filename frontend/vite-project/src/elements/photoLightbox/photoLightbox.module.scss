@@ -378,3 +378,76 @@
         border-radius: 6px;
     }
 }
+
+.videoPill {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    color: #ffffff;
+    background: #0061FF;
+    padding: 2px 7px;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.videoPlayer {
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: 6px;
+    background: #000000;
+    outline: none;
+    transition: opacity 0.18s ease;
+}
+
+.dangerBtn {
+    &:hover:not(:disabled) {
+        background: rgba(229, 72, 77, 0.18);
+        color: #ff6b6f;
+    }
+}
+
+.copyValueRow {
+    display: flex !important;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.copyInlineBtn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+
+    &:hover {
+        background: var(--bg-hover);
+        border-color: var(--border-hover);
+        color: var(--text-primary);
+    }
+}
+
+.sizeBadgeRow {
+    display: flex !important;
+    align-items: center;
+    gap: 8px;
+}
+
+.compressedBadge {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    color: #0061FF;
+    background: rgba(0, 97, 255, 0.1);
+    border: 1px solid rgba(0, 97, 255, 0.28);
+}
