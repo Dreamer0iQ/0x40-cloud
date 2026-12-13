@@ -145,7 +145,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Dry-run Docker build (Backend)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -154,7 +154,7 @@ jobs:
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-backend' || '' }}
 
       - name: Dry-run Docker build (Management)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./management
           file: ./management/Dockerfile
@@ -163,7 +163,7 @@ jobs:
           cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max,scope=ci-management' || '' }}
 
       - name: Dry-run Docker build (Frontend)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./frontend/vite-project
           file: ./frontend/vite-project/Dockerfile
