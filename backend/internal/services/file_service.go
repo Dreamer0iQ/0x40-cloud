@@ -12,7 +12,9 @@ import (
 	"mime/multipart"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -26,6 +28,7 @@ import (
 
 var (
 	ErrFileNotFound      = errors.New("file not found")
+	ErrVersionNotFound   = errors.New("file version not found")
 	ErrAccessDenied      = errors.New("access denied")
 	ErrFileTooLarge      = errors.New("file exceeds maximum upload size")
 	ErrQuotaExceeded     = errors.New("storage quota exceeded")
@@ -37,19 +40,87 @@ var (
 
 const (
 	syncThumbnailSizeThreshold = 5 * 1024 * 1024 // <= 5 MiB generated inline with short timeout
+
+	// pqStreamExtHeaderLen is the exact encoded TLV length written by crypto.EncryptStreamPQ:
+	// TLVTypeHybridKEM (4 + 1122) + TLVTypeRecipientFP (4 + 8) = 1138 bytes.
+	pqStreamExtHeaderLen uint32 = 4 + crypto.HybridKEMCiphertextSize + 4 + 8
 )
 
-// Compile-time check that FileService implements FileAdminProvider.
-var _ FileAdminProvider = (*FileService)(nil)
+// VersionSettingsProvider supplies runtime copy-on-write file versioning limits.
+// SettingsService satisfies this interface alongside QuotaProvider.
+type VersionSettingsProvider interface {
+	GetMaxVersionsPerFile() int
+}
+
+// StoreOptions controls optional overwrite/versioning behavior during file ingestion.
+type StoreOptions struct {
+	CreateVersionOnOverwrite bool
+}
+
+type fileRepositoryStore interface {
+	Create(file *models.File) error
+	FindByID(id uuid.UUID) (*models.File, error)
+	FindByIDUnscoped(id uuid.UUID) (*models.File, error)
+	FindByUserID(userID uint) ([]models.File, error)
+	FindAllByUserIDUnscoped(userID uint) ([]models.File, error)
+	FindByIDs(fileIDs []uuid.UUID, userID uint) ([]models.File, error)
+	FindByIDsUnscoped(fileIDs []uuid.UUID, userID uint) ([]models.File, error)
+	FindRecentByUserID(userID uint, limit int) ([]models.File, error)
+	Update(file *models.File) error
+	UpdateThumbnail(fileID uuid.UUID, thumbnailKey string) error
+	Delete(id uuid.UUID) error
+	DeleteBatch(ids []uuid.UUID, userID uint) (int64, error)
+	RestoreBatch(ids []uuid.UUID, userID uint) (int64, error)
+	MoveBatch(ids []uuid.UUID, userID uint, newPath string) (int64, error)
+	FindByUserIDAndPath(userID uint, virtualPath string) ([]models.File, error)
+	FindExistingRegularFile(userID uint, virtualPath, originalName string) (*models.File, error)
+	FolderExists(userID uint, parentPath, folderName, folderPrefix string) (bool, error)
+	FindDeletedByUserID(userID uint) ([]models.File, error)
+	Restore(id uuid.UUID) error
+	DeletePermanently(id uuid.UUID) error
+	EmptyTrash(userID uint) ([]models.File, error)
+	DeleteAllByUserIDUnscoped(userID uint) error
+	FindImagesByUserID(userID uint, limit int) ([]models.File, error)
+	SearchByName(userID uint, query string, limit int) ([]models.File, error)
+	FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error)
+	SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error)
+	RenameFolderPaths(userID uint, oldPrefix, newPrefix, parentPath, oldFolderName, newFolderName string) error
+	MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldParentPath, newParentPath, folderName string) error
+	GetStorageStats(userID uint) (*models.StorageStats, error)
+	GetGlobalFileStats() (totalFiles int64, totalUsed int64, err error)
+	GetAllUsersStorageUsage() ([]repositories.UserStorageUsageRow, error)
+}
+
+type fileVersionStore interface {
+	Create(v *models.FileVersion) error
+	NextVersionNumber(fileID uuid.UUID) (int, error)
+	FindByFileID(fileID uuid.UUID) ([]models.FileVersion, error)
+	FindByID(id uuid.UUID) (*models.FileVersion, error)
+	Delete(id uuid.UUID) error
+	DeleteByFileID(fileID uuid.UUID) ([]models.FileVersion, error)
+	PruneOldest(fileID uuid.UUID, keep int) ([]models.FileVersion, error)
+	FindAll() ([]models.FileVersion, error)
+	GetTotalSizeByUserID(userID uint) (int64, error)
+}
+
+// Compile-time interface satisfaction checks.
+var (
+	_ FileAdminProvider   = (*FileService)(nil)
+	_ fileRepositoryStore = (*repositories.FileRepository)(nil)
+	_ fileVersionStore    = (*repositories.FileVersionRepository)(nil)
+)
 
 type FileService struct {
-	fileRepo          *repositories.FileRepository
-	starredRepo       *repositories.StarredFileRepository
-	starredFolderRepo *repositories.StarredFolderRepository
-	storageBackend    storage.Backend
-	kek               []byte
-	quotaProvider     QuotaProvider
-	thumbnailService  *ThumbnailService
+	mu                  sync.RWMutex
+	fileRepo            fileRepositoryStore
+	versionRepo         fileVersionStore
+	starredRepo         *repositories.StarredFileRepository
+	starredFolderRepo   *repositories.StarredFolderRepository
+	storageBackend      storage.Backend
+	keyRing             *crypto.KeyRing
+	quotaProvider       QuotaProvider
+	maxVersionsProvider func() int
+	thumbnailService    *ThumbnailService
 }
 
 func NewFileService(
@@ -67,18 +138,89 @@ func NewFileService(
 	if len(kek) != 32 {
 		return nil, fmt.Errorf("file service: encryption key must be exactly 32 bytes, got %d", len(kek))
 	}
-	keyCopy := make([]byte, len(kek))
-	copy(keyCopy, kek)
+	kr, err := crypto.NewKeyRing(0, kek)
+	if err != nil {
+		return nil, fmt.Errorf("file service: failed to initialize keyring: %w", err)
+	}
+
+	var repo fileRepositoryStore
+	if fileRepo != nil {
+		repo = fileRepo
+	}
 
 	return &FileService{
-		fileRepo:          fileRepo,
+		fileRepo:          repo,
 		starredRepo:       starredRepo,
 		starredFolderRepo: starredFolderRepo,
 		storageBackend:    storageBackend,
-		kek:               keyCopy,
+		keyRing:           kr,
 		quotaProvider:     quotaProvider,
 		thumbnailService:  thumbnailService,
 	}, nil
+}
+
+// SetKeyRing replaces the active multi-epoch KeyRing used for stream encryption and decryption.
+func (s *FileService) SetKeyRing(kr *crypto.KeyRing) {
+	if kr == nil {
+		return
+	}
+	s.mu.Lock()
+	s.keyRing = kr
+	s.mu.Unlock()
+}
+
+// SetVersionRepository enables copy-on-write file versioning backed by repo.
+func (s *FileService) SetVersionRepository(repo *repositories.FileVersionRepository) {
+	s.mu.Lock()
+	if repo == nil {
+		s.versionRepo = nil
+	} else {
+		s.versionRepo = repo
+	}
+	s.mu.Unlock()
+}
+
+// SetMaxVersionsProvider installs an optional custom provider for the per-file version cap.
+// When unset, FileService checks whether quotaProvider implements VersionSettingsProvider.
+func (s *FileService) SetMaxVersionsProvider(fn func() int) {
+	s.mu.Lock()
+	s.maxVersionsProvider = fn
+	s.mu.Unlock()
+}
+
+func (s *FileService) getKeyRing() *crypto.KeyRing {
+	s.mu.RLock()
+	kr := s.keyRing
+	s.mu.RUnlock()
+	return kr
+}
+
+func (s *FileService) getVersionRepo() fileVersionStore {
+	s.mu.RLock()
+	vr := s.versionRepo
+	s.mu.RUnlock()
+	return vr
+}
+
+func (s *FileService) getMaxVersionsPerFile() int {
+	s.mu.RLock()
+	fn := s.maxVersionsProvider
+	s.mu.RUnlock()
+	if fn != nil {
+		v := fn()
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	if vp, ok := s.quotaProvider.(VersionSettingsProvider); ok {
+		v := vp.GetMaxVersionsPerFile()
+		if v < 0 {
+			return 0
+		}
+		return v
+	}
+	return 0
 }
 
 func normalizeDirPath(p string) string {
@@ -160,7 +302,7 @@ func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
 		if err != nil {
 			return fmt.Errorf("failed to check storage quota: %w", err)
 		}
-		if stats.TotalUsed+stats.TrashSize+size > limit {
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+size > limit {
 			return ErrQuotaExceeded
 		}
 	}
@@ -168,7 +310,9 @@ func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
 }
 
 // StoreFromReader validates inputs and quota, sniffs a safe MIME type, streams encryption
-// into storage.Backend using v2 envelope AES-256-GCM, persists metadata, and triggers thumbnails.
+// into storage.Backend using v2 envelope AES-256-GCM with the active KeyRing KEK, persists
+// metadata (creating a CoW version snapshot when overwriting an existing non-E2EE file if
+// versioning is enabled), and triggers thumbnails.
 func (s *FileService) StoreFromReader(
 	ctx context.Context,
 	userID uint,
@@ -178,6 +322,30 @@ func (s *FileService) StoreFromReader(
 	size int64,
 	clientMime string,
 	src io.Reader,
+) (*models.File, error) {
+	return s.storeFromReaderWithOptions(
+		ctx,
+		userID,
+		originalName,
+		virtualPath,
+		folderName,
+		size,
+		clientMime,
+		src,
+		StoreOptions{CreateVersionOnOverwrite: true},
+	)
+}
+
+func (s *FileService) storeFromReaderWithOptions(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+	opts StoreOptions,
 ) (*models.File, error) {
 	cleanName, err := utils.SanitizeFilename(originalName)
 	if err != nil {
@@ -229,6 +397,7 @@ func (s *FileService) StoreFromReader(
 	fileID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
 	expectedEncSize := crypto.EncryptedSize(size, crypto.DefaultChunkSize)
+	keyRing := s.getKeyRing()
 
 	pr, pw := io.Pipe()
 	type encryptResult struct {
@@ -238,7 +407,7 @@ func (s *FileService) StoreFromReader(
 	}
 	resCh := make(chan encryptResult, 1)
 	go func() {
-		encSize, shaHex, encErr := crypto.EncryptStream(s.kek, objectKey, size, plainReader, pw)
+		encSize, shaHex, encErr := crypto.EncryptStreamWithKeyRing(keyRing, objectKey, size, plainReader, pw)
 		_ = pw.CloseWithError(encErr)
 		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
 	}()
@@ -254,6 +423,30 @@ func (s *FileService) StoreFromReader(
 	if encRes.err != nil {
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	versionRepo := s.getVersionRepo()
+	maxVersions := s.getMaxVersionsPerFile()
+	if opts.CreateVersionOnOverwrite && versionRepo != nil && maxVersions > 0 {
+		existing, findErr := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			return nil, fmt.Errorf("failed to check existing file for versioning: %w", findErr)
+		}
+		if existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
+			return s.applyVersionedOverwrite(
+				ctx,
+				versionRepo,
+				existing,
+				objectKey,
+				encRes.sha256,
+				mimeType,
+				size,
+				encRes.encSize,
+				maxVersions,
+				true,
+			)
+		}
 	}
 
 	fileModel := &models.File{
@@ -283,8 +476,216 @@ func (s *FileService) StoreFromReader(
 	return fileModel, nil
 }
 
+// applyVersionedOverwrite updates existing in-place to point at newObjectKey while snapshotting
+// the previous object into file_versions (or deduplicating if content is identical).
+// File.ID, stars, and shares are preserved intact.
+func (s *FileService) applyVersionedOverwrite(
+	ctx context.Context,
+	versionRepo fileVersionStore,
+	existing *models.File,
+	newObjectKey string,
+	newSHA256 string,
+	newMimeType string,
+	newSize int64,
+	newEncSize int64,
+	maxVersions int,
+	syncThumb bool,
+) (*models.File, error) {
+	// Identical content: discard newly uploaded duplicate blob and touch UpdatedAt.
+	if existing.SHA256 == newSHA256 && existing.Size == newSize {
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		existing.UpdatedAt = time.Now().UTC()
+		if err := s.fileRepo.Update(existing); err != nil {
+			return nil, fmt.Errorf("failed to update file timestamp: %w", err)
+		}
+		return existing, nil
+	}
+
+	nextVer, err := versionRepo.NextVersionNumber(existing.ID)
+	if err != nil {
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		return nil, fmt.Errorf("failed to allocate next file version number: %w", err)
+	}
+
+	snapshot := &models.FileVersion{
+		ID:             uuid.New(),
+		FileID:         existing.ID,
+		UserID:         existing.UserID,
+		VersionNumber:  nextVer,
+		ObjectKey:      existing.ObjectKey,
+		StorageBackend: existing.StorageBackend,
+		SHA256:         existing.SHA256,
+		MimeType:       existing.MimeType,
+		Size:           existing.Size,
+		EncryptedSize:  existing.EncryptedSize,
+		ThumbnailKey:   existing.ThumbnailKey,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := versionRepo.Create(snapshot); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		return nil, fmt.Errorf("failed to snapshot previous file version: %w", err)
+	}
+
+	prevFile := *existing
+	existing.ObjectKey = newObjectKey
+	existing.StorageBackend = s.storageBackend.Name()
+	existing.SHA256 = newSHA256
+	existing.MimeType = newMimeType
+	existing.Size = newSize
+	existing.EncryptedSize = newEncSize
+	existing.HasThumbnail = false
+	existing.ThumbnailKey = ""
+	existing.UpdatedAt = time.Now().UTC()
+
+	if err := s.fileRepo.Update(existing); err != nil {
+		*existing = prevFile
+		_ = versionRepo.Delete(snapshot.ID)
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		return nil, fmt.Errorf("failed to update file metadata for new version: %w", err)
+	}
+
+	if maxVersions > 0 {
+		pruned, pruneErr := versionRepo.PruneOldest(existing.ID, maxVersions)
+		if pruneErr != nil {
+			log.Printf("Warning: failed to prune old versions for file %s: %v", existing.ID, pruneErr)
+		} else if len(pruned) > 0 {
+			s.deleteVersionPhysicalObjects(context.Background(), pruned)
+		}
+	}
+
+	if syncThumb {
+		s.triggerThumbnailGeneration(ctx, existing)
+	} else {
+		s.triggerAsyncThumbnailGeneration(existing)
+	}
+
+	return existing, nil
+}
+
+// StorePQFromReader encrypts a file stream to an offline hybrid post-quantum public key
+// (X25519 + ML-KEM-768) so the server can never decrypt the stored ciphertext.
+// Offline-key files never overwrite existing files and never trigger thumbnail generation.
+func (s *FileService) StorePQFromReader(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+	recipientPub *crypto.HybridPublicKey,
+) (*models.File, error) {
+	if recipientPub == nil || recipientPub.Fingerprint() == "" {
+		return nil, fmt.Errorf("%w: valid post-quantum public key is required", ErrInvalidInput)
+	}
+
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanFolderName := strings.TrimSpace(folderName)
+	if cleanFolderName != "" {
+		if sanitizedFolder, fnErr := utils.SanitizeFilename(cleanFolderName); fnErr == nil {
+			cleanFolderName = sanitizedFolder
+		} else {
+			cleanFolderName = ""
+		}
+	}
+
+	if err := s.CheckUploadQuota(userID, size); err != nil {
+		return nil, err
+	}
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if src == nil {
+			return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		plainReader = io.MultiReader(bytes.NewReader(sample), src)
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, clientMime)
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+	expectedEncSize := crypto.EncryptedSizeWithExt(size, crypto.DefaultChunkSize, pqStreamExtHeaderLen)
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize int64
+		sha256  string
+		err     error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, encErr := crypto.EncryptStreamPQ(recipientPub, objectKey, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, expectedEncSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store post-quantum encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt post-quantum file: %w", encRes.err)
+	}
+
+	fileModel := &models.File{
+		ID:               fileID,
+		UserID:           userID,
+		Filename:         fileID.String() + filepath.Ext(cleanName),
+		OriginalName:     cleanName,
+		ObjectKey:        objectKey,
+		StorageBackend:   s.storageBackend.Name(),
+		VirtualPath:      cleanPath,
+		FolderName:       cleanFolderName,
+		SHA256:           encRes.sha256,
+		MimeType:         mimeType,
+		Size:             size,
+		EncryptedSize:    encRes.encSize,
+		HasThumbnail:     false,
+		ThumbnailKey:     "",
+		IsE2EE:           true,
+		PQKeyFingerprint: recipientPub.Fingerprint(),
+	}
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save post-quantum file metadata: %w", err)
+	}
+
+	return fileModel, nil
+}
+
 func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *models.File) {
-	if s.thumbnailService == nil || file == nil || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
+	if s.thumbnailService == nil || file == nil || file.IsE2EE || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
 		return
 	}
 
@@ -321,7 +722,7 @@ func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *mode
 }
 
 func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
-	if s.thumbnailService == nil || file == nil || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
+	if s.thumbnailService == nil || file == nil || file.IsE2EE || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
 		return
 	}
 	fileCopy := *file
@@ -425,10 +826,11 @@ func (s *FileService) MoveFolder(userID uint, folderPath, newParentPath string) 
 }
 
 // ReplaceOrUploadStream encrypts and stores a file stream at fullVirtualDir/filename using
-// 0X40V2 envelope AES-256-GCM encryption. If a regular file with the exact same name already
-// exists in fullVirtualDir, its storage quota contribution is credited during quota checks
-// and the old DB record and encrypted storage object(s) are cleaned up after the new version
-// is persisted.
+// 0X40V2 envelope AES-256-GCM encryption with the active KeyRing KEK. When CoW versioning is
+// enabled and an existing non-E2EE file is present, the existing file record (and its File.ID,
+// stars, and shares) is updated in-place while snapshotting its previous object into file_versions.
+// When versioning is disabled, the old DB record(s) and encrypted storage object(s) are replaced
+// and cleaned up after the new file is persisted.
 func (s *FileService) ReplaceOrUploadStream(
 	ctx context.Context,
 	userID uint,
@@ -465,7 +867,6 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 
 	var existingFiles []models.File
-	var reclaimedBytes int64
 	for _, entry := range entries {
 		if entry.OriginalName != cleanName {
 			continue
@@ -474,7 +875,32 @@ func (s *FileService) ReplaceOrUploadStream(
 			return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
 		}
 		existingFiles = append(existingFiles, entry)
-		reclaimedBytes += entry.Size
+	}
+
+	// Ensure existingFiles[0] is deterministically the most recently updated matching file.
+	if len(existingFiles) > 1 {
+		sort.SliceStable(existingFiles, func(i, j int) bool {
+			if !existingFiles[i].UpdatedAt.Equal(existingFiles[j].UpdatedAt) {
+				return existingFiles[i].UpdatedAt.After(existingFiles[j].UpdatedAt)
+			}
+			return existingFiles[i].CreatedAt.After(existingFiles[j].CreatedAt)
+		})
+	}
+
+	versionRepo := s.getVersionRepo()
+	maxVersions := s.getMaxVersionsPerFile()
+	useVersioning := versionRepo != nil && maxVersions > 0 && len(existingFiles) > 0 && !existingFiles[0].IsE2EE && existingFiles[0].ObjectKey != ""
+
+	var reclaimedBytes int64
+	if useVersioning {
+		// existingFiles[0] is snapshotted into file_versions rather than freed; only extra legacy duplicates are reclaimed.
+		for _, dup := range existingFiles[1:] {
+			reclaimedBytes += dup.Size
+		}
+	} else {
+		for _, old := range existingFiles {
+			reclaimedBytes += old.Size
+		}
 	}
 
 	if limit := s.getUserStorageLimit(userID); limit > 0 {
@@ -482,7 +908,7 @@ func (s *FileService) ReplaceOrUploadStream(
 		if err != nil {
 			return nil, fmt.Errorf("failed to check storage quota: %w", err)
 		}
-		netUsed := stats.TotalUsed + stats.TrashSize - reclaimedBytes
+		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize - reclaimedBytes
 		if netUsed < 0 {
 			netUsed = 0
 		}
@@ -520,6 +946,7 @@ func (s *FileService) ReplaceOrUploadStream(
 	fileID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
 	expectedEncSize := crypto.EncryptedSize(size, crypto.DefaultChunkSize)
+	keyRing := s.getKeyRing()
 
 	pr, pw := io.Pipe()
 	type encryptResult struct {
@@ -529,7 +956,7 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 	resCh := make(chan encryptResult, 1)
 	go func() {
-		encSize, shaHex, encErr := crypto.EncryptStream(s.kek, objectKey, size, plainReader, pw)
+		encSize, shaHex, encErr := crypto.EncryptStreamWithKeyRing(keyRing, objectKey, size, plainReader, pw)
 		_ = pw.CloseWithError(encErr)
 		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
 	}()
@@ -545,6 +972,31 @@ func (s *FileService) ReplaceOrUploadStream(
 	if encRes.err != nil {
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	if useVersioning {
+		target := existingFiles[0]
+		updated, err := s.applyVersionedOverwrite(
+			ctx,
+			versionRepo,
+			&target,
+			objectKey,
+			encRes.sha256,
+			mimeType,
+			size,
+			encRes.encSize,
+			maxVersions,
+			false,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Clean up any extra legacy duplicate rows beyond the primary file.
+		if len(existingFiles) > 1 {
+			s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles[1:])
+		}
+		return updated, nil
 	}
 
 	fileModel := &models.File{
@@ -570,22 +1022,38 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 
 	if len(existingFiles) > 0 {
-		replaced := make([]models.File, 0, len(existingFiles))
-		for _, oldFile := range existingFiles {
-			if err := s.fileRepo.DeletePermanently(oldFile.ID); err != nil {
-				log.Printf("Warning: failed to remove replaced file record %s: %v", oldFile.ID, err)
-				continue
-			}
-			replaced = append(replaced, oldFile)
-		}
-		if len(replaced) > 0 {
-			s.deletePhysicalObjects(context.Background(), replaced)
-		}
+		s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
 	}
 
 	s.triggerAsyncThumbnailGeneration(fileModel)
 
 	return fileModel, nil
+}
+
+func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files []models.File) {
+	versionRepo := s.getVersionRepo()
+	replaced := make([]models.File, 0, len(files))
+	var replacedVersions []models.FileVersion
+	for _, oldFile := range files {
+		var versions []models.FileVersion
+		if versionRepo != nil {
+			if vers, err := versionRepo.FindByFileID(oldFile.ID); err == nil {
+				versions = vers
+			}
+		}
+		if err := s.fileRepo.DeletePermanently(oldFile.ID); err != nil {
+			log.Printf("Warning: failed to remove replaced file record %s: %v", oldFile.ID, err)
+			continue
+		}
+		replaced = append(replaced, oldFile)
+		replacedVersions = append(replacedVersions, versions...)
+	}
+	if len(replaced) > 0 {
+		s.deletePhysicalObjects(ctx, replaced)
+	}
+	if len(replacedVersions) > 0 {
+		s.deleteVersionPhysicalObjects(ctx, replacedVersions)
+	}
 }
 
 func (s *FileService) UploadFile(ctx context.Context, userID uint, fileHeader *multipart.FileHeader) (*models.File, error) {
@@ -611,6 +1079,57 @@ func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileH
 		fileHeader.Size,
 		fileHeader.Header.Get("Content-Type"),
 		file,
+	)
+}
+
+// UploadDropBoxFileWithPath stores a file uploaded through an anonymous Drop-Box with
+// CreateVersionOnOverwrite explicitly disabled so anonymous uploaders can never overwrite
+// or replace an owner's existing file.
+func (s *FileService) UploadDropBoxFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.storeFromReaderWithOptions(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+		StoreOptions{CreateVersionOnOverwrite: false},
+	)
+}
+
+// UploadPQFileWithPath encrypts an uploaded multipart file to an offline hybrid post-quantum
+// public key (X25519 + ML-KEM-768) without overwriting existing files or generating thumbnails.
+func (s *FileService) UploadPQFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string, recipientPub *crypto.HybridPublicKey) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.StorePQFromReader(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+		recipientPub,
 	)
 }
 
@@ -680,10 +1199,16 @@ func (s *FileService) GetFile(fileID uuid.UUID, userID uint) (*models.File, erro
 
 // StreamFile streams decrypted plaintext for either a full object (byteRange == nil)
 // or an inclusive plaintext byte range (HTTP 206 Partial Content) across Local and S3 backends.
+// Offline E2EE/PQ files cannot be decrypted by the server and immediately return crypto.ErrE2EEFile.
 func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRange *utils.ByteRange, dst io.Writer) error {
 	if file == nil || file.MimeType == "inode/directory" || file.ObjectKey == "" {
 		return fmt.Errorf("%w: cannot stream directory or empty object key", ErrInvalidInput)
 	}
+	if file.IsE2EE {
+		return crypto.ErrE2EEFile
+	}
+
+	keyRing := s.getKeyRing()
 
 	if byteRange == nil {
 		rc, _, err := s.storageBackend.Get(ctx, file.ObjectKey)
@@ -695,7 +1220,10 @@ func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRan
 		}
 		defer rc.Close()
 
-		if err := crypto.DecryptStream(s.kek, file.ObjectKey, rc, dst); err != nil {
+		if err := crypto.DecryptStreamWithKeyRing(keyRing, file.ObjectKey, rc, dst); err != nil {
+			if errors.Is(err, crypto.ErrE2EEFile) {
+				return crypto.ErrE2EEFile
+			}
 			return fmt.Errorf("failed to decrypt file stream: %w", err)
 		}
 		return nil
@@ -719,8 +1247,13 @@ func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRan
 		return fmt.Errorf("failed to read full encrypted header: %w", readErr)
 	}
 
+	flags := binary.BigEndian.Uint16(headerBytes[14:16])
+	if flags&crypto.FlagE2EE != 0 {
+		return crypto.ErrE2EEFile
+	}
+
 	var extHeaderBytes []byte
-	if flags := binary.BigEndian.Uint16(headerBytes[14:16]); flags&crypto.FlagExtHeader != 0 {
+	if flags&crypto.FlagExtHeader != 0 {
 		if extLen := binary.BigEndian.Uint32(headerBytes[100:104]); extLen > 0 && extLen <= crypto.MaxExtHeaderSize {
 			extRC, extErr := s.storageBackend.GetRange(ctx, file.ObjectKey, crypto.HeaderSize, int64(extLen))
 			if extErr != nil {
@@ -735,8 +1268,11 @@ func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRan
 		}
 	}
 
-	header, dek, err := crypto.ReadHeaderWithExt(s.kek, file.ObjectKey, headerBytes, extHeaderBytes)
+	header, dek, err := crypto.ReadHeaderWithKeyRing(keyRing, file.ObjectKey, headerBytes, extHeaderBytes)
 	if err != nil {
+		if errors.Is(err, crypto.ErrE2EEFile) {
+			return crypto.ErrE2EEFile
+		}
 		return fmt.Errorf("failed to authenticate stream header: %w", err)
 	}
 	defer clear(dek)
@@ -756,6 +1292,208 @@ func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRan
 	return nil
 }
 
+// StreamRawObject streams the raw encrypted 0X40V2 ciphertext object directly from storage
+// without server-side decryption (used when an authenticated owner downloads an IsE2EE file
+// for local offline decryption via `0x40 decrypt`).
+func (s *FileService) StreamRawObject(ctx context.Context, file *models.File, dst io.Writer) error {
+	if file == nil || file.MimeType == "inode/directory" || file.ObjectKey == "" {
+		return fmt.Errorf("%w: cannot stream directory or empty object key", ErrInvalidInput)
+	}
+	if dst == nil {
+		return fmt.Errorf("%w: destination writer is nil", ErrInvalidInput)
+	}
+
+	rc, _, err := s.storageBackend.Get(ctx, file.ObjectKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return ErrFileNotFound
+		}
+		return fmt.Errorf("failed to open raw encrypted object: %w", err)
+	}
+	defer rc.Close()
+
+	if _, err := io.Copy(dst, rc); err != nil {
+		return fmt.Errorf("failed to stream raw encrypted object: %w", err)
+	}
+	return nil
+}
+
+// --- Copy-on-Write File Versioning Operations ---
+
+// ListFileVersions verifies ownership of fileID and returns the current File metadata
+// along with all retained historical FileVersion snapshots (newest first).
+func (s *FileService) ListFileVersions(fileID uuid.UUID, userID uint) (*models.File, []models.FileVersion, error) {
+	file, err := s.GetFile(fileID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if file.MimeType == "inode/directory" {
+		return nil, nil, fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
+	}
+
+	versionRepo := s.getVersionRepo()
+	if versionRepo == nil {
+		return file, []models.FileVersion{}, nil
+	}
+
+	versions, err := versionRepo.FindByFileID(file.ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list file versions: %w", err)
+	}
+	if versions == nil {
+		versions = []models.FileVersion{}
+	}
+	return file, versions, nil
+}
+
+// GetFileVersion verifies ownership of fileID and versionID and ensures versionID belongs to fileID.
+func (s *FileService) GetFileVersion(fileID, versionID uuid.UUID, userID uint) (*models.File, *models.FileVersion, error) {
+	file, err := s.GetFile(fileID, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if file.MimeType == "inode/directory" {
+		return nil, nil, fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
+	}
+
+	versionRepo := s.getVersionRepo()
+	if versionRepo == nil {
+		return nil, nil, ErrVersionNotFound
+	}
+
+	version, err := versionRepo.FindByID(versionID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, ErrVersionNotFound
+		}
+		return nil, nil, fmt.Errorf("failed to lookup file version: %w", err)
+	}
+	if version.UserID != userID {
+		return nil, nil, ErrAccessDenied
+	}
+	if version.FileID != file.ID {
+		return nil, nil, ErrVersionNotFound
+	}
+
+	return file, version, nil
+}
+
+// StreamFileVersion decrypts a historical FileVersion object using the multi-epoch KeyRing and writes plaintext to dst.
+func (s *FileService) StreamFileVersion(ctx context.Context, version *models.FileVersion, dst io.Writer) error {
+	if version == nil || version.ObjectKey == "" {
+		return fmt.Errorf("%w: invalid file version", ErrInvalidInput)
+	}
+	if dst == nil {
+		return fmt.Errorf("%w: destination writer is nil", ErrInvalidInput)
+	}
+
+	rc, _, err := s.storageBackend.Get(ctx, version.ObjectKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return ErrVersionNotFound
+		}
+		return fmt.Errorf("failed to open encrypted version object: %w", err)
+	}
+	defer rc.Close()
+
+	if err := crypto.DecryptStreamWithKeyRing(s.getKeyRing(), version.ObjectKey, rc, dst); err != nil {
+		return fmt.Errorf("failed to decrypt file version stream: %w", err)
+	}
+	return nil
+}
+
+// RestoreFileVersion performs an O(1) copy-on-write pointer swap promoting versionID to the
+// active file while snapshotting the previous active state into a new FileVersion record.
+// Strictly one DB record owns each physical ObjectKey at all times.
+func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID uuid.UUID, userID uint) (*models.File, error) {
+	file, version, err := s.GetFileVersion(fileID, versionID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if file.IsE2EE {
+		return nil, fmt.Errorf("%w: offline PQ-encrypted files do not support version restore", ErrInvalidInput)
+	}
+
+	versionRepo := s.getVersionRepo()
+	nextVer, err := versionRepo.NextVersionNumber(file.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to allocate version number for restore snapshot: %w", err)
+	}
+
+	currentSnapshot := &models.FileVersion{
+		ID:             uuid.New(),
+		FileID:         file.ID,
+		UserID:         file.UserID,
+		VersionNumber:  nextVer,
+		ObjectKey:      file.ObjectKey,
+		StorageBackend: file.StorageBackend,
+		SHA256:         file.SHA256,
+		MimeType:       file.MimeType,
+		Size:           file.Size,
+		EncryptedSize:  file.EncryptedSize,
+		ThumbnailKey:   file.ThumbnailKey,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := versionRepo.Create(currentSnapshot); err != nil {
+		return nil, fmt.Errorf("failed to snapshot current version before restore: %w", err)
+	}
+
+	prevFile := *file
+	file.ObjectKey = version.ObjectKey
+	file.StorageBackend = version.StorageBackend
+	file.SHA256 = version.SHA256
+	file.MimeType = version.MimeType
+	file.Size = version.Size
+	file.EncryptedSize = version.EncryptedSize
+	file.ThumbnailKey = version.ThumbnailKey
+	file.HasThumbnail = version.ThumbnailKey != ""
+	file.UpdatedAt = time.Now().UTC()
+
+	if err := s.fileRepo.Update(file); err != nil {
+		*file = prevFile
+		_ = versionRepo.Delete(currentSnapshot.ID)
+		return nil, fmt.Errorf("failed to promote restored version: %w", err)
+	}
+
+	if err := versionRepo.Delete(version.ID); err != nil {
+		// Roll back to guarantee strictly 1 DB owner per physical ObjectKey.
+		*file = prevFile
+		_ = s.fileRepo.Update(file)
+		_ = versionRepo.Delete(currentSnapshot.ID)
+		return nil, fmt.Errorf("failed to remove promoted version row: %w", err)
+	}
+
+	if maxVersions := s.getMaxVersionsPerFile(); maxVersions > 0 {
+		pruned, pruneErr := versionRepo.PruneOldest(file.ID, maxVersions)
+		if pruneErr != nil {
+			log.Printf("Warning: failed to prune versions after restore for file %s: %v", file.ID, pruneErr)
+		} else if len(pruned) > 0 {
+			s.deleteVersionPhysicalObjects(ctx, pruned)
+		}
+	}
+
+	if !file.HasThumbnail {
+		s.triggerAsyncThumbnailGeneration(file)
+	}
+
+	return file, nil
+}
+
+// DeleteFileVersion permanently removes a historical version DB record and its physical storage objects.
+func (s *FileService) DeleteFileVersion(ctx context.Context, fileID, versionID uuid.UUID, userID uint) error {
+	_, version, err := s.GetFileVersion(fileID, versionID, userID)
+	if err != nil {
+		return err
+	}
+
+	if err := s.getVersionRepo().Delete(version.ID); err != nil {
+		return fmt.Errorf("failed to delete file version: %w", err)
+	}
+
+	s.deleteVersionPhysicalObjects(ctx, []models.FileVersion{*version})
+	return nil
+}
+
 // GetThumbnail decrypts and writes the thumbnail for fileID to dst, generating on demand
 // if the image has not yet had a thumbnail persisted.
 func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID uint, dst io.Writer) error {
@@ -765,6 +1503,9 @@ func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID
 	file, err := s.GetFile(fileID, userID)
 	if err != nil {
 		return err
+	}
+	if file.IsE2EE {
+		return ErrThumbnailNotFound
 	}
 
 	if !file.HasThumbnail || file.ThumbnailKey == "" {
@@ -1005,6 +1746,21 @@ func (s *FileService) deletePhysicalObjects(ctx context.Context, files []models.
 	}
 }
 
+func (s *FileService) deleteVersionPhysicalObjects(ctx context.Context, versions []models.FileVersion) {
+	for _, v := range versions {
+		if v.ObjectKey != "" {
+			if err := s.storageBackend.Delete(ctx, v.ObjectKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				log.Printf("Warning: failed to delete version object %s: %v", v.ObjectKey, err)
+			}
+		}
+		if v.ThumbnailKey != "" {
+			if err := s.storageBackend.Delete(ctx, v.ThumbnailKey); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				log.Printf("Warning: failed to delete version thumbnail %s: %v", v.ThumbnailKey, err)
+			}
+		}
+	}
+}
+
 func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUID, userID uint) error {
 	file, err := s.fileRepo.FindByIDUnscoped(fileID)
 	if err != nil {
@@ -1017,21 +1773,62 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 		return ErrAccessDenied
 	}
 
+	var versions []models.FileVersion
+	if versionRepo := s.getVersionRepo(); versionRepo != nil {
+		vers, verErr := versionRepo.FindByFileID(fileID)
+		if verErr != nil {
+			log.Printf("Warning: failed to list versions before permanent delete of file %s: %v", fileID, verErr)
+		} else {
+			versions = vers
+		}
+	}
+
 	if err := s.fileRepo.DeletePermanently(fileID); err != nil {
 		return fmt.Errorf("failed to delete file permanently: %w", err)
 	}
 
 	s.deletePhysicalObjects(ctx, []models.File{*file})
+	if len(versions) > 0 {
+		s.deleteVersionPhysicalObjects(ctx, versions)
+	}
 	return nil
 }
 
 func (s *FileService) EmptyTrash(ctx context.Context, userID uint) (int64, error) {
+	var versionsByFile map[uuid.UUID][]models.FileVersion
+	if versionRepo := s.getVersionRepo(); versionRepo != nil {
+		trashed, listErr := s.fileRepo.FindDeletedByUserID(userID)
+		if listErr != nil {
+			log.Printf("Warning: failed to list trashed files before emptying trash for user %d: %v", userID, listErr)
+		} else if len(trashed) > 0 {
+			versionsByFile = make(map[uuid.UUID][]models.FileVersion, len(trashed))
+			for _, f := range trashed {
+				if vers, verErr := versionRepo.FindByFileID(f.ID); verErr != nil {
+					log.Printf("Warning: failed to list versions for trashed file %s: %v", f.ID, verErr)
+				} else if len(vers) > 0 {
+					versionsByFile[f.ID] = vers
+				}
+			}
+		}
+	}
+
 	deletedFiles, err := s.fileRepo.EmptyTrash(userID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to empty trash: %w", err)
 	}
 
 	s.deletePhysicalObjects(ctx, deletedFiles)
+	if len(versionsByFile) > 0 {
+		var versionsToDelete []models.FileVersion
+		for _, f := range deletedFiles {
+			if vers, ok := versionsByFile[f.ID]; ok {
+				versionsToDelete = append(versionsToDelete, vers...)
+			}
+		}
+		if len(versionsToDelete) > 0 {
+			s.deleteVersionPhysicalObjects(ctx, versionsToDelete)
+		}
+	}
 	return int64(len(deletedFiles)), nil
 }
 
@@ -1087,16 +1884,36 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		if err != nil {
 			return 0, fmt.Errorf("failed to fetch files for permanent delete: %w", err)
 		}
+		versionRepo := s.getVersionRepo()
 		var affected int64
 		deleted := make([]models.File, 0, len(files))
+		var deletedVersions []models.FileVersion
 		for _, f := range files {
+			var vers []models.FileVersion
+			if versionRepo != nil {
+				if v, verErr := versionRepo.FindByFileID(f.ID); verErr != nil {
+					log.Printf("Warning: failed to list versions before batch permanent delete of file %s: %v", f.ID, verErr)
+				} else {
+					vers = v
+				}
+			}
 			if err := s.fileRepo.DeletePermanently(f.ID); err != nil {
+				if len(deleted) > 0 {
+					s.deletePhysicalObjects(ctx, deleted)
+				}
+				if len(deletedVersions) > 0 {
+					s.deleteVersionPhysicalObjects(ctx, deletedVersions)
+				}
 				return affected, fmt.Errorf("failed to permanently delete file %s: %w", f.ID, err)
 			}
 			deleted = append(deleted, f)
+			deletedVersions = append(deletedVersions, vers...)
 			affected++
 		}
 		s.deletePhysicalObjects(ctx, deleted)
+		if len(deletedVersions) > 0 {
+			s.deleteVersionPhysicalObjects(ctx, deletedVersions)
+		}
 		return affected, nil
 
 	case "move":
@@ -1246,11 +2063,25 @@ func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID 
 		return fmt.Errorf("failed to list user files for cleanup: %w", err)
 	}
 
+	var allVersions []models.FileVersion
+	if versionRepo := s.getVersionRepo(); versionRepo != nil {
+		for _, f := range files {
+			if vers, verErr := versionRepo.FindByFileID(f.ID); verErr != nil {
+				log.Printf("Warning: failed to list versions for user %d file %s: %v", userID, f.ID, verErr)
+			} else if len(vers) > 0 {
+				allVersions = append(allVersions, vers...)
+			}
+		}
+	}
+
 	if err := s.fileRepo.DeleteAllByUserIDUnscoped(userID); err != nil {
 		return fmt.Errorf("failed to delete user file records: %w", err)
 	}
 
 	s.deletePhysicalObjects(ctx, files)
+	if len(allVersions) > 0 {
+		s.deleteVersionPhysicalObjects(ctx, allVersions)
+	}
 	return nil
 }
 

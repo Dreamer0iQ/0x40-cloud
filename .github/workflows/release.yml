@@ -33,6 +33,7 @@ jobs:
           go vet ./...
           go test -race ./...
           go build -trimpath -o /tmp/0x40-server ./cmd/server
+          go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
 
       - name: Verify 0x40 CLI
         working-directory: ./cli

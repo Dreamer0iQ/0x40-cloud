@@ -1,0 +1,269 @@
+import { useCallback, useEffect, useState } from 'react';
+import { fileService } from '../../services/fileService';
+import type { FileMetadata, FileVersion, FileVersionsResponse } from '../../types/file';
+import { useToast } from '../../contexts/toastContext';
+import styles from './versionHistoryModal.module.scss';
+
+interface VersionHistoryModalProps {
+    isOpen: boolean;
+    onClose: () => void;
+    file: FileMetadata | null;
+    onRestored?: () => void;
+}
+
+function buildVersionFilename(originalName: string, versionNumber: number): string {
+    const dotIdx = originalName.lastIndexOf('.');
+    if (dotIdx > 0 && dotIdx < originalName.length - 1) {
+        return `${originalName.slice(0, dotIdx)}-v${versionNumber}${originalName.slice(dotIdx)}`;
+    }
+    return `${originalName}-v${versionNumber}`;
+}
+
+function shortHash(sha256?: string): string {
+    if (!sha256) return '—';
+    return sha256.slice(0, 12);
+}
+
+export default function VersionHistoryModal({
+    isOpen,
+    onClose,
+    file,
+    onRestored,
+}: VersionHistoryModalProps) {
+    const [data, setData] = useState<FileVersionsResponse | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [busyVersionId, setBusyVersionId] = useState<string | null>(null);
+    const { addToast } = useToast();
+
+    const loadVersions = useCallback(async (fileId: string) => {
+        try {
+            setLoading(true);
+            setError(null);
+            const res = await fileService.listVersions(fileId);
+            setData({
+                ...res,
+                versions: res.versions || [],
+            });
+        } catch (err: unknown) {
+            console.error('Failed to load file versions:', err);
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to load version history';
+            setError(msg);
+        } finally {
+            setLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        if (isOpen && file) {
+            void loadVersions(file.id);
+        } else if (!isOpen) {
+            setData(null);
+            setError(null);
+            setBusyVersionId(null);
+        }
+    }, [isOpen, file, loadVersions]);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') onClose();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isOpen, onClose]);
+
+    if (!isOpen || !file) return null;
+
+    const current = data?.current;
+    const versions = data?.versions || [];
+
+    const handleDownload = (version: FileVersion) => {
+        const baseName = current?.original_name || file.original_name;
+        fileService.downloadVersion(
+            file.id,
+            version.id,
+            buildVersionFilename(baseName, version.version_number)
+        );
+    };
+
+    const handleRestore = async (version: FileVersion) => {
+        if (
+            !confirm(
+                `Restore v${version.version_number} of "${file.original_name}"? The current version will be preserved as a new snapshot.`
+            )
+        ) {
+            return;
+        }
+        try {
+            setBusyVersionId(version.id);
+            await fileService.restoreVersion(file.id, version.id);
+            addToast(`Restored "${file.original_name}" to v${version.version_number}`, 'success');
+            onRestored?.();
+            await loadVersions(file.id);
+        } catch (err: unknown) {
+            console.error('Failed to restore version:', err);
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to restore version';
+            addToast(msg, 'error');
+        } finally {
+            setBusyVersionId(null);
+        }
+    };
+
+    const handleDelete = async (version: FileVersion) => {
+        if (
+            !confirm(
+                `Permanently delete snapshot v${version.version_number}? This action cannot be undone.`
+            )
+        ) {
+            return;
+        }
+        try {
+            setBusyVersionId(version.id);
+            await fileService.deleteVersion(file.id, version.id);
+            setData((prev) =>
+                prev ? { ...prev, versions: prev.versions.filter((v) => v.id !== version.id) } : prev
+            );
+            addToast(`Deleted snapshot v${version.version_number}`, 'success');
+        } catch (err: unknown) {
+            console.error('Failed to delete version:', err);
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to delete snapshot';
+            addToast(msg, 'error');
+        } finally {
+            setBusyVersionId(null);
+        }
+    };
+
+    return (
+        <div className={styles.overlay} onClick={onClose}>
+            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
+                <div className={styles.header}>
+                    <div className={styles.titleWrap}>
+                        <span className={styles.typeBadge}>History</span>
+                        <h2 title={file.original_name}>{file.original_name}</h2>
+                    </div>
+                    <button
+                        type="button"
+                        className={styles.closeButton}
+                        onClick={onClose}
+                        aria-label="Close"
+                    >
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                    </button>
+                </div>
+
+                <div className={styles.currentBox}>
+                    <div className={styles.currentTop}>
+                        <span className={styles.currentPill}>Current</span>
+                        <span className={styles.currentDate}>
+                            Updated {new Date(current?.updated_at || file.updated_at).toLocaleString()}
+                        </span>
+                    </div>
+                    <div className={styles.currentMeta}>
+                        <span>{fileService.formatFileSize(current?.size ?? file.size)}</span>
+                        <span className={styles.dot}>·</span>
+                        <code className={styles.sha} title={current?.sha256 || file.sha256}>
+                            sha256:{shortHash(current?.sha256 || file.sha256)}
+                        </code>
+                    </div>
+                </div>
+
+                <div className={styles.sectionHeader}>
+                    <span>Snapshots ({versions.length})</span>
+                    <span className={styles.sectionHint}>Copy-on-Write</span>
+                </div>
+
+                <div className={styles.listArea}>
+                    {loading ? (
+                        <div className={styles.stateBox}>Loading version history...</div>
+                    ) : error ? (
+                        <div className={styles.errorBox}>
+                            <span>{error}</span>
+                            <button
+                                type="button"
+                                className={styles.retryBtn}
+                                onClick={() => void loadVersions(file.id)}
+                            >
+                                Retry
+                            </button>
+                        </div>
+                    ) : versions.length === 0 ? (
+                        <div className={styles.stateBox}>
+                            <p>No previous snapshots yet.</p>
+                            <span>Overwriting this file automatically preserves prior versions here.</span>
+                        </div>
+                    ) : (
+                        <div className={styles.versionList}>
+                            {versions.map((version) => {
+                                const isBusy = busyVersionId !== null;
+                                const isThisBusy = busyVersionId === version.id;
+                                return (
+                                    <div key={version.id} className={styles.versionRow}>
+                                        <div className={styles.versionInfo}>
+                                            <div className={styles.versionTop}>
+                                                <span className={styles.versionBadge}>
+                                                    v{version.version_number}
+                                                </span>
+                                                <span className={styles.versionDate}>
+                                                    {new Date(version.created_at).toLocaleString()}
+                                                </span>
+                                            </div>
+                                            <div className={styles.versionMeta}>
+                                                <span>{fileService.formatFileSize(version.size)}</span>
+                                                <span className={styles.dot}>·</span>
+                                                <code className={styles.sha} title={version.sha256}>
+                                                    sha256:{shortHash(version.sha256)}
+                                                </code>
+                                            </div>
+                                        </div>
+
+                                        <div className={styles.versionActions}>
+                                            <button
+                                                type="button"
+                                                className={styles.restoreBtn}
+                                                onClick={() => void handleRestore(version)}
+                                                disabled={isBusy}
+                                            >
+                                                {isThisBusy ? '...' : 'Restore'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.actionBtn}
+                                                onClick={() => handleDownload(version)}
+                                                disabled={isBusy}
+                                            >
+                                                Download
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.deleteBtn}
+                                                onClick={() => void handleDelete(version)}
+                                                disabled={isBusy}
+                                            >
+                                                Delete
+                                            </button>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                </div>
+
+                <div className={styles.footer}>
+                    <button type="button" className={styles.doneBtn} onClick={onClose}>
+                        Close
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+}

@@ -13,6 +13,32 @@ export interface FileMetadata {
   is_starred?: boolean;
   has_thumbnail?: boolean;
   storage_backend?: 'local' | 's3' | string;
+  is_e2ee?: boolean;
+  pq_key_fingerprint?: string;
+}
+
+export interface FileVersion {
+  id: string;
+  file_id: string;
+  version_number: number;
+  storage_backend: string;
+  sha256: string;
+  mime_type: string;
+  size: number;
+  encrypted_size: number;
+  created_at: string;
+}
+
+export interface FileVersionsResponse {
+  file_id: string;
+  current: {
+    original_name: string;
+    size: number;
+    sha256: string;
+    mime_type: string;
+    updated_at: string;
+  };
+  versions: FileVersion[];
 }
 
 export interface FileUploadResponse {
@@ -41,6 +67,7 @@ export interface StorageStats {
   doc_size: number;
   other_size: number;
   trash_size: number;
+  versions_size?: number;
   limit: number;
   physical_total: number;
   physical_free: number;

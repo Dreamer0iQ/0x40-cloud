@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
@@ -52,6 +53,9 @@ func cloneBox(b *models.DropBox) *models.DropBox {
 		cp.ExpiresAt = &t
 	}
 	cp.HasPassword = cp.PasswordHash != ""
+	// Match GORM gorm:"-" behavior: transient fields are not loaded from DB.
+	cp.IsPQEncrypted = false
+	cp.PQFingerprint = ""
 	return &cp
 }
 
@@ -150,12 +154,16 @@ func (m *memDropBoxStore) ReleaseUploadReservation(token string, fileSize int64)
 }
 
 type mockDropBoxUploader struct {
-	mu              sync.Mutex
-	createdFolders  []string
-	lastUserID      uint
-	lastFilename    string
-	lastVirtualPath string
-	uploadErr       error
+	mu               sync.Mutex
+	createdFolders   []string
+	lastUserID       uint
+	lastFilename     string
+	lastVirtualPath  string
+	lastUsedPQ       bool
+	lastPQPub        *crypto.HybridPublicKey
+	regularCallCount int
+	pqCallCount      int
+	uploadErr        error
 }
 
 func (u *mockDropBoxUploader) CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error) {
@@ -165,12 +173,15 @@ func (u *mockDropBoxUploader) CreateFolder(userID uint, virtualPath, folderName 
 	return &models.File{ID: uuid.New(), UserID: userID, VirtualPath: virtualPath, OriginalName: folderName, MimeType: "inode/directory"}, nil
 }
 
-func (u *mockDropBoxUploader) UploadFileWithPath(_ context.Context, userID uint, fh *multipart.FileHeader, virtualPath, _ string) (*models.File, error) {
+func (u *mockDropBoxUploader) UploadDropBoxFileWithPath(_ context.Context, userID uint, fh *multipart.FileHeader, virtualPath, _ string) (*models.File, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.lastUserID = userID
 	u.lastFilename = fh.Filename
 	u.lastVirtualPath = virtualPath
+	u.lastUsedPQ = false
+	u.lastPQPub = nil
+	u.regularCallCount++
 	if u.uploadErr != nil {
 		return nil, u.uploadErr
 	}
@@ -182,6 +193,31 @@ func (u *mockDropBoxUploader) UploadFileWithPath(_ context.Context, userID uint,
 		MimeType:     "application/pdf",
 		Size:         fh.Size,
 		CreatedAt:    time.Now(),
+	}, nil
+}
+
+func (u *mockDropBoxUploader) UploadPQFileWithPath(_ context.Context, userID uint, fh *multipart.FileHeader, virtualPath, _ string, recipientPub *crypto.HybridPublicKey) (*models.File, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.lastUserID = userID
+	u.lastFilename = fh.Filename
+	u.lastVirtualPath = virtualPath
+	u.lastUsedPQ = true
+	u.lastPQPub = recipientPub
+	u.pqCallCount++
+	if u.uploadErr != nil {
+		return nil, u.uploadErr
+	}
+	return &models.File{
+		ID:               uuid.New(),
+		UserID:           userID,
+		OriginalName:     fh.Filename,
+		VirtualPath:      virtualPath,
+		MimeType:         "application/pdf",
+		Size:             fh.Size,
+		IsE2EE:           true,
+		PQKeyFingerprint: recipientPub.Fingerprint(),
+		CreatedAt:        time.Now(),
 	}, nil
 }
 
@@ -402,7 +438,7 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("creates dropbox with sanitized path, clamped size, bcrypt cost 12, and folder creation", func(t *testing.T) {
+	t.Run("creates dropbox with sanitized path, clamped size, Argon2id hash, and folder creation", func(t *testing.T) {
 		reqSize := int64(200 * 1024 * 1024) // 200 MiB -> should clamp to 50 MiB global cap
 		maxFiles := 2
 		box, err := svc.CreateDropBox(7, models.CreateDropBoxRequest{
@@ -431,9 +467,8 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 		if !box.HasPassword || !box.IsActive {
 			t.Fatalf("expected HasPassword=true and IsActive=true")
 		}
-		cost, err := bcrypt.Cost([]byte(box.PasswordHash))
-		if err != nil || cost != 12 {
-			t.Fatalf("expected bcrypt cost 12, got cost=%d err=%v", cost, err)
+		if !strings.HasPrefix(box.PasswordHash, "$argon2id$v=19$m=65536,t=3,p=1$") {
+			t.Fatalf("expected Argon2id PHC hash prefix, got %q", box.PasswordHash)
 		}
 		if len(uploader.createdFolders) != 2 || uploader.createdFolders[0] != "/Clients/" || uploader.createdFolders[1] != "/Clients/Acme/" {
 			t.Fatalf("expected nested folders created, got %v", uploader.createdFolders)
@@ -611,6 +646,148 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 
 		if successes != 1 {
 			t.Fatalf("expected exactly 1 concurrent upload to succeed for max_files=1, got %d", successes)
+		}
+	})
+
+	t.Run("legacy bcrypt-hashed dropbox unlocks cleanly and rejects >1024B passwords on create", func(t *testing.T) {
+		legacyHash, err := bcrypt.GenerateFromPassword([]byte("LegacySecret!"), bcrypt.MinCost)
+		if err != nil {
+			t.Fatalf("bcrypt.GenerateFromPassword: %v", err)
+		}
+		legacyBox := &models.DropBox{
+			Token:        "legacy-bcrypt-dropbox-token-0123456789",
+			UserID:       42,
+			Title:        "Legacy Drop",
+			FolderPath:   "/",
+			PasswordHash: string(legacyHash),
+			MaxFileSize:  models.DefaultDropBoxMaxFileSize,
+			MaxTotalSize: models.DefaultDropBoxMaxTotalSize,
+			IsActive:     true,
+		}
+		if err := store.Create(legacyBox); err != nil {
+			t.Fatalf("store.Create: %v", err)
+		}
+
+		if err := svc.VerifyDropBoxPassword(legacyBox.Token, "wrong-password"); !errors.Is(err, ErrDropBoxInvalidPassword) {
+			t.Fatalf("expected ErrDropBoxInvalidPassword for wrong legacy password, got %v", err)
+		}
+		if err := svc.VerifyDropBoxPassword(legacyBox.Token, "LegacySecret!"); err != nil {
+			t.Fatalf("expected legacy bcrypt drop-box to unlock cleanly, got %v", err)
+		}
+
+		if _, err := svc.CreateDropBox(42, models.CreateDropBoxRequest{
+			Title:      "Too Long Pass",
+			FolderPath: "/",
+			Password:   strings.Repeat("x", crypto.MaxPasswordBytes+1),
+		}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected ErrInvalidInput for password > %d bytes, got %v", crypto.MaxPasswordBytes, err)
+		}
+	})
+
+	t.Run("PQ Drop-Box creation, invalid key rejection, public info, and upload dispatch", func(t *testing.T) {
+		// Reject malformed PQ public keys
+		for _, badKey := range []string{
+			"not-a-pq-key",
+			"0x40_pqpub_invalid!base64",
+			"0x40_pqpub_AAAA",
+			"0x40_pqsec_AAAA",
+		} {
+			if _, err := svc.CreateDropBox(9, models.CreateDropBoxRequest{
+				Title:       "Bad PQ Drop",
+				FolderPath:  "/PQ",
+				PQPublicKey: badKey,
+			}); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("badKey=%q: expected ErrInvalidInput, got %v", badKey, err)
+			}
+		}
+
+		priv, pub, err := crypto.GenerateHybridKeypair()
+		if err != nil {
+			t.Fatalf("GenerateHybridKeypair: %v", err)
+		}
+		defer priv.Zeroize()
+
+		pqUploader := &mockDropBoxUploader{}
+		pqSvc := NewDropBoxService(newMemDropBoxStore(), pqUploader, quota, "pq-test-secret")
+
+		// Whitespace around key must be trimmed and stored canonically.
+		box, err := pqSvc.CreateDropBox(9, models.CreateDropBoxRequest{
+			Title:       "Quantum Safe Intake",
+			Description: "Offline PQ encrypted uploads",
+			FolderPath:  "/Intake/PQ",
+			PQPublicKey: "  " + pub.String() + "\n",
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox(PQ) failed: %v", err)
+		}
+		if box.PQPublicKey != pub.String() {
+			t.Fatalf("expected canonical PQPublicKey, got %q", box.PQPublicKey)
+		}
+		if !box.IsPQEncrypted || box.PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("expected IsPQEncrypted=true and fingerprint=%q, got encrypted=%v fp=%q", pub.Fingerprint(), box.IsPQEncrypted, box.PQFingerprint)
+		}
+
+		// ListUserDropBoxes populates IsPQEncrypted and PQFingerprint from stored PQPublicKey.
+		listed, err := pqSvc.ListUserDropBoxes(9)
+		if err != nil || len(listed) != 1 {
+			t.Fatalf("ListUserDropBoxes: len=%d err=%v", len(listed), err)
+		}
+		if !listed[0].IsPQEncrypted || listed[0].PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("ListUserDropBoxes missing PQ metadata: %+v", listed[0])
+		}
+
+		// ToggleDropBox populates PQ metadata (toggle off, then back on).
+		toggled, err := pqSvc.ToggleDropBox(9, box.Token)
+		if err != nil || toggled.IsActive || !toggled.IsPQEncrypted || toggled.PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("ToggleDropBox(off) unexpected result: %+v err=%v", toggled, err)
+		}
+		toggled, err = pqSvc.ToggleDropBox(9, box.Token)
+		if err != nil || !toggled.IsActive || !toggled.IsPQEncrypted || toggled.PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("ToggleDropBox(on) unexpected result: %+v err=%v", toggled, err)
+		}
+
+		// GetPublicDropBoxInfo exposes IsPQEncrypted & PQFingerprint without leaking raw key or folder path.
+		pubInfo, err := pqSvc.GetPublicDropBoxInfo(box.Token, false)
+		if err != nil {
+			t.Fatalf("GetPublicDropBoxInfo: %v", err)
+		}
+		if !pubInfo.IsPQEncrypted || pubInfo.PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("expected public info PQ fields set, got %+v", pubInfo)
+		}
+
+		// UploadToDropBox dispatches to UploadPQFileWithPath with parsed HybridPublicKey.
+		fh := makeMultipartFileHeader(t, "secret.pdf", []byte("%PDF-1.7 classified"))
+		receipt, err := pqSvc.UploadToDropBox(context.Background(), box.Token, false, fh, "Whistleblower")
+		if err != nil {
+			t.Fatalf("UploadToDropBox(PQ) failed: %v", err)
+		}
+		if receipt.OriginalName != "Whistleblower - secret.pdf" {
+			t.Fatalf("unexpected receipt name: %q", receipt.OriginalName)
+		}
+		if !pqUploader.lastUsedPQ || pqUploader.pqCallCount != 1 || pqUploader.regularCallCount != 0 {
+			t.Fatalf("expected PQ upload dispatch, got usedPQ=%v pqCalls=%d regularCalls=%d", pqUploader.lastUsedPQ, pqUploader.pqCallCount, pqUploader.regularCallCount)
+		}
+		if pqUploader.lastPQPub == nil || pqUploader.lastPQPub.Fingerprint() != pub.Fingerprint() {
+			t.Fatalf("expected dispatched PQ pub fingerprint %q, got %v", pub.Fingerprint(), pqUploader.lastPQPub)
+		}
+
+		// Contrast: non-PQ Drop-Box dispatches to UploadDropBoxFileWithPath.
+		regularBox, err := pqSvc.CreateDropBox(9, models.CreateDropBoxRequest{
+			Title:      "Regular Intake",
+			FolderPath: "/Intake/Regular",
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox(regular) failed: %v", err)
+		}
+		if regularBox.IsPQEncrypted || regularBox.PQFingerprint != "" {
+			t.Fatalf("expected non-PQ dropbox flags false/empty, got %+v", regularBox)
+		}
+		fhReg := makeMultipartFileHeader(t, "normal.pdf", []byte("%PDF-1.7 normal"))
+		if _, err := pqSvc.UploadToDropBox(context.Background(), regularBox.Token, false, fhReg, ""); err != nil {
+			t.Fatalf("UploadToDropBox(regular) failed: %v", err)
+		}
+		if pqUploader.lastUsedPQ || pqUploader.regularCallCount != 1 || pqUploader.pqCallCount != 1 {
+			t.Fatalf("expected regular dropbox upload dispatch, got usedPQ=%v pqCalls=%d regularCalls=%d", pqUploader.lastUsedPQ, pqUploader.pqCallCount, pqUploader.regularCallCount)
 		}
 	})
 }

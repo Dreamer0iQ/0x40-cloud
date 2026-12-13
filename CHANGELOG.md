@@ -9,11 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned for `v2.3.0` — Resilience, PQC Recovery & Zero Vendor Lock-in
-- Copy-on-Write file versioning (`file_versions`) + background janitor (trash auto-purge and orphaned S3 object GC)
-- Instant O(1) Master Key Rotation (DEK re-wrapping without re-uploading S3 ciphertext)
-- Post-quantum hybrid `X25519 + ML-KEM-768` (`crypto/mlkem`) encrypted manifest (`_0x40/manifest.enc`) + offline `0x40 rescue` decryptor (zero vendor lock-in without PostgreSQL)
-- Offline-key Post-Quantum Drop-Boxes and raw-ciphertext `local ↔ s3` migration tool
+---
+
+## [2.3.0] - 2026-12-13
+
+Resilience, honest Post-Quantum Cryptography (`X25519 + ML-KEM-768`), Argon2id password hardening, Copy-on-Write file versioning, instant O(1) key rotation, and zero vendor lock-in (`0x40 rescue` & `0x40-migrate`) — still with `+0` extra containers, `+0` extra npm dependencies, and `+0` extra sidebar icons.
+
+### Added
+- **Honest Post-Quantum Hybrid KEM (`X25519 + ML-KEM-768`, Go 1.26 stdlib `crypto/mlkem`)**:
+  - Zero third-party crypto dependencies; compact offline key format (`0x40_pqpub_...` / `0x40_pqsec_...`, 106-byte private seed) with RFC 5869 HKDF-SHA256 hybrid combiner.
+  - **PQ Disaster Recovery Manifest (`_0x40/manifest.enc`)**: Single ~1.2 KiB hybrid envelope seals the gzip-compressed directory tree and all KEK epochs in S3/local storage (auto-synced every 6 hours and on-demand from Admin → **Crypto & Maintenance**).
+  - **Offline `0x40 rescue` Decryptor (`cli/`)**: Reconstructs the entire human-readable directory hierarchy and verifies every file's SHA-256 directly from S3/local ciphertext with **zero PostgreSQL and zero running server**.
+  - **Offline-Key PQ Drop-Boxes**: Attach an offline `0x40_pqpub_...` key to any Drop-Box; anonymous uploads are encrypted on-the-fly with `0X40V2` `FlagE2EE | FlagExtHeader` TLV encapsulation (`0x40 decrypt` / `0x40 get --pq-key`). Even a full VPS compromise cannot decrypt received files.
+- **Instant O(1) Key Rotation & Master Key Re-Wrap**:
+  - Two-tier `KeyRing` (`encryption_keys`) allows 1-click live active KEK epoch rotation (`KEKID++`) with zero downtime and zero S3 re-uploads.
+  - Swapping `ENCRYPTION_KEY` in `.env` with `ENCRYPTION_KEY_PREVIOUS` automatically re-wraps all stored KEKs and encrypted TOTP secrets in milliseconds on startup.
+- **Copy-on-Write File Versioning (`file_versions`)**:
+  - Automatic CoW snapshots on overwrite (Web UI, Chunked Upload, WebDAV `PUT`, `0x40 sync`/`put`) preserving file IDs, stars, and active share links; configurable per-file cap (`max_versions_per_file`, default `10`).
+  - O(1) version restore, version download, and version deletion via Web UI (**Version History** modal), API (`/api/files/:id/versions`), and CLI (`0x40 versions` / `0x40 restore`).
+- **Background Janitor & Orphaned Storage GC**:
+  - Periodic + on-demand Admin **Dry Run / Run Janitor** (`/api/admin/maintenance/janitor`) enforcing configurable `trash_retention_days` (default `30`), sweeping unreferenced objects under `users/` and `thumbs/` after a 24h safety grace period (never touching `_0x40/`), and pruning expired sessions/tokens.
+- **Raw-Ciphertext `Local ↔ S3` Storage Migrator (`0x40-migrate`)**:
+  - Bundled directly in the backend image (`/app/0x40-migrate`) to stream raw `0X40V2` ciphertext concurrently between Local Disk and any S3 backend with idempotent resume, size verification, `--dry-run`, optional `--delete-source`, and `--update-db` — without ever requiring `ENCRYPTION_KEY`.
+
+### Security
+- **Argon2id Password Hashing (RFC 9106 / OWASP)**:
+  - Migrated user accounts, share link passwords, and Drop-Box passwords from `bcrypt` to memory-hard **Argon2id** (`m=65536` / 64 MiB, `t=3`, `p=1`, 128-bit salt, bounded concurrency semaphore, 1024-byte password cap lifting bcrypt's 72-byte limit) with an Argon2id login timing-oracle guard.
+  - Existing `bcrypt` hashes remain 100% compatible and are transparently upgraded to Argon2id on the user's next successful login.
 
 ---
 

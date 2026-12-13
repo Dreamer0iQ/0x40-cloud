@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
@@ -6,21 +6,39 @@ import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { adminService } from '../../services/adminService';
 import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
-import type { AdminStats, AdminUserInfo, SystemSettings, User, UserRole } from '../../types/auth';
+import type {
+    AdminStats,
+    AdminUserInfo,
+    CryptoStatusResponse,
+    JanitorReport,
+    ManifestSyncResponse,
+    PQKeypairGenerateResponse,
+    SystemSettings,
+    User,
+    UserRole,
+} from '../../types/auth';
 import { useToast } from '../../contexts/toastContext';
 import styles from './admin.module.scss';
 
+type AdminTab = 'overview' | 'crypto';
+
 const BYTES_PER_GB = 1024 * 1024 * 1024;
+const RESCUE_CMD = '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored';
 
 function bytesToGBString(bytes: number): string {
     if (!bytes || bytes <= 0) return '0';
     return String(Math.round((bytes / BYTES_PER_GB) * 100) / 100);
 }
 
+function extractErrorMessage(err: unknown, fallback: string): string {
+    return (err as { response?: { data?: { error?: string } } })?.response?.data?.error || fallback;
+}
+
 export default function Admin() {
     const navigate = useNavigate();
     const { addToast } = useToast();
 
+    const [activeTab, setActiveTab] = useState<AdminTab>('overview');
     const [currentUser, setCurrentUser] = useState<User | null>(null);
     const [stats, setStats] = useState<AdminStats | null>(null);
     const [users, setUsers] = useState<AdminUserInfo[]>([]);
@@ -31,6 +49,8 @@ export default function Admin() {
     const [disableReg, setDisableReg] = useState(false);
     const [defaultQuotaGB, setDefaultQuotaGB] = useState('10');
     const [maxUploadGB, setMaxUploadGB] = useState('5');
+    const [trashRetentionDays, setTrashRetentionDays] = useState('30');
+    const [maxVersionsPerFile, setMaxVersionsPerFile] = useState('10');
     const [savingSettings, setSavingSettings] = useState(false);
 
     // Users table state
@@ -39,43 +59,118 @@ export default function Admin() {
     const [editingQuotaGB, setEditingQuotaGB] = useState('');
     const [busyUserId, setBusyUserId] = useState<number | null>(null);
 
-    const loadAll = async () => {
+    // Crypto & Maintenance state
+    const [cryptoStatus, setCryptoStatus] = useState<CryptoStatusResponse | null>(null);
+    const [cryptoLoading, setCryptoLoading] = useState(false);
+    const [cryptoError, setCryptoError] = useState<string | null>(null);
+    const [rotatingKek, setRotatingKek] = useState(false);
+
+    const [pqPubKeyInput, setPqPubKeyInput] = useState('');
+    const [savingPqKey, setSavingPqKey] = useState(false);
+    const [generatingPqKey, setGeneratingPqKey] = useState(false);
+    const [generatedKeypair, setGeneratedKeypair] = useState<PQKeypairGenerateResponse | null>(null);
+    const [syncingManifest, setSyncingManifest] = useState(false);
+    const [lastManifestSync, setLastManifestSync] = useState<ManifestSyncResponse | null>(null);
+
+    const [runningJanitor, setRunningJanitor] = useState<'dry' | 'live' | null>(null);
+    const [janitorReport, setJanitorReport] = useState<JanitorReport | null>(null);
+
+    const loadCryptoStatus = useCallback(async () => {
         try {
-            const me = await authService.getMe();
-            setCurrentUser(me);
-            if (me.role !== 'admin') {
-                navigate('/dashboard', { replace: true });
-                return;
-            }
-
-            const [statsData, usersData, settingsData] = await Promise.all([
-                adminService.getStats(),
-                adminService.getUsers(),
-                adminService.getSettings(),
-            ]);
-
-            setStats(statsData);
-            setUsers(usersData);
-            setSettings(settingsData);
-            setDisableReg(settingsData.disable_registration);
-            setDefaultQuotaGB(bytesToGBString(settingsData.default_storage_limit));
-            setMaxUploadGB(bytesToGBString(settingsData.max_upload_size));
-        } catch (err) {
-            console.error('Failed to load admin data:', err);
-            addToast('Failed to load admin panel', 'error');
+            setCryptoLoading(true);
+            setCryptoError(null);
+            const status = await adminService.getCryptoStatus();
+            setCryptoStatus(status);
+            setPqPubKeyInput(status.pq_recovery_public_key || '');
+        } catch (err: unknown) {
+            console.error('Failed to load crypto status:', err);
+            setCryptoError(extractErrorMessage(err, 'Failed to load cryptographic status'));
         } finally {
-            setLoading(false);
+            setCryptoLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        const loadAll = async () => {
+            try {
+                const me = await authService.getMe();
+                setCurrentUser(me);
+                if (me.role !== 'admin') {
+                    navigate('/dashboard', { replace: true });
+                    return;
+                }
+
+                const [statsData, usersData, settingsData] = await Promise.all([
+                    adminService.getStats(),
+                    adminService.getUsers(),
+                    adminService.getSettings(),
+                ]);
+
+                setStats(statsData);
+                setUsers(usersData);
+                setSettings(settingsData);
+                setDisableReg(settingsData.disable_registration);
+                setDefaultQuotaGB(bytesToGBString(settingsData.default_storage_limit));
+                setMaxUploadGB(bytesToGBString(settingsData.max_upload_size));
+                setTrashRetentionDays(String(settingsData.trash_retention_days ?? 30));
+                setMaxVersionsPerFile(String(settingsData.max_versions_per_file ?? 10));
+            } catch (err) {
+                console.error('Failed to load admin data:', err);
+                addToast('Failed to load admin panel', 'error');
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        void loadAll();
+    }, [navigate, addToast]);
+
+    useEffect(() => {
+        if (activeTab === 'crypto' && !cryptoStatus && !cryptoLoading && !cryptoError) {
+            void loadCryptoStatus();
+        }
+    }, [activeTab, cryptoStatus, cryptoLoading, cryptoError, loadCryptoStatus]);
+
+    const copyText = async (text: string, label: string) => {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
+            addToast(`${label} copied`, 'success');
+        } catch {
+            addToast('Failed to copy', 'error');
         }
     };
 
-    useEffect(() => {
-        loadAll();
-    }, []);
+    const downloadRecoveryKit = (privateKey: string) => {
+        const blob = new Blob([`${privateKey}\n`], { type: 'text/plain;charset=utf-8' });
+        const url = window.URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute('download', 'recovery-kit.txt');
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+        addToast('Downloaded recovery-kit.txt', 'success');
+    };
 
     const handleSaveSettings = async (e: React.FormEvent) => {
         e.preventDefault();
         const quotaNum = parseFloat(defaultQuotaGB);
         const maxUpNum = parseFloat(maxUploadGB);
+        const retentionNum = Number(trashRetentionDays);
+        const maxVersionsNum = Number(maxVersionsPerFile);
 
         if (Number.isNaN(quotaNum) || quotaNum <= 0) {
             addToast('Default user quota must be greater than 0 GB', 'warning');
@@ -85,6 +180,14 @@ export default function Admin() {
             addToast('Max upload size must be greater than 0 GB', 'warning');
             return;
         }
+        if (!Number.isInteger(retentionNum) || retentionNum < 0) {
+            addToast('Trash retention days must be 0 (disabled) or a whole number of days', 'warning');
+            return;
+        }
+        if (!Number.isInteger(maxVersionsNum) || maxVersionsNum < 0) {
+            addToast('Max versions per file must be 0 (disabled) or a whole number', 'warning');
+            return;
+        }
 
         try {
             setSavingSettings(true);
@@ -92,20 +195,20 @@ export default function Admin() {
                 disable_registration: disableReg,
                 default_storage_limit: Math.round(quotaNum * BYTES_PER_GB),
                 max_upload_size: Math.round(maxUpNum * BYTES_PER_GB),
+                trash_retention_days: retentionNum,
+                max_versions_per_file: maxVersionsNum,
             });
             setSettings(updated);
             setDisableReg(updated.disable_registration);
             setDefaultQuotaGB(bytesToGBString(updated.default_storage_limit));
             setMaxUploadGB(bytesToGBString(updated.max_upload_size));
-            // Refresh users so effective_limit updates
+            setTrashRetentionDays(String(updated.trash_retention_days ?? retentionNum));
+            setMaxVersionsPerFile(String(updated.max_versions_per_file ?? maxVersionsNum));
             const refreshedUsers = await adminService.getUsers();
             setUsers(refreshedUsers);
             addToast('Cloud settings saved', 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to save settings';
-            addToast(msg, 'error');
+            addToast(extractErrorMessage(err, 'Failed to save settings'), 'error');
         } finally {
             setSavingSettings(false);
         }
@@ -123,10 +226,7 @@ export default function Admin() {
                 'success'
             );
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to update user';
-            addToast(msg, 'error');
+            addToast(extractErrorMessage(err, 'Failed to update user'), 'error');
         } finally {
             setBusyUserId(null);
         }
@@ -140,10 +240,7 @@ export default function Admin() {
             setUsers((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
             addToast(`Updated ${target.username} role to ${role}`, 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to update role';
-            addToast(msg, 'error');
+            addToast(extractErrorMessage(err, 'Failed to update role'), 'error');
         } finally {
             setBusyUserId(null);
         }
@@ -169,10 +266,7 @@ export default function Admin() {
             setEditingQuotaUserId(null);
             addToast(`Quota updated for ${target.username}`, 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to update quota';
-            addToast(msg, 'error');
+            addToast(extractErrorMessage(err, 'Failed to update quota'), 'error');
         } finally {
             setBusyUserId(null);
         }
@@ -190,12 +284,144 @@ export default function Admin() {
             setStats(statsData);
             addToast(`Deleted user "${target.username}"`, 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to delete user';
-            addToast(msg, 'error');
+            addToast(extractErrorMessage(err, 'Failed to delete user'), 'error');
         } finally {
             setBusyUserId(null);
+        }
+    };
+
+    const handleRotateKEK = async () => {
+        if (
+            !confirm(
+                'Rotate the active File KEK now? New uploads will immediately use the new KEK epoch in O(1) time. Historical KEKs remain stored so existing files stay readable.'
+            )
+        ) {
+            return;
+        }
+        try {
+            setRotatingKek(true);
+            const res = await adminService.rotateKEK();
+            addToast(`Rotated active File KEK to epoch #${res.active_kek_id}`, 'success');
+            await loadCryptoStatus();
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to rotate File KEK'), 'error');
+        } finally {
+            setRotatingKek(false);
+        }
+    };
+
+    const handleSavePQPublicKey = async (e: React.FormEvent) => {
+        e.preventDefault();
+        const trimmed = pqPubKeyInput.trim();
+        if (trimmed && !trimmed.startsWith('0x40_pqpub_')) {
+            addToast('PQ recovery public key must start with "0x40_pqpub_"', 'warning');
+            return;
+        }
+        try {
+            setSavingPqKey(true);
+            const updated = await adminService.setPQRecoveryPublicKey(trimmed);
+            setCryptoStatus(updated);
+            setPqPubKeyInput(updated.pq_recovery_public_key || '');
+            setGeneratedKeypair(null);
+            addToast(
+                trimmed ? 'PQ recovery public key saved' : 'PQ recovery public key cleared',
+                'success'
+            );
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to update PQ recovery public key'), 'error');
+        } finally {
+            setSavingPqKey(false);
+        }
+    };
+
+    const handleClearPQPublicKey = async () => {
+        if (
+            !confirm(
+                'Remove the configured PQ recovery public key? Future manifest syncs will be disabled until a new key is set.'
+            )
+        ) {
+            return;
+        }
+        try {
+            setSavingPqKey(true);
+            const updated = await adminService.setPQRecoveryPublicKey('');
+            setCryptoStatus(updated);
+            setPqPubKeyInput('');
+            setGeneratedKeypair(null);
+            addToast('PQ recovery public key cleared', 'success');
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to clear PQ recovery key'), 'error');
+        } finally {
+            setSavingPqKey(false);
+        }
+    };
+
+    const handleGeneratePQKeypair = async () => {
+        if (
+            cryptoStatus?.pq_recovery_configured &&
+            !confirm(
+                'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair and replace it? You should sync the manifest after saving the new recovery secret.'
+            )
+        ) {
+            return;
+        }
+        try {
+            setGeneratingPqKey(true);
+            const keypair = await adminService.generatePQRecoveryKey();
+            setGeneratedKeypair(keypair);
+            setPqPubKeyInput(keypair.public_key);
+            addToast('Generated X25519 + ML-KEM-768 recovery keypair', 'success');
+            await loadCryptoStatus();
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to generate PQ recovery keypair'), 'error');
+        } finally {
+            setGeneratingPqKey(false);
+        }
+    };
+
+    const handleSyncManifest = async () => {
+        try {
+            setSyncingManifest(true);
+            const receipt = await adminService.syncManifest();
+            setLastManifestSync(receipt);
+            addToast(
+                `Synced ${receipt.object_key} (${receipt.files_count} files, ${receipt.versions_count} versions)`,
+                'success'
+            );
+            await loadCryptoStatus();
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to sync encrypted manifest'), 'error');
+        } finally {
+            setSyncingManifest(false);
+        }
+    };
+
+    const handleRunJanitor = async (dryRun: boolean) => {
+        if (
+            !dryRun &&
+            !confirm(
+                'Run the Storage Janitor now? Expired trash items, orphaned encrypted blobs, and expired shares/tokens/sessions will be permanently purged.'
+            )
+        ) {
+            return;
+        }
+        try {
+            setRunningJanitor(dryRun ? 'dry' : 'live');
+            const report = await adminService.runJanitor(dryRun);
+            setJanitorReport(report);
+            addToast(
+                dryRun
+                    ? `Dry run complete: ${report.orphans_found} orphan(s) found`
+                    : `Janitor reclaimed ${fileService.formatFileSize(report.bytes_reclaimed)}`,
+                'success'
+            );
+            if (!dryRun) {
+                adminService.getStats().then(setStats).catch(() => {});
+            }
+        } catch (err: unknown) {
+            addToast(extractErrorMessage(err, 'Failed to run storage janitor'), 'error');
+        } finally {
+            setRunningJanitor(null);
         }
     };
 
@@ -234,260 +460,709 @@ export default function Admin() {
                     <div className={styles.pageHeader}>
                         <div>
                             <h1>Admin Panel</h1>
-                            <p>Monitor cloud storage, configure policies, and manage user quotas.</p>
+                            <p>Monitor cloud storage, configure policies, manage users, and maintain cryptography.</p>
+                        </div>
+                        <div className={styles.tabSwitcher} role="tablist" aria-label="Admin sections">
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeTab === 'overview'}
+                                className={`${styles.tabBtn} ${activeTab === 'overview' ? styles.tabActive : ''}`}
+                                onClick={() => setActiveTab('overview')}
+                            >
+                                Overview &amp; Users
+                            </button>
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeTab === 'crypto'}
+                                className={`${styles.tabBtn} ${activeTab === 'crypto' ? styles.tabActive : ''}`}
+                                onClick={() => setActiveTab('crypto')}
+                            >
+                                Crypto &amp; Maintenance
+                            </button>
                         </div>
                     </div>
 
-                    {/* Overview Cards */}
-                    {stats && (
-                        <div className={styles.metricsGrid}>
-                            <div className={styles.metricCard}>
-                                <span className={styles.metricLabel}>Total Users</span>
-                                <span className={styles.metricValue}>{stats.total_users}</span>
-                                <span className={styles.metricSub}>{stats.active_users} active</span>
-                            </div>
-                            <div className={styles.metricCard}>
-                                <span className={styles.metricLabel}>Total Files</span>
-                                <span className={styles.metricValue}>{stats.total_files}</span>
-                                <span className={styles.metricSub}>Across all accounts</span>
-                            </div>
-                            <div className={styles.metricCard}>
-                                <span className={styles.metricLabel}>Storage Used</span>
-                                <span className={styles.metricValue}>
-                                    {fileService.formatFileSize(stats.total_used_bytes)}
-                                </span>
-                                <span className={styles.metricSub}>Plaintext footprint</span>
-                            </div>
-                            <div className={styles.metricCard}>
-                                <span className={styles.metricLabel}>Storage Backend</span>
-                                <span className={styles.metricValue}>{storageBackendName}</span>
-                                <span className={styles.metricSub} title={diskSub}>{diskSub}</span>
-                            </div>
-                        </div>
-                    )}
-
-                    {/* Cloud Settings Card */}
-                    {settings && (
-                        <section className={styles.card}>
-                            <div className={styles.cardHeader}>
-                                <div>
-                                    <h2>Cloud Settings</h2>
-                                    <p>Global limits and registration controls applied across the server.</p>
+                    {activeTab === 'overview' ? (
+                        <>
+                            {/* Overview Cards */}
+                            {stats && (
+                                <div className={styles.metricsGrid}>
+                                    <div className={styles.metricCard}>
+                                        <span className={styles.metricLabel}>Total Users</span>
+                                        <span className={styles.metricValue}>{stats.total_users}</span>
+                                        <span className={styles.metricSub}>{stats.active_users} active</span>
+                                    </div>
+                                    <div className={styles.metricCard}>
+                                        <span className={styles.metricLabel}>Total Files</span>
+                                        <span className={styles.metricValue}>{stats.total_files}</span>
+                                        <span className={styles.metricSub}>Across all accounts</span>
+                                    </div>
+                                    <div className={styles.metricCard}>
+                                        <span className={styles.metricLabel}>Storage Used</span>
+                                        <span className={styles.metricValue}>
+                                            {fileService.formatFileSize(stats.total_used_bytes)}
+                                        </span>
+                                        <span className={styles.metricSub}>Plaintext footprint</span>
+                                    </div>
+                                    <div className={styles.metricCard}>
+                                        <span className={styles.metricLabel}>Storage Backend</span>
+                                        <span className={styles.metricValue}>{storageBackendName}</span>
+                                        <span className={styles.metricSub} title={diskSub}>{diskSub}</span>
+                                    </div>
                                 </div>
-                            </div>
+                            )}
 
-                            <form className={styles.settingsForm} onSubmit={handleSaveSettings}>
-                                <div className={styles.settingsGrid}>
-                                    <div className={styles.field}>
-                                        <label htmlFor="default-quota">Default User Quota (GB)</label>
-                                        <input
-                                            id="default-quota"
-                                            type="number"
-                                            step="0.5"
-                                            min="0.1"
-                                            value={defaultQuotaGB}
-                                            onChange={(e) => setDefaultQuotaGB(e.target.value)}
-                                            required
-                                        />
-                                    </div>
-
-                                    <div className={styles.field}>
-                                        <label htmlFor="max-upload">Max Upload Size (GB)</label>
-                                        <input
-                                            id="max-upload"
-                                            type="number"
-                                            step="0.5"
-                                            min="0.1"
-                                            value={maxUploadGB}
-                                            onChange={(e) => setMaxUploadGB(e.target.value)}
-                                            required
-                                        />
-                                    </div>
-
-                                    <label className={styles.toggleBox}>
-                                        <div className={styles.toggleInfo}>
-                                            <span className={styles.toggleTitle}>Disable Registration</span>
-                                            <span className={styles.toggleDesc}>Block new public sign-ups</span>
+                            {/* Cloud Settings Card */}
+                            {settings && (
+                                <section className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <h2>Cloud Settings</h2>
+                                            <p>Global limits, retention, versioning, and registration controls.</p>
                                         </div>
-                                        <input
-                                            type="checkbox"
-                                            checked={disableReg}
-                                            onChange={(e) => setDisableReg(e.target.checked)}
-                                            className={styles.toggleInput}
-                                        />
-                                        <span className={styles.toggleTrack} />
-                                    </label>
+                                    </div>
+
+                                    <form className={styles.settingsForm} onSubmit={handleSaveSettings}>
+                                        <div className={styles.settingsGrid}>
+                                            <div className={styles.field}>
+                                                <label htmlFor="default-quota">Default User Quota (GB)</label>
+                                                <input
+                                                    id="default-quota"
+                                                    type="number"
+                                                    step="0.5"
+                                                    min="0.1"
+                                                    value={defaultQuotaGB}
+                                                    onChange={(e) => setDefaultQuotaGB(e.target.value)}
+                                                    required
+                                                />
+                                            </div>
+
+                                            <div className={styles.field}>
+                                                <label htmlFor="max-upload">Max Upload Size (GB)</label>
+                                                <input
+                                                    id="max-upload"
+                                                    type="number"
+                                                    step="0.5"
+                                                    min="0.1"
+                                                    value={maxUploadGB}
+                                                    onChange={(e) => setMaxUploadGB(e.target.value)}
+                                                    required
+                                                />
+                                            </div>
+
+                                            <div className={styles.field}>
+                                                <label htmlFor="trash-retention">
+                                                    Trash Retention Days <span className={styles.fieldHint}>(0 = disabled)</span>
+                                                </label>
+                                                <input
+                                                    id="trash-retention"
+                                                    type="number"
+                                                    step="1"
+                                                    min="0"
+                                                    value={trashRetentionDays}
+                                                    onChange={(e) => setTrashRetentionDays(e.target.value)}
+                                                    required
+                                                />
+                                            </div>
+
+                                            <div className={styles.field}>
+                                                <label htmlFor="max-versions">
+                                                    Max Versions per File <span className={styles.fieldHint}>(0 = disabled)</span>
+                                                </label>
+                                                <input
+                                                    id="max-versions"
+                                                    type="number"
+                                                    step="1"
+                                                    min="0"
+                                                    value={maxVersionsPerFile}
+                                                    onChange={(e) => setMaxVersionsPerFile(e.target.value)}
+                                                    required
+                                                />
+                                            </div>
+
+                                            <label className={styles.toggleBox}>
+                                                <div className={styles.toggleInfo}>
+                                                    <span className={styles.toggleTitle}>Disable Registration</span>
+                                                    <span className={styles.toggleDesc}>Block new public sign-ups</span>
+                                                </div>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={disableReg}
+                                                    onChange={(e) => setDisableReg(e.target.checked)}
+                                                    className={styles.toggleInput}
+                                                />
+                                                <span className={styles.toggleTrack} />
+                                            </label>
+                                        </div>
+
+                                        <div className={styles.settingsActions}>
+                                            <button type="submit" className={styles.primaryBtn} disabled={savingSettings}>
+                                                {savingSettings ? 'Saving...' : 'Save Settings'}
+                                            </button>
+                                        </div>
+                                    </form>
+                                </section>
+                            )}
+
+                            {/* Users Table Card */}
+                            <section className={styles.card}>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <h2>Users ({users.length})</h2>
+                                        <p>Manage roles, custom storage quotas, and account status.</p>
+                                    </div>
+                                    <input
+                                        type="text"
+                                        className={styles.filterInput}
+                                        placeholder="Filter users..."
+                                        value={userFilter}
+                                        onChange={(e) => setUserFilter(e.target.value)}
+                                    />
                                 </div>
 
-                                <div className={styles.settingsActions}>
-                                    <button type="submit" className={styles.primaryBtn} disabled={savingSettings}>
-                                        {savingSettings ? 'Saving...' : 'Save Settings'}
-                                    </button>
-                                </div>
-                            </form>
-                        </section>
-                    )}
-
-                    {/* Users Table Card */}
-                    <section className={styles.card}>
-                        <div className={styles.cardHeader}>
-                            <div>
-                                <h2>Users ({users.length})</h2>
-                                <p>Manage roles, custom storage quotas, and account status.</p>
-                            </div>
-                            <input
-                                type="text"
-                                className={styles.filterInput}
-                                placeholder="Filter users..."
-                                value={userFilter}
-                                onChange={(e) => setUserFilter(e.target.value)}
-                            />
-                        </div>
-
-                        <div className={styles.tableWrapper}>
-                            <table className={styles.usersTable}>
-                                <thead>
-                                    <tr>
-                                        <th>User</th>
-                                        <th>Role</th>
-                                        <th>2FA</th>
-                                        <th>Storage</th>
-                                        <th>Status</th>
-                                        <th>Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {filteredUsers.map((u) => {
-                                        const isSelf = currentUser?.id === u.id;
-                                        const pct =
-                                            u.effective_limit > 0
-                                                ? Math.min(100, Math.round((u.used_bytes / u.effective_limit) * 100))
-                                                : 0;
-                                        const isEditingQuota = editingQuotaUserId === u.id;
-                                        const isBusy = busyUserId === u.id;
-
-                                        return (
-                                            <tr key={u.id}>
-                                                <td>
-                                                    <div className={styles.userCell}>
-                                                        <span className={styles.userName}>
-                                                            {u.username}
-                                                            {isSelf && <span className={styles.youTag}>you</span>}
-                                                        </span>
-                                                        <span className={styles.userEmail}>{u.email}</span>
-                                                    </div>
-                                                </td>
-                                                <td>
-                                                    <select
-                                                        className={styles.roleSelect}
-                                                        value={u.role}
-                                                        disabled={isSelf || isBusy}
-                                                        onChange={(e) => handleChangeRole(u, e.target.value as UserRole)}
-                                                    >
-                                                        <option value="user">user</option>
-                                                        <option value="admin">admin</option>
-                                                    </select>
-                                                </td>
-                                                <td>
-                                                    <span className={`${styles.pill} ${u.totp_enabled ? styles.pillSuccess : ''}`}>
-                                                        {u.totp_enabled ? 'Enabled' : 'Off'}
-                                                    </span>
-                                                </td>
-                                                <td>
-                                                    <div className={styles.quotaCell}>
-                                                        <div className={styles.quotaText}>
-                                                            <span>{fileService.formatFileSize(u.used_bytes)}</span>
-                                                            <span className={styles.quotaSep}>/</span>
-                                                            <span>{fileService.formatFileSize(u.effective_limit)}</span>
-                                                        </div>
-                                                        <div className={styles.miniBar}>
-                                                            <div
-                                                                className={styles.miniBarFill}
-                                                                style={{ width: `${pct}%` }}
-                                                            />
-                                                        </div>
-                                                        <span className={styles.quotaFiles}>
-                                                            {u.file_count} file{u.file_count !== 1 ? 's' : ''}
-                                                            {u.storage_limit > 0 ? ' • Custom quota' : ''}
-                                                        </span>
-                                                    </div>
-                                                </td>
-                                                <td>
-                                                    <button
-                                                        type="button"
-                                                        className={`${styles.statusToggle} ${u.is_active ? styles.statusActive : styles.statusInactive}`}
-                                                        onClick={() => handleToggleActive(u)}
-                                                        disabled={isSelf || isBusy}
-                                                        title={isSelf ? 'Cannot deactivate yourself' : 'Toggle active status'}
-                                                    >
-                                                        {u.is_active ? 'Active' : 'Disabled'}
-                                                    </button>
-                                                </td>
-                                                <td>
-                                                    {isEditingQuota ? (
-                                                        <div className={styles.inlineQuotaEdit}>
-                                                            <input
-                                                                type="number"
-                                                                step="0.5"
-                                                                min="0"
-                                                                value={editingQuotaGB}
-                                                                onChange={(e) => setEditingQuotaGB(e.target.value)}
-                                                                placeholder="GB (0=default)"
-                                                                title="Quota in GB (0 = system default)"
-                                                            />
-                                                            <button
-                                                                type="button"
-                                                                className={styles.smallPrimaryBtn}
-                                                                onClick={() => handleSaveQuota(u)}
-                                                                disabled={isBusy}
-                                                            >
-                                                                Save
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                className={styles.smallSecondaryBtn}
-                                                                onClick={() => setEditingQuotaUserId(null)}
-                                                            >
-                                                                ✕
-                                                            </button>
-                                                        </div>
-                                                    ) : (
-                                                        <div className={styles.rowActions}>
-                                                            <button
-                                                                type="button"
-                                                                className={styles.smallSecondaryBtn}
-                                                                onClick={() => startEditQuota(u)}
-                                                                disabled={isBusy}
-                                                            >
-                                                                Quota
-                                                            </button>
-                                                            {!isSelf && (
-                                                                <button
-                                                                    type="button"
-                                                                    className={styles.smallDangerBtn}
-                                                                    onClick={() => handleDeleteUser(u)}
-                                                                    disabled={isBusy}
-                                                                >
-                                                                    Delete
-                                                                </button>
-                                                            )}
-                                                        </div>
-                                                    )}
-                                                </td>
+                                <div className={styles.tableWrapper}>
+                                    <table className={styles.usersTable}>
+                                        <thead>
+                                            <tr>
+                                                <th>User</th>
+                                                <th>Role</th>
+                                                <th>2FA</th>
+                                                <th>Storage</th>
+                                                <th>Status</th>
+                                                <th>Actions</th>
                                             </tr>
-                                        );
-                                    })}
-                                    {filteredUsers.length === 0 && (
-                                        <tr>
-                                            <td colSpan={6} className={styles.emptyTable}>
-                                                No matching users found.
-                                            </td>
-                                        </tr>
+                                        </thead>
+                                        <tbody>
+                                            {filteredUsers.map((u) => {
+                                                const isSelf = currentUser?.id === u.id;
+                                                const pct =
+                                                    u.effective_limit > 0
+                                                        ? Math.min(100, Math.round((u.used_bytes / u.effective_limit) * 100))
+                                                        : 0;
+                                                const isEditingQuota = editingQuotaUserId === u.id;
+                                                const isBusy = busyUserId === u.id;
+
+                                                return (
+                                                    <tr key={u.id}>
+                                                        <td>
+                                                            <div className={styles.userCell}>
+                                                                <span className={styles.userName}>
+                                                                    {u.username}
+                                                                    {isSelf && <span className={styles.youTag}>you</span>}
+                                                                </span>
+                                                                <span className={styles.userEmail}>{u.email}</span>
+                                                            </div>
+                                                        </td>
+                                                        <td>
+                                                            <select
+                                                                className={styles.roleSelect}
+                                                                value={u.role}
+                                                                disabled={isSelf || isBusy}
+                                                                onChange={(e) => handleChangeRole(u, e.target.value as UserRole)}
+                                                            >
+                                                                <option value="user">user</option>
+                                                                <option value="admin">admin</option>
+                                                            </select>
+                                                        </td>
+                                                        <td>
+                                                            <span className={`${styles.pill} ${u.totp_enabled ? styles.pillSuccess : ''}`}>
+                                                                {u.totp_enabled ? 'Enabled' : 'Off'}
+                                                            </span>
+                                                        </td>
+                                                        <td>
+                                                            <div className={styles.quotaCell}>
+                                                                <div className={styles.quotaText}>
+                                                                    <span>{fileService.formatFileSize(u.used_bytes)}</span>
+                                                                    <span className={styles.quotaSep}>/</span>
+                                                                    <span>{fileService.formatFileSize(u.effective_limit)}</span>
+                                                                </div>
+                                                                <div className={styles.miniBar}>
+                                                                    <div
+                                                                        className={styles.miniBarFill}
+                                                                        style={{ width: `${pct}%` }}
+                                                                    />
+                                                                </div>
+                                                                <span className={styles.quotaFiles}>
+                                                                    {u.file_count} file{u.file_count !== 1 ? 's' : ''}
+                                                                    {u.storage_limit > 0 ? ' • Custom quota' : ''}
+                                                                </span>
+                                                            </div>
+                                                        </td>
+                                                        <td>
+                                                            <button
+                                                                type="button"
+                                                                className={`${styles.statusToggle} ${u.is_active ? styles.statusActive : styles.statusInactive}`}
+                                                                onClick={() => handleToggleActive(u)}
+                                                                disabled={isSelf || isBusy}
+                                                                title={isSelf ? 'Cannot deactivate yourself' : 'Toggle active status'}
+                                                            >
+                                                                {u.is_active ? 'Active' : 'Disabled'}
+                                                            </button>
+                                                        </td>
+                                                        <td>
+                                                            {isEditingQuota ? (
+                                                                <div className={styles.inlineQuotaEdit}>
+                                                                    <input
+                                                                        type="number"
+                                                                        step="0.5"
+                                                                        min="0"
+                                                                        value={editingQuotaGB}
+                                                                        onChange={(e) => setEditingQuotaGB(e.target.value)}
+                                                                        placeholder="GB (0=default)"
+                                                                        title="Quota in GB (0 = system default)"
+                                                                    />
+                                                                    <button
+                                                                        type="button"
+                                                                        className={styles.smallPrimaryBtn}
+                                                                        onClick={() => handleSaveQuota(u)}
+                                                                        disabled={isBusy}
+                                                                    >
+                                                                        Save
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        className={styles.smallSecondaryBtn}
+                                                                        onClick={() => setEditingQuotaUserId(null)}
+                                                                    >
+                                                                        ✕
+                                                                    </button>
+                                                                </div>
+                                                            ) : (
+                                                                <div className={styles.rowActions}>
+                                                                    <button
+                                                                        type="button"
+                                                                        className={styles.smallSecondaryBtn}
+                                                                        onClick={() => startEditQuota(u)}
+                                                                        disabled={isBusy}
+                                                                    >
+                                                                        Quota
+                                                                    </button>
+                                                                    {!isSelf && (
+                                                                        <button
+                                                                            type="button"
+                                                                            className={styles.smallDangerBtn}
+                                                                            onClick={() => handleDeleteUser(u)}
+                                                                            disabled={isBusy}
+                                                                        >
+                                                                            Delete
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            )}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                            {filteredUsers.length === 0 && (
+                                                <tr>
+                                                    <td colSpan={6} className={styles.emptyTable}>
+                                                        No matching users found.
+                                                    </td>
+                                                </tr>
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </section>
+                        </>
+                    ) : (
+                        <div className={styles.cryptoStack}>
+                            {cryptoLoading && !cryptoStatus ? (
+                                <section className={styles.card}>
+                                    <div className={styles.stateNote}>Loading cryptographic posture...</div>
+                                </section>
+                            ) : cryptoError && !cryptoStatus ? (
+                                <section className={styles.card}>
+                                    <div className={styles.errorBanner}>
+                                        <span>{cryptoError}</span>
+                                        <button
+                                            type="button"
+                                            className={styles.secondaryBtn}
+                                            onClick={() => void loadCryptoStatus()}
+                                        >
+                                            Retry
+                                        </button>
+                                    </div>
+                                </section>
+                            ) : null}
+
+                            {/* 1. Cryptographic Posture & Key Rotation */}
+                            {cryptoStatus && (
+                                <section className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <h2>Cryptographic Posture &amp; Key Rotation</h2>
+                                            <p>
+                                                Envelope encryption primitives and instant O(1) active File KEK rotation.
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className={styles.primaryBtn}
+                                            onClick={() => void handleRotateKEK()}
+                                            disabled={rotatingKek}
+                                        >
+                                            {rotatingKek ? 'Rotating...' : 'Rotate Active File KEK (O(1))'}
+                                        </button>
+                                    </div>
+
+                                    <div className={styles.postureGrid}>
+                                        <div className={styles.postureItem}>
+                                            <span className={styles.metricLabel}>Active File KEK</span>
+                                            <span className={styles.postureValueMono}>
+                                                KEK #{cryptoStatus.active_kek_id}
+                                            </span>
+                                            <span className={styles.metricSub}>
+                                                {cryptoStatus.total_kek_versions} total version
+                                                {cryptoStatus.total_kek_versions === 1 ? '' : 's'}
+                                            </span>
+                                        </div>
+                                        <div className={styles.postureItem}>
+                                            <span className={styles.metricLabel}>At-Rest Cipher</span>
+                                            <span className={styles.postureValueMono}>
+                                                {cryptoStatus.at_rest_cipher}
+                                            </span>
+                                            <span className={styles.metricSub}>Per-file DEK envelope</span>
+                                        </div>
+                                        <div className={styles.postureItem}>
+                                            <span className={styles.metricLabel}>TLS PQC Group</span>
+                                            <span className={styles.postureValueMono}>
+                                                {cryptoStatus.tls_pqc_group}
+                                            </span>
+                                            <span className={styles.metricSub}>Transport key exchange</span>
+                                        </div>
+                                        <div className={styles.postureItem}>
+                                            <span className={styles.metricLabel}>Hybrid KEM</span>
+                                            <span className={styles.postureValueMono}>
+                                                {cryptoStatus.hybrid_kem}
+                                            </span>
+                                            <span className={styles.metricSub}>Offline PQ Drop-Box &amp; rescue</span>
+                                        </div>
+                                    </div>
+
+                                    <div className={styles.tableWrapper}>
+                                        <table className={styles.compactTable}>
+                                            <thead>
+                                                <tr>
+                                                    <th>KEK Epoch</th>
+                                                    <th>Status</th>
+                                                    <th>Created</th>
+                                                    <th>Rotated</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {(cryptoStatus.kek_versions || []).map((k) => (
+                                                    <tr key={k.kek_id}>
+                                                        <td>
+                                                            <code className={styles.monoInline}>#{k.kek_id}</code>
+                                                        </td>
+                                                        <td>
+                                                            <span
+                                                                className={`${styles.pill} ${k.is_active ? styles.pillSuccess : ''}`}
+                                                            >
+                                                                {k.is_active ? 'Active' : 'Retired'}
+                                                            </span>
+                                                        </td>
+                                                        <td>{new Date(k.created_at).toLocaleString()}</td>
+                                                        <td>
+                                                            {k.rotated_at
+                                                                ? new Date(k.rotated_at).toLocaleString()
+                                                                : '—'}
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                                {(!cryptoStatus.kek_versions ||
+                                                    cryptoStatus.kek_versions.length === 0) && (
+                                                    <tr>
+                                                        <td colSpan={4} className={styles.emptyTable}>
+                                                            No KEK epochs recorded yet.
+                                                        </td>
+                                                    </tr>
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </section>
+                            )}
+
+                            {/* 2. PQ Disaster Recovery (_0x40/manifest.enc) */}
+                            {cryptoStatus && (
+                                <section className={styles.card}>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <div className={styles.titleInline}>
+                                                <h2>PQ Disaster Recovery</h2>
+                                                <code className={styles.monoBadge}>_0x40/manifest.enc</code>
+                                                <span
+                                                    className={`${styles.pill} ${cryptoStatus.pq_recovery_configured ? styles.pillSuccess : ''}`}
+                                                >
+                                                    {cryptoStatus.pq_recovery_configured
+                                                        ? 'Configured'
+                                                        : 'Not configured'}
+                                                </span>
+                                            </div>
+                                            <p>
+                                                Seal an encrypted snapshot of file metadata, versions, and KEKs to an
+                                                offline X25519 + ML-KEM-768 public key.
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            className={styles.primaryBtn}
+                                            onClick={() => void handleSyncManifest()}
+                                            disabled={!cryptoStatus.pq_recovery_configured || syncingManifest}
+                                        >
+                                            {syncingManifest
+                                                ? 'Syncing Manifest...'
+                                                : 'Sync Encrypted Manifest Now'}
+                                        </button>
+                                    </div>
+
+                                    <div className={styles.statusStrip}>
+                                        <div className={styles.statusCell}>
+                                            <span className={styles.statusLabel}>Key Fingerprint</span>
+                                            <code className={styles.statusMono}>
+                                                {cryptoStatus.pq_recovery_fingerprint || '—'}
+                                            </code>
+                                        </div>
+                                        <div className={styles.statusCell}>
+                                            <span className={styles.statusLabel}>Manifest Size</span>
+                                            <span className={styles.statusVal}>
+                                                {cryptoStatus.manifest_exists
+                                                    ? fileService.formatFileSize(cryptoStatus.manifest_size)
+                                                    : 'Not synced'}
+                                            </span>
+                                        </div>
+                                        <div className={styles.statusCell}>
+                                            <span className={styles.statusLabel}>Last Synced</span>
+                                            <span className={styles.statusVal}>
+                                                {cryptoStatus.manifest_updated_at
+                                                    ? new Date(cryptoStatus.manifest_updated_at).toLocaleString()
+                                                    : 'Never'}
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    {lastManifestSync && (
+                                        <div className={styles.syncReceipt}>
+                                            <span>
+                                                Synced <code className={styles.monoInline}>{lastManifestSync.object_key}</code>{' '}
+                                                ({fileService.formatFileSize(lastManifestSync.size)}) —{' '}
+                                                {lastManifestSync.files_count} files, {lastManifestSync.versions_count}{' '}
+                                                versions, {lastManifestSync.keks_count} KEKs · fp:
+                                                <code className={styles.monoInline}>{lastManifestSync.fingerprint}</code>
+                                            </span>
+                                        </div>
                                     )}
-                                </tbody>
-                            </table>
+
+                                    {generatedKeypair && (
+                                        <div className={styles.secretRevealBox}>
+                                            <div className={styles.secretRevealHeader}>
+                                                <div className={styles.titleInline}>
+                                                    <span className={styles.secretRevealTitle}>
+                                                        One-Time Recovery Private Key
+                                                    </span>
+                                                    <code className={styles.monoBadge}>
+                                                        fp:{generatedKeypair.fingerprint}
+                                                    </code>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    className={styles.smallSecondaryBtn}
+                                                    onClick={() => setGeneratedKeypair(null)}
+                                                >
+                                                    I&apos;ve Saved It
+                                                </button>
+                                            </div>
+                                            <p className={styles.secretWarn}>
+                                                Store this private key offline right now. The server only saved the
+                                                public key — this secret will never be shown again.
+                                            </p>
+                                            <code className={styles.secretCodeBlock}>
+                                                {generatedKeypair.private_key}
+                                            </code>
+                                            <div className={styles.inlineActions}>
+                                                <button
+                                                    type="button"
+                                                    className={styles.primaryBtn}
+                                                    onClick={() =>
+                                                        void copyText(
+                                                            generatedKeypair.private_key,
+                                                            'Recovery private key'
+                                                        )
+                                                    }
+                                                >
+                                                    Copy Secret
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className={styles.secondaryBtn}
+                                                    onClick={() =>
+                                                        downloadRecoveryKit(generatedKeypair.private_key)
+                                                    }
+                                                >
+                                                    Download recovery-kit.txt
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <form className={styles.pqKeyForm} onSubmit={handleSavePQPublicKey}>
+                                        <div className={styles.field}>
+                                            <label htmlFor="pq-recovery-pub">
+                                                Offline PQ Public Key <span className={styles.fieldHint}>(0x40_pqpub_...)</span>
+                                            </label>
+                                            <textarea
+                                                id="pq-recovery-pub"
+                                                className={styles.monoTextarea}
+                                                rows={3}
+                                                spellCheck={false}
+                                                placeholder="Paste offline-generated 0x40_pqpub_... public key, or click Generate Keypair"
+                                                value={pqPubKeyInput}
+                                                onChange={(e) => setPqPubKeyInput(e.target.value)}
+                                            />
+                                        </div>
+                                        <div className={styles.inlineActions}>
+                                            <button
+                                                type="submit"
+                                                className={styles.primaryBtn}
+                                                disabled={savingPqKey || generatingPqKey}
+                                            >
+                                                {savingPqKey ? 'Saving...' : 'Save Public Key'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryBtn}
+                                                onClick={() => void handleGeneratePQKeypair()}
+                                                disabled={generatingPqKey || savingPqKey}
+                                            >
+                                                {generatingPqKey ? 'Generating...' : 'Generate Keypair'}
+                                            </button>
+                                            {cryptoStatus.pq_recovery_configured && (
+                                                <button
+                                                    type="button"
+                                                    className={styles.dangerBtn}
+                                                    onClick={() => void handleClearPQPublicKey()}
+                                                    disabled={savingPqKey || generatingPqKey}
+                                                >
+                                                    Clear Key
+                                                </button>
+                                            )}
+                                        </div>
+                                    </form>
+
+                                    <div className={styles.commandBlock}>
+                                        <span className={styles.commandLabel}>Offline Disaster Recovery Command</span>
+                                        <div className={styles.commandRow}>
+                                            <code className={styles.commandCode}>{RESCUE_CMD}</code>
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryBtn}
+                                                onClick={() => void copyText(RESCUE_CMD, 'Rescue command')}
+                                            >
+                                                Copy
+                                            </button>
+                                        </div>
+                                    </div>
+                                </section>
+                            )}
+
+                            {/* 3. Storage Janitor & Orphan GC */}
+                            <section className={styles.card}>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <h2>Storage Janitor &amp; Orphan GC</h2>
+                                        <p>
+                                            Purge expired trash files, reclaim orphaned storage blobs, and clean expired
+                                            shares, tokens, and sessions.
+                                        </p>
+                                    </div>
+                                    <div className={styles.inlineActions}>
+                                        <button
+                                            type="button"
+                                            className={styles.secondaryBtn}
+                                            onClick={() => void handleRunJanitor(true)}
+                                            disabled={runningJanitor !== null}
+                                        >
+                                            {runningJanitor === 'dry' ? 'Scanning...' : 'Preview GC (Dry Run)'}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={styles.primaryBtn}
+                                            onClick={() => void handleRunJanitor(false)}
+                                            disabled={runningJanitor !== null}
+                                        >
+                                            {runningJanitor === 'live' ? 'Running...' : 'Run Janitor Now'}
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {janitorReport ? (
+                                    <div className={styles.reportBox}>
+                                        <div className={styles.reportHeader}>
+                                            <div className={styles.titleInline}>
+                                                <span
+                                                    className={`${styles.pill} ${janitorReport.dry_run ? styles.pillWarn : styles.pillSuccess}`}
+                                                >
+                                                    {janitorReport.dry_run ? 'Dry Run Preview' : 'Executed'}
+                                                </span>
+                                                <span className={styles.reportMeta}>
+                                                    Ran {new Date(janitorReport.ran_at).toLocaleString()} ·{' '}
+                                                    {janitorReport.duration_ms} ms
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        <div className={styles.reportGrid}>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Trashed Purged</span>
+                                                <span className={styles.reportNum}>
+                                                    {janitorReport.trashed_purged}
+                                                </span>
+                                            </div>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Orphans Found</span>
+                                                <span className={styles.reportNum}>
+                                                    {janitorReport.orphans_found}
+                                                </span>
+                                            </div>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Orphans Deleted</span>
+                                                <span className={styles.reportNum}>
+                                                    {janitorReport.orphans_deleted}
+                                                </span>
+                                            </div>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Bytes Reclaimed</span>
+                                                <span className={styles.reportNum}>
+                                                    {fileService.formatFileSize(janitorReport.bytes_reclaimed)}
+                                                </span>
+                                            </div>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Expired Shares</span>
+                                                <span className={styles.reportNum}>
+                                                    {janitorReport.expired_shares_deleted}
+                                                </span>
+                                            </div>
+                                            <div className={styles.reportStat}>
+                                                <span className={styles.statusLabel}>Expired Tokens / Sessions</span>
+                                                <span className={styles.reportNum}>
+                                                    {janitorReport.expired_tokens_deleted} /{' '}
+                                                    {janitorReport.expired_sessions_deleted}
+                                                </span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className={styles.stateNote}>
+                                        Run a dry-run preview to inspect reclaimable blobs before purging.
+                                    </div>
+                                )}
+                            </section>
                         </div>
-                    </section>
+                    )}
                 </div>
             </ToolBar>
         </div>

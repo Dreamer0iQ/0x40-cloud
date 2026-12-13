@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -244,6 +245,110 @@ func (b *LocalBackend) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("storage: delete object: %w", err)
 	}
 	return nil
+}
+
+func (b *LocalBackend) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {
+	if fn == nil {
+		return errors.New("storage: list callback is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	cleanPrefix, err := cleanListPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	walkRoot := b.baseDir
+	if cleanPrefix != "" {
+		relTarget := strings.TrimSuffix(cleanPrefix, "/")
+		candidate := filepath.Join(b.baseDir, filepath.FromSlash(relTarget))
+		absTarget, err := filepath.Abs(candidate)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidKey, err)
+		}
+		rootPrefix := b.baseDir
+		if !strings.HasSuffix(rootPrefix, string(os.PathSeparator)) {
+			rootPrefix += string(os.PathSeparator)
+		}
+		if !strings.HasPrefix(absTarget, rootPrefix) {
+			return fmt.Errorf("%w: prefix escapes storage root", ErrInvalidKey)
+		}
+
+		if strings.HasSuffix(cleanPrefix, "/") {
+			walkRoot = absTarget
+		} else {
+			walkRoot = filepath.Dir(absTarget)
+		}
+
+		info, err := os.Stat(walkRoot)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("storage: stat list root: %w", err)
+		}
+		if !info.IsDir() {
+			return nil
+		}
+	}
+
+	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+
+		relPath, err := filepath.Rel(b.baseDir, path)
+		if err != nil {
+			return err
+		}
+		relKey := filepath.ToSlash(relPath)
+
+		if d.IsDir() {
+			if relKey == "." {
+				return nil
+			}
+			if cleanPrefix != "" {
+				dirPrefix := relKey + "/"
+				if !strings.HasPrefix(dirPrefix, cleanPrefix) && !strings.HasPrefix(cleanPrefix, dirPrefix) {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+
+		name := d.Name()
+		if strings.HasPrefix(name, ".tmp-") || strings.HasPrefix(name, ".health-") {
+			return nil
+		}
+		if cleanPrefix != "" && !strings.HasPrefix(relKey, cleanPrefix) {
+			return nil
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+
+		return fn(ObjectInfo{
+			Key:          relKey,
+			Size:         info.Size(),
+			LastModified: info.ModTime(),
+		})
+	})
 }
 
 func (b *LocalBackend) DiskUsage(ctx context.Context) (total int64, free int64, available bool) {

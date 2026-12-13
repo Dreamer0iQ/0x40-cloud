@@ -24,9 +24,9 @@ type User struct {
 	IsActive     bool   `gorm:"not null;default:true" json:"is_active"`
 	StorageLimit int64  `gorm:"not null;default:0" json:"storage_limit"` // 0 = use global default
 
-	TOTPSecret  string `gorm:"type:text;default:''" json:"-"` // AES-256-GCM encrypted with KEK
+	TOTPSecret  string `gorm:"type:text;default:''" json:"-"` // AES-256-GCM encrypted with HKDF totp-secret key
 	TOTPEnabled bool   `gorm:"not null;default:false" json:"totp_enabled"`
-	BackupCodes string `gorm:"type:text;default:''" json:"-"` // JSON array of bcrypt/sha256 hashed backup codes
+	BackupCodes string `gorm:"type:text;default:''" json:"-"` // JSON array of HKDF-keyed HMAC-SHA256 hashed backup codes
 }
 
 type RegisterRequest struct {

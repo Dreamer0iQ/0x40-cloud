@@ -24,8 +24,10 @@ type File struct {
 	MimeType       string `gorm:"index" json:"mime_type"`
 	Size           int64  `gorm:"not null" json:"size"`
 	EncryptedSize  int64  `gorm:"not null" json:"encrypted_size"`
-	HasThumbnail   bool   `gorm:"not null;default:false" json:"has_thumbnail"`
-	ThumbnailKey   string `gorm:"default:''" json:"-"`
+	HasThumbnail     bool   `gorm:"not null;default:false" json:"has_thumbnail"`
+	ThumbnailKey     string `gorm:"default:''" json:"-"`
+	IsE2EE           bool   `gorm:"column:is_e2ee;not null;default:false" json:"is_e2ee"`
+	PQKeyFingerprint string `gorm:"column:pq_key_fingerprint;size:32;default:''" json:"pq_key_fingerprint,omitempty"`
 
 	User      User `gorm:"foreignKey:UserID" json:"-"`
 	IsStarred bool `gorm:"-" json:"is_starred"`
@@ -39,6 +41,7 @@ type StorageStats struct {
 	DocSize        int64  `json:"doc_size"`
 	OtherSize      int64  `json:"other_size"`
 	TrashSize      int64  `json:"trash_size"`
+	VersionsSize   int64  `json:"versions_size"`
 	Limit          int64  `json:"limit"`
 	PhysicalTotal  int64  `json:"physical_total"`
 	PhysicalFree   int64  `json:"physical_free"`

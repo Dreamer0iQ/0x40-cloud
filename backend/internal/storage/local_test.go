@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
@@ -276,7 +277,160 @@ func TestNewFromConfigAndS3Metadata(t *testing.T) {
 		t.Fatalf("expected ErrInvalidKey for S3 traversal key, got %v", err)
 	}
 
+	// Verify S3 listPrefix & stripKeyPrefix helpers with configured tenant prefix.
+	lp, err := s3Impl.listPrefix("")
+	if err != nil || lp != "tenant-a/" {
+		t.Fatalf("listPrefix(\"\")=%q err=%v, want tenant-a/", lp, err)
+	}
+	lp, err = s3Impl.listPrefix("/users/")
+	if err != nil || lp != "tenant-a/users/" {
+		t.Fatalf("listPrefix(\"/users/\")=%q err=%v, want tenant-a/users/", lp, err)
+	}
+	if stripped, ok := s3Impl.stripKeyPrefix("tenant-a/users/1/file.enc"); !ok || stripped != "users/1/file.enc" {
+		t.Fatalf("stripKeyPrefix valid=%q ok=%v", stripped, ok)
+	}
+	if _, ok := s3Impl.stripKeyPrefix("tenant-a/users/"); ok {
+		t.Fatal("stripKeyPrefix should skip directory marker ending in /")
+	}
+	if _, ok := s3Impl.stripKeyPrefix("tenant-b/users/1/file.enc"); ok {
+		t.Fatal("stripKeyPrefix should skip keys outside prefix")
+	}
+
 	if _, err := NewFromConfig(ctx, config.StorageConfig{Backend: "gcs"}); err == nil {
 		t.Fatal("expected error for unsupported storage backend")
+	}
+}
+
+func TestLocalBackendList(t *testing.T) {
+	baseDir := t.TempDir()
+	b, err := NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend failed: %v", err)
+	}
+	ctx := context.Background()
+
+	expected := map[string][]byte{
+		"_0x40/manifest.enc": []byte("manifest-bytes"),
+		"thumbs/1/t1.enc":    []byte("thumb-1"),
+		"users/1/a.enc":      []byte("alpha"),
+		"users/1/b.enc":      []byte("bravo-123"),
+		"users/2/c.enc":      []byte("charlie"),
+	}
+	for k, v := range expected {
+		if err := b.Put(ctx, k, bytes.NewReader(v), int64(len(v))); err != nil {
+			t.Fatalf("Put(%q) failed: %v", k, err)
+		}
+	}
+
+	// Plant .tmp-* temporary files that must be skipped by List.
+	tmpRoot := filepath.Join(baseDir, ".tmp-orphan-root")
+	tmpNested := filepath.Join(baseDir, "users", "1", ".tmp-partial-upload")
+	if err := os.WriteFile(tmpRoot, []byte("junk"), 0o600); err != nil {
+		t.Fatalf("write tmpRoot: %v", err)
+	}
+	if err := os.WriteFile(tmpNested, []byte("junk"), 0o600); err != nil {
+		t.Fatalf("write tmpNested: %v", err)
+	}
+
+	collect := func(prefix string) ([]string, map[string]ObjectInfo) {
+		t.Helper()
+		var keys []string
+		byKey := make(map[string]ObjectInfo)
+		if err := b.List(ctx, prefix, func(info ObjectInfo) error {
+			keys = append(keys, info.Key)
+			byKey[info.Key] = info
+			return nil
+		}); err != nil {
+			t.Fatalf("List(%q) failed: %v", prefix, err)
+		}
+		sort.Strings(keys)
+		return keys, byKey
+	}
+
+	// 1. Empty prefix lists everything except dirs and .tmp-* files.
+	allKeys, byKey := collect("")
+	wantAll := []string{"_0x40/manifest.enc", "thumbs/1/t1.enc", "users/1/a.enc", "users/1/b.enc", "users/2/c.enc"}
+	if len(allKeys) != len(wantAll) {
+		t.Fatalf("List(\"\") keys=%v, want %v", allKeys, wantAll)
+	}
+	for i, k := range wantAll {
+		if allKeys[i] != k {
+			t.Fatalf("List(\"\")[%d]=%q, want %q", i, allKeys[i], k)
+		}
+		if byKey[k].Size != int64(len(expected[k])) {
+			t.Fatalf("List(\"\") %q size=%d, want %d", k, byKey[k].Size, len(expected[k]))
+		}
+		if byKey[k].LastModified.IsZero() {
+			t.Fatalf("List(\"\") %q has zero LastModified", k)
+		}
+	}
+
+	// 2. Specific prefix (with and without leading slash).
+	userKeys, _ := collect("users/")
+	wantUsers := []string{"users/1/a.enc", "users/1/b.enc", "users/2/c.enc"}
+	if len(userKeys) != len(wantUsers) {
+		t.Fatalf("List(\"users/\")=%v, want %v", userKeys, wantUsers)
+	}
+	for i, k := range wantUsers {
+		if userKeys[i] != k {
+			t.Fatalf("List(\"users/\")[%d]=%q, want %q", i, userKeys[i], k)
+		}
+	}
+	leadingSlashKeys, _ := collect("/users/1/")
+	if len(leadingSlashKeys) != 2 || leadingSlashKeys[0] != "users/1/a.enc" || leadingSlashKeys[1] != "users/1/b.enc" {
+		t.Fatalf("List(\"/users/1/\")=%v, want [users/1/a.enc users/1/b.enc]", leadingSlashKeys)
+	}
+
+	// 3. Nonexistent prefix returns nil and 0 items (not an error).
+	missingKeys, _ := collect("nonexistent/subdir/")
+	if len(missingKeys) != 0 {
+		t.Fatalf("List(nonexistent)=%v, want empty", missingKeys)
+	}
+	missingNoSlash, _ := collect("nonexistent")
+	if len(missingNoSlash) != 0 {
+		t.Fatalf("List(nonexistent no slash)=%v, want empty", missingNoSlash)
+	}
+
+	// 4. Early cancellation via callback error stops cleanly.
+	errStop := errors.New("stop early")
+	seenCount := 0
+	err = b.List(ctx, "", func(info ObjectInfo) error {
+		seenCount++
+		if seenCount == 2 {
+			return errStop
+		}
+		return nil
+	})
+	if !errors.Is(err, errStop) {
+		t.Fatalf("expected errStop, got %v", err)
+	}
+	if seenCount != 2 {
+		t.Fatalf("expected callback to stop after 2 items, saw %d", seenCount)
+	}
+
+	// 5. Invalid prefixes rejected with ErrInvalidKey.
+	badPrefixes := []string{
+		"..",
+		"../etc",
+		"users/../secret",
+		"/../secret",
+		".",
+		"users/./1/",
+		"users//1/",
+		`users\1\`,
+		"users/\x00",
+		"users/\n",
+	}
+	for _, bp := range badPrefixes {
+		if err := b.List(ctx, bp, func(ObjectInfo) error { return nil }); !errors.Is(err, ErrInvalidKey) {
+			t.Errorf("List(%q): expected ErrInvalidKey, got %v", bp, err)
+		}
+	}
+
+	// 6. Canceled context fails cleanly.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := b.List(canceled, "", func(ObjectInfo) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

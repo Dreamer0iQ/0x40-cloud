@@ -33,7 +33,7 @@ const (
 
 type ThumbnailService struct {
 	storageBackend storage.Backend
-	kek            []byte
+	keyRing        *crypto.KeyRing
 }
 
 func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*ThumbnailService, error) {
@@ -43,11 +43,31 @@ func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*Thumbnail
 	if len(kek) != 32 {
 		return nil, fmt.Errorf("thumbnail: encryption key must be 32 bytes, got %d", len(kek))
 	}
-	keyCopy := make([]byte, len(kek))
-	copy(keyCopy, kek)
+	kr, err := crypto.NewKeyRing(0, kek)
+	if err != nil {
+		return nil, fmt.Errorf("thumbnail: failed to initialize keyring: %w", err)
+	}
+	return NewThumbnailServiceWithKeyRing(storageBackend, kr)
+}
+
+// NewThumbnailServiceWithKeyRing constructs a ThumbnailService backed by a multi-epoch KeyRing.
+func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *crypto.KeyRing) (*ThumbnailService, error) {
+	if storageBackend == nil {
+		return nil, errors.New("thumbnail: storage backend is nil")
+	}
+	if keyRing == nil {
+		return nil, errors.New("thumbnail: keyring is nil")
+	}
+	_, activeKey := keyRing.Active()
+	if len(activeKey) != 32 {
+		clear(activeKey)
+		return nil, errors.New("thumbnail: keyring has no valid active 32-byte KEK")
+	}
+	clear(activeKey)
+
 	return &ThumbnailService{
 		storageBackend: storageBackend,
-		kek:            keyCopy,
+		keyRing:        keyRing,
 	}, nil
 }
 
@@ -63,7 +83,7 @@ func (s *ThumbnailService) IsSupportedImageMime(mimeType string) bool {
 
 // GenerateThumbnail decodes a JPEG/PNG/GIF/WebP image from src, scales it proportionally
 // to at most 480px on its longest side using CatmullRom resampling, encodes as JPEG (q=80),
-// encrypts it with crypto.EncryptStream, and stores it at thumbs/<userID>/<fileID>.jpg.enc.
+// encrypts it with crypto.EncryptStreamWithKeyRing, and stores it at thumbs/<userID>/<fileID>.jpg.enc.
 func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
 	if src == nil {
 		return "", errors.New("thumbnail: source reader is nil")
@@ -138,7 +158,7 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 
 	thumbKey := fmt.Sprintf("thumbs/%d/%s.jpg.enc", userID, fileID.String())
 	var encBuf bytes.Buffer
-	encSize, _, err := crypto.EncryptStream(s.kek, thumbKey, int64(jpegBuf.Len()), bytes.NewReader(jpegBuf.Bytes()), &encBuf)
+	encSize, _, err := crypto.EncryptStreamWithKeyRing(s.keyRing, thumbKey, int64(jpegBuf.Len()), bytes.NewReader(jpegBuf.Bytes()), &encBuf)
 	if err != nil {
 		return "", fmt.Errorf("thumbnail: failed to encrypt thumbnail: %w", err)
 	}
@@ -151,9 +171,14 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 }
 
 // GenerateForFile decrypts file from storageBackend and generates its encrypted thumbnail.
+// Each generated thumbnail receives a unique immutable storage key so copy-on-write file
+// versions never alias or clobber one another's thumbnail objects.
 func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.File) (string, error) {
 	if file == nil || file.ObjectKey == "" {
 		return "", errors.New("thumbnail: invalid file record")
+	}
+	if file.IsE2EE {
+		return "", fmt.Errorf("thumbnail: cannot generate thumbnail for offline-key file: %w", crypto.ErrE2EEFile)
 	}
 	if !s.IsSupportedImageMime(file.MimeType) {
 		return "", fmt.Errorf("thumbnail: unsupported mime type %q", file.MimeType)
@@ -171,14 +196,14 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 	pr, pw := io.Pipe()
 	decErrCh := make(chan error, 1)
 	go func() {
-		decErr := crypto.DecryptStream(s.kek, file.ObjectKey, rc, pw)
+		decErr := crypto.DecryptStreamWithKeyRing(s.keyRing, file.ObjectKey, rc, pw)
 		_ = pw.CloseWithError(decErr)
 		decErrCh <- decErr
 	}()
 
-	thumbKey, genErr := s.GenerateThumbnail(ctx, file.UserID, file.ID, pr)
+	thumbKey, genErr := s.GenerateThumbnail(ctx, file.UserID, uuid.New(), pr)
 	if genErr == nil {
-		// Drain remaining bytes so DecryptStream verifies authentication tags through EOF.
+		// Drain remaining bytes so DecryptStreamWithKeyRing verifies authentication tags through EOF.
 		_, _ = io.Copy(io.Discard, pr)
 	}
 	_ = pr.Close()
@@ -197,7 +222,7 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 
 // GetThumbnail decrypts the stored thumbnail for file and streams it to dst.
 func (s *ThumbnailService) GetThumbnail(ctx context.Context, file *models.File, dst io.Writer) error {
-	if file == nil || !file.HasThumbnail || file.ThumbnailKey == "" {
+	if file == nil || file.IsE2EE || !file.HasThumbnail || file.ThumbnailKey == "" {
 		return ErrThumbnailNotFound
 	}
 
@@ -210,7 +235,7 @@ func (s *ThumbnailService) GetThumbnail(ctx context.Context, file *models.File, 
 	}
 	defer rc.Close()
 
-	if err := crypto.DecryptStream(s.kek, file.ThumbnailKey, rc, dst); err != nil {
+	if err := crypto.DecryptStreamWithKeyRing(s.keyRing, file.ThumbnailKey, rc, dst); err != nil {
 		return fmt.Errorf("thumbnail: failed to decrypt thumbnail: %w", err)
 	}
 	return nil

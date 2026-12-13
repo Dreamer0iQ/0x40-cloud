@@ -1,0 +1,277 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+)
+
+func mustPut(t *testing.T, b Backend, key string, data []byte) {
+	t.Helper()
+	if err := b.Put(context.Background(), key, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatalf("Put(%q) failed: %v", key, err)
+	}
+}
+
+func mustReadAll(t *testing.T, b Backend, key string) []byte {
+	t.Helper()
+	rc, _, err := b.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("Get(%q) failed: %v", key, err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll(%q) failed: %v", key, err)
+	}
+	return data
+}
+
+func TestMigrateFullCopyAndIdempotentRerun(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	objects := map[string][]byte{
+		"users/1/file-a.enc":     []byte("ciphertext-alpha-payload"),
+		"users/2/file-b.enc":     bytes.Repeat([]byte("B"), 8192),
+		"thumbs/1/thumb-a.enc":   []byte("thumb-bytes"),
+		"_0x40/manifest.enc":     []byte("pq-sealed-manifest"),
+		"users/3/empty-blob.enc": {},
+	}
+	var totalBytes int64
+	for k, v := range objects {
+		mustPut(t, src, k, v)
+		totalBytes += int64(len(v))
+	}
+
+	// First run: full copy
+	var mu sync.Mutex
+	actions := make(map[string]int)
+	report, err := Migrate(ctx, src, dst, MigrateOptions{
+		Concurrency: 4,
+		ProgressFn: func(p MigrateProgress) {
+			mu.Lock()
+			actions[p.Action]++
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("Migrate full copy failed: %v", err)
+	}
+	if report.Scanned != int64(len(objects)) || report.Copied != int64(len(objects)) || report.Skipped != 0 || report.Deleted != 0 || report.Failed != 0 {
+		t.Fatalf("unexpected first-run report: %+v", report)
+	}
+	if report.BytesCopied != totalBytes {
+		t.Fatalf("BytesCopied=%d, want %d", report.BytesCopied, totalBytes)
+	}
+	if actions["copied"] != len(objects) {
+		t.Fatalf("progress copied=%d, want %d", actions["copied"], len(objects))
+	}
+
+	// Verify byte-for-byte fidelity on dst and preservation on src
+	for k, want := range objects {
+		gotDst := mustReadAll(t, dst, k)
+		if !bytes.Equal(gotDst, want) {
+			t.Fatalf("dst %q content mismatch", k)
+		}
+		if _, err := src.Stat(ctx, k); err != nil {
+			t.Fatalf("src %q should still exist: %v", k, err)
+		}
+	}
+
+	// Second run: idempotent re-run -> all skipped
+	report2, err := Migrate(ctx, src, dst, MigrateOptions{Concurrency: 4})
+	if err != nil {
+		t.Fatalf("Migrate idempotent rerun failed: %v", err)
+	}
+	if report2.Scanned != int64(len(objects)) || report2.Copied != 0 || report2.Skipped != int64(len(objects)) || report2.BytesCopied != 0 || report2.Failed != 0 {
+		t.Fatalf("unexpected rerun report: %+v", report2)
+	}
+
+	// Simulate truncated partial file on dst -> should be overwritten on next run
+	mustPut(t, dst, "users/2/file-b.enc", []byte("partial"))
+	report3, err := Migrate(ctx, src, dst, MigrateOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatalf("Migrate partial repair failed: %v", err)
+	}
+	if report3.Copied != 1 || report3.Skipped != int64(len(objects)-1) {
+		t.Fatalf("expected 1 recopied and %d skipped, got %+v", len(objects)-1, report3)
+	}
+	if !bytes.Equal(mustReadAll(t, dst, "users/2/file-b.enc"), objects["users/2/file-b.enc"]) {
+		t.Fatal("repaired object content mismatch")
+	}
+}
+
+func TestMigrateDryRun(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	mustPut(t, src, "users/1/a.enc", []byte("aaa"))
+	mustPut(t, src, "users/1/b.enc", []byte("bbbb"))
+	mustPut(t, dst, "users/1/b.enc", []byte("bbbb"))
+
+	report, err := Migrate(ctx, src, dst, MigrateOptions{
+		DryRun:       true,
+		DeleteSource: true, // must NOT delete in DryRun!
+		Concurrency:  2,
+	})
+	if err != nil {
+		t.Fatalf("Migrate DryRun failed: %v", err)
+	}
+	if report.Scanned != 2 || report.Copied != 0 || report.Skipped != 1 || report.Deleted != 0 || report.BytesCopied != 0 || report.Failed != 0 {
+		t.Fatalf("unexpected DryRun report: %+v", report)
+	}
+
+	// Destination must not receive a.enc, and source must retain both objects.
+	if _, err := dst.Stat(ctx, "users/1/a.enc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected a.enc absent on dst after DryRun, got err=%v", err)
+	}
+	if _, err := src.Stat(ctx, "users/1/a.enc"); err != nil {
+		t.Fatalf("src a.enc unexpectedly deleted in DryRun: %v", err)
+	}
+	if _, err := src.Stat(ctx, "users/1/b.enc"); err != nil {
+		t.Fatalf("src b.enc unexpectedly deleted in DryRun: %v", err)
+	}
+}
+
+func TestMigrateDeleteSourceAndPrefixFilter(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	mustPut(t, src, "users/1/a.enc", []byte("payload-a"))
+	mustPut(t, src, "users/2/b.enc", []byte("payload-b"))
+	mustPut(t, src, "thumbs/1/t.enc", []byte("thumb-data"))
+	mustPut(t, src, "_0x40/manifest.enc", []byte("manifest"))
+
+	// Pre-populate users/2/b.enc on dst so we test DeleteSource on BOTH copied and skipped objects.
+	mustPut(t, dst, "users/2/b.enc", []byte("payload-b"))
+
+	report, err := Migrate(ctx, src, dst, MigrateOptions{
+		Prefix:       "users/",
+		Concurrency:  4,
+		DeleteSource: true,
+	})
+	if err != nil {
+		t.Fatalf("Migrate with prefix & DeleteSource failed: %v", err)
+	}
+	if report.Scanned != 2 || report.Copied != 1 || report.Skipped != 1 || report.Deleted != 2 || report.Failed != 0 {
+		t.Fatalf("unexpected prefix+delete report: %+v", report)
+	}
+
+	// Both users/* objects must exist on dst and be deleted from src.
+	if !bytes.Equal(mustReadAll(t, dst, "users/1/a.enc"), []byte("payload-a")) {
+		t.Fatal("dst users/1/a.enc mismatch")
+	}
+	if !bytes.Equal(mustReadAll(t, dst, "users/2/b.enc"), []byte("payload-b")) {
+		t.Fatal("dst users/2/b.enc mismatch")
+	}
+	for _, k := range []string{"users/1/a.enc", "users/2/b.enc"} {
+		if _, err := src.Stat(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected src %q deleted, got err=%v", k, err)
+		}
+	}
+
+	// Non-matching prefixes must remain untouched on src and absent on dst.
+	for _, k := range []string{"thumbs/1/t.enc", "_0x40/manifest.enc"} {
+		if _, err := src.Stat(ctx, k); err != nil {
+			t.Fatalf("src %q should be untouched: %v", k, err)
+		}
+		if _, err := dst.Stat(ctx, k); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("dst %q should not have been copied, got err=%v", k, err)
+		}
+	}
+}
+
+func TestMigrateConcurrencyAndRace(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	const totalObjects = 64
+	for i := range totalObjects {
+		key := fmt.Sprintf("users/%d/obj-%03d.enc", i%8, i)
+		payload := bytes.Repeat([]byte{byte(i)}, (i%17+1)*256)
+		mustPut(t, src, key, payload)
+	}
+
+	// Also test concurrency clamping (> 32 clamped to 32) and non-thread-safe ProgressFn caller slice
+	var seen []MigrateProgress
+	report, err := Migrate(ctx, src, dst, MigrateOptions{
+		Concurrency: 64,
+		ProgressFn: func(p MigrateProgress) {
+			seen = append(seen, p)
+		},
+	})
+	if err != nil {
+		t.Fatalf("concurrent Migrate failed: %v", err)
+	}
+	if report.Scanned != totalObjects || report.Copied != totalObjects || report.Failed != 0 {
+		t.Fatalf("unexpected concurrent report: %+v", report)
+	}
+	if len(seen) != totalObjects {
+		t.Fatalf("progress events=%d, want %d", len(seen), totalObjects)
+	}
+
+	for i := range totalObjects {
+		key := fmt.Sprintf("users/%d/obj-%03d.enc", i%8, i)
+		want := bytes.Repeat([]byte{byte(i)}, (i%17+1)*256)
+		got := mustReadAll(t, dst, key)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("object %q content mismatch after concurrent migration", key)
+		}
+	}
+}
+
+func TestMigrateContextCancellation(t *testing.T) {
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+	mustPut(t, src, "users/1/file.enc", []byte("data"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	report, err := Migrate(ctx, src, dst, MigrateOptions{Concurrency: 2})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if report == nil {
+		t.Fatal("expected non-nil MigrateReport even on error")
+	}
+}

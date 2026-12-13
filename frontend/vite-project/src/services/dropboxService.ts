@@ -13,6 +13,9 @@ export interface DropBox {
     upload_count: number;
     total_uploaded_bytes: number;
     is_active: boolean;
+    pq_public_key?: string;
+    is_pq_encrypted?: boolean;
+    pq_fingerprint?: string;
     expires_at?: string | null;
     created_at: string;
 }
@@ -22,6 +25,7 @@ export interface CreateDropBoxRequest {
     description?: string;
     folder_path: string;
     password?: string;
+    pq_public_key?: string;
     max_file_size?: number;
     max_total_size?: number;
     max_files?: number;
@@ -34,6 +38,8 @@ export interface PublicDropBoxInfo {
     description: string;
     has_password: boolean;
     locked: boolean;
+    is_pq_encrypted?: boolean;
+    pq_fingerprint?: string;
     max_file_size: number;
     max_total_size: number;
     remaining_bytes: number;

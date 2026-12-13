@@ -9,6 +9,7 @@ import { useToast } from '../../contexts/toastContext';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import ShareModal from '../shareModal/ShareModal';
 import DropBoxModal from '../dropBoxModal/DropBoxModal';
+import VersionHistoryModal from '../versionHistoryModal/VersionHistoryModal';
 
 interface FileListProps {
   refreshTrigger?: number;
@@ -25,6 +26,17 @@ interface ShareTarget {
 
 function FileRowThumb({ file }: { file: FileMetadata }) {
   const [failed, setFailed] = useState(false);
+
+  if (file.is_e2ee) {
+    return (
+      <div className={`${styles.fileIcon} ${styles.e2eeIcon}`}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+          <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+        </svg>
+      </div>
+    );
+  }
 
   if (file.has_thumbnail && !failed) {
     return (
@@ -81,6 +93,7 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
   const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [dropBoxFolderPath, setDropBoxFolderPath] = useState<string | null>(null);
+  const [historyFile, setHistoryFile] = useState<FileMetadata | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchLoading, setBatchLoading] = useState(false);
 
@@ -139,10 +152,17 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
     if (previewFileId && files.length > 0) {
       const file = files.find((f) => f.id === previewFileId);
       if (file) {
-        setPreviewFile(file);
+        if (file.is_e2ee) {
+          addToast(
+            'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
+            'info'
+          );
+        } else {
+          setPreviewFile(file);
+        }
       }
     }
-  }, [previewFileId, files]);
+  }, [previewFileId, files, addToast]);
 
   const toggleSelect = (fileId: string, e: React.MouseEvent | React.ChangeEvent) => {
     e.stopPropagation();
@@ -217,7 +237,11 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
 
   const handleDownload = async (file: FileMetadata) => {
     try {
-      await fileService.downloadFile(file.id, file.original_name);
+      const downloadName =
+        file.is_e2ee && !file.original_name.endsWith('.0x40enc')
+          ? `${file.original_name}.0x40enc`
+          : file.original_name;
+      await fileService.downloadFile(file.id, downloadName);
     } catch (err) {
       console.error('Failed to download file:', err);
       addToast('Failed to download file', 'error');
@@ -347,6 +371,13 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
   };
 
   const handlePreview = (file: FileMetadata) => {
+    if (file.is_e2ee) {
+      addToast(
+        'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
+        'info'
+      );
+      return;
+    }
     // Video, audio, images, and PDFs stream natively with HTTP Range 206 - no size cap!
     if (!isStreamableFile(file.original_name, file.mime_type) && file.size > 25 * 1024 * 1024) {
       if (confirm(`File is large for document preview (${fileService.formatFileSize(file.size)}). Download instead?`)) {
@@ -599,9 +630,24 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                     </div>
                   ) : (
                     <>
-                      <span className={styles.name}>{file.original_name}</span>
+                      <div className={styles.nameRow}>
+                        <span className={styles.name}>{file.original_name}</span>
+                        {file.is_e2ee && (
+                          <span
+                            className={styles.e2eeBadge}
+                            title="Encrypted with offline X25519 + ML-KEM-768 key — decrypt locally with 0x40 CLI"
+                          >
+                            PQ E2EE
+                          </span>
+                        )}
+                      </div>
                       <span className={styles.meta}>
-                        {fileService.formatFileSize(file.size)} • {new Date(file.created_at).toLocaleDateString()}
+                        <span>{fileService.formatFileSize(file.size)} • {new Date(file.created_at).toLocaleDateString()}</span>
+                        {file.is_e2ee && file.pq_key_fingerprint && (
+                          <span className={styles.fpText} title={`Recipient PQ key fingerprint: ${file.pq_key_fingerprint}`}>
+                            • fp:{file.pq_key_fingerprint}
+                          </span>
+                        )}
                       </span>
                     </>
                   )}
@@ -632,13 +678,23 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                         <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                       </svg>
                     </button>
-                    <button onClick={() => handleShareFile(file)} title="Share">
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        <polyline points="15 3 21 3 21 9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        <line x1="10" y1="14" x2="21" y2="3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                      </svg>
-                    </button>
+                    {!file.is_e2ee && (
+                      <button onClick={() => setHistoryFile(file)} title="Version history">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="9" />
+                          <polyline points="12 7 12 12 15 14" />
+                        </svg>
+                      </button>
+                    )}
+                    {!file.is_e2ee && (
+                      <button onClick={() => handleShareFile(file)} title="Share">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                          <polyline points="15 3 21 3 21 9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                          <line x1="10" y1="14" x2="21" y2="3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </button>
+                    )}
                     <button onClick={() => handleDelete(file)} title="Delete">
                       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <path d="M3 6H5H21M8 6V4C8 3.46957 8.21071 2.96086 8.58579 2.58579C8.96086 2.21071 9.46957 2 10 2H14C14.5304 2 15.0391 2.21071 15.4142 2.58579C15.7893 2.96086 16 3.46957 16 4V6M19 6V20C19 20.5304 18.7893 21.0391 18.4142 21.4142C18.0391 21.7893 17.5304 22 17 22H7C6.46957 22 5.96086 21.7893 5.58579 21.4142C5.21071 21.0391 5 20.5304 5 20V6H19Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -758,6 +814,15 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
         isOpen={!!dropBoxFolderPath}
         onClose={() => setDropBoxFolderPath(null)}
         defaultFolderPath={dropBoxFolderPath || '/'}
+      />
+
+      <VersionHistoryModal
+        isOpen={!!historyFile}
+        onClose={() => setHistoryFile(null)}
+        file={historyFile}
+        onRestored={() => {
+          void loadFiles();
+        }}
       />
     </div>
   );

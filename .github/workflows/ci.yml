@@ -34,6 +34,7 @@ jobs:
           go test -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
           go build -trimpath -o /tmp/0x40-server ./cmd/server
+          go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
 
       - name: Scan backend dependencies (govulncheck)
         working-directory: ./backend

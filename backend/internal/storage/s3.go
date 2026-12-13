@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -99,6 +100,38 @@ func (b *S3Backend) objectKey(key string) (string, error) {
 		return cleanKey, nil
 	}
 	return b.prefix + "/" + cleanKey, nil
+}
+
+func (b *S3Backend) listPrefix(prefix string) (string, error) {
+	cleanPrefix, err := cleanListPrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	if b.prefix == "" {
+		return cleanPrefix, nil
+	}
+	if cleanPrefix == "" {
+		return b.prefix + "/", nil
+	}
+	return b.prefix + "/" + cleanPrefix, nil
+}
+
+func (b *S3Backend) stripKeyPrefix(fullKey string) (string, bool) {
+	if fullKey == "" || strings.HasSuffix(fullKey, "/") {
+		return "", false
+	}
+	key := fullKey
+	if b.prefix != "" {
+		stripPrefix := b.prefix + "/"
+		if !strings.HasPrefix(key, stripPrefix) {
+			return "", false
+		}
+		key = strings.TrimPrefix(key, stripPrefix)
+	}
+	if key == "" || strings.HasSuffix(key, "/") {
+		return "", false
+	}
+	return key, true
 }
 
 func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
@@ -203,6 +236,72 @@ func (b *S3Backend) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("storage: s3 delete %q: %w", key, err)
 	}
+	return nil
+}
+
+func (b *S3Backend) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {
+	if fn == nil {
+		return errors.New("storage: list callback is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	fullPrefix, err := b.listPrefix(prefix)
+	if err != nil {
+		return err
+	}
+
+	input := &s3.ListObjectsV2Input{
+		Bucket: aws.String(b.bucket),
+	}
+	if fullPrefix != "" {
+		input.Prefix = aws.String(fullPrefix)
+	}
+
+	paginator := s3.NewListObjectsV2Paginator(b.client, input)
+	for paginator.HasMorePages() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("storage: s3 list %q: %w", prefix, err)
+		}
+
+		for _, obj := range page.Contents {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if obj.Key == nil {
+				continue
+			}
+
+			key, ok := b.stripKeyPrefix(*obj.Key)
+			if !ok {
+				continue
+			}
+
+			var size int64
+			if obj.Size != nil {
+				size = *obj.Size
+			}
+			var lastMod time.Time
+			if obj.LastModified != nil {
+				lastMod = *obj.LastModified
+			}
+
+			if err := fn(ObjectInfo{
+				Key:          key,
+				Size:         size,
+				LastModified: lastMod,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
 }
 

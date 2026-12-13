@@ -65,14 +65,18 @@ type S3Config struct {
 }
 
 type StorageConfig struct {
-	Backend            string // "local" | "s3"
-	Path               string
-	TempUploadDir      string
-	EncryptionKey      string
-	EncryptionKeyBytes []byte
-	Limit              int64
-	MaxUploadSize      int64
-	S3                 S3Config
+	Backend                    string // "local" | "s3"
+	Path                       string
+	TempUploadDir              string
+	EncryptionKey              string
+	EncryptionKeyBytes         []byte
+	PreviousEncryptionKey      string
+	PreviousEncryptionKeyBytes []byte
+	Limit                      int64
+	MaxUploadSize              int64
+	TrashRetentionDays         int
+	MaxVersionsPerFile         int
+	S3                         S3Config
 }
 
 type AuthConfig struct {
@@ -148,6 +152,24 @@ func Load() *Config {
 		log.Fatalf("CRITICAL: %v", err)
 	}
 
+	prevEncKeyRaw := strings.TrimSpace(getEnv("ENCRYPTION_KEY_PREVIOUS", ""))
+	var prevEncKeyBytes []byte
+	if prevEncKeyRaw != "" {
+		prevEncKeyBytes, err = ParseEncryptionKey(prevEncKeyRaw)
+		if err != nil {
+			log.Fatalf("CRITICAL: invalid ENCRYPTION_KEY_PREVIOUS: %v", err)
+		}
+	}
+
+	trashRetentionDays := getEnvAsInt("TRASH_RETENTION_DAYS", 30)
+	if trashRetentionDays < 0 {
+		trashRetentionDays = 0
+	}
+	maxVersionsPerFile := getEnvAsInt("MAX_VERSIONS_PER_FILE", 10)
+	if maxVersionsPerFile < 0 {
+		maxVersionsPerFile = 0
+	}
+
 	backendType := strings.ToLower(strings.TrimSpace(getEnv("STORAGE_BACKEND", "local")))
 	if backendType != "local" && backendType != "s3" {
 		log.Fatalf("CRITICAL: STORAGE_BACKEND must be 'local' or 's3', got %q", backendType)
@@ -203,14 +225,18 @@ func Load() *Config {
 			AllowedOrigins: origins,
 		},
 		Storage: StorageConfig{
-			Backend:            backendType,
-			Path:               getEnv("STORAGE_PATH", "./storage"),
-			TempUploadDir:      getEnv("TEMP_UPLOAD_DIR", "/tmp/0x40-uploads"),
-			EncryptionKey:      encKeyRaw,
-			EncryptionKeyBytes: encKeyBytes,
-			Limit:              getEnvAsInt64("STORAGE_LIMIT_BYTES", 10*1024*1024*1024),  // 10 GB
-			MaxUploadSize:      getEnvAsInt64("MAX_UPLOAD_SIZE", 5*1024*1024*1024),       // 5 GB
-			S3:                 s3Cfg,
+			Backend:                    backendType,
+			Path:                       getEnv("STORAGE_PATH", "./storage"),
+			TempUploadDir:              getEnv("TEMP_UPLOAD_DIR", "/tmp/0x40-uploads"),
+			EncryptionKey:              encKeyRaw,
+			EncryptionKeyBytes:         encKeyBytes,
+			PreviousEncryptionKey:      prevEncKeyRaw,
+			PreviousEncryptionKeyBytes: prevEncKeyBytes,
+			Limit:                      getEnvAsInt64("STORAGE_LIMIT_BYTES", 10*1024*1024*1024), // 10 GB
+			MaxUploadSize:              getEnvAsInt64("MAX_UPLOAD_SIZE", 5*1024*1024*1024),       // 5 GB
+			TrashRetentionDays:         trashRetentionDays,
+			MaxVersionsPerFile:         maxVersionsPerFile,
+			S3:                         s3Cfg,
 		},
 		Redis: RedisConfig{
 			Host:     getEnv("REDIS_HOST", "localhost"),

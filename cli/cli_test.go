@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -31,12 +33,19 @@ type mockServer struct {
 	user           User
 	stats          StorageStats
 	files          map[string]*FileItem // id -> file
-	contents       map[string][]byte    // id -> plaintext bytes
+	contents       map[string][]byte    // id -> plaintext (or ciphertext for E2EE) bytes
+	e2eeObjectKeys map[string]string    // id -> storage object key for X-0x40-Object-Key
 	folders        map[string]bool      // normalized dir path (e.g. "/a/b/") -> exists
 	createdFolders []string
 	uploadedIDs    []string
 	deletedIDs     []string
 	deletedFolders []string
+
+	// CoW file versioning state
+	versions              map[string][]FileVersion // fileID -> versions
+	versionContents       map[string][]byte        // versionID -> plaintext bytes
+	lastRestoredFileID    string
+	lastRestoredVersionID string
 
 	// chunked upload state
 	sessions           map[string]*mockUploadSession
@@ -78,11 +87,14 @@ func newMockServer(token string) *mockServer {
 			Limit:          10 * 1024 * 1024 * 1024,
 			StorageBackend: "s3",
 		},
-		files:      make(map[string]*FileItem),
-		contents:   make(map[string][]byte),
-		folders:    map[string]bool{"/": true},
-		sessions:   make(map[string]*mockUploadSession),
-		shareToken: "tok_abc123xyz",
+		files:           make(map[string]*FileItem),
+		contents:        make(map[string][]byte),
+		e2eeObjectKeys:  make(map[string]string),
+		folders:         map[string]bool{"/": true},
+		versions:        make(map[string][]FileVersion),
+		versionContents: make(map[string][]byte),
+		sessions:        make(map[string]*mockUploadSession),
+		shareToken:      "tok_abc123xyz",
 	}
 }
 
@@ -136,6 +148,56 @@ func (m *mockServer) seedFolder(id, parentPath, name string, ts time.Time) *File
 	m.files[key] = item
 	m.folders[normalizeDirPath(parentPath+name+"/")] = true
 	return item
+}
+
+func (m *mockServer) seedE2EEFile(id, virtualPath, name, objectKey, pqFP string, ciphertext []byte, plaintextSize int64, ts time.Time) *FileItem {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id == "" {
+		id = m.nextUUID()
+	}
+	item := &FileItem{
+		ID:               id,
+		CreatedAt:        ts,
+		UpdatedAt:        ts,
+		UserID:           1,
+		Filename:         id + filepath.Ext(name),
+		OriginalName:     name,
+		StorageBackend:   m.stats.StorageBackend,
+		VirtualPath:      normalizeDirPath(virtualPath),
+		MimeType:         "application/octet-stream",
+		Size:             plaintextSize,
+		EncryptedSize:    int64(len(ciphertext)),
+		IsE2EE:           true,
+		PQKeyFingerprint: pqFP,
+	}
+	m.files[id] = item
+	m.contents[id] = append([]byte(nil), ciphertext...)
+	m.e2eeObjectKeys[id] = objectKey
+	return item
+}
+
+func (m *mockServer) seedVersion(fileID, versionID string, versionNumber int, data []byte, ts time.Time) FileVersion {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if versionID == "" {
+		versionID = m.nextUUID()
+	}
+	v := FileVersion{
+		ID:             versionID,
+		FileID:         fileID,
+		UserID:         1,
+		VersionNumber:  versionNumber,
+		StorageBackend: m.stats.StorageBackend,
+		SHA256:         sha256Hex(data),
+		MimeType:       "application/octet-stream",
+		Size:           int64(len(data)),
+		EncryptedSize:  int64(len(data)) + HeaderSize + GCMTagSize,
+		CreatedAt:      ts,
+	}
+	m.versions[fileID] = append(m.versions[fileID], v)
+	m.versionContents[versionID] = append([]byte(nil), data...)
+	return v
 }
 
 func (m *mockServer) handler() http.Handler {
@@ -376,16 +438,82 @@ func (m *mockServer) handler() http.Handler {
 			m.mu.Lock()
 			f, ok := m.files[id]
 			data := m.contents[id]
+			objKey := m.e2eeObjectKeys[id]
 			m.mu.Unlock()
 			if !ok {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
 				return
 			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", f.OriginalName))
+			dlName := f.OriginalName
+			if f.IsE2EE {
+				dlName = f.OriginalName + ".0x40enc"
+				w.Header().Set("X-0x40-E2EE", "true")
+				w.Header().Set("X-0x40-Object-Key", objKey)
+				if f.PQKeyFingerprint != "" {
+					w.Header().Set("X-0x40-PQ-Fingerprint", f.PQKeyFingerprint)
+				}
+			}
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dlName))
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
+
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/files/") && strings.HasSuffix(p, "/versions"):
+			id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/files/"), "/versions")
+			m.mu.Lock()
+			f, ok := m.files[id]
+			vers := append([]FileVersion(nil), m.versions[id]...)
+			m.mu.Unlock()
+			if !ok {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+				return
+			}
+			fCopy := *f
+			writeJSON(w, http.StatusOK, FileVersionsResponse{
+				FileID:   id,
+				Current:  &fCopy,
+				Versions: vers,
+			})
+
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/api/files/") && strings.Contains(p, "/versions/") && strings.HasSuffix(p, "/restore"):
+			rest := strings.TrimSuffix(strings.TrimPrefix(p, "/api/files/"), "/restore")
+			parts := strings.Split(rest, "/versions/")
+			if len(parts) != 2 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad restore path"})
+				return
+			}
+			fileID, versionID := parts[0], parts[1]
+			m.mu.Lock()
+			f, ok := m.files[fileID]
+			if !ok {
+				m.mu.Unlock()
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+				return
+			}
+			var foundVer *FileVersion
+			for i := range m.versions[fileID] {
+				if m.versions[fileID][i].ID == versionID {
+					vCopy := m.versions[fileID][i]
+					foundVer = &vCopy
+					break
+				}
+			}
+			if foundVer == nil {
+				m.mu.Unlock()
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "version not found"})
+				return
+			}
+			restoredBytes := append([]byte(nil), m.versionContents[versionID]...)
+			f.Size = foundVer.Size
+			f.SHA256 = foundVer.SHA256
+			f.UpdatedAt = time.Now().UTC()
+			m.contents[fileID] = restoredBytes
+			m.lastRestoredFileID = fileID
+			m.lastRestoredVersionID = versionID
+			updatedCopy := *f
+			m.mu.Unlock()
+			writeJSON(w, http.StatusOK, updatedCopy)
 
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/api/files/") && strings.HasSuffix(p, "/share"):
 			id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/files/"), "/share")
@@ -1050,9 +1178,677 @@ func TestVersionAndHelp(t *testing.T) {
 	if err := app.Run([]string{"help"}); err != nil {
 		t.Fatalf("help failed: %v", err)
 	}
-	for _, cmd := range []string{"login", "whoami", "ls", "mkdir", "put", "get", "rm", "share", "sync", "OX40_URL", "OX40_TOKEN"} {
+	for _, cmd := range []string{
+		"login", "whoami", "ls", "mkdir", "put", "get", "rm", "share", "sync",
+		"versions", "restore", "keygen", "decrypt", "rescue", "--pq-key",
+		"OX40_URL", "OX40_TOKEN",
+	} {
 		if !strings.Contains(stdout.String(), cmd) {
 			t.Errorf("help output missing %q", cmd)
 		}
 	}
 }
+
+func TestKeygenAndHybridKEMRoundTrip(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 13, 10, 30, 0, 0, time.UTC)
+
+	// 1. Offline `0x40 keygen` (prints keys to stdout without needing server credentials).
+	app, stdout, _ := newTestApp("", "", nil, fixedNow)
+	if err := app.Run([]string{"keygen"}); err != nil {
+		t.Fatalf("keygen stdout failed: %v", err)
+	}
+	out := stdout.String()
+	var printedPub, printedPriv, printedFP string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Public Key:"):
+			printedPub = strings.TrimSpace(strings.TrimPrefix(line, "Public Key:"))
+		case strings.HasPrefix(line, "Private Key:"):
+			printedPriv = strings.TrimSpace(strings.TrimPrefix(line, "Private Key:"))
+		case strings.HasPrefix(line, "Fingerprint:"):
+			printedFP = strings.TrimSpace(strings.TrimPrefix(line, "Fingerprint:"))
+		}
+	}
+	if !strings.HasPrefix(printedPub, PQPublicKeyPrefix) || !strings.HasPrefix(printedPriv, PQPrivateKeyPrefix) {
+		t.Fatalf("keygen output missing keys:\n%s", out)
+	}
+	if len(printedFP) != 16 {
+		t.Fatalf("expected 16-char hex fingerprint, got %q", printedFP)
+	}
+
+	parsedPub, err := ParseHybridPublicKey(printedPub)
+	if err != nil {
+		t.Fatalf("ParseHybridPublicKey: %v", err)
+	}
+	parsedPriv, err := ParseHybridPrivateKey(printedPriv)
+	if err != nil {
+		t.Fatalf("ParseHybridPrivateKey: %v", err)
+	}
+	if parsedPub.Fingerprint() != printedFP || parsedPriv.Fingerprint() != printedFP {
+		t.Fatalf("fingerprint mismatch: pub=%s priv=%s printed=%s", parsedPub.Fingerprint(), parsedPriv.Fingerprint(), printedFP)
+	}
+	if len(parsedPub.Bytes()) != pqPublicKeyRawSize || len(parsedPriv.Bytes()) != pqPrivateKeyRawSize {
+		t.Fatalf("unexpected raw key sizes: pub=%d priv=%d", len(parsedPub.Bytes()), len(parsedPriv.Bytes()))
+	}
+
+	// 2. Offline `0x40 keygen --out <kit>` writes 0600 multi-line Recovery Kit and does NOT print private key to stdout.
+	kitPath := filepath.Join(t.TempDir(), "nested", "recovery-kit.txt")
+	stdout.Reset()
+	if err := app.Run([]string{"keygen", "--out", kitPath}); err != nil {
+		t.Fatalf("keygen --out failed: %v", err)
+	}
+	if strings.Contains(stdout.String(), PQPrivateKeyPrefix) {
+		t.Errorf("keygen --out must not print private key to stdout:\n%s", stdout.String())
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(kitPath)
+		if err != nil {
+			t.Fatalf("stat recovery kit: %v", err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Errorf("recovery kit perm = %o, want 0600", perm)
+		}
+	}
+
+	// Load private key from Recovery Kit directly, via @path, and via direct token.
+	kitPriv, err := LoadPrivateKeyArg(kitPath)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyArg(kitPath): %v", err)
+	}
+	atPriv, err := LoadPrivateKeyArg("@" + kitPath)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyArg(@kitPath): %v", err)
+	}
+	directPriv, err := LoadPrivateKeyArg(kitPriv.Encode())
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyArg(direct): %v", err)
+	}
+	if kitPriv.Fingerprint() != atPriv.Fingerprint() || kitPriv.Fingerprint() != directPriv.Fingerprint() {
+		t.Fatalf("loaded private key fingerprints differ")
+	}
+
+	// Recovery kit containing a placeholder comment "0x40_pqsec_..." before the real key must still parse cleanly.
+	noisyKit := filepath.Join(t.TempDir(), "noisy-kit.txt")
+	noisyContent := fmt.Sprintf("# Example format: 0x40_pqsec_...\n# Another comment\nKey: %s\n", kitPriv.Encode())
+	if err := os.WriteFile(noisyKit, []byte(noisyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedNoisy, err := LoadPrivateKeyArg(noisyKit)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyArg(noisyKit): %v", err)
+	}
+	if loadedNoisy.Fingerprint() != kitPriv.Fingerprint() {
+		t.Fatalf("noisy kit fingerprint mismatch")
+	}
+
+	// 3. Hybrid X25519 + ML-KEM-768 KEM encapsulation / decapsulation round-trip.
+	kemCT, ssEnc, err := EncapsulateHybrid(kitPriv.PublicKey(), "0x40-test-ctx")
+	if err != nil {
+		t.Fatalf("EncapsulateHybrid: %v", err)
+	}
+	if len(kemCT) != pqKEMCiphertextSize || len(ssEnc) != pqSharedKeySize {
+		t.Fatalf("unexpected KEM sizes: ct=%d ss=%d", len(kemCT), len(ssEnc))
+	}
+	ssDec, err := DecapsulateHybrid(kitPriv, "0x40-test-ctx", kemCT)
+	if err != nil {
+		t.Fatalf("DecapsulateHybrid: %v", err)
+	}
+	if !bytes.Equal(ssEnc, ssDec) {
+		t.Fatal("hybrid KEM shared secret mismatch")
+	}
+	// Wrong context label must produce a completely different shared secret.
+	ssWrongCtx, err := DecapsulateHybrid(kitPriv, "0x40-wrong-ctx", kemCT)
+	if err != nil {
+		t.Fatalf("DecapsulateHybrid wrong ctx: %v", err)
+	}
+	if bytes.Equal(ssEnc, ssWrongCtx) {
+		t.Fatal("wrong context label must not derive same shared key")
+	}
+	// Wrong private key must derive a different shared secret.
+	ssWrongKey, err := DecapsulateHybrid(parsedPriv, "0x40-test-ctx", kemCT)
+	if err != nil {
+		t.Fatalf("DecapsulateHybrid wrong key: %v", err)
+	}
+	if bytes.Equal(ssEnc, ssWrongKey) {
+		t.Fatal("wrong private key must not derive same shared key")
+	}
+
+	// 4. Hybrid PQ Envelope SealHybrid / OpenHybrid round-trip & tamper detection.
+	for _, plaintext := range [][]byte{{}, []byte("top-secret post-quantum payload 0x40")} {
+		env, err := SealHybrid(kitPriv.PublicKey(), "0x40-manifest-v1", []byte("_0x40/manifest.enc"), plaintext)
+		if err != nil {
+			t.Fatalf("SealHybrid: %v", err)
+		}
+		if !bytes.Equal(env[0:8], []byte("0X40PQEN")) {
+			t.Fatalf("unexpected envelope magic: %q", env[0:8])
+		}
+		got, err := OpenHybrid(kitPriv, "0x40-manifest-v1", []byte("_0x40/manifest.enc"), env)
+		if err != nil {
+			t.Fatalf("OpenHybrid: %v", err)
+		}
+		if !bytes.Equal(got, plaintext) {
+			t.Fatalf("OpenHybrid plaintext mismatch: got %q, want %q", got, plaintext)
+		}
+
+		// Tamper checks: wrong AAD, wrong context, wrong key, bitflip in ciphertext, bitflip in header.
+		if _, err := OpenHybrid(kitPriv, "0x40-manifest-v1", []byte("wrong-aad"), env); err == nil {
+			t.Error("expected OpenHybrid to fail with wrong callerAAD")
+		}
+		if _, err := OpenHybrid(kitPriv, "wrong-ctx", []byte("_0x40/manifest.enc"), env); err == nil {
+			t.Error("expected OpenHybrid to fail with wrong contextLabel")
+		}
+		if _, err := OpenHybrid(parsedPriv, "0x40-manifest-v1", []byte("_0x40/manifest.enc"), env); err == nil {
+			t.Error("expected OpenHybrid to fail with wrong private key")
+		}
+		tampered := append([]byte(nil), env...)
+		tampered[len(tampered)-1] ^= 0x01
+		if _, err := OpenHybrid(kitPriv, "0x40-manifest-v1", []byte("_0x40/manifest.enc"), tampered); err == nil {
+			t.Error("expected OpenHybrid to reject tampered ciphertext/tag")
+		}
+		tamperedHdr := append([]byte(nil), env...)
+		tamperedHdr[pqEnvelopeHdrSize-1] ^= 0x80
+		if _, err := OpenHybrid(kitPriv, "0x40-manifest-v1", []byte("_0x40/manifest.enc"), tamperedHdr); err == nil {
+			t.Error("expected OpenHybrid to reject tampered nonce/header")
+		}
+	}
+}
+
+func TestRescueEndToEnd(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 13, 10, 30, 0, 0, time.UTC)
+
+	// Generate PQ recovery keypair and save Recovery Kit via offline `0x40 keygen --out`.
+	kitPath := filepath.Join(t.TempDir(), "0x40-recovery-kit.txt")
+	app, stdout, stderr := newTestApp("", "", nil, fixedNow)
+	if err := app.Run([]string{"keygen", "--out", kitPath}); err != nil {
+		t.Fatalf("keygen --out: %v", err)
+	}
+	priv, err := LoadPrivateKeyArg(kitPath)
+	if err != nil {
+		t.Fatalf("LoadPrivateKeyArg: %v", err)
+	}
+	pub := priv.PublicKey()
+
+	// Create two 32-byte server KEKs (KEKID=0 and KEKID=1 after KEK rotation).
+	kek0 := make([]byte, 32)
+	kek1 := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, kek0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(rand.Reader, kek1); err != nil {
+		t.Fatal(err)
+	}
+
+	sourceDir := t.TempDir()
+	writeEncryptedKEK := func(objectKey string, kek []byte, kekID uint32, plain []byte) string {
+		t.Helper()
+		fullPath := filepath.Join(sourceDir, filepath.FromSlash(objectKey))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var enc bytes.Buffer
+		_, sum, err := EncryptV2StreamForTest(kek, kekID, objectKey, int64(len(plain)), bytes.NewReader(plain), &enc)
+		if err != nil {
+			t.Fatalf("EncryptV2StreamForTest(%s): %v", objectKey, err)
+		}
+		if err := os.WriteFile(fullPath, enc.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+	writeEncryptedPQ := func(objectKey string, plain []byte) string {
+		t.Helper()
+		fullPath := filepath.Join(sourceDir, filepath.FromSlash(objectKey))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var enc bytes.Buffer
+		_, sum, err := EncryptV2StreamPQForTest(pub, objectKey, int64(len(plain)), bytes.NewReader(plain), &enc)
+		if err != nil {
+			t.Fatalf("EncryptV2StreamPQForTest(%s): %v", objectKey, err)
+		}
+		if err := os.WriteFile(fullPath, enc.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+
+	// Multi-chunk file (> 64 KiB) encrypted with KEKID=0.
+	reportPlain := bytes.Repeat([]byte("0x40-multi-chunk-report-data-"), 5000) // ~145 KiB (3 chunks)
+	reportV1Plain := []byte("older version 1 of report.pdf")
+	todoPlain := []byte("1. rotate KEK\n2. verify offline PQ rescue\n")
+	dropboxPlain := bytes.Repeat([]byte("PQ-DROPBOX-SECRET-PAYLOAD!"), 3000) // ~78 KiB (2 chunks)
+	bobPicPlain := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F'}
+
+	reportObj := "users/1/report-current.enc"
+	reportV1Obj := "users/1/report-v1.enc"
+	todoObj := "users/1/todo.enc"
+	dropboxObj := "users/1/dropbox-secret.enc"
+	bobPicObj := "users/2/pic.enc"
+
+	reportSHA := writeEncryptedKEK(reportObj, kek0, 0, reportPlain)
+	reportV1SHA := writeEncryptedKEK(reportV1Obj, kek0, 0, reportV1Plain)
+	todoSHA := writeEncryptedKEK(todoObj, kek1, 1, todoPlain)
+	dropboxSHA := writeEncryptedPQ(dropboxObj, dropboxPlain)
+	bobPicSHA := writeEncryptedKEK(bobPicObj, kek1, 1, bobPicPlain)
+
+	todoMtime := time.Date(2026, 11, 20, 14, 15, 16, 0, time.UTC)
+	v1Time := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+
+	manifest := &RescueManifest{
+		Format:          RescueManifestFormat,
+		GeneratedAt:     fixedNow,
+		InstanceVersion: "2.3.0",
+		StorageBackend:  "s3",
+		KEKs: []RescueManifestKEK{
+			{KEKID: 0, KeyB64: base64.StdEncoding.EncodeToString(kek0)},
+			{KEKID: 1, KeyB64: base64.StdEncoding.EncodeToString(kek1)},
+		},
+		Users: []RescueManifestUser{
+			{ID: 1, Username: "alice", Email: "alice@example.com"},
+			{ID: 2, Username: "bob", Email: "bob@example.com"},
+		},
+		Files: []RescueManifestFile{
+			{
+				ID:           "f-report",
+				UserID:       1,
+				Username:     "alice",
+				VirtualPath:  "/Docs/",
+				OriginalName: "report.pdf",
+				ObjectKey:    reportObj,
+				SHA256:       reportSHA,
+				Size:         int64(len(reportPlain)),
+				MimeType:     "application/pdf",
+				CreatedAt:    v1Time,
+				UpdatedAt:    fixedNow,
+			},
+			{
+				ID:           "f-todo",
+				UserID:       1,
+				Username:     "alice",
+				VirtualPath:  "/Notes/",
+				OriginalName: "todo.txt",
+				ObjectKey:    todoObj,
+				SHA256:       todoSHA,
+				Size:         int64(len(todoPlain)),
+				MimeType:     "text/plain",
+				CreatedAt:    todoMtime,
+				UpdatedAt:    todoMtime,
+			},
+			{
+				ID:               "f-dropbox",
+				UserID:           1,
+				Username:         "alice",
+				VirtualPath:      "/DropBox/",
+				OriginalName:     "secret-contract.pdf",
+				ObjectKey:        dropboxObj,
+				SHA256:           dropboxSHA,
+				Size:             int64(len(dropboxPlain)),
+				MimeType:         "application/pdf",
+				IsE2EE:           true,
+				PQKeyFingerprint: pub.Fingerprint(),
+				CreatedAt:        fixedNow,
+				UpdatedAt:        fixedNow,
+			},
+			{
+				ID:           "f-bob",
+				UserID:       2,
+				Username:     "bob",
+				VirtualPath:  "/Photos/",
+				OriginalName: "pic.jpg",
+				ObjectKey:    bobPicObj,
+				SHA256:       bobPicSHA,
+				Size:         int64(len(bobPicPlain)),
+				MimeType:     "image/jpeg",
+				CreatedAt:    fixedNow,
+				UpdatedAt:    fixedNow,
+			},
+			{
+				ID:           "f-missing",
+				UserID:       1,
+				Username:     "alice",
+				VirtualPath:  "/Docs/",
+				OriginalName: "vanished.txt",
+				ObjectKey:    "users/1/does-not-exist.enc",
+				SHA256:       sha256Hex([]byte("missing")),
+				Size:         7,
+				MimeType:     "text/plain",
+				CreatedAt:    fixedNow,
+				UpdatedAt:    fixedNow,
+			},
+		},
+		Versions: []RescueManifestVersion{
+			{
+				ID:            "v-report-1",
+				FileID:        "f-report",
+				UserID:        1,
+				Username:      "alice",
+				VersionNumber: 1,
+				VirtualPath:   "/Docs/",
+				OriginalName:  "report.pdf",
+				ObjectKey:     reportV1Obj,
+				SHA256:        reportV1SHA,
+				Size:          int64(len(reportV1Plain)),
+				CreatedAt:     v1Time,
+			},
+		},
+	}
+
+	writeManifest := func(m *RescueManifest) {
+		t.Helper()
+		sealed, err := SealRescueManifest(pub, m)
+		if err != nil {
+			t.Fatalf("SealRescueManifest: %v", err)
+		}
+		manifestPath := filepath.Join(sourceDir, "_0x40", "manifest.enc")
+		if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, sealed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeManifest(manifest)
+
+	// 1. Offline `--verify-only --versions` (no server URL/token, no --out).
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--verify-only", "--versions"}); err != nil {
+		t.Fatalf("rescue --verify-only failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	verifyOut := stdout.String()
+	for _, want := range []string{"2026-12-13T10:30:00Z", "verify-only", "Restored:              0", "Verified:              5", "Skipped:               1", "Failed:                0"} {
+		if !strings.Contains(verifyOut, want) {
+			t.Errorf("verify-only output missing %q:\n%s", want, verifyOut)
+		}
+	}
+	if !strings.Contains(stderr.String(), "skipping missing object") {
+		t.Errorf("expected warning for missing object in stderr, got:\n%s", stderr.String())
+	}
+
+	// 2. Full offline restore `--out <dir> --versions`.
+	outDir := filepath.Join(t.TempDir(), "restored")
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--out", outDir, "--versions"}); err != nil {
+		t.Fatalf("rescue --out --versions failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Restored:              5") || !strings.Contains(stdout.String(), "Verified:              5") {
+		t.Errorf("unexpected rescue summary:\n%s", stdout.String())
+	}
+
+	expectFile := func(relPath string, want []byte) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(outDir, filepath.FromSlash(relPath)))
+		if err != nil {
+			t.Fatalf("read restored %s: %v", relPath, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("restored %s content mismatch (got %d bytes, want %d bytes)", relPath, len(got), len(want))
+		}
+	}
+	expectFile("alice/Docs/report.pdf", reportPlain)
+	expectFile("alice/Notes/todo.txt", todoPlain)
+	expectFile("alice/DropBox/secret-contract.pdf", dropboxPlain)
+	expectFile("bob/Photos/pic.jpg", bobPicPlain)
+	expectFile("_versions/alice/Docs/report.pdf.v1", reportV1Plain)
+
+	// Verify restored file mtime matches f.UpdatedAt.
+	todoInfo, err := os.Stat(filepath.Join(outDir, "alice", "Notes", "todo.txt"))
+	if err != nil {
+		t.Fatalf("stat todo.txt: %v", err)
+	}
+	if !todoInfo.ModTime().UTC().Equal(todoMtime) {
+		t.Errorf("todo.txt mtime = %v, want %v", todoInfo.ModTime().UTC(), todoMtime)
+	}
+
+	// 3. Filter by `--user alice` (without `--versions`).
+	aliceOut := filepath.Join(t.TempDir(), "alice-only")
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--out", aliceOut, "--user", "alice"}); err != nil {
+		t.Fatalf("rescue --user alice failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aliceOut, "alice", "Notes", "todo.txt")); err != nil {
+		t.Fatalf("expected alice file to be restored: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(aliceOut, "bob")); !os.IsNotExist(err) {
+		t.Fatalf("bob directory should not exist when --user alice is specified")
+	}
+	if _, err := os.Stat(filepath.Join(aliceOut, "_versions")); !os.IsNotExist(err) {
+		t.Fatalf("_versions should not exist when --versions is omitted")
+	}
+
+	// 4. Tamper detection: flip 1 bit in an encrypted object file -> rescue MUST fail and leave no corrupted plaintext.
+	todoEncPath := filepath.Join(sourceDir, filepath.FromSlash(todoObj))
+	origTodoEnc, err := os.ReadFile(todoEncPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedEnc := append([]byte(nil), origTodoEnc...)
+	tamperedEnc[len(tamperedEnc)-1] ^= 0x01
+	if err := os.WriteFile(todoEncPath, tamperedEnc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tamperOut := filepath.Join(t.TempDir(), "tamper-out")
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--out", tamperOut}); err == nil {
+		t.Fatal("expected rescue to return non-zero error when ciphertext is tampered")
+	}
+	if !strings.Contains(stdout.String(), "Failed:                1") {
+		t.Errorf("expected Failed: 1 in summary:\n%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(tamperOut, "alice", "Notes", "todo.txt")); !os.IsNotExist(err) {
+		t.Fatal("tampered file must not be written to output directory")
+	}
+	// Restore un-tampered bytes for next sub-check.
+	if err := os.WriteFile(todoEncPath, origTodoEnc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Path traversal protection: malicious virtual_path / original_name in manifest must be blocked.
+	evilManifest := *manifest
+	evilManifest.Files = []RescueManifestFile{
+		{
+			ID:           "f-evil",
+			UserID:       1,
+			Username:     "alice",
+			VirtualPath:  "/../../escape/",
+			OriginalName: "pwned.txt",
+			ObjectKey:    todoObj,
+			SHA256:       todoSHA,
+			Size:         int64(len(todoPlain)),
+		},
+	}
+	writeManifest(&evilManifest)
+
+	traversalParent := t.TempDir()
+	traversalOut := filepath.Join(traversalParent, "safe-out")
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--out", traversalOut}); err == nil {
+		t.Fatal("expected rescue to reject path traversal in manifest")
+	}
+	if _, err := os.Stat(filepath.Join(traversalParent, "escape", "pwned.txt")); !os.IsNotExist(err) {
+		t.Fatal("path traversal wrote file outside --out!")
+	}
+}
+
+func TestDecryptCommandAndGetPQKey(t *testing.T) {
+	const token = "0x40_pat_e2ee_test"
+	ts := time.Date(2026, 12, 13, 11, 0, 0, 0, time.UTC)
+
+	pub, priv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	kitPath := filepath.Join(t.TempDir(), "dropbox-kit.txt")
+	kitText := fmt.Sprintf("Fingerprint: %s\nPrivate Key: %s\n", pub.Fingerprint(), priv.Encode())
+	if err := os.WriteFile(kitPath, []byte(kitText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const objectKey = "users/1/dropbox-e2ee-secret.enc"
+	plaintext := bytes.Repeat([]byte("confidential-PQ-dropbox-data-0x40!"), 2500) // ~85 KiB (2 chunks)
+	var encBuf bytes.Buffer
+	_, wantSHA, err := EncryptV2StreamPQForTest(pub, objectKey, int64(len(plaintext)), bytes.NewReader(plaintext), &encBuf)
+	if err != nil {
+		t.Fatalf("EncryptV2StreamPQForTest: %v", err)
+	}
+	ciphertext := encBuf.Bytes()
+
+	mock := newMockServer(token)
+	e2eeFile := mock.seedE2EEFile("eeeeeeee-1111-2222-3333-444444444444", "/dropbox/", "secret.pdf", objectKey, pub.Fingerprint(), ciphertext, int64(len(plaintext)), ts)
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	// 1. `0x40 get --pq-key <kitPath> /dropbox/secret.pdf <out>` decrypts on-the-fly!
+	onFlyOut := filepath.Join(t.TempDir(), "secret.pdf")
+	app, stdout, _ := newTestApp(srv.URL, token, nil, ts)
+	if err := app.Run([]string{"get", "--pq-key", kitPath, "/dropbox/secret.pdf", onFlyOut}); err != nil {
+		t.Fatalf("get --pq-key failed: %v", err)
+	}
+	gotOnFly, err := os.ReadFile(onFlyOut)
+	if err != nil {
+		t.Fatalf("read on-the-fly decrypted file: %v", err)
+	}
+	if !bytes.Equal(gotOnFly, plaintext) {
+		t.Fatalf("on-the-fly decrypted content mismatch (got %d bytes, want %d)", len(gotOnFly), len(plaintext))
+	}
+	if !strings.Contains(stdout.String(), "Downloaded & decrypted") || !strings.Contains(stdout.String(), wantSHA) {
+		t.Errorf("unexpected get --pq-key stdout:\n%s", stdout.String())
+	}
+
+	// 2. `0x40 get --pq-key <direct-token> <uuid> -` decrypts directly to stdout!
+	stdout.Reset()
+	if err := app.Run([]string{"get", e2eeFile.ID, "-", "--pq-key", priv.Encode()}); err != nil {
+		t.Fatalf("get --pq-key to stdout failed: %v", err)
+	}
+	if !bytes.Equal(stdout.Bytes(), plaintext) {
+		t.Fatalf("stdout decrypted bytes mismatch (got %d bytes, want %d)", stdout.Len(), len(plaintext))
+	}
+
+	// 3. `0x40 get /dropbox/secret.pdf <dir>` WITHOUT `--pq-key` saves ciphertext and prints exact `0x40 decrypt` command!
+	cipherDir := t.TempDir()
+	stdout.Reset()
+	if err := app.Run([]string{"get", "/dropbox/secret.pdf", cipherDir}); err != nil {
+		t.Fatalf("get without --pq-key failed: %v", err)
+	}
+	savedCipherPath := filepath.Join(cipherDir, "secret.pdf.0x40enc")
+	savedCipherBytes, err := os.ReadFile(savedCipherPath)
+	if err != nil {
+		t.Fatalf("expected raw ciphertext at %s: %v", savedCipherPath, err)
+	}
+	if !bytes.Equal(savedCipherBytes, ciphertext) {
+		t.Fatal("saved ciphertext bytes mismatch")
+	}
+	hintOut := stdout.String()
+	for _, want := range []string{"0x40 decrypt", "--object-key " + objectKey, savedCipherPath, pub.Fingerprint()} {
+		if !strings.Contains(hintOut, want) {
+			t.Errorf("get without --pq-key hint missing %q:\n%s", want, hintOut)
+		}
+	}
+
+	// 4. Offline `0x40 decrypt --key <kitPath> --object-key <key> <in> <out>` (no server URL/token!).
+	offlineApp, offOut, _ := newTestApp("", "", nil, ts)
+	localDecOut := filepath.Join(t.TempDir(), "decrypted.pdf")
+	if err := offlineApp.Run([]string{"decrypt", "--key", kitPath, "--object-key", objectKey, savedCipherPath, localDecOut}); err != nil {
+		t.Fatalf("offline decrypt failed: %v", err)
+	}
+	gotLocal, err := os.ReadFile(localDecOut)
+	if err != nil {
+		t.Fatalf("read local decrypted file: %v", err)
+	}
+	if !bytes.Equal(gotLocal, plaintext) {
+		t.Fatal("offline decrypted content mismatch")
+	}
+	if !strings.Contains(offOut.String(), wantSHA) {
+		t.Errorf("decrypt output missing sha256 %s:\n%s", wantSHA, offOut.String())
+	}
+
+	// 5. Offline `0x40 decrypt` with wrong object key or wrong PQ key must fail cleanly without leaving output file.
+	badOut := filepath.Join(t.TempDir(), "should-not-exist.pdf")
+	if err := offlineApp.Run([]string{"decrypt", "--key", kitPath, "--object-key", "users/1/wrong.enc", savedCipherPath, badOut}); err == nil {
+		t.Fatal("expected decrypt with wrong object key to fail")
+	}
+	if _, err := os.Stat(badOut); !os.IsNotExist(err) {
+		t.Fatal("failed decrypt must not leave partial output file")
+	}
+
+	_, otherPriv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := offlineApp.Run([]string{"decrypt", "--key", otherPriv.Encode(), "--object-key", objectKey, savedCipherPath, badOut}); err == nil {
+		t.Fatal("expected decrypt with wrong PQ private key to fail")
+	}
+}
+
+func TestVersionsAndRestoreCommands(t *testing.T) {
+	const token = "0x40_pat_versions_test"
+	mock := newMockServer(token)
+	t1 := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 11, 14, 30, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 12, 18, 45, 0, 0, time.UTC)
+
+	v1Data := []byte("contract version 1 original text")
+	v2Data := []byte("contract version 2 revised text with extra clauses")
+	v3Data := []byte("contract version 3 current final")
+
+	file := mock.seedFile("aaaaaaaa-1111-2222-3333-444444444444", "/docs/", "contract.pdf", v3Data, t3)
+	ver1 := mock.seedVersion(file.ID, "11111111-aaaa-bbbb-cccc-000000000001", 1, v1Data, t1)
+	ver2 := mock.seedVersion(file.ID, "11111111-aaaa-bbbb-cccc-000000000002", 2, v2Data, t2)
+
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	app, stdout, _ := newTestApp(srv.URL, token, nil, t3)
+
+	// 1. `0x40 versions /docs/contract.pdf` prints sorted version table.
+	if err := app.Run([]string{"versions", "/docs/contract.pdf"}); err != nil {
+		t.Fatalf("versions command failed: %v", err)
+	}
+	verOut := stdout.String()
+	for _, want := range []string{
+		"ID", "VERSION", "SIZE", "SHA-256", "CREATED",
+		ver1.ID, "v1", ver1.SHA256, "2026-12-10 09:00",
+		ver2.ID, "v2", ver2.SHA256, "2026-12-11 14:30",
+	} {
+		if !strings.Contains(verOut, want) {
+			t.Errorf("versions output missing %q:\n%s", want, verOut)
+		}
+	}
+	if strings.Index(verOut, ver2.ID) > strings.Index(verOut, ver1.ID) {
+		t.Errorf("expected newest version (v2) to appear before older version (v1):\n%s", verOut)
+	}
+
+	// 2. `0x40 restore /docs/contract.pdf <ver1.ID>` restores v1 and prints summary.
+	stdout.Reset()
+	if err := app.Run([]string{"restore", "/docs/contract.pdf", ver1.ID}); err != nil {
+		t.Fatalf("restore command failed: %v", err)
+	}
+	restoreOut := stdout.String()
+	for _, want := range []string{"Restored /docs/contract.pdf", ver1.ID, file.ID, ver1.SHA256} {
+		if !strings.Contains(restoreOut, want) {
+			t.Errorf("restore output missing %q:\n%s", want, restoreOut)
+		}
+	}
+
+	mock.mu.Lock()
+	if mock.lastRestoredFileID != file.ID || mock.lastRestoredVersionID != ver1.ID {
+		t.Errorf("restore API call got (%q, %q), want (%q, %q)", mock.lastRestoredFileID, mock.lastRestoredVersionID, file.ID, ver1.ID)
+	}
+	mock.mu.Unlock()
+
+	// 3. Subsequent `0x40 get` returns the restored v1 plaintext bytes.
+	stdout.Reset()
+	if err := app.Run([]string{"get", "/docs/contract.pdf", "-"}); err != nil {
+		t.Fatalf("get after restore failed: %v", err)
+	}
+	if !bytes.Equal(stdout.Bytes(), v1Data) {
+		t.Errorf("downloaded bytes after restore = %q, want %q", stdout.Bytes(), v1Data)
+	}
+}
+
