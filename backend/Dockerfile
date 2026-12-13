@@ -1,7 +1,10 @@
 # Multi-stage build for 0x40 Cloud v2 Backend
 
-# Stage 1: Build
-FROM golang:1.26-alpine AS builder
+# Stage 1: Build (runs natively on host arch and cross-compiles to target arch)
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /app
 
@@ -12,7 +15,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags '-w -s' -o server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o server ./cmd/server
 
 # Stage 2: Runtime
 FROM alpine:3.21

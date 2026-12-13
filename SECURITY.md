@@ -1,79 +1,116 @@
 # Security Policy — 0x40 Cloud v2
 
-Security is a foundational design goal of **0x40 Cloud v2**. This document describes the cryptographic architecture, authentication and session controls, network isolation, S3 storage security model, operational hardening guidance, and responsible vulnerability disclosure process.
+Security is a foundational design goal of **0x40 Cloud v2**. This document describes the frozen `0X40V2` cryptographic format, `HKDF-SHA256` key separation, honest post-quantum posture, authentication and CSRF defenses, transport/container isolation, S3 storage security model, operational hardening guidance, and responsible vulnerability disclosure process.
 
 ---
 
-## 1. Cryptographic Architecture (Envelope Encryption)
+## 1. Cryptographic Architecture (`0X40V2` & `HKDF-SHA256`)
 
-All files stored by 0x40 Cloud v2 — whether on local disk or in S3-compatible object storage — are encrypted at rest using **AES-256-GCM envelope encryption with chunked streaming**.
+All files and thumbnails stored by 0x40 Cloud v2 — whether on local disk or in S3-compatible object storage — are encrypted at rest using **streaming `AES-256-GCM` envelope encryption**.
 
-### Master Key (KEK)
-* Configured via `ENCRYPTION_KEY` in `.env`.
-* Requires a true **256-bit (32-byte)** random key encoded as either **64 hexadecimal characters** (`openssl rand -hex 32`) or **base64 encoding of 32 raw bytes**.
-* The backend validates `ENCRYPTION_KEY` at startup and refuses to boot if the key is missing, shorter than 256 bits, all zeros, or matches any known weak/default placeholder.
+### Master Key & `HKDF-SHA256` Domain Separation
+* Operators provide a single true **256-bit (32-byte)** random Master Key via `ENCRYPTION_KEY` in `.env`, encoded as **64 hexadecimal characters** (`openssl rand -hex 32`) or **base64 of 32 raw bytes**.
+* The backend validates `ENCRYPTION_KEY` at startup and refuses to boot if the key is missing, shorter than 256 bits, all zeros, or matches any weak placeholder.
+* The raw Master Key is **never reused directly across unrelated primitives**. Instead, `HKDF-SHA256` (RFC 5869, protocol salt `0x40-cloud-v2-hkdf-salt`) derives cryptographically isolated 256-bit subkeys with explicit domain-separation labels:
 
-### Per-File Data Encryption Key (DEK) & Stream Header
-* Every uploaded object receives a freshly generated, cryptographically random **256-bit DEK** (`crypto/rand`).
-* The DEK is wrapped (encrypted) using the Master KEK with AES-256-GCM and stored inside a fixed **128-byte authenticated header** (`HeaderSize = 128`) prepended to the encrypted object.
-* Rotating a file or deleting an object destroys its unique DEK alongside the ciphertext; compromise of one file's DEK cannot decrypt any other file.
+| HKDF Domain Label | Derived Key Purpose |
+| --- | --- |
+| `file-kek` | Master Key-Encrypting-Key (KEK) used to wrap per-file random 256-bit DEKs in `0X40V2` object headers |
+| `totp-secret` | Encrypts user RFC 6238 TOTP 2FA secrets at rest in PostgreSQL (`AES-256-GCM` + contextual AAD) |
+| `backup-pepper` | Secret key for `HMAC-SHA256` hashing of one-time 2FA recovery backup codes |
+| `manifest` | Dedicated key domain for authenticated encrypted metadata and backup manifests |
 
-### Chunked AES-256-GCM & Additional Authenticated Data (AAD)
-* Plaintext streams are split into fixed **64 KiB chunks** (`DefaultChunkSize = 64 * 1024`), each encrypted with AES-256-GCM producing a **16-byte authentication tag** (`GCMTagSize = 16`).
-* Every chunk uses a unique nonce derived/bound to its chunk index, eliminating nonce reuse across multi-gigabyte uploads.
-* **Additional Authenticated Data (AAD)** cryptographically binds both the stream header and every chunk to the object's storage key (`users/<uid>/<uuid>.enc`) and chunk sequence number. Any attempt to reorder, truncate, duplicate, splice, or swap chunks across objects fails GCM tag verification before plaintext is released.
-* **Authenticated Range Decryption (`HTTP 206`)**: Media streaming and partial downloads read the 128-byte header, unwrap the DEK, fetch only the required ciphertext chunks from disk or S3 (`GetRange`), verify every chunk's GCM authentication tag, and stream only the requested byte range — with constant memory overhead.
-* **Integrity Checksum**: Plaintext SHA-256 hashes are calculated during streaming encryption and recorded in metadata.
+### Frozen `0X40V2` Object Stream Format
+Every encrypted object starts with a frozen, self-describing **`0X40V2` header** followed by authenticated ciphertext chunks:
 
-### Sensitive Metadata at Rest
-* Per-user TOTP 2FA secrets are encrypted before database storage using AES-256-GCM with contextual AAD (`EncryptBytes` / `DecryptBytes`).
-* Storage object keys (`ObjectKey`, `ThumbnailKey`) and password/backup-code hashes are marked `json:"-"` and never exposed in API responses.
+* **Fixed 128-Byte Base Header**:
+  * `magic` (`8 B`, offset `0..8`): `0X40V2\x00\x00`
+  * `version` (`2 B`, offset `8..10`): format version (`2`)
+  * `chunk_size` (`4 B`, offset `10..14`): plaintext chunk size (default `65536` / 64 KiB; bounded by 16 MiB safety cap)
+  * `flags` (`2 B`, offset `14..16`): feature bitfield (`bit 0 = FlagE2EE`, `bit 1 = FlagExtHeader`; unknown flags rejected)
+  * `header_nonce` (`12 B`, offset `16..28`): random 96-bit nonce for DEK wrapping
+  * `wrapped_dek` (`48 B`, offset `28..76`): 32-byte random per-file DEK encrypted with `AES-256-GCM` + 16-byte tag
+  * `base_nonce` (`12 B`, offset `76..88`): random 96-bit base nonce combined deterministically with chunk sequence index
+  * `plaintext_size` (`8 B`, offset `88..96`): exact unencrypted file length (prevents silent truncation or trailing-data injection)
+  * `kek_id` (`4 B`, offset `96..100`): `uint32` key-rotation identifier binding the object to the KEK version that wrapped its DEK (enabling non-destructive multi-KEK rotation)
+  * `ext_header_len` (`4 B`, offset `100..104`): `uint32` length of an optional trailing **TLV (`Type || Length || Value`) extension block** (`0` bytes in v2.0, capped at 64 KiB; reserved for hybrid `X25519+ML-KEM-768` KEK encapsulation in v2.3)
+  * `reserved` (`24 B`, offset `104..128`): zero-padded reserved bytes for future compatibility
+* **Full-Header AAD**:
+  * When wrapping the per-file DEK, **all unencrypted header metadata fields** (`version`, `chunk_size`, `flags`, `base_nonce`, `plaintext_size`, `kek_id`, `ext_header_len`, and any TLV extension bytes) together with the opaque object storage key (`users/<uid>/<uuid>.enc`) are bound into the `AES-256-GCM` Additional Authenticated Data (AAD).
+  * Any bit-flip, version downgrade, `kek_id` swap, extension tampering, or cross-object header transplant fails tag verification before the DEK is released.
+
+### Chunked `AES-256-GCM` & Authenticated Range Decryption
+* Plaintext streams are partitioned into fixed **64 KiB chunks** (`DefaultChunkSize = 64 * 1024`), each encrypted with the file's unique DEK and a chunk-specific nonce derived from `base_nonce` + chunk index, producing a **16-byte GCM authentication tag** per chunk.
+* Per-chunk AAD cryptographically binds the object storage key, chunk index, and final-chunk flag — preventing reordering, duplication, truncation, splicing, or cross-file chunk substitution.
+* **Authenticated `HTTP 206 Partial Content` Streaming**: Seeking video/audio or serving range requests parses and authenticates the `0X40V2` header, unwraps the DEK, fetches only the required ciphertext chunks from disk or S3 (`GetRange`), verifies every chunk's GCM tag, and streams only the requested bytes in constant memory.
+* **Plaintext Integrity**: A streaming SHA-256 digest of plaintext is computed during upload and stored in metadata.
+* **Hidden Storage Keys**: `ObjectKey`, `ThumbnailKey`, password hashes, and backup-code digests are marked `json:"-"` and never serialized to API responses.
 
 ---
 
-## 2. Authentication, Session Revocation & 2FA (TOTP)
+## 2. Post-Quantum Cryptography Posture
 
-### Credentials & Cookies
-* Passwords are salted and hashed (bcrypt) and never logged or serialized.
-* Session tokens are signed JWTs (`JWT_SECRET`, minimum 32 characters; installer generates 48 random bytes via `openssl rand -base64 48`) delivered in **`HttpOnly`** cookies to mitigate XSS token theft.
-* `COOKIE_SECURE=auto` (default) automatically sets the `Secure` attribute whenever requests arrive over TLS or behind Caddy with `X-Forwarded-Proto: https`.
+0x40 Cloud takes an honest, standards-based approach to Post-Quantum Cryptography (PQC):
+
+| Protection Layer | Algorithm / Primitive | Status | Practical Guarantee |
+| --- | --- | --- | --- |
+| **In Transit (Client ↔ Caddy)** | `TLS 1.3 X25519MLKEM768` (Go 1.26 / Caddy 2.9 stdlib) | **Active in v2.0** | Hybrid classical + ML-KEM-768 key exchange mitigates Harvest-Now-Decrypt-Later (HNDL) traffic interception when paired with modern browsers/clients. |
+| **At Rest (Symmetric Data)** | `AES-256-GCM` (256-bit DEKs) + `HKDF-SHA256` | **Active in v2.0** | Retains a ~128-bit effective security level against Grover's quantum search algorithm (NIST-recommended symmetric strength). |
+| **At Rest (Hybrid KEK Encapsulation)** | `0X40V2` TLV extension header (`ext_header_len`) | **Hook Frozen in v2.0 → Planned for v2.3** | Authenticated TLV space is frozen in the v2.0 header format so `X25519+ML-KEM-768` hybrid KEK wrapping can be enabled in v2.3 without migrating or breaking existing v2 objects. |
+
+*Note: Server-held symmetric encryption protects against compromised disks, S3 buckets, and passive storage leaks. If the live host itself is compromised while running, an attacker with access to process memory or `.env` can access `ENCRYPTION_KEY`.*
+
+---
+
+## 3. Authentication, 2FA, Session Revocation & Request Hardening
+
+### Credentials, Timing-Oracle Defense & Cookies
+* Passwords are salted and hashed with `bcrypt` and never logged or serialized.
+* **Login Timing-Oracle Defense**: When authentication is attempted for a non-existent user, the backend executes a constant-time dummy `bcrypt` comparison against a precomputed hash so response latency does not leak whether an account exists.
+* **Atomic First-Admin Lock**: Initial system bootstrap acquires a database-level atomic lock/serialized transaction before checking user count and assigning the `admin` role, eliminating race conditions where concurrent first-registration requests could create multiple admins or hijack administrative privileges.
+* Session tokens are signed JWTs (`JWT_SECRET`, minimum 32 characters; `install.sh` generates 48 random bytes via `openssl rand -base64 48`) stored in **`HttpOnly`**, `SameSite` cookies. `COOKIE_SECURE=auto` (default) sets the `Secure` flag whenever TLS or `X-Forwarded-Proto: https` is detected.
+
+### CSRF Protection (`Sec-Fetch-Site` Guard & CORS)
+* All cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) are protected by a **`Sec-Fetch-Site` CSRF guard** that rejects `cross-site` requests from modern browsers, layered on top of strict `CORS` origin allow-listing (`ALLOWED_ORIGINS`) and `SameSite` cookies.
 
 ### Stateful Session Revocation
-* Every login creates a persistent `Session` record in PostgreSQL identified by a UUID stored in the JWT `jti` claim, paired with User-Agent, client IP, and last-used timestamps.
-* Revoked session IDs are tracked in PostgreSQL and cached in **Redis** for immediate enforcement across requests:
+* Every login persists a `Session` record in PostgreSQL keyed by the JWT `jti` UUID alongside client IP, User-Agent, and last-seen metadata.
+* Revoked session IDs are recorded in PostgreSQL and cached in **Redis** for immediate enforcement:
   * **Logout** (`POST /api/auth/logout`) immediately revokes the current session and clears the auth cookie.
-  * **Session Management** (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id`, `DELETE /api/auth/sessions`) lets users inspect active devices and terminate individual or all other sessions instantly.
-  * **Password Change** (`POST /api/auth/change-password`) supports revoking all other active sessions upon credential rotation.
+  * **Session Management** (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/:id`, `DELETE /api/auth/sessions`) lists active sessions and terminates individual or all other sessions instantly.
+  * **Password Change** (`POST /api/auth/change-password`) supports revoking all other active sessions upon credential change.
 
 ### Two-Factor Authentication (TOTP)
-* Standards-compliant **RFC 6238 TOTP** (`POST /api/auth/2fa/setup`, `/verify`, `/disable`) compatible with Authy, 1Password, Bitwarden, Google Authenticator, and hardware-backed authenticator apps.
-* Login with 2FA enabled uses a short-lived `challenge_token` flow (`POST /api/auth/login` -> `POST /api/auth/login/2fa`) before issuing a full session cookie.
-* One-time **recovery backup codes** are generated on enrollment and stored hashed; disabling 2FA requires both the account password and a valid TOTP/backup code.
+* Standards-compliant **RFC 6238 TOTP** (`POST /api/auth/2fa/setup`, `/verify`, `/disable`) with secrets encrypted at rest using the `HKDF-SHA256` `totp-secret` key and contextual AAD.
+* **TOTP Replay Protection**: Validated TOTP time-steps are tracked (via Redis / persistent last-used step) so a previously accepted 6-digit code cannot be replayed within its 30-second window (or skew window).
+* **HMAC-SHA256 Recovery Backup Codes**: One-time recovery codes generated on enrollment are keyed with the HKDF-derived `backup-pepper` via `HMAC-SHA256`, verified in constant time (`hmac.Equal`), and atomically consumed upon first use.
+* Login with 2FA requires completing a short-lived `challenge_token` flow (`POST /api/auth/login` → `POST /api/auth/login/2fa`) before a session cookie is issued; disabling 2FA requires both the account password and a valid TOTP/backup code.
 
 ### Access Control & Registration Lockdown
-* Role-based access control (`admin` / `user`): the first registered account becomes `admin`, with full user quota, account activation/deactivation, and system settings controls under `/api/admin/*`.
-* Public signups can be disabled via `DISABLE_REGISTRATION=true` in `.env`, the `0x40-cloud` Management TUI, or the Admin UI.
+* Role-based access control (`admin` / `user`) protects `/api/admin/*` routes.
+* Public account creation can be disabled via `DISABLE_REGISTRATION=true` in `.env`, the `0x40-cloud` Management TUI, or the Admin UI.
 
 ---
 
-## 3. Rate Limiting & Public Share Protection
+## 4. Rate Limiting & Public Share Protection
 
-* **Rate Limiting**: Authentication endpoints (`/api/auth/login`, `/api/auth/login/2fa`, `/api/auth/register`), public share unlock endpoints, and general API routes enforce rate limits to throttle brute-force, credential stuffing, and enumeration attempts.
+* **Rate Limiting**: Authentication endpoints (`/api/auth/login`, `/api/auth/login/2fa`, `/api/auth/register`), public share unlock endpoints, and general API routes enforce rate limits to throttle brute-force, credential stuffing, and enumeration.
 * **Protected Public Shares**:
   * High-entropy random share tokens.
   * Optional **password protection**: unlocked via `POST /api/public/share/:token/unlock`, issuing a signed `HttpOnly` cookie scoped to that share (`share_access_<token>`).
-  * Optional **expiration timestamps**, **atomic download count limits**, and **preview toggles** (`allow_preview`).
-  * Supports sharing single files or folders (recursive ZIP streaming) while never exposing internal storage paths or other user files.
+  * Optional **expiration timestamps**, **atomic download-count limits**, and **preview toggles** (`allow_preview`).
+  * Supports single files and folders (recursive ZIP streaming) without exposing internal storage keys or unrelated files.
 * **Path Traversal Protection**: All virtual paths, folder names, and filenames are validated and sanitized; storage objects use opaque UUID keys (`users/<uid>/<uuid>.enc`).
 
 ---
 
-## 4. Transport Security & Container Isolation (Caddy 2 + Docker)
+## 5. Transport Security, CSP & Container Isolation (Caddy 2.9 + Docker)
 
-### Caddy 2 Automatic HTTPS & Headers
+### Caddy 2.9 Automatic HTTPS, CSP & Headers
 * Production deployments front all traffic with **Caddy 2.9** (`Caddyfile`).
-* Setting `DOMAIN=cloud.example.com` automatically provisions and renews **Let's Encrypt / ZeroSSL** TLS certificates with modern TLS 1.2 / TLS 1.3 ciphers, HTTP/3 (QUIC), automatic HTTP -> HTTPS redirection, and `Strict-Transport-Security` (HSTS) on HTTPS requests.
+* Setting `DOMAIN=cloud.example.com` automatically provisions and renews **Let's Encrypt / ZeroSSL** TLS certificates with TLS 1.3 (`X25519MLKEM768` hybrid key exchange), HTTP/3 (QUIC), automatic HTTP → HTTPS redirection, and `Strict-Transport-Security` (HSTS) on HTTPS requests.
 * Hardened HTTP response headers applied globally:
+  * **Content-Security-Policy (CSP)**: restricts script, style, frame, object, and base origins (`frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`) to mitigate XSS and clickjacking.
   * `X-Content-Type-Options: nosniff`
   * `X-Frame-Options: DENY`
   * `Referrer-Policy: strict-origin-when-cross-origin`
@@ -82,56 +119,57 @@ All files stored by 0x40 Cloud v2 — whether on local disk or in S3-compatible 
 
 ### Network & Runtime Hardening
 * **Zero Internal Ports Exposed**: In `docker-compose.yml`, PostgreSQL (`0x40-postgres`), Redis (`0x40-redis`), Backend (`0x40-backend`), and Frontend (`0x40-frontend`) communicate exclusively over the isolated `0x40-network` bridge with **no host port bindings**. Only Caddy binds host ports (`80` / `443`).
-* **Database & Cache Auth**: PostgreSQL enforces `scram-sha-256` authentication with a mandatory random `DB_PASSWORD`; Redis requires `--requirepass` with a mandatory random `REDIS_PASSWORD` (and uses `REDISCLI_AUTH` in healthchecks to avoid exposing secrets in process lists).
-* **No Weak Compose Defaults**: `docker-compose.yml` uses `${VAR:?required}` assertions for `DB_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY`, preventing accidental startup with placeholder credentials.
-* **Unprivileged Execution**: Backend runs as non-root UID `1000`; Frontend runs unprivileged Nginx on internal port `8080`.
+* **Database & Cache Authentication**: PostgreSQL enforces `scram-sha-256` with a mandatory random `DB_PASSWORD`; Redis requires `--requirepass` with a mandatory random `REDIS_PASSWORD` and uses `REDISCLI_AUTH` in healthchecks to avoid exposing secrets in process arguments.
+* **No Weak Compose Defaults**: `docker-compose.yml` uses `${VAR:?required}` assertions for `DB_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY`.
+* **Unprivileged Execution**: Backend runs as non-root UID `1000` (`su-exec`); Frontend runs unprivileged Nginx on internal port `8080`.
 * **Host File Permissions**: `install.sh` and the Management TUI enforce `chmod 600 .env` and `chmod 700 ./backend/storage` (owner `1000:1000`).
 
 ---
 
-## 5. S3-Compatible Object Storage Security
+## 6. S3-Compatible Object Storage Security
 
 When `STORAGE_BACKEND=s3` is configured (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud, Selectel, or custom S3):
 
-1. **Encrypted Before Leaving Your Server**: Every file and thumbnail is encrypted with AES-256-GCM envelope encryption by the 0x40 Cloud backend *before* bytes are transmitted to S3. The S3 provider only stores opaque ciphertext under `users/<uid>/<uuid>.enc` keys and never sees plaintext content or original filenames.
+1. **Encrypted Before Leaving Your Server**: Every file and thumbnail is encrypted with `0X40V2` `AES-256-GCM` envelope encryption *before* bytes leave the 0x40 Cloud backend. The S3 provider only stores opaque ciphertext under `users/<uid>/<uuid>.enc` and never sees plaintext content or original filenames.
 2. **Separation of Custody**: Exposure of S3 credentials or a misconfigured bucket alone cannot decrypt stored objects without the Master `ENCRYPTION_KEY` held on the 0x40 Cloud host.
 3. **Recommended S3 Hardening**:
    * **Block all public access** on the target bucket.
    * Use an **HTTPS** endpoint URL (`https://...`) for all remote S3 providers.
-   * Create a **dedicated least-privilege IAM user/token** scoped strictly to the single target bucket (and optional `S3_PREFIX/*`) with only `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`, and `s3:ListBucket` permissions.
-   * Enable bucket versioning or lifecycle rules only if aligned with your retention/deletion policy (remembering that permanent deletes in 0x40 Cloud issue `DeleteObject`).
+   * Create a **dedicated least-privilege IAM user/token** scoped strictly to the target bucket (and optional `S3_PREFIX/*`) with only `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`, and `s3:ListBucket` permissions.
+   * Align bucket versioning or lifecycle rules with your retention policy (permanent deletes in 0x40 Cloud issue `DeleteObject`).
 
 ---
 
-## 6. Operational Hardening Checklist
+## 7. Operational Hardening Checklist
 
 Before exposing an instance to the public internet:
 
-- [ ] Set a real domain in `.env` (`DOMAIN=cloud.example.com`) so Caddy enables automatic HTTPS and `COOKIE_SECURE=auto` enforces `Secure` cookies.
+- [ ] Set a real domain in `.env` (`DOMAIN=cloud.example.com`) so Caddy enables automatic HTTPS (TLS 1.3 + HSTS) and `COOKIE_SECURE=auto` enforces `Secure` cookies.
 - [ ] Verify `.env` permissions are `600` (`chmod 600 .env`) and back up `.env` in an encrypted password manager. **Losing `ENCRYPTION_KEY` makes all encrypted files permanently unrecoverable.**
-- [ ] Register the first account immediately (it becomes `admin`), enroll **2FA (TOTP)**, save backup codes offline, and set `DISABLE_REGISTRATION=true` if this is a private instance.
+- [ ] Pin a stable release tag in `.env` (e.g., `IMAGE_TAG=v2.0.0` or `latest`) rather than `:edge` for production workloads.
+- [ ] Register the first account immediately (atomic admin lock assigns `admin`), enroll **2FA (TOTP)**, store backup codes offline, and set `DISABLE_REGISTRATION=true` for private deployments.
 - [ ] Configure a host firewall (e.g. `ufw`) allowing only SSH and ports `80`/`443` (TCP + UDP 443 for HTTP/3).
-- [ ] Keep Docker images updated (`docker compose pull && docker compose up -d`) and back up both PostgreSQL (`postgres_data`) and your encrypted object storage (`./backend/storage` or S3 bucket).
+- [ ] Keep Docker images patched (`docker compose pull && docker compose up -d`) and regularly back up both PostgreSQL (`postgres_data`) and your encrypted object store (`./backend/storage` or S3 bucket).
 
 ---
 
-## 7. Supported Versions & Vulnerability Disclosure
+## 8. Supported Versions & Vulnerability Disclosure
 
 | Version | Security Updates |
 | --- | --- |
 | **v2.x (current)** | Actively supported |
-| **v1.x** | End of life — upgrade to v2 |
+| **v1.x** | End of life — upgrade to v2.0.0+ |
 
 ### Reporting a Vulnerability
 
 **Please do not report security vulnerabilities in public GitHub issues or pull requests.**
 
-Instead, please report suspected vulnerabilities privately using **GitHub Security Advisories**:
-1. Navigate to the repository's **Security** tab -> **Advisories** -> **Report a vulnerability** (`https://github.com/Dreamer0iQ/0x40-cloud/security/advisories/new`).
+Please report suspected vulnerabilities privately using **GitHub Security Advisories**:
+1. Open the repository's **Security** tab → **Advisories** → **Report a vulnerability** (`https://github.com/Dreamer0iQ/0x40-cloud/security/advisories/new`).
 2. Include:
-   * A clear description of the vulnerability and potential impact.
+   * A clear description of the vulnerability and potential security impact.
    * Step-by-step reproduction instructions, proof-of-concept request/payload, or affected file paths.
-   * Your environment details (commit SHA / Docker image tag, storage backend, deployment topology).
+   * Environment details (release tag / Docker image tag / commit SHA, storage backend, deployment topology).
 
 ### Response Commitments
 * **Acknowledgment**: Within **72 hours** of receiving a report.

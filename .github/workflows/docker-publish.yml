@@ -1,18 +1,23 @@
-name: Test & Publish Docker Images
+name: Publish Edge Docker Images
 
 on:
   push:
-    branches: [ "main", "master" ]
-  pull_request:
-    branches: [ "main", "master" ]
+    branches: ["main"]
   workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
-  test:
-    name: Verify Backend, Management & Frontend
+  verify:
+    name: Verify Before Edge Publish
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,18 +31,19 @@ jobs:
             backend/go.sum
             management/go.sum
 
-      - name: Backend vet & tests
+      - name: Verify backend
         working-directory: ./backend
         run: |
           go vet ./...
           go test -race ./...
+          go build -trimpath -o /tmp/0x40-server ./cmd/server
 
-      - name: Management vet, test & build
+      - name: Verify management
         working-directory: ./management
         run: |
           go vet ./...
           go test -race ./...
-          go build ./...
+          go build -trimpath ./...
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -46,34 +52,56 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/vite-project/package-lock.json
 
-      - name: Frontend install & build
+      - name: Verify frontend
         working-directory: ./frontend/vite-project
         run: |
           npm ci
+          npx tsc -b
           npm run build
 
       - name: Validate shell scripts
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          sh -n backend/entrypoint.sh
 
-  build-and-push:
-    name: Build & Push Docker Images
-    needs: test
-    if: github.event_name != 'pull_request'
+  publish-edge:
+    name: Build & Push Multi-Arch Edge (${{ matrix.component }})
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: backend
+            context: ./backend
+            dockerfile: ./backend/Dockerfile
+            description: 0x40 Cloud v2 Backend (edge)
+          - component: management
+            context: ./management
+            dockerfile: ./management/Dockerfile
+            description: 0x40 Cloud v2 Management TUI (edge)
+          - component: frontend
+            context: ./frontend/vite-project
+            dockerfile: ./frontend/vite-project/Dockerfile
+            description: 0x40 Cloud v2 Frontend (edge)
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Prepare registry image prefix
+      - name: Prepare registry prefix and short SHA
         run: |
-          echo "IMAGE_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          echo "IMAGE_PREFIX=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -82,50 +110,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Backend
+      - name: Build and push multi-arch edge image
         uses: docker/build-push-action@v6
         with:
-          context: ./backend
-          file: ./backend/Dockerfile
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
           push: true
+          # Intentionally publishes :edge and :sha-<short> only — never clobbers stable :latest.
           tags: |
-            ghcr.io/${{ env.IMAGE_NAME }}/backend:latest
-            ghcr.io/${{ env.IMAGE_NAME }}/backend:sha-${{ github.sha }}
-          cache-from: type=gha,scope=backend
-          cache-to: type=gha,mode=max,scope=backend
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:edge
+            ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:sha-${{ env.SHORT_SHA }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
           labels: |
             org.opencontainers.image.source=${{ github.event.repository.html_url }}
-            org.opencontainers.image.description=0x40 Cloud v2 Backend
-            org.opencontainers.image.licenses=MIT
-
-      - name: Build and push Management TUI
-        uses: docker/build-push-action@v6
-        with:
-          context: ./management
-          file: ./management/Dockerfile
-          push: true
-          tags: |
-            ghcr.io/${{ env.IMAGE_NAME }}/management:latest
-            ghcr.io/${{ env.IMAGE_NAME }}/management:sha-${{ github.sha }}
-          cache-from: type=gha,scope=management
-          cache-to: type=gha,mode=max,scope=management
-          labels: |
-            org.opencontainers.image.source=${{ github.event.repository.html_url }}
-            org.opencontainers.image.description=0x40 Cloud v2 Management TUI
-            org.opencontainers.image.licenses=MIT
-
-      - name: Build and push Frontend
-        uses: docker/build-push-action@v6
-        with:
-          context: ./frontend/vite-project
-          file: ./frontend/vite-project/Dockerfile
-          push: true
-          tags: |
-            ghcr.io/${{ env.IMAGE_NAME }}/frontend:latest
-            ghcr.io/${{ env.IMAGE_NAME }}/frontend:sha-${{ github.sha }}
-          cache-from: type=gha,scope=frontend
-          cache-to: type=gha,mode=max,scope=frontend
-          labels: |
-            org.opencontainers.image.source=${{ github.event.repository.html_url }}
-            org.opencontainers.image.description=0x40 Cloud v2 Frontend
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT

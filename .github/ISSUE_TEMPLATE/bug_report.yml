@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a reproducible bug or unexpected behavior in 0x40 Cloud
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+        **Security notice:** If you believe you found a security vulnerability, **do not open a public issue** — please report it privately via [GitHub Security Advisories](https://github.com/Dreamer0iQ/0x40-cloud/security/advisories/new) (see [SECURITY.md](https://github.com/Dreamer0iQ/0x40-cloud/blob/main/SECURITY.md)).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise summary of what went wrong.
+      placeholder: Describe the bug clearly...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal step-by-step instructions to reproduce the issue.
+      placeholder: |
+        1. Navigate to '...'
+        2. Upload/click '...'
+        3. Observe error '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what actually happened?
+      placeholder: |
+        **Expected:** ...
+        **Actual:** ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version / Image Tag / Commit SHA
+      description: Release tag (e.g., `v2.0.0`), Docker image tag (`:latest`, `:edge`, `:sha-...`), or commit hash.
+      placeholder: v2.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: storage_backend
+    attributes:
+      label: Storage Backend
+      description: Which `STORAGE_BACKEND` configuration is affected?
+      options:
+        - local
+        - s3 (AWS S3)
+        - s3 (Cloudflare R2)
+        - s3 (MinIO)
+        - s3 (Backblaze B2)
+        - s3 (Yandex Cloud)
+        - s3 (Selectel)
+        - s3 (Custom S3-compatible)
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Deployment Environment
+      description: OS, CPU architecture (`amd64` / `arm64`), Docker & Compose versions, Caddy HTTPS vs HTTP, and browser (if UI-related).
+      placeholder: |
+        - OS & Arch: Ubuntu 24.04 (linux/amd64)
+        - Docker / Compose: Docker 27.x / Compose v2.x
+        - Mode: Caddy Auto-HTTPS (DOMAIN=cloud.example.com)
+        - Browser: Firefox 135 / Chrome 133
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Paste relevant output from `docker compose logs backend caddy` or browser console. **Redact all secrets (`ENCRYPTION_KEY`, `JWT_SECRET`, `DB_PASSWORD`, `REDIS_PASSWORD`, S3 keys)!**
+      render: shell
+    validations:
+      required: false
