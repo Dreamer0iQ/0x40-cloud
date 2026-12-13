@@ -3,14 +3,17 @@ import styles from './StorageWidget.module.scss';
 import { fileService } from '../../services/fileService';
 import type { StorageStats } from '../../types/file';
 
+interface StorageWidgetProps {
+    refreshTrigger?: number;
+}
 
-export default function StorageWidget() {
+export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
     const [stats, setStats] = useState<StorageStats | null>(null);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
         loadStats();
-    }, []);
+    }, [refreshTrigger]);
 
     const loadStats = async () => {
         try {
@@ -39,22 +42,32 @@ export default function StorageWidget() {
     if (!stats) return null;
 
     const total = stats.total_used;
-
     const limit = stats.limit || 10 * 1024 * 1024 * 1024; // Fallback to 10GB if zero
 
     const segments = [
         { key: 'images', label: 'Images', size: stats.image_size, color: '#0060FF' },
         { key: 'videos', label: 'Videos', size: stats.video_size, color: '#a18cd1' },
+        { key: 'audio', label: 'Audio', size: stats.audio_size || 0, color: '#F59E0B' },
         { key: 'docs', label: 'Documents', size: stats.doc_size, color: '#34C759' },
         { key: 'other', label: 'Other', size: stats.other_size, color: '#808080' },
     ];
 
     const activeSegments = segments.filter(s => s.size > 0);
+    const backendLabel = stats.storage_backend
+        ? stats.storage_backend.toLowerCase() === 's3'
+            ? 'S3 Storage'
+            : 'Local'
+        : null;
 
     return (
         <div className={styles.container}>
             <div className={styles.header}>
-                <h3>Storage</h3>
+                <div className={styles.titleRow}>
+                    <h3>Storage</h3>
+                    {backendLabel && (
+                        <span className={styles.backendPill}>{backendLabel}</span>
+                    )}
+                </div>
                 <div className={styles.usageText}>
                     <span>{formatSize(total)}</span> of {formatSize(limit)} used
                 </div>
@@ -66,7 +79,7 @@ export default function StorageWidget() {
                         key={segment.key}
                         className={styles.segment}
                         style={{
-                            width: `${(segment.size / limit) * 100}%`,
+                            width: `${Math.min(100, (segment.size / limit) * 100)}%`,
                             backgroundColor: segment.color
                         }}
                     />

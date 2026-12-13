@@ -1,7 +1,13 @@
+export type UserRole = 'admin' | 'user';
+
 export interface User {
     id: number;
     username: string;
     email: string;
+    role: UserRole;
+    is_active: boolean;
+    storage_limit: number;
+    totp_enabled: boolean;
     created_at: string;
 }
 
@@ -18,6 +24,75 @@ export interface LoginRequest {
 }
 
 export interface AuthResponse {
-    token: string;
+    token?: string;
     user: User;
+}
+
+export interface LoginResult {
+    user?: User;
+    requires_2fa?: boolean;
+    challenge_token?: string;
+}
+
+export interface SessionInfo {
+    id: string;
+    user_agent: string;
+    ip_address: string;
+    last_used_at: string;
+    created_at: string;
+    expires_at: string;
+    is_current: boolean;
+}
+
+export interface Setup2FAResponse {
+    secret: string;
+    otpauth_url: string;
+}
+
+export interface Verify2FAResponse {
+    enabled: boolean;
+    backup_codes: string[];
+}
+
+export interface AdminStats {
+    total_users: number;
+    active_users: number;
+    total_files: number;
+    total_used_bytes: number;
+    storage_backend: 'local' | 's3' | string;
+    storage_info?: Record<string, unknown>;
+    physical_total: number;
+    physical_free: number;
+}
+
+export interface AdminUserInfo {
+    id: number;
+    username: string;
+    email: string;
+    role: UserRole;
+    is_active: boolean;
+    totp_enabled: boolean;
+    storage_limit: number;
+    effective_limit: number;
+    used_bytes: number;
+    file_count: number;
+    created_at: string;
+}
+
+export interface UpdateAdminUserRequest {
+    storage_limit?: number;
+    role?: UserRole;
+    is_active?: boolean;
+}
+
+export interface SystemSettings {
+    disable_registration: boolean;
+    default_storage_limit: number;
+    max_upload_size: number;
+}
+
+export interface UpdateSystemSettingsRequest {
+    disable_registration?: boolean;
+    default_storage_limit?: number;
+    max_upload_size?: number;
 }

@@ -3,15 +3,15 @@ import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import styles from './recommendations.module.scss';
 import FileContextMenu from '../fileContextMenu/fileContextMenu';
-import FilePreview from '../filePreview/filePreview';
+import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
 import LogoMonochrome from '../Logo/LogoMonochrome';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 
 interface RecommendationsProps {
     title?: string;
     refreshTrigger?: number;
-    limit?: number; // Количество файлов для отображения
-    type?: 'recent' | 'suggested' | 'images'; // Тип: недавние, рекомендованные или изображения
+    limit?: number;
+    type?: 'recent' | 'suggested' | 'images';
 }
 
 interface FileThumbnailProps {
@@ -19,52 +19,41 @@ interface FileThumbnailProps {
     getFileIcon: (extension: string) => React.ReactNode;
 }
 
-const FileThumbnail = ({ file, getFileIcon }: FileThumbnailProps) => {
-    const [imageUrl, setImageUrl] = useState<string | null>(null);
+const IMAGE_THUMB_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif']);
 
-    const isImage = (filename: string) => {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext || '');
-    };
+const FileThumbnail = ({ file, getFileIcon }: FileThumbnailProps) => {
+    const [thumbFailed, setThumbFailed] = useState(false);
 
     useEffect(() => {
-        let active = true;
-        const loadThumbnail = async () => {
-            if (isImage(file.original_name)) {
-                try {
-                    // Skip large files for thumbnails to save bandwidth/memory
-                    if (file.size > 10 * 1024 * 1024) return;
+        setThumbFailed(false);
+    }, [file.id, file.has_thumbnail]);
 
-                    const blob = await fileService.previewFile(file.id);
-                    if (active) {
-                        const url = URL.createObjectURL(blob);
-                        setImageUrl(url);
-                    }
-                } catch (err) {
-                    console.error('Failed to load thumbnail:', err);
-                }
-            }
-        };
+    const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
+    const isWebImage = IMAGE_THUMB_EXTS.has(ext) || file.mime_type.startsWith('image/');
 
-        loadThumbnail();
+    const src = file.has_thumbnail
+        ? fileService.getThumbnailUrl(file.id)
+        : isWebImage && file.size <= 10 * 1024 * 1024
+            ? fileService.getStreamUrl(file.id)
+            : null;
 
-        return () => {
-            active = false;
-            if (imageUrl) URL.revokeObjectURL(imageUrl);
-        };
-    }, [file.id, file.original_name, file.size]);
-
-    if (imageUrl) {
+    if (src && !thumbFailed) {
         return (
             <div className={styles.iconWrapper} style={{ padding: 0, overflow: 'hidden' }}>
-                <img src={imageUrl} alt={file.original_name} className={styles.thumbnailImage} />
+                <img
+                    src={src}
+                    alt={file.original_name}
+                    loading="lazy"
+                    className={styles.thumbnailImage}
+                    onError={() => setThumbFailed(true)}
+                />
             </div>
         );
     }
 
     const getFileExtension = (filename: string): string => {
-        const ext = filename.split('.').pop();
-        return ext ? ext.toUpperCase() : 'FILE';
+        const e = filename.split('.').pop();
+        return e ? e.toUpperCase() : 'FILE';
     };
 
     return getFileIcon(getFileExtension(file.original_name));
@@ -80,28 +69,26 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
 
     useEffect(() => {
         loadRecentFiles();
-    }, [refreshTrigger, limit, type]); 
+    }, [refreshTrigger, limit, type]);
 
     const loadRecentFiles = async () => {
         try {
             setLoading(true);
-            let files: FileMetadata[] = [];
+            let loadedFiles: FileMetadata[] = [];
             if (type === 'suggested') {
-                files = await fileService.getSuggestedFiles(limit);
+                loadedFiles = await fileService.getSuggestedFiles(limit);
             } else if (type === 'images') {
-                files = await fileService.getImages(limit);
+                loadedFiles = await fileService.getImages(limit);
             } else {
-                files = await fileService.getRecentFiles(limit);
+                loadedFiles = await fileService.getRecentFiles(limit);
             }
-            setFiles(files);
+            setFiles(loadedFiles);
         } catch (error) {
             console.error('Failed to load files:', error);
         } finally {
             setLoading(false);
         }
     };
-
-
 
     const getTimeAgo = (dateString: string): string => {
         const date = new Date(dateString);
@@ -129,9 +116,9 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     };
 
     const handlePreview = (file: FileMetadata) => {
-        // 50 MB limit
-        if (file.size > 50 * 1024 * 1024) {
-            if (confirm(`File is too large for preview (${fileService.formatFileSize(file.size)}). Download instead?`)) {
+        // Streamable formats (video, audio, images, PDF) stream directly with HTTP Range 206 - no size limit!
+        if (!isStreamableFile(file.original_name, file.mime_type) && file.size > 25 * 1024 * 1024) {
+            if (confirm(`File is large for document preview (${fileService.formatFileSize(file.size)}). Download instead?`)) {
                 handleDownload(file);
             }
             return;
@@ -182,9 +169,8 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
 
         try {
             await fileService.renameFile(fileId, newFileName.trim());
-            console.log('✅ File renamed successfully');
             setRenamingFileId(null);
-            await loadRecentFiles(); // Обновляем список
+            await loadRecentFiles();
         } catch (error) {
             console.error('Failed to rename file:', error);
             alert('Failed to rename file');
@@ -213,6 +199,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                 );
             case 'XLS':
             case 'XLSX':
+            case 'CSV':
                 return (
                     <div className={styles.iconWrapper}>
                         <svg width="48" height="48" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -230,6 +217,36 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                         <span className={styles.fileExtension}>{ext}</span>
                     </div>
                 );
+            case 'MP3':
+            case 'WAV':
+            case 'FLAC':
+            case 'OGG':
+            case 'M4A':
+            case 'AAC':
+            case 'OPUS':
+                return (
+                    <div className={styles.iconWrapper}>
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#F59E0B" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M9 18V5l12-2v13" />
+                            <circle cx="6" cy="18" r="3" />
+                            <circle cx="18" cy="16" r="3" />
+                        </svg>
+                        <span className={styles.fileExtension}>{ext}</span>
+                    </div>
+                );
+            case 'MP4':
+            case 'WEBM':
+            case 'MOV':
+            case 'MKV':
+            case 'AVI':
+                return (
+                    <div className={styles.iconWrapper}>
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#a18cd1" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                            <polygon points="5 3 19 12 5 21 5 3" />
+                        </svg>
+                        <span className={styles.fileExtension}>{ext}</span>
+                    </div>
+                );
             default:
                 return (
                     <div className={styles.iconWrapper}>
@@ -242,7 +259,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         }
     };
 
-    if (files.length === 0) {
+    if (!loading && files.length === 0) {
         if (type === 'suggested') return null;
 
         return (
@@ -312,7 +329,9 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                             autoFocus
                                         />
                                     ) : (
-                                        <div className={styles.fileName}>{file.original_name.slice(0, 30)}{file.original_name.length > 30 ? '...' : ''}</div>
+                                        <div className={styles.fileName} title={file.original_name}>
+                                            {file.original_name.slice(0, 30)}{file.original_name.length > 30 ? '...' : ''}
+                                        </div>
                                     )}
                                     <div className={styles.fileTime}>{getTimeAgo(file.created_at)}</div>
                                 </div>

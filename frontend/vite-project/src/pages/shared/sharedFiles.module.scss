@@ -1,46 +1,91 @@
 .wrapper {
     min-height: 100vh;
-    background-color: var(--bg-primary);
+    background-color: var(--bg-secondary);
 }
 
 .container {
-    padding: 24px;
+    padding: 32px;
     width: 100%;
-    margin-top: 60px;
+    max-width: 1200px;
+    margin-top: 70px;
 
     @media (max-width: 768px) {
-        margin-top: 0;
+        margin-top: 60px;
         padding: 16px;
     }
+}
+
+.pageHeader {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 24px;
 }
 
 .title {
     font-size: 24px;
     font-weight: 600;
-    margin-bottom: 24px;
+    margin: 0;
     color: var(--text-primary);
+}
+
+.countBadge {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    padding: 3px 10px;
+    border-radius: 999px;
 }
 
 .empty {
     text-align: center;
-    padding: 40px;
+    padding: 64px 24px;
     color: var(--text-secondary);
+    background-color: var(--bg-primary);
+    border: 1px solid var(--border-primary);
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+
+    svg {
+        color: var(--text-muted);
+    }
+
+    p {
+        color: var(--text-primary);
+        font-size: 16px;
+        font-weight: 500;
+        margin: 0;
+    }
+
+    span {
+        font-size: 14px;
+        color: var(--text-tertiary);
+    }
 }
 
 .list {
-    background-color: var(--bg-secondary);
-    border-radius: 12px;
+    background-color: var(--bg-primary);
+    border: 1px solid var(--border-primary);
+    border-radius: 14px;
     overflow: hidden;
 }
 
 .header {
     display: grid;
-    grid-template-columns: 2fr 1fr 1fr 1.5fr;
-    padding: 16px 24px;
-    background-color: rgba(0, 0, 0, 0.05);
+    grid-template-columns: 2.4fr 0.9fr 1fr 1.6fr;
+    padding: 14px 24px;
+    background-color: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-secondary);
     font-weight: 600;
-    font-size: 14px;
-    color: var(--text-secondary);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--text-tertiary);
 
     @media (max-width: 768px) {
         display: none;
@@ -49,10 +94,11 @@
 
 .item {
     display: grid;
-    grid-template-columns: 2fr 1fr 1fr 1.5fr;
+    grid-template-columns: 2.4fr 0.9fr 1fr 1.6fr;
     padding: 16px 24px;
     align-items: center;
-    border-bottom: 1px solid var(--border-color);
+    gap: 12px;
+    border-bottom: 1px solid var(--border-primary);
     transition: background-color 0.2s;
 
     &:last-child {
@@ -60,84 +106,224 @@
     }
 
     &:hover {
-        background-color: rgba(0, 0, 0, 0.02);
+        background-color: var(--bg-hover);
     }
 
     @media (max-width: 768px) {
         display: flex;
         flex-direction: column;
         align-items: flex-start;
-        gap: 12px;
+        gap: 10px;
         padding: 16px;
-        background-color: var(--bg-secondary);
-        border: 1px solid var(--border-color);
-        border-radius: 8px;
-        margin-bottom: 12px;
-
-        &:last-child {
-            margin-bottom: 0;
-            border-bottom: 1px solid var(--border-color);
-        }
     }
 }
 
-.name {
+.nameCell {
     display: flex;
     align-items: center;
-    gap: 12px;
-    font-weight: 500;
-    color: var(--text-primary);
+    gap: 10px;
+    min-width: 0;
+}
 
-    svg {
-        color: var(--accent-color);
-    }
+.itemName {
+    font-weight: 500;
+    font-size: 14px;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.typeBadge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+}
+
+.fileBadge {
+    background: rgba(0, 96, 255, 0.14);
+    color: var(--accent-primary);
+}
+
+.folderBadge {
+    background: rgba(255, 215, 0, 0.14);
+    color: #EAB308;
+}
+
+.lockBadge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    padding: 3px 6px;
+    border-radius: 6px;
+    flex-shrink: 0;
+}
+
+.metaCell {
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.expiredText {
+    color: var(--accent-error);
 }
 
 .actions {
     display: flex;
-    gap: 12px;
+    gap: 8px;
+    flex-wrap: wrap;
 
     @media (max-width: 768px) {
         width: 100%;
-        margin-top: 8px;
-        justify-content: space-between;
+        margin-top: 6px;
 
         button {
             flex: 1;
-            text-align: center;
             justify-content: center;
         }
     }
 }
 
-.linkBtn {
-    padding: 8px 16px;
+.linkBtn,
+.qrBtn {
+    padding: 7px 12px;
     border-radius: 8px;
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border-secondary);
     background-color: transparent;
     cursor: pointer;
-    font-size: 14px;
+    font-size: 13px;
+    font-weight: 500;
     transition: all 0.2s;
     color: var(--text-primary);
-    padding-left: 0;
 
     &:hover {
-        background-color: var(--bg-primary);
-        border-color: var(--accent-color);
+        background-color: var(--bg-tertiary);
+        border-color: var(--accent-primary);
+        color: var(--accent-primary);
     }
 }
 
 .revokeBtn {
-    padding: 8px 16px;
+    padding: 7px 12px;
     border-radius: 8px;
-    border: none;
-    background-color: rgba(255, 77, 79, 0.1);
-    color: #ff4d4f;
+    border: 1px solid rgba(255, 59, 48, 0.25);
+    background-color: rgba(255, 59, 48, 0.1);
+    color: var(--accent-error);
     cursor: pointer;
-    font-size: 14px;
+    font-size: 13px;
+    font-weight: 500;
     transition: all 0.2s;
 
     &:hover {
-        background-color: rgba(255, 77, 79, 0.2);
+        background-color: rgba(255, 59, 48, 0.2);
+        border-color: var(--accent-error);
+    }
+}
+
+/* QR Modal */
+.qrOverlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(5px);
+    z-index: 1050;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.qrModal {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 16px;
+    padding: 24px;
+    width: 100%;
+    max-width: 380px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+}
+
+.qrModalHeader {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+
+    h3 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    button {
+        background: none;
+        border: none;
+        color: var(--text-secondary);
+        cursor: pointer;
+        padding: 4px;
+        border-radius: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+
+        &:hover {
+            background: var(--bg-tertiary);
+            color: var(--text-primary);
+        }
+    }
+}
+
+.qrBox {
+    background: #ffffff;
+    padding: 14px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.qrLinkRow {
+    width: 100%;
+    display: flex;
+    gap: 8px;
+
+    input {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border-secondary);
+        background: var(--bg-primary);
+        color: var(--text-primary);
+        font-size: 12px;
+        outline: none;
+    }
+
+    button {
+        padding: 8px 14px;
+        border-radius: 8px;
+        border: none;
+        background: var(--accent-primary);
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+
+        &:hover {
+            background: var(--accent-primary-hover);
+        }
     }
 }

@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
@@ -20,7 +20,7 @@ const (
 )
 
 const (
-	// TTL для активности пользователя - 90 дней
+	// ActivityTTL is the retention period for user file activity in Redis (90 days).
 	ActivityTTL = 90 * 24 * time.Hour
 )
 
@@ -29,14 +29,17 @@ type ActivityService struct {
 	fileRepo *repositories.FileRepository
 }
 
-func NewActivityService(redis *redis.Client, fileRepo *repositories.FileRepository) *ActivityService {
+func NewActivityService(redisClient *redis.Client, fileRepo *repositories.FileRepository) *ActivityService {
 	return &ActivityService{
-		redis:    redis,
+		redis:    redisClient,
 		fileRepo: fileRepo,
 	}
 }
 
 func (s *ActivityService) RecordActivity(ctx context.Context, userID uint, fileID uuid.UUID, activityType ActivityType) error {
+	if s.redis == nil {
+		return nil
+	}
 	key := fmt.Sprintf("user:%d:file_%s", userID, activityType)
 	timestamp := float64(time.Now().Unix())
 
@@ -51,7 +54,7 @@ func (s *ActivityService) RecordActivity(ctx context.Context, userID uint, fileI
 		return fmt.Errorf("failed to set TTL: %w", err)
 	}
 
-	if err := s.redis.ZRemRangeByRank(ctx, key, 0, -6).Err(); err != nil {
+	if err := s.redis.ZRemRangeByRank(ctx, key, 0, -21).Err(); err != nil {
 		return fmt.Errorf("failed to trim activity: %w", err)
 	}
 
@@ -59,6 +62,9 @@ func (s *ActivityService) RecordActivity(ctx context.Context, userID uint, fileI
 }
 
 func (s *ActivityService) GetRecentActivity(ctx context.Context, userID uint, activityType ActivityType, limit int) ([]models.File, error) {
+	if s.redis == nil {
+		return []models.File{}, nil
+	}
 	key := fmt.Sprintf("user:%d:file_%s", userID, activityType)
 
 	fileIDs, err := s.redis.ZRevRange(ctx, key, 0, int64(limit-1)).Result()
@@ -74,7 +80,7 @@ func (s *ActivityService) GetRecentActivity(ctx context.Context, userID uint, ac
 	for _, idStr := range fileIDs {
 		id, err := uuid.Parse(idStr)
 		if err != nil {
-			continue // Пропускаем невалидные UUID
+			continue
 		}
 		uuids = append(uuids, id)
 	}
@@ -84,7 +90,7 @@ func (s *ActivityService) GetRecentActivity(ctx context.Context, userID uint, ac
 		return nil, fmt.Errorf("failed to get files: %w", err)
 	}
 
-	fileMap := make(map[uuid.UUID]*models.File)
+	fileMap := make(map[uuid.UUID]*models.File, len(files))
 	for i := range files {
 		fileMap[files[i].ID] = &files[i]
 	}
@@ -100,6 +106,9 @@ func (s *ActivityService) GetRecentActivity(ctx context.Context, userID uint, ac
 }
 
 func (s *ActivityService) GetSuggestedFiles(ctx context.Context, userID uint, limit int) ([]models.File, error) {
+	if s.redis == nil {
+		return []models.File{}, nil
+	}
 	viewKey := fmt.Sprintf("user:%d:file_%s", userID, ActivityView)
 	downloadKey := fmt.Sprintf("user:%d:file_%s", userID, ActivityDownload)
 
@@ -108,12 +117,14 @@ func (s *ActivityService) GetSuggestedFiles(ctx context.Context, userID uint, li
 
 	scoreMap := make(map[string]float64)
 	for _, z := range views {
-		fileID := z.Member.(string)
-		scoreMap[fileID] = z.Score
+		if fileID, ok := z.Member.(string); ok {
+			scoreMap[fileID] = z.Score
+		}
 	}
 	for _, z := range downloads {
-		fileID := z.Member.(string)
-		scoreMap[fileID] += z.Score + 1000000 // Смещаем вверх downloads
+		if fileID, ok := z.Member.(string); ok {
+			scoreMap[fileID] += z.Score + 1000000
+		}
 	}
 
 	type scoredFile struct {
@@ -156,11 +167,28 @@ func (s *ActivityService) GetSuggestedFiles(ctx context.Context, userID uint, li
 		return nil, fmt.Errorf("failed to get files: %w", err)
 	}
 
-	return files, nil
+	fileMap := make(map[uuid.UUID]*models.File, len(files))
+	for i := range files {
+		fileMap[files[i].ID] = &files[i]
+	}
+
+	ordered := make([]models.File, 0, len(uuids))
+	for _, id := range uuids {
+		if f, ok := fileMap[id]; ok {
+			ordered = append(ordered, *f)
+		}
+	}
+
+	return ordered, nil
 }
 
 func (s *ActivityService) GetActivityStats(ctx context.Context, userID uint) (map[string]int64, error) {
 	stats := make(map[string]int64)
+	if s.redis == nil {
+		stats["views"] = 0
+		stats["downloads"] = 0
+		return stats, nil
+	}
 
 	viewKey := fmt.Sprintf("user:%d:file_%s", userID, ActivityView)
 	downloadKey := fmt.Sprintf("user:%d:file_%s", userID, ActivityDownload)
@@ -182,6 +210,9 @@ func (s *ActivityService) GetActivityStats(ctx context.Context, userID uint) (ma
 }
 
 func (s *ActivityService) CleanOldActivity(ctx context.Context, userID uint, olderThan time.Duration) error {
+	if s.redis == nil {
+		return nil
+	}
 	timestamp := float64(time.Now().Add(-olderThan).Unix())
 
 	viewKey := fmt.Sprintf("user:%d:file_%s", userID, ActivityView)

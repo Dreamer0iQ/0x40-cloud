@@ -1,4 +1,4 @@
-module github.com/bhop_dynasty/0x40-cloud/management
+module github.com/Dreamer0iQ/0x40-cloud/management
 
 go 1.21
 

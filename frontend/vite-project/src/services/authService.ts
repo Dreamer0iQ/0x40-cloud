@@ -1,19 +1,52 @@
 import api from '../api/axios';
-import type { RegisterRequest, LoginRequest, User } from '../types/auth';
+import type {
+    RegisterRequest,
+    LoginRequest,
+    LoginResult,
+    User,
+    SessionInfo,
+    Setup2FAResponse,
+    Verify2FAResponse,
+} from '../types/auth';
+
+export const USER_UPDATED_EVENT = '0x40-user-updated';
+
+const notifyUserUpdated = (user: User | null) => {
+    window.dispatchEvent(new CustomEvent(USER_UPDATED_EVENT, { detail: user }));
+};
 
 export const authService = {
     register: async (data: RegisterRequest): Promise<User> => {
         const response = await api.post<{ user: User }>('/auth/register', data);
+        authService.setCachedUser(response.data.user);
         return response.data.user;
     },
 
-    login: async (data: LoginRequest): Promise<User> => {
-        const response = await api.post<{ user: User }>('/auth/login', data);
+    login: async (data: LoginRequest): Promise<LoginResult> => {
+        const response = await api.post<LoginResult>('/auth/login', data);
+        if (response.data.user) {
+            authService.setCachedUser(response.data.user);
+        }
+        return response.data;
+    },
+
+    login2FA: async (challenge_token: string, code: string): Promise<User> => {
+        const response = await api.post<{ user: User }>('/auth/login/2fa', {
+            challenge_token,
+            code,
+        });
+        authService.setCachedUser(response.data.user);
         return response.data.user;
+    },
+
+    getRegistrationStatus: async (): Promise<{ disabled: boolean }> => {
+        const response = await api.get<{ disabled: boolean }>('/auth/registration-status');
+        return response.data;
     },
 
     getMe: async (): Promise<User> => {
         const response = await api.get<User>('/auth/me');
+        authService.setCachedUser(response.data);
         return response.data;
     },
 
@@ -23,8 +56,51 @@ export const authService = {
         } catch (error) {
             console.error('Logout error:', error);
         }
-        // Clear any cached user data
-        sessionStorage.removeItem('user');
+        authService.clearCachedUser();
+    },
+
+    changePassword: async (
+        current_password: string,
+        new_password: string,
+        revoke_other_sessions?: boolean
+    ): Promise<{ message: string }> => {
+        const response = await api.post<{ message: string }>('/auth/change-password', {
+            current_password,
+            new_password,
+            revoke_other_sessions,
+        });
+        return response.data;
+    },
+
+    getSessions: async (): Promise<SessionInfo[]> => {
+        const response = await api.get<{ sessions: SessionInfo[] }>('/auth/sessions');
+        return response.data.sessions || [];
+    },
+
+    revokeSession: async (sessionId: string): Promise<void> => {
+        await api.delete(`/auth/sessions/${encodeURIComponent(sessionId)}`);
+    },
+
+    revokeOtherSessions: async (): Promise<void> => {
+        await api.delete('/auth/sessions');
+    },
+
+    setup2FA: async (): Promise<Setup2FAResponse> => {
+        const response = await api.post<Setup2FAResponse>('/auth/2fa/setup');
+        return response.data;
+    },
+
+    verify2FA: async (code: string): Promise<Verify2FAResponse> => {
+        const response = await api.post<Verify2FAResponse>('/auth/2fa/verify', { code });
+        return response.data;
+    },
+
+    disable2FA: async (password: string, code: string): Promise<{ enabled: boolean }> => {
+        const response = await api.post<{ enabled: boolean }>('/auth/2fa/disable', {
+            password,
+            code,
+        });
+        return response.data;
     },
 
     isAuthenticated: async (): Promise<boolean> => {
@@ -37,16 +113,21 @@ export const authService = {
     },
 
     getCachedUser: (): User | null => {
-        const userStr = sessionStorage.getItem('user');
-        return userStr ? JSON.parse(userStr) : null;
+        try {
+            const userStr = sessionStorage.getItem('user');
+            return userStr ? (JSON.parse(userStr) as User) : null;
+        } catch {
+            return null;
+        }
     },
 
     setCachedUser: (user: User) => {
         sessionStorage.setItem('user', JSON.stringify(user));
+        notifyUserUpdated(user);
     },
 
     clearCachedUser: () => {
         sessionStorage.removeItem('user');
+        notifyUserUpdated(null);
     },
 };
-

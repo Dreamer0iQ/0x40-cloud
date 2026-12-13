@@ -1,59 +1,104 @@
 import { useState, useEffect } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import { shareService } from '../../services/shareService';
+import type { SharedFile } from '../../services/shareService';
 import styles from './shareModal.module.scss';
 import type { FileMetadata } from '../../types/file';
+import { useToast } from '../../contexts/toastContext';
 
 interface ShareModalProps {
     isOpen: boolean;
     onClose: () => void;
-    file: FileMetadata | null;
+    file?: FileMetadata | null;
+    folderPath?: string | null;
+    folderName?: string | null;
 }
 
-export default function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
+type ExpiryPreset = '1h' | '24h' | '7d' | '30d' | 'never';
+
+const EXPIRY_OPTIONS: Array<{ key: ExpiryPreset; label: string; hours: number | null }> = [
+    { key: '1h', label: '1h', hours: 1 },
+    { key: '24h', label: '24h', hours: 24 },
+    { key: '7d', label: '7d', hours: 24 * 7 },
+    { key: '30d', label: '30d', hours: 24 * 30 },
+    { key: 'never', label: 'Never', hours: null },
+];
+
+export default function ShareModal({ isOpen, onClose, file, folderPath, folderName }: ShareModalProps) {
     const [loading, setLoading] = useState(false);
+    const [password, setPassword] = useState('');
+    const [showPassword, setShowPassword] = useState(false);
     const [downloadLimit, setDownloadLimit] = useState<string>('');
-    const [expiresIn, setExpiresIn] = useState<string>(''); // in hours
+    const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('never');
+    const [allowPreview, setAllowPreview] = useState(true);
+    const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
+    const [copied, setCopied] = useState(false);
+    const { addToast } = useToast();
+
+    const isFolder = !file && !!folderPath;
+    const targetTitle = file ? file.original_name : folderName || folderPath || 'Folder';
 
     useEffect(() => {
         if (isOpen) {
             setShareUrl(null);
+            setCreatedShare(null);
+            setPassword('');
+            setShowPassword(false);
             setDownloadLimit('');
-            setExpiresIn('');
+            setExpiryPreset('never');
+            setAllowPreview(true);
+            setCopied(false);
         }
-    }, [isOpen]);
+    }, [isOpen, file?.id, folderPath]);
 
-    if (!isOpen || !file) return null;
+    if (!isOpen || (!file && !folderPath)) return null;
 
     const handleSubmit = async () => {
         setLoading(true);
         try {
-            const limit = downloadLimit ? parseInt(downloadLimit) : undefined;
+            const parsedLimit = downloadLimit.trim() ? parseInt(downloadLimit, 10) : undefined;
+            const limit = parsedLimit && parsedLimit > 0 ? parsedLimit : undefined;
 
+            const chosenExpiry = EXPIRY_OPTIONS.find((o) => o.key === expiryPreset);
             let expiresAt: string | undefined = undefined;
-            if (expiresIn) {
-                const date = new Date();
-                date.setHours(date.getHours() + parseInt(expiresIn));
+            if (chosenExpiry && chosenExpiry.hours !== null) {
+                const date = new Date(Date.now() + chosenExpiry.hours * 3600 * 1000);
                 expiresAt = date.toISOString();
             }
 
-            const response = await shareService.createShare(file.id, { limit, expires_at: expiresAt });
+            const payload = {
+                ...(password.trim() ? { password: password.trim() } : {}),
+                ...(limit ? { limit } : {}),
+                ...(expiresAt ? { expires_at: expiresAt } : {}),
+                allow_preview: allowPreview,
+            };
+
+            const response = isFolder
+                ? await shareService.createFolderShare({ path: folderPath!, ...payload })
+                : await shareService.createShare(file!.id, payload);
+
             const url = `${window.location.origin}/share/${response.token}`;
+            setCreatedShare(response);
             setShareUrl(url);
-        } catch (error) {
-            console.error('Failed to share file:', error);
-            alert('Failed to create share link');
+            addToast('Share link created', 'success');
+        } catch (error: unknown) {
+            console.error('Failed to create share:', error);
+            const msg =
+                (error as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to create share link';
+            addToast(msg, 'error');
         } finally {
             setLoading(false);
         }
     };
 
-    const copyToClipboard = () => {
-        if (shareUrl) {
+    const copyToClipboard = async () => {
+        if (!shareUrl) return;
+        try {
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(shareUrl);
+                await navigator.clipboard.writeText(shareUrl);
             } else {
-                // Fallback for HTTP (non-secure context)
                 const textArea = document.createElement('textarea');
                 textArea.value = shareUrl;
                 textArea.style.position = 'fixed';
@@ -63,17 +108,24 @@ export default function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
                 document.execCommand('copy');
                 document.body.removeChild(textArea);
             }
-            alert('Link copied!');
+            setCopied(true);
+            addToast('Link copied to clipboard', 'success');
+            setTimeout(() => setCopied(false), 2000);
+        } catch {
+            addToast('Failed to copy link', 'error');
         }
     };
 
     return (
         <div className={styles.overlay} onClick={onClose}>
-            <div className={styles.modal} onClick={e => e.stopPropagation()}>
+            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div className={styles.header}>
-                    <h2>Share "{file.original_name}"</h2>
-                    <button className={styles.closeButton} onClick={onClose}>
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <div className={styles.titleWrap}>
+                        <span className={styles.typeBadge}>{isFolder ? 'Folder' : 'File'}</span>
+                        <h2 title={targetTitle}>Share "{targetTitle}"</h2>
+                    </div>
+                    <button className={styles.closeButton} onClick={onClose} aria-label="Close">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -83,31 +135,78 @@ export default function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
                     <>
                         <div className={styles.content}>
                             <div className={styles.field}>
-                                <label>Download Limit (optional)</label>
-                                <input
-                                    type="number"
-                                    min="1"
-                                    placeholder="e.g. 5"
-                                    value={downloadLimit}
-                                    onChange={e => setDownloadLimit(e.target.value)}
-                                />
+                                <label htmlFor="share-password">Password Protection (optional)</label>
+                                <div className={styles.inputWrap}>
+                                    <input
+                                        id="share-password"
+                                        type={showPassword ? 'text' : 'password'}
+                                        placeholder="Leave empty for public link"
+                                        value={password}
+                                        onChange={(e) => setPassword(e.target.value)}
+                                        autoComplete="new-password"
+                                    />
+                                    {password && (
+                                        <button
+                                            type="button"
+                                            className={styles.eyeBtn}
+                                            onClick={() => setShowPassword(!showPassword)}
+                                            aria-label="Toggle password visibility"
+                                        >
+                                            {showPassword ? 'Hide' : 'Show'}
+                                        </button>
+                                    )}
+                                </div>
                             </div>
 
                             <div className={styles.field}>
-                                <label>Expires In (hours, optional)</label>
+                                <label>Expires In</label>
+                                <div className={styles.presetsRow}>
+                                    {EXPIRY_OPTIONS.map((opt) => (
+                                        <button
+                                            key={opt.key}
+                                            type="button"
+                                            className={`${styles.presetBtn} ${expiryPreset === opt.key ? styles.presetActive : ''}`}
+                                            onClick={() => setExpiryPreset(opt.key)}
+                                        >
+                                            {opt.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+
+                            <div className={styles.field}>
+                                <label htmlFor="share-limit">Download Limit (optional)</label>
                                 <input
+                                    id="share-limit"
                                     type="number"
                                     min="1"
-                                    placeholder="e.g. 24"
-                                    value={expiresIn}
-                                    onChange={e => setExpiresIn(e.target.value)}
+                                    placeholder="Unlimited"
+                                    value={downloadLimit}
+                                    onChange={(e) => setDownloadLimit(e.target.value)}
                                 />
                             </div>
+
+                            <label className={styles.toggleRow}>
+                                <div className={styles.toggleInfo}>
+                                    <span className={styles.toggleTitle}>Allow Online Preview</span>
+                                    <span className={styles.toggleDesc}>Visitors can view media and documents before downloading</span>
+                                </div>
+                                <input
+                                    type="checkbox"
+                                    checked={allowPreview}
+                                    onChange={(e) => setAllowPreview(e.target.checked)}
+                                    className={styles.toggleInput}
+                                />
+                                <span className={styles.toggleTrack} />
+                            </label>
                         </div>
 
                         <div className={styles.actions}>
-                            <button className={styles.cancelButton} onClick={onClose}>Cancel</button>
+                            <button type="button" className={styles.cancelButton} onClick={onClose}>
+                                Cancel
+                            </button>
                             <button
+                                type="button"
                                 className={styles.submitButton}
                                 onClick={handleSubmit}
                                 disabled={loading}
@@ -118,13 +217,47 @@ export default function ShareModal({ isOpen, onClose, file }: ShareModalProps) {
                     </>
                 ) : (
                     <div className={styles.result}>
-                        <p>Link created successfully!</p>
-                        <div className={styles.linkGroup}>
-                            <input readOnly value={shareUrl} />
-                            <button onClick={copyToClipboard}>Copy</button>
+                        <div className={styles.qrSection}>
+                            <div className={styles.qrBox}>
+                                <QRCodeSVG
+                                    value={shareUrl}
+                                    size={168}
+                                    bgColor="#FFFFFF"
+                                    fgColor="#1E1E1E"
+                                    level="M"
+                                />
+                            </div>
+                            <span className={styles.qrHint}>Scan QR code to open link</span>
                         </div>
+
+                        <div className={styles.metaPills}>
+                            {(createdShare?.has_password || password.trim()) && (
+                                <span className={styles.pill}>Password protected</span>
+                            )}
+                            {createdShare?.expires_at && (
+                                <span className={styles.pill}>
+                                    Expires {new Date(createdShare.expires_at).toLocaleDateString()}
+                                </span>
+                            )}
+                            {createdShare?.limit && (
+                                <span className={styles.pill}>Max {createdShare.limit} downloads</span>
+                            )}
+                            <span className={styles.pill}>
+                                {allowPreview ? 'Preview on' : 'Download only'}
+                            </span>
+                        </div>
+
+                        <div className={styles.linkGroup}>
+                            <input readOnly value={shareUrl} onFocus={(e) => e.currentTarget.select()} />
+                            <button type="button" onClick={copyToClipboard}>
+                                {copied ? 'Copied!' : 'Copy'}
+                            </button>
+                        </div>
+
                         <div className={styles.actions}>
-                            <button className={styles.submitButton} onClick={onClose}>Done</button>
+                            <button type="button" className={styles.submitButton} onClick={onClose}>
+                                Done
+                            </button>
                         </div>
                     </div>
                 )}

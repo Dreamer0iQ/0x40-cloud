@@ -1,7 +1,7 @@
 package repositories
 
 import (
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -20,6 +20,14 @@ func (r *StarredFileRepository) Create(starredFile *models.StarredFile) error {
 
 func (r *StarredFileRepository) Delete(userID uint, fileID uuid.UUID) error {
 	return r.db.Where("user_id = ? AND file_id = ?", userID, fileID).Delete(&models.StarredFile{}).Error
+}
+
+func (r *StarredFileRepository) DeleteByFileID(fileID uuid.UUID) error {
+	return r.db.Where("file_id = ?", fileID).Delete(&models.StarredFile{}).Error
+}
+
+func (r *StarredFileRepository) DeleteByUserID(userID uint) error {
+	return r.db.Where("user_id = ?", userID).Delete(&models.StarredFile{}).Error
 }
 
 func (r *StarredFileRepository) IsStarred(userID uint, fileID uuid.UUID) (bool, error) {
@@ -55,15 +63,19 @@ func (r *StarredFileRepository) FindStarredFilesByUserID(userID uint) ([]models.
 	return files, err
 }
 
-// GetStarredMap возвращает карту starred файлов для списка file IDs
+// GetStarredMap returns a map of starred file IDs from the given slice.
 func (r *StarredFileRepository) GetStarredMap(userID uint, fileIDs []uuid.UUID) (map[uuid.UUID]bool, error) {
+	starredMap := make(map[uuid.UUID]bool)
+	if len(fileIDs) == 0 {
+		return starredMap, nil
+	}
+
 	var starredFiles []models.StarredFile
 	err := r.db.Where("user_id = ? AND file_id IN ?", userID, fileIDs).Find(&starredFiles).Error
 	if err != nil {
 		return nil, err
 	}
 
-	starredMap := make(map[uuid.UUID]bool)
 	for _, sf := range starredFiles {
 		starredMap[sf.FileID] = true
 	}

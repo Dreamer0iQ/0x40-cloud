@@ -1,5 +1,5 @@
 # Build stage
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -15,8 +15,8 @@ COPY . .
 # Build the app
 RUN npm run build
 
-# Production stage
-FROM nginx:alpine
+# Production stage (non-root)
+FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Copy built files
 COPY --from=builder /app/dist /usr/share/nginx/html
@@ -24,7 +24,7 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 # Copy custom nginx config
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 
-# Expose port
-EXPOSE 80
+# Expose non-privileged port
+EXPOSE 8080
 
 CMD ["nginx", "-g", "daemon off;"]

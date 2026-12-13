@@ -1,36 +1,42 @@
 package middleware
 
 import (
-	"github.com/bhop_dynasty/0x40_cloud/internal/config"
+	"strings"
+	"time"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
 
 func CORSMiddleware(cfg *config.Config) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		origin := c.Request.Header.Get("Origin")
-
-		// Check if origin is allowed
-		allowed := false
-		for _, allowedOrigin := range cfg.CORS.AllowedOrigins {
-			if origin == allowedOrigin || allowedOrigin == "*" {
-				allowed = true
-				break
-			}
+	origins := make([]string, 0, len(cfg.CORS.AllowedOrigins))
+	for _, o := range cfg.CORS.AllowedOrigins {
+		o = strings.TrimSpace(o)
+		if o != "" && o != "*" {
+			origins = append(origins, o)
 		}
-
-		if allowed {
-			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
-		}
-
-		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
-		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With")
-		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE, PATCH")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(204)
-			return
-		}
-
-		c.Next()
 	}
+	if len(origins) == 0 {
+		origins = []string{"http://localhost:5173", "http://localhost:3000", "http://localhost"}
+	}
+
+	corsConfig := cors.Config{
+		AllowOrigins:     origins,
+		AllowCredentials: true,
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "Range"},
+		ExposeHeaders: []string{
+			"Content-Length",
+			"Content-Disposition",
+			"Content-Range",
+			"Accept-Ranges",
+			"X-RateLimit-Limit",
+			"X-RateLimit-Remaining",
+			"Retry-After",
+		},
+		MaxAge: 12 * time.Hour,
+	}
+
+	return cors.New(corsConfig)
 }

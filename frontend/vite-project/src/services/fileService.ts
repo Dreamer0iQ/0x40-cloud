@@ -1,6 +1,65 @@
+import axios from 'axios';
 import api from '../api/axios';
-import type { FileUploadResponse, FileListResponse, FileMetadata, StorageStats } from '../types/file';
-import { get, set, clear } from 'idb-keyval';
+import type {
+  FileUploadResponse,
+  FileListResponse,
+  FileMetadata,
+  StorageStats,
+  ChunkUploadInitResponse,
+  ChunkUploadProgressResponse,
+  UploadProgressInfo,
+  BatchActionType,
+  BatchActionResponse,
+} from '../types/file';
+
+const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024; // 5 MB
+const DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB
+const MAX_CHUNK_RETRIES = 3;
+
+const getApiBaseUrl = (): string => {
+  const base = api.defaults.baseURL || '/api';
+  return base.endsWith('/') ? base.slice(0, -1) : base;
+};
+
+const isAbortError = (err: unknown): boolean => {
+  if (axios.isCancel(err)) return true;
+  if (err && typeof err === 'object') {
+    const e = err as { name?: string; code?: string };
+    if (e.name === 'CanceledError' || e.name === 'AbortError' || e.code === 'ERR_CANCELED') {
+      return true;
+    }
+  }
+  return false;
+};
+
+const delay = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+const triggerBrowserDownload = (url: string, filename?: string) => {
+  const link = document.createElement('a');
+  link.href = url;
+  if (filename) {
+    link.setAttribute('download', filename);
+  }
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+};
 
 export const fileService = {
   getStorageStats: async (): Promise<StorageStats> => {
@@ -8,11 +67,24 @@ export const fileService = {
     return response.data;
   },
 
+  getStreamUrl: (fileId: string): string => {
+    return `${getApiBaseUrl()}/files/${encodeURIComponent(fileId)}/download?inline=true&preview=true`;
+  },
+
+  getThumbnailUrl: (fileId: string): string => {
+    return `${getApiBaseUrl()}/files/${encodeURIComponent(fileId)}/thumbnail`;
+  },
+
+  getDownloadUrl: (fileId: string): string => {
+    return `${getApiBaseUrl()}/files/${encodeURIComponent(fileId)}/download`;
+  },
+
   uploadFile: async (
     file: File,
-    onProgress?: (progress: number) => void,
+    onProgress?: (progress: number, info?: UploadProgressInfo) => void,
     virtualPath?: string,
-    folderName?: string
+    folderName?: string,
+    signal?: AbortSignal
   ): Promise<FileUploadResponse> => {
     const formData = new FormData();
     formData.append('file', file);
@@ -28,45 +100,179 @@ export const fileService = {
       headers: {
         'Content-Type': 'multipart/form-data',
       },
+      signal,
       onUploadProgress: (progressEvent) => {
-        if (onProgress && progressEvent.total) {
-          const progress = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-          onProgress(progress);
-        }
+        const total = progressEvent.total || file.size || 1;
+        const loaded = Math.min(progressEvent.loaded, total);
+        const percent = Math.round((loaded * 100) / total);
+        onProgress?.(percent, { percent, loadedBytes: loaded, totalBytes: total });
       },
     });
 
+    onProgress?.(100, { percent: 100, loadedBytes: file.size, totalBytes: file.size });
     return response.data;
+  },
+
+  uploadFileSmart: async (
+    file: File,
+    onProgress?: (progress: number, info?: UploadProgressInfo) => void,
+    virtualPath?: string,
+    folderName?: string,
+    signal?: AbortSignal
+  ): Promise<FileUploadResponse> => {
+    if (file.size <= CHUNK_THRESHOLD_BYTES) {
+      return fileService.uploadFile(file, onProgress, virtualPath, folderName, signal);
+    }
+
+    // Chunked resumable upload for files > 5MB
+    const initResp = await api.post<ChunkUploadInitResponse>(
+      '/files/uploads/init',
+      {
+        filename: file.name,
+        size: file.size,
+        mime_type: file.type || 'application/octet-stream',
+        virtual_path: virtualPath || '/',
+        folder_name: folderName || '',
+        chunk_size: DEFAULT_CHUNK_SIZE,
+      },
+      { signal }
+    );
+
+    const { upload_id, chunk_size, total_chunks, uploaded_chunks } = initResp.data;
+    const uploadedSet = new Set<number>(uploaded_chunks || []);
+    const effectiveChunkSize = chunk_size || DEFAULT_CHUNK_SIZE;
+
+    let completedBytes = 0;
+    for (const idx of uploadedSet) {
+      const start = idx * effectiveChunkSize;
+      const end = Math.min(file.size, start + effectiveChunkSize);
+      completedBytes += Math.max(0, end - start);
+    }
+
+    if (completedBytes > 0) {
+      const percent = Math.min(99, Math.round((completedBytes * 100) / file.size));
+      onProgress?.(percent, { percent, loadedBytes: completedBytes, totalBytes: file.size });
+    }
+
+    try {
+      for (let i = 0; i < total_chunks; i++) {
+        if (signal?.aborted) {
+          throw new DOMException('Upload cancelled', 'AbortError');
+        }
+        if (uploadedSet.has(i)) {
+          continue;
+        }
+
+        const start = i * effectiveChunkSize;
+        const end = Math.min(file.size, start + effectiveChunkSize);
+        const chunkBlob = file.slice(start, end);
+        const chunkLen = end - start;
+
+        let attempt = 0;
+        while (true) {
+          try {
+            await api.put<ChunkUploadProgressResponse>(
+              `/files/uploads/${encodeURIComponent(upload_id)}/chunks/${i}`,
+              chunkBlob,
+              {
+                headers: {
+                  'Content-Type': 'application/octet-stream',
+                },
+                transformRequest: [(data) => data],
+                signal,
+                onUploadProgress: (evt) => {
+                  const chunkLoaded = Math.min(evt.loaded, chunkLen);
+                  const currentLoaded = Math.min(file.size, completedBytes + chunkLoaded);
+                  const percent = Math.min(99, Math.round((currentLoaded * 100) / file.size));
+                  onProgress?.(percent, {
+                    percent,
+                    loadedBytes: currentLoaded,
+                    totalBytes: file.size,
+                  });
+                },
+              }
+            );
+            break;
+          } catch (err) {
+            if (isAbortError(err) || signal?.aborted) {
+              throw err;
+            }
+            const status = axios.isAxiosError(err) ? err.response?.status : undefined;
+            const isTransient = !status || status >= 500 || status === 429 || status === 408;
+            attempt++;
+            if (!isTransient || attempt > MAX_CHUNK_RETRIES) {
+              throw err;
+            }
+            await delay(500 * Math.pow(2, attempt - 1), signal);
+          }
+        }
+
+        completedBytes += chunkLen;
+        const percent = Math.min(99, Math.round((completedBytes * 100) / file.size));
+        onProgress?.(percent, { percent, loadedBytes: completedBytes, totalBytes: file.size });
+      }
+
+      const completeResp = await api.post<FileUploadResponse>(
+        `/files/uploads/${encodeURIComponent(upload_id)}/complete`,
+        undefined,
+        { signal }
+      );
+      onProgress?.(100, { percent: 100, loadedBytes: file.size, totalBytes: file.size });
+      return completeResp.data;
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        // Best-effort cleanup of cancelled upload session
+        api.delete(`/files/uploads/${encodeURIComponent(upload_id)}`).catch(() => {});
+      }
+      throw err;
+    }
   },
 
   uploadFiles: async (
     files: File[],
-    onProgress?: (fileIndex: number, progress: number) => void,
+    onProgress?: (fileIndex: number, progress: number, info?: UploadProgressInfo) => void,
     virtualPath?: string,
-    folderName?: string
+    folderName?: string,
+    signal?: AbortSignal
   ): Promise<FileUploadResponse[]> => {
-    const uploadPromises = files.map((file, index) =>
-      fileService.uploadFile(file, (progress) => {
-        onProgress?.(index, progress);
-      }, virtualPath, folderName)
-    );
-
-    return Promise.all(uploadPromises);
+    const results: FileUploadResponse[] = [];
+    for (let index = 0; index < files.length; index++) {
+      if (signal?.aborted) {
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
+      const res = await fileService.uploadFileSmart(
+        files[index],
+        (progress, info) => onProgress?.(index, progress, info),
+        virtualPath,
+        folderName,
+        signal
+      );
+      results.push(res);
+    }
+    return results;
   },
 
   uploadFolder: async (
     files: File[],
     folderName: string,
-    onProgress?: (fileIndex: number, progress: number) => void,
-    parentPath?: string
+    onProgress?: (fileIndex: number, progress: number, info?: UploadProgressInfo) => void,
+    parentPath?: string,
+    signal?: AbortSignal
   ): Promise<FileUploadResponse[]> => {
-    console.log(`📦 Starting upload of folder "${folderName}" with ${files.length} files`);
-
-    const uploadPromises = files.map((file, index) => {
-      const relativePath = (file as any).webkitRelativePath || file.name;
+    const results: FileUploadResponse[] = [];
+    for (let index = 0; index < files.length; index++) {
+      if (signal?.aborted) {
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
+      const file = files[index];
+      const relativePath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       const pathParts = relativePath.split('/');
+      pathParts.pop(); // remove filename
 
-      const fileName = pathParts.pop();
+      // Replace top-level folder segment with custom folderName if present
+      if (pathParts.length > 0 && folderName) {
+        pathParts[0] = folderName;
+      }
 
       let virtualPath = '/';
       if (parentPath && parentPath !== '/') {
@@ -76,22 +282,18 @@ export const fileService = {
         virtualPath = pathParts.length > 0 ? '/' + pathParts.join('/') + '/' : '/';
       }
 
-      console.log(`  📄 File ${index + 1}/${files.length}: ${fileName} -> ${virtualPath}`);
-
-      return fileService.uploadFile(
+      const res = await fileService.uploadFileSmart(
         file,
-        (progress) => {
-          onProgress?.(index, progress);
-        },
+        (progress, info) => onProgress?.(index, progress, info),
         virtualPath,
-        folderName
+        folderName,
+        signal
       );
-    });
-
-    return Promise.all(uploadPromises);
+      results.push(res);
+    }
+    return results;
   },
 
-  // Получить список файлов пользователя
   getUserFiles: async (): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>('/files');
     return response.data.files || [];
@@ -102,113 +304,75 @@ export const fileService = {
     return response.data.files || [];
   },
 
-  // рекомендованные файлы (на основе активности)
   getSuggestedFiles: async (limit: number = 4): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>(`/files/suggested?limit=${limit}`);
     return response.data.files || [];
   },
 
   getFilesByPath: async (path: string = '/'): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>(`/files/by-path`, {
-      params: { path }
+    const response = await api.get<FileListResponse>('/files/by-path', {
+      params: { path },
     });
     return response.data.files || [];
   },
 
   searchFiles: async (query: string, limit: number = 20): Promise<FileMetadata[]> => {
     if (!query.trim()) return [];
-    const response = await api.get<FileListResponse>(`/files/search`, {
-      params: { q: query, limit }
+    const response = await api.get<FileListResponse>('/files/search', {
+      params: { q: query, limit },
     });
     return response.data.files || [];
   },
 
+  // Native streaming browser download (no JS RAM buffering for multi-GB files)
   downloadFile: async (fileId: string, filename: string): Promise<void> => {
-    const response = await api.get(`/files/${fileId}/download`, {
-      responseType: 'blob',
-    });
-
-    const url = window.URL.createObjectURL(new Blob([response.data]));
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+    triggerBrowserDownload(fileService.getDownloadUrl(fileId), filename);
   },
 
+  // Native streaming ZIP folder download
   downloadFolder: async (virtualPath: string, folderName: string): Promise<void> => {
-    const response = await api.get(`/files/download-folder`, {
-      params: { path: virtualPath },
-      responseType: 'blob',
-    });
-
-    const url = window.URL.createObjectURL(new Blob([response.data]));
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `${folderName}.zip`);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+    const url = `${getApiBaseUrl()}/files/download-folder?path=${encodeURIComponent(virtualPath)}`;
+    triggerBrowserDownload(url, `${folderName}.zip`);
   },
 
-  // Получить файл для предпросмотра (Blob)
+  // Direct preview blob fetch (used only for client-parsed document formats like DOCX/XLSX/HEIC/text)
   previewFile: async (fileId: string): Promise<Blob> => {
-    try {
-      const cachedBlob = await get(fileId);
-      if (cachedBlob) {
-        return cachedBlob;
-      }
-    } catch (err) {
-      console.warn('Failed to read from cache:', err);
-    }
-
-    const response = await api.get(`/files/${fileId}/download?preview=true`, {
+    const response = await api.get(`/files/${encodeURIComponent(fileId)}/download?preview=true`, {
       responseType: 'blob',
     });
-
-    const blob = response.data;
-
-    set(fileId, blob).catch(err => console.warn('Failed to save to cache:', err));
-
-    return blob;
+    return response.data;
   },
 
-  // Очистить кэш предпросмотра
-  clearPreviewCache: async () => {
-    await clear();
-  },
-
-  // Удалить файл
   deleteFile: async (fileId: string): Promise<void> => {
-    await api.delete(`/files/${fileId}`);
+    await api.delete(`/files/${encodeURIComponent(fileId)}`);
   },
 
-  // Удалить папку
   deleteFolder: async (path: string): Promise<void> => {
-    await api.delete(`/files/folder`, { params: { path } });
+    await api.delete('/files/folder', { params: { path } });
   },
 
-  // Переименовать файл
   renameFile: async (fileId: string, newName: string): Promise<void> => {
-    await api.patch(`/files/${fileId}/rename`, { new_name: newName });
+    await api.patch(`/files/${encodeURIComponent(fileId)}/rename`, { new_name: newName });
   },
 
-  // Переключить статус избранного
+  renameFolder: async (path: string, newName: string): Promise<{ message: string; new_path: string }> => {
+    const response = await api.patch<{ message: string; new_path: string }>('/files/folder/rename', {
+      path,
+      new_name: newName,
+    });
+    return response.data;
+  },
+
   toggleStarred: async (fileId: string): Promise<{ is_starred: boolean }> => {
-    const response = await api.post(`/files/${fileId}/star`);
+    const response = await api.post(`/files/${encodeURIComponent(fileId)}/star`);
     return response.data;
   },
 
-  // Переключить статус избранного для папки
   toggleStarredFolder: async (path: string): Promise<{ is_starred: boolean }> => {
-    const response = await api.post(`/files/folder/star`, { path });
+    const response = await api.post('/files/folder/star', { path });
     return response.data;
   },
 
-  // Получить избранные файлы
   getStarredFiles: async (): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>('/files/starred');
     return response.data.files || [];
@@ -218,16 +382,15 @@ export const fileService = {
     const buffer = await file.arrayBuffer();
     const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
     const hashArray = Array.from(new Uint8Array(hashBuffer));
-    const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-    return hashHex;
+    return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
   },
 
   formatFileSize: (bytes: number): string => {
-    if (bytes === 0) return '0 Bytes';
+    if (!bytes || bytes <= 0) return '0 Bytes';
 
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
 
     return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i];
   },
@@ -237,26 +400,55 @@ export const fileService = {
     return response.data.files || [];
   },
 
+  emptyTrash: async (): Promise<void> => {
+    await api.delete('/files/trash');
+  },
+
   restoreFile: async (fileId: string): Promise<void> => {
-    await api.post(`/files/${fileId}/restore`);
+    await api.post(`/files/${encodeURIComponent(fileId)}/restore`);
   },
 
   deleteFilePermanently: async (fileId: string): Promise<void> => {
-    await api.delete(`/files/${fileId}/permanent`);
+    await api.delete(`/files/${encodeURIComponent(fileId)}/permanent`);
   },
 
-  getImages: async (limit: number = 20): Promise<FileMetadata[]> => {
+  batchAction: async (
+    action: BatchActionType,
+    fileIds: string[],
+    targetPath?: string
+  ): Promise<BatchActionResponse> => {
+    const response = await api.post<BatchActionResponse>('/files/batch', {
+      action,
+      file_ids: fileIds,
+      ...(targetPath ? { target_path: targetPath } : {}),
+    });
+    return response.data;
+  },
+
+  batchDownload: async (fileIds: string[]): Promise<void> => {
+    const response = await api.post(
+      '/files/batch/download',
+      { file_ids: fileIds },
+      { responseType: 'blob' }
+    );
+    const url = window.URL.createObjectURL(new Blob([response.data], { type: 'application/zip' }));
+    triggerBrowserDownload(url, `0x40-files-${Date.now()}.zip`);
+    setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+  },
+
+  getImages: async (limit: number = 50): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>(`/files/images?limit=${limit}`);
     return response.data.files || [];
   },
 
-
   moveFile: async (fileId: string, newPath: string): Promise<void> => {
-    await api.patch(`/files/${fileId}/move`, { new_path: newPath });
+    await api.patch(`/files/${encodeURIComponent(fileId)}/move`, { new_path: newPath });
   },
 
   createFolder: async (path: string, name: string): Promise<FileMetadata> => {
     const response = await api.post('/files/folder', { path, name });
     return response.data.folder;
   },
+
+  isAbortError,
 };

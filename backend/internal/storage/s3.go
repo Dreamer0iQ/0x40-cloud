@@ -1,0 +1,232 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+)
+
+var _ Backend = (*S3Backend)(nil)
+
+// S3Backend stores objects in Amazon S3 or any S3-compatible object store (MinIO, R2, B2, etc.).
+type S3Backend struct {
+	client   *s3.Client
+	uploader *manager.Uploader
+	bucket   string
+	region   string
+	endpoint string
+	prefix   string
+}
+
+// NewS3Backend initializes an S3Backend using static credentials and optional custom endpoint / path-style addressing.
+func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) {
+	bucket := strings.TrimSpace(cfg.Bucket)
+	if bucket == "" {
+		return nil, errors.New("storage: S3 bucket is required")
+	}
+
+	region := strings.TrimSpace(cfg.Region)
+	if region == "" {
+		region = "us-east-1"
+	}
+
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	prefix := strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(
+		ctx,
+		awsconfig.WithRegion(region),
+		awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: load S3 config: %w", err)
+	}
+
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		if endpoint != "" {
+			o.BaseEndpoint = aws.String(endpoint)
+		}
+		o.UsePathStyle = cfg.UsePathStyle
+	})
+
+	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
+		u.PartSize = 10 * 1024 * 1024 // 10 MiB multipart chunks
+		u.Concurrency = 3
+	})
+
+	return &S3Backend{
+		client:   client,
+		uploader: uploader,
+		bucket:   bucket,
+		region:   region,
+		endpoint: endpoint,
+		prefix:   prefix,
+	}, nil
+}
+
+func (b *S3Backend) Name() string {
+	return "s3"
+}
+
+func (b *S3Backend) Info() map[string]any {
+	return map[string]any{
+		"backend":  "s3",
+		"bucket":   b.bucket,
+		"region":   b.region,
+		"endpoint": b.endpoint,
+	}
+}
+
+func (b *S3Backend) objectKey(key string) (string, error) {
+	cleanKey, err := cleanObjectKey(key)
+	if err != nil {
+		return "", err
+	}
+	if b.prefix == "" {
+		return cleanKey, nil
+	}
+	return b.prefix + "/" + cleanKey, nil
+}
+
+func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if r == nil {
+		return errors.New("storage: reader is nil")
+	}
+
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return err
+	}
+
+	_, err = b.uploader.Upload(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(fullKey),
+		Body:   r,
+	})
+	if err != nil {
+		return fmt.Errorf("storage: s3 upload %q: %w", key, err)
+	}
+	return nil
+}
+
+func (b *S3Backend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	out, err := b.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(fullKey),
+	})
+	if err != nil {
+		return nil, 0, wrapS3Error("get", key, err)
+	}
+
+	var length int64
+	if out.ContentLength != nil {
+		length = *out.ContentLength
+	}
+	return out.Body, length, nil
+}
+
+func (b *S3Backend) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length < 0 {
+		return nil, fmt.Errorf("%w: negative offset or length", ErrInvalidRange)
+	}
+
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return nil, err
+	}
+
+	if length == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	out, err := b.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(fullKey),
+		Range:  aws.String(rangeHeader),
+	})
+	if err != nil {
+		return nil, wrapS3Error("get range", key, err)
+	}
+	return out.Body, nil
+}
+
+func (b *S3Backend) Stat(ctx context.Context, key string) (int64, error) {
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return 0, err
+	}
+
+	out, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(fullKey),
+	})
+	if err != nil {
+		return 0, wrapS3Error("stat", key, err)
+	}
+
+	var length int64
+	if out.ContentLength != nil {
+		length = *out.ContentLength
+	}
+	return length, nil
+}
+
+func (b *S3Backend) Delete(ctx context.Context, key string) error {
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return err
+	}
+
+	_, err = b.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(fullKey),
+	})
+	if err != nil {
+		return fmt.Errorf("storage: s3 delete %q: %w", key, err)
+	}
+	return nil
+}
+
+func (b *S3Backend) DiskUsage(ctx context.Context) (total int64, free int64, available bool) {
+	return 0, 0, false
+}
+
+func (b *S3Backend) HealthCheck(ctx context.Context) error {
+	_, err := b.client.HeadBucket(ctx, &s3.HeadBucketInput{
+		Bucket: aws.String(b.bucket),
+	})
+	if err != nil {
+		return fmt.Errorf("storage: s3 health check bucket %q: %w", b.bucket, err)
+	}
+	return nil
+}
+
+func wrapS3Error(op, key string, err error) error {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound", "404":
+			return fmt.Errorf("%w: s3 %s %q: %v", ErrNotFound, op, key, err)
+		}
+	}
+	return fmt.Errorf("storage: s3 %s %q: %w", op, key, err)
+}

@@ -6,22 +6,33 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	RoleUser  = "user"
+	RoleAdmin = "admin"
+)
+
 type User struct {
 	ID        uint           `gorm:"primarykey" json:"id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
-	Username string `gorm:"uniqueIndex;not null;size:50" json:"username"`
-	Email    string `gorm:"uniqueIndex;not null;size:100" json:"email"`
-	Password string `gorm:"not null" json:"-"`
+	Username     string `gorm:"uniqueIndex;not null;size:50" json:"username"`
+	Email        string `gorm:"uniqueIndex;not null;size:100" json:"email"`
+	Password     string `gorm:"not null" json:"-"`
+	Role         string `gorm:"not null;default:'user';size:20" json:"role"`
+	IsActive     bool   `gorm:"not null;default:true" json:"is_active"`
+	StorageLimit int64  `gorm:"not null;default:0" json:"storage_limit"` // 0 = use global default
+
+	TOTPSecret  string `gorm:"type:text;default:''" json:"-"` // AES-256-GCM encrypted with KEK
+	TOTPEnabled bool   `gorm:"not null;default:false" json:"totp_enabled"`
+	BackupCodes string `gorm:"type:text;default:''" json:"-"` // JSON array of bcrypt/sha256 hashed backup codes
 }
 
-// Request/Response модели
 type RegisterRequest struct {
 	Username        string `json:"username" binding:"required,min=3,max=50"`
 	Email           string `json:"email" binding:"required,email"`
-	Password        string `json:"password" binding:"required,min=6"`
+	Password        string `json:"password" binding:"required,min=8,max=128"`
 	ConfirmPassword string `json:"confirm_password" binding:"required,eqfield=Password"`
 }
 
@@ -30,23 +41,57 @@ type LoginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
 
+type Login2FARequest struct {
+	ChallengeToken string `json:"challenge_token" binding:"required"`
+	Code           string `json:"code" binding:"required"`
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword     string `json:"current_password" binding:"required"`
+	NewPassword         string `json:"new_password" binding:"required,min=8,max=128"`
+	RevokeOtherSessions bool   `json:"revoke_other_sessions"`
+}
+
+type Verify2FARequest struct {
+	Code string `json:"code" binding:"required"`
+}
+
+type Disable2FARequest struct {
+	Password string `json:"password" binding:"required"`
+	Code     string `json:"code" binding:"required"`
+}
+
 type AuthResponse struct {
-	Token string       `json:"token"`
-	User  UserResponse `json:"user"`
+	Token          string       `json:"token,omitempty"`
+	User           UserResponse `json:"user"`
+	Requires2FA    bool         `json:"requires_2fa,omitempty"`
+	ChallengeToken string       `json:"challenge_token,omitempty"`
 }
 
 type UserResponse struct {
-	ID        uint      `json:"id"`
-	Username  string    `json:"username"`
-	Email     string    `json:"email"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           uint      `json:"id"`
+	Username     string    `json:"username"`
+	Email        string    `json:"email"`
+	Role         string    `json:"role"`
+	IsActive     bool      `json:"is_active"`
+	StorageLimit int64     `json:"storage_limit"`
+	TOTPEnabled  bool      `json:"totp_enabled"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 func (u *User) ToResponse() UserResponse {
+	role := u.Role
+	if role == "" {
+		role = RoleUser
+	}
 	return UserResponse{
-		ID:        u.ID,
-		Username:  u.Username,
-		Email:     u.Email,
-		CreatedAt: u.CreatedAt,
+		ID:           u.ID,
+		Username:     u.Username,
+		Email:        u.Email,
+		Role:         role,
+		IsActive:     u.IsActive,
+		StorageLimit: u.StorageLimit,
+		TOTPEnabled:  u.TOTPEnabled,
+		CreatedAt:    u.CreatedAt,
 	}
 }

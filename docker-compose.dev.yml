@@ -1,0 +1,22 @@
+# Local development override for 0x40 Cloud v2.
+# Exposes Postgres, Redis, and Backend ONLY on 127.0.0.1 for local tooling and Vite dev server.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  backend:
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - ENV=development
+      - COOKIE_SECURE=false
+      - ALLOWED_ORIGINS=http://localhost:5173,http://localhost:3000,http://localhost,http://127.0.0.1:5173

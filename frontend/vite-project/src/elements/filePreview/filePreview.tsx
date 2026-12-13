@@ -1,253 +1,661 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import styles from './filePreview.module.scss';
 import { renderAsync } from 'docx-preview';
-import { read, utils } from 'xlsx';
+import readXlsxFile, { type Sheet, type CellValue } from 'read-excel-file/browser';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import heic2any from 'heic2any';
 
-interface FilePreviewProps {
-    file: FileMetadata;
-    onClose: () => void;
+export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'>;
+
+export interface FilePreviewProps {
+    file: PreviewableFile;
+    onClose?: () => void;
+    customStreamUrl?: string;
+    customDownloadUrl?: string;
+    inline?: boolean;
 }
 
-export default function FilePreview({ file, onClose }: FilePreviewProps) {
-    const [contentUrl, setContentUrl] = useState<string | null>(null);
-    const [htmlContent, setHtmlContent] = useState<string | null>(null);
+type PreviewKind =
+    | 'image'
+    | 'heic'
+    | 'video'
+    | 'audio'
+    | 'pdf'
+    | 'markdown'
+    | 'spreadsheet'
+    | 'docx'
+    | 'text'
+    | 'none';
+
+const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico']);
+const HEIC_EXTS = new Set(['heic', 'heif']);
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'ogv', 'mov', 'avi', 'mkv', 'm4v']);
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus', 'wma']);
+const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
+const SPREADSHEET_EXTS = new Set(['xlsx', 'csv', 'tsv']);
+const TEXT_CODE_EXTS = new Set([
+    'txt', 'json', 'xml', 'yaml', 'yml', 'log', 'toml', 'ini', 'conf', 'cfg', 'env',
+    'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+    'py', 'go', 'java', 'kt', 'swift', 'c', 'cpp', 'cc', 'h', 'hpp', 'cs', 'rs', 'rb', 'php',
+    'sh', 'bash', 'zsh', 'fish', 'ps1', 'sql', 'graphql', 'gql', 'vue', 'svelte',
+    'gitignore', 'dockerignore', 'dockerfile', 'makefile', 'editorconfig', 'properties',
+]);
+
+const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for in-browser text/spreadsheet parsing
+const MAX_PREVIEW_ROWS = 1000;
+
+export function getExtension(filename: string): string {
+    const base = filename.split('/').pop() || filename;
+    const lower = base.toLowerCase();
+    if (lower === 'dockerfile' || lower === 'makefile') return lower;
+    const dot = lower.lastIndexOf('.');
+    return dot >= 0 ? lower.slice(dot + 1) : '';
+}
+
+export function detectPreviewKind(filename: string, mimeType?: string): PreviewKind {
+    const ext = getExtension(filename);
+    const mime = (mimeType || '').toLowerCase();
+
+    if (HEIC_EXTS.has(ext) || mime === 'image/heic' || mime === 'image/heif') return 'heic';
+    if (IMAGE_EXTS.has(ext) || (mime.startsWith('image/') && !mime.includes('heic') && !mime.includes('heif'))) {
+        return 'image';
+    }
+    if (ext === 'ogg') {
+        return mime.startsWith('video/') ? 'video' : 'audio';
+    }
+    if (AUDIO_EXTS.has(ext) || mime.startsWith('audio/')) return 'audio';
+    if (VIDEO_EXTS.has(ext) || mime.startsWith('video/')) return 'video';
+    if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+    if (ext === 'docx') return 'docx';
+    if (SPREADSHEET_EXTS.has(ext)) return 'spreadsheet';
+    if (MARKDOWN_EXTS.has(ext) || mime === 'text/markdown') return 'markdown';
+    if (TEXT_CODE_EXTS.has(ext) || mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
+        return 'text';
+    }
+    return 'none';
+}
+
+export function isStreamableFile(filename: string, mimeType?: string): boolean {
+    const kind = detectPreviewKind(filename, mimeType);
+    return kind === 'video' || kind === 'audio' || kind === 'image' || kind === 'pdf';
+}
+
+function parseCsv(text: string, delimiter: string = ','): string[][] {
+    const rows: string[][] = [];
+    let currentRow: string[] = [];
+    let currentCell = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        const next = text[i + 1];
+
+        if (inQuotes) {
+            if (ch === '"' && next === '"') {
+                currentCell += '"';
+                i++;
+            } else if (ch === '"') {
+                inQuotes = false;
+            } else {
+                currentCell += ch;
+            }
+        } else {
+            if (ch === '"') {
+                inQuotes = true;
+            } else if (ch === delimiter) {
+                currentRow.push(currentCell);
+                currentCell = '';
+            } else if (ch === '\r' && next === '\n') {
+                currentRow.push(currentCell);
+                rows.push(currentRow);
+                currentRow = [];
+                currentCell = '';
+                i++;
+            } else if (ch === '\n' || ch === '\r') {
+                currentRow.push(currentCell);
+                rows.push(currentRow);
+                currentRow = [];
+                currentCell = '';
+            } else {
+                currentCell += ch;
+            }
+        }
+    }
+
+    if (currentCell.length > 0 || currentRow.length > 0) {
+        currentRow.push(currentCell);
+        rows.push(currentRow);
+    }
+
+    return rows;
+}
+
+function formatCellValue(cell: CellValue | null | undefined): string {
+    if (cell === null || cell === undefined) return '';
+    if (cell instanceof Date) {
+        return Number.isNaN(cell.getTime()) ? '' : cell.toLocaleDateString();
+    }
+    if (typeof cell === 'boolean') return cell ? 'TRUE' : 'FALSE';
+    return String(cell);
+}
+
+interface SheetTableData {
+    name: string;
+    rows: string[][];
+    truncated: boolean;
+    totalRows: number;
+}
+
+export default function FilePreview({
+    file,
+    onClose,
+    customStreamUrl,
+    customDownloadUrl,
+    inline = false,
+}: FilePreviewProps) {
+    const kind = useMemo(() => detectPreviewKind(file.original_name, file.mime_type), [file.original_name, file.mime_type]);
+    const streamUrl = useMemo(
+        () => customStreamUrl || fileService.getStreamUrl(file.id),
+        [customStreamUrl, file.id]
+    );
+
+    const [heicUrl, setHeicUrl] = useState<string | null>(null);
+    const [textContent, setTextContent] = useState<string | null>(null);
     const [blobContent, setBlobContent] = useState<Blob | null>(null);
-    const [previewType, setPreviewType] = useState<'image' | 'video' | 'text' | 'docx' | 'excel' | 'pdf' | 'none'>('none');
+    const [sheets, setSheets] = useState<SheetTableData[]>([]);
+    const [activeSheetIdx, setActiveSheetIdx] = useState(0);
+    const [mdMode, setMdMode] = useState<'rendered' | 'raw'>('rendered');
+    const [copied, setCopied] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [isExiting, setIsExiting] = useState(false);
+
     const modalRef = useRef<HTMLDivElement>(null);
     const docxContainerRef = useRef<HTMLDivElement>(null);
 
-    const isImage = (filename: string) => {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext || '');
-    };
-
-    const isHeic = (filename: string) => {
-        return filename.toLowerCase().endsWith('.heic');
-    };
-
-    const isVideo = (filename: string) => {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        return ['mp4', 'webm', 'ogg', 'mov', 'avi', 'mkv'].includes(ext || '');
-    };
-
-    const isTextOrCode = (filename: string) => {
-        const ext = filename.split('.').pop()?.toLowerCase() || '';
-        const textExtensions = [
-            'txt', 'md', 'json', 'xml', 'yaml', 'yml', 'csv', 'log',
-            'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'scss', 'less',
-            'py', 'go', 'java', 'c', 'cpp', 'h', 'hpp', 'cs', 'rs', 'rb', 'php',
-            'sh', 'bash', 'zsh', 'sql', 'ini', 'conf', 'env', 'gitignore', 'dockerfile'
-        ];
-        return textExtensions.includes(ext);
-    };
-
-    const isDocx = (filename: string) => {
-        return filename.toLowerCase().endsWith('.docx');
-    };
-
-    const isExcel = (filename: string) => {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        return ['xlsx', 'xls', 'csv'].includes(ext || '');
-    };
-
-    const isPdf = (filename: string) => {
-        return filename.toLowerCase().endsWith('.pdf');
-    };
-
     useEffect(() => {
-        const loadContent = async () => {
+        let cancelled = false;
+        let createdObjectUrl: string | null = null;
+
+        setHeicUrl(null);
+        setTextContent(null);
+        setBlobContent(null);
+        setSheets([]);
+        setActiveSheetIdx(0);
+        setError(null);
+
+        // Streamed types need zero upfront fetch!
+        if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf' || kind === 'none') {
+            setLoading(false);
+            return;
+        }
+
+        if (file.size > MAX_CLIENT_PARSE_BYTES) {
+            setLoading(false);
+            setError(`File is too large for in-browser document preview (${fileService.formatFileSize(file.size)}). Please download to view.`);
+            return;
+        }
+
+        const loadClientParsed = async () => {
             setLoading(true);
-            setError(null);
-            setPreviewType('none');
-
             try {
-                if (isImage(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    const url = URL.createObjectURL(blob);
-                    setContentUrl(url);
-                    setPreviewType('image');
-                } else if (isHeic(file.original_name)) {
-                    try {
-                        console.log('Processing HEIC file...');
-                        const blob = await fileService.previewFile(file.id);
-                        console.log('HEIC Blob loaded:', blob.size, blob.type);
-
-                        // heic2any expects a blob with type image/heic or image/heif
-                        const heicBlob = new Blob([blob], { type: 'image/heic' });
-
-                        const convertedBlob = await heic2any({
-                            blob: heicBlob,
-                            toType: "image/jpeg",
-                            quality: 0.8
-                        });
-
-                        console.log('HEIC conversion successful');
-                        const url = URL.createObjectURL(Array.isArray(convertedBlob) ? convertedBlob[0] : convertedBlob);
-                        setContentUrl(url);
-                        setPreviewType('image');
-                    } catch (heicError: any) {
-                        console.error('HEIC conversion failed:', heicError);
-                        if (heicError?.code === 2 || heicError?.message?.includes('ERR_LIBHEIF')) {
-                            setError('HEIC preview not supported for this file. Please download to view.');
-                            setLoading(false);
-                            return;
-                        }
-                        throw heicError;
-                    }
-                } else if (isVideo(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    const url = URL.createObjectURL(blob);
-                    setContentUrl(url);
-                    setPreviewType('video');
-                } else if (isDocx(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    setBlobContent(blob);
-                    setPreviewType('docx');
-                } else if (isExcel(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    const arrayBuffer = await blob.arrayBuffer();
-                    const wb = read(arrayBuffer);
-                    const ws = wb.Sheets[wb.SheetNames[0]];
-                    const html = utils.sheet_to_html(ws);
-                    setHtmlContent(html);
-                    setPreviewType('excel');
-                } else if (isTextOrCode(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    const text = await blob.text();
-                    setContentUrl(text);
-                    setPreviewType('text');
-                } else if (isPdf(file.original_name)) {
-                    const blob = await fileService.previewFile(file.id);
-                    const url = URL.createObjectURL(blob);
-                    setContentUrl(url);
-                    setPreviewType('pdf');
-                } else {
-                    setPreviewType('none');
+                const resp = await fetch(streamUrl, { credentials: 'include' });
+                if (!resp.ok) {
+                    throw new Error(`HTTP ${resp.status}`);
                 }
-            } catch (err) {
+
+                if (kind === 'heic') {
+                    const rawBlob = await resp.blob();
+                    const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
+                    const converted = await heic2any({
+                        blob: heicBlob,
+                        toType: 'image/jpeg',
+                        quality: 0.85,
+                    });
+                    if (cancelled) return;
+                    const outBlob = Array.isArray(converted) ? converted[0] : converted;
+                    createdObjectUrl = URL.createObjectURL(outBlob);
+                    setHeicUrl(createdObjectUrl);
+                } else if (kind === 'docx') {
+                    const blob = await resp.blob();
+                    if (cancelled) return;
+                    setBlobContent(blob);
+                } else if (kind === 'spreadsheet') {
+                    const ext = getExtension(file.original_name);
+                    if (ext === 'csv' || ext === 'tsv') {
+                        const text = await resp.text();
+                        if (cancelled) return;
+                        const allRows = parseCsv(text, ext === 'tsv' ? '\t' : ',');
+                        const truncated = allRows.length > MAX_PREVIEW_ROWS;
+                        setSheets([
+                            {
+                                name: file.original_name,
+                                rows: truncated ? allRows.slice(0, MAX_PREVIEW_ROWS) : allRows,
+                                truncated,
+                                totalRows: allRows.length,
+                            },
+                        ]);
+                    } else {
+                        const blob = await resp.blob();
+                        const parsedSheets: Sheet[] = await readXlsxFile(blob);
+                        if (cancelled) return;
+                        const mapped: SheetTableData[] = parsedSheets.map((s) => {
+                            const totalRows = s.data.length;
+                            const truncated = totalRows > MAX_PREVIEW_ROWS;
+                            const sliced = truncated ? s.data.slice(0, MAX_PREVIEW_ROWS) : s.data;
+                            return {
+                                name: s.sheet || 'Sheet',
+                                rows: sliced.map((row) => row.map((cell) => formatCellValue(cell))),
+                                truncated,
+                                totalRows,
+                            };
+                        });
+                        setSheets(mapped);
+                    }
+                } else if (kind === 'markdown' || kind === 'text') {
+                    const text = await resp.text();
+                    if (cancelled) return;
+                    setTextContent(text);
+                }
+            } catch (err: unknown) {
+                if (cancelled) return;
                 console.error('Failed to load preview:', err);
-                setError('Failed to load preview');
+                const message = err instanceof Error ? err.message : '';
+                if (kind === 'heic' && message.includes('ERR_LIBHEIF')) {
+                    setError('HEIC preview is not supported for this encoding. Please download to view.');
+                } else {
+                    setError('Failed to load preview. Try downloading the file instead.');
+                }
             } finally {
-                setLoading(false);
+                if (!cancelled) {
+                    setLoading(false);
+                }
             }
         };
 
-        loadContent();
+        loadClientParsed();
 
         return () => {
-            if (contentUrl && (isImage(file.original_name) || isVideo(file.original_name) || isHeic(file.original_name) || isPdf(file.original_name))) {
-                URL.revokeObjectURL(contentUrl);
+            cancelled = true;
+            if (createdObjectUrl) {
+                URL.revokeObjectURL(createdObjectUrl);
             }
         };
-    }, [file.id]);
+    }, [file.id, file.original_name, file.size, kind, streamUrl]);
 
     useEffect(() => {
-        if (previewType === 'docx' && blobContent && docxContainerRef.current) {
+        if (kind === 'docx' && blobContent && docxContainerRef.current) {
+            docxContainerRef.current.innerHTML = '';
             renderAsync(blobContent, docxContainerRef.current, docxContainerRef.current, {
                 className: styles.docxWrapper,
-                inWrapper: false
-            }).catch(err => {
+                inWrapper: false,
+            }).catch((err) => {
                 console.error('Failed to render DOCX:', err);
                 setError('Failed to render document');
             });
         }
-    }, [previewType, blobContent]);
+    }, [kind, blobContent]);
 
     useEffect(() => {
+        if (inline || !onClose) return;
+
         const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' || e.key === ' ') {
+            if (e.key === 'Escape') {
                 e.preventDefault();
                 handleClose();
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
-
         modalRef.current?.focus();
 
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
         };
-    }, [onClose]);
-
-    const handleOverlayClick = (e: React.MouseEvent) => {
-        if (e.target === e.currentTarget) {
-            handleClose();
-        }
-    };
+    }, [inline, onClose]);
 
     const handleClose = () => {
+        if (!onClose) return;
         setIsExiting(true);
         setTimeout(() => {
             onClose();
-        }, 200); // Match animation duration
+        }, 180);
     };
 
-    const getFileExtension = (filename: string) => {
-        return filename.split('.').pop()?.toUpperCase() || 'FILE';
+    const handleDownload = () => {
+        if (customDownloadUrl) {
+            const link = document.createElement('a');
+            link.href = customDownloadUrl;
+            link.setAttribute('download', file.original_name);
+            link.style.display = 'none';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+        } else {
+            fileService.downloadFile(file.id, file.original_name);
+        }
     };
 
-    return (
-        <div className={`${styles.overlay} ${isExiting ? styles.exiting : ''}`} onClick={handleOverlayClick}>
-            <div className={`${styles.modal} ${isExiting ? styles.exiting : ''}`} tabIndex={-1} ref={modalRef}>
-                <div className={styles.header}>
-                    <div className={styles.title}>{file.original_name}</div>
-                    <div className={styles.actions}>
-                        <button onClick={() => fileService.downloadFile(file.id, file.original_name)} title="Download">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
-                        </button>
-                        <button onClick={handleClose} title="Close">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
-                        </button>
-                    </div>
+    const handleCopyText = async () => {
+        if (!textContent) return;
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(textContent);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = textContent;
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+        } catch {
+            // ignore
+        }
+    };
+
+    const extLabel = (getExtension(file.original_name) || 'FILE').toUpperCase();
+    const lines = useMemo(() => (textContent !== null ? textContent.split('\n') : []), [textContent]);
+    const currentSheet = sheets[activeSheetIdx] || null;
+
+    const renderBody = () => {
+        if (loading) {
+            return (
+                <div className={styles.genericPreview}>
+                    <div className={styles.spinner} />
+                    <div className={styles.loading}>Loading preview...</div>
                 </div>
+            );
+        }
 
-                <div className={styles.content}>
-                    {loading ? (
-                        <div className={styles.genericPreview}>
-                            <div className={styles.loading}>Loading preview...</div>
+        if (error) {
+            return (
+                <div className={styles.genericPreview}>
+                    <p className={styles.errorText}>{error}</p>
+                    <button className={styles.fallbackDownloadBtn} onClick={handleDownload}>
+                        Download file
+                    </button>
+                </div>
+            );
+        }
+
+        if (kind === 'image') {
+            return (
+                <img
+                    src={streamUrl}
+                    alt={file.original_name}
+                    className={`${styles.imagePreview} ${inline ? styles.inlineMedia : ''}`}
+                    onError={() => setError('Failed to load image')}
+                />
+            );
+        }
+
+        if (kind === 'heic' && heicUrl) {
+            return (
+                <img
+                    src={heicUrl}
+                    alt={file.original_name}
+                    className={`${styles.imagePreview} ${inline ? styles.inlineMedia : ''}`}
+                />
+            );
+        }
+
+        if (kind === 'video') {
+            return (
+                <video
+                    src={streamUrl}
+                    controls
+                    autoPlay={!inline}
+                    playsInline
+                    className={`${styles.videoPreview} ${inline ? styles.inlineMedia : ''}`}
+                />
+            );
+        }
+
+        if (kind === 'audio') {
+            return (
+                <div className={styles.audioPlayerCard}>
+                    <div className={styles.audioArt}>
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M9 18V5l12-2v13" />
+                            <circle cx="6" cy="18" r="3" />
+                            <circle cx="18" cy="16" r="3" />
+                        </svg>
+                    </div>
+                    <div className={styles.audioMeta}>
+                        <div className={styles.audioTitle} title={file.original_name}>
+                            {file.original_name}
                         </div>
-                    ) : error ? (
-                        <div className={styles.genericPreview}>
-                            <p>{error}</p>
+                        <div className={styles.audioSub}>
+                            <span className={styles.extPill}>{extLabel}</span>
+                            <span>{fileService.formatFileSize(file.size)}</span>
                         </div>
-                    ) : previewType === 'image' && contentUrl ? (
-                        <img src={contentUrl} alt={file.original_name} className={styles.imagePreview} />
-                    ) : previewType === 'video' && contentUrl ? (
-                        <video src={contentUrl} controls className={styles.videoPreview} autoPlay />
-                    ) : previewType === 'text' && contentUrl ? (
-                        <div className={styles.textPreview}>
-                            {contentUrl}
+                    </div>
+                    <audio
+                        src={streamUrl}
+                        controls
+                        autoPlay={!inline}
+                        className={styles.audioControl}
+                    />
+                </div>
+            );
+        }
+
+        if (kind === 'pdf') {
+            return (
+                <iframe
+                    src={streamUrl}
+                    title={file.original_name}
+                    className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
+                />
+            );
+        }
+
+        if (kind === 'markdown' && textContent !== null) {
+            if (mdMode === 'raw') {
+                return (
+                    <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
+                        <table className={styles.codeTable}>
+                            <tbody>
+                                {lines.map((line, i) => (
+                                    <tr key={i}>
+                                        <td className={styles.lineNum}>{i + 1}</td>
+                                        <td className={styles.lineCode}>{line || '\u00A0'}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                );
+            }
+
+            return (
+                <div className={`${styles.markdownPreview} ${inline ? styles.inlineDoc : ''}`}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{textContent}</ReactMarkdown>
+                </div>
+            );
+        }
+
+        if (kind === 'text' && textContent !== null) {
+            return (
+                <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
+                    <table className={styles.codeTable}>
+                        <tbody>
+                            {lines.map((line, i) => (
+                                <tr key={i}>
+                                    <td className={styles.lineNum}>{i + 1}</td>
+                                    <td className={styles.lineCode}>{line || '\u00A0'}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+
+        if (kind === 'spreadsheet' && currentSheet) {
+            const headerRow = currentSheet.rows[0] || [];
+            const bodyRows = currentSheet.rows.slice(1);
+            const colCount = Math.max(
+                headerRow.length,
+                ...bodyRows.slice(0, 50).map((r) => r.length),
+                1
+            );
+
+            return (
+                <div className={`${styles.spreadsheetWrapper} ${inline ? styles.inlineDoc : ''}`}>
+                    {sheets.length > 1 && (
+                        <div className={styles.sheetTabs}>
+                            {sheets.map((s, idx) => (
+                                <button
+                                    key={`${s.name}-${idx}`}
+                                    className={`${styles.sheetTab} ${idx === activeSheetIdx ? styles.sheetTabActive : ''}`}
+                                    onClick={() => setActiveSheetIdx(idx)}
+                                >
+                                    {s.name}
+                                </button>
+                            ))}
                         </div>
-                    ) : previewType === 'docx' ? (
-                        <div ref={docxContainerRef} className={styles.documentPreview} />
-                    ) : previewType === 'excel' && htmlContent ? (
-                        <div
-                            className={styles.documentPreview}
-                            dangerouslySetInnerHTML={{ __html: htmlContent }}
-                        />
-                    ) : previewType === 'pdf' && contentUrl ? (
-                        <embed src={contentUrl} type="application/pdf" className={styles.documentPreview} />
-                    ) : (
-                        <div className={styles.genericPreview}>
-                            <svg viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                                <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
-                            <span className={styles.fileType}>{getFileExtension(file.original_name)}</span>
-                            <p>Preview not available</p>
+                    )}
+                    <div className={styles.spreadsheetScroll}>
+                        {currentSheet.rows.length === 0 ? (
+                            <div className={styles.emptySheet}>This sheet is empty</div>
+                        ) : (
+                            <table className={styles.sheetTable}>
+                                <thead>
+                                    <tr>
+                                        <th className={styles.rowIdxCol}>#</th>
+                                        {Array.from({ length: colCount }).map((_, cIdx) => (
+                                            <th key={cIdx}>{headerRow[cIdx] ?? ''}</th>
+                                        ))}
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {bodyRows.map((row, rIdx) => (
+                                        <tr key={rIdx}>
+                                            <td className={styles.rowIdxCol}>{rIdx + 2}</td>
+                                            {Array.from({ length: colCount }).map((_, cIdx) => (
+                                                <td key={cIdx}>{row[cIdx] ?? ''}</td>
+                                            ))}
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        )}
+                    </div>
+                    {currentSheet.truncated && (
+                        <div className={styles.truncatedNote}>
+                            Showing first {MAX_PREVIEW_ROWS} of {currentSheet.totalRows} rows. Download for full spreadsheet.
                         </div>
                     )}
                 </div>
+            );
+        }
+
+        if (kind === 'docx') {
+            return <div ref={docxContainerRef} className={`${styles.documentPreview} ${inline ? styles.inlineDoc : ''}`} />;
+        }
+
+        return (
+            <div className={styles.genericPreview}>
+                <svg viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+                <span className={styles.fileType}>{extLabel}</span>
+                <p>Preview not available for this file format</p>
+            </div>
+        );
+    };
+
+    const headerControls = (
+        <div className={styles.actions}>
+            {kind === 'markdown' && textContent !== null && (
+                <div className={styles.segmentedToggle}>
+                    <button
+                        type="button"
+                        className={mdMode === 'rendered' ? styles.segActive : ''}
+                        onClick={() => setMdMode('rendered')}
+                    >
+                        Rendered
+                    </button>
+                    <button
+                        type="button"
+                        className={mdMode === 'raw' ? styles.segActive : ''}
+                        onClick={() => setMdMode('raw')}
+                    >
+                        Raw
+                    </button>
+                </div>
+            )}
+
+            {(kind === 'text' || kind === 'markdown') && textContent !== null && (
+                <button
+                    type="button"
+                    className={styles.textActionBtn}
+                    onClick={handleCopyText}
+                    title="Copy content"
+                >
+                    {copied ? 'Copied' : 'Copy'}
+                </button>
+            )}
+
+            {!inline && (
+                <button type="button" onClick={handleDownload} title="Download">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                </button>
+            )}
+
+            {!inline && onClose && (
+                <button type="button" onClick={handleClose} title="Close">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                </button>
+            )}
+        </div>
+    );
+
+    if (inline) {
+        const hasInlineToolbar = (kind === 'markdown' || kind === 'text') && textContent !== null;
+        return (
+            <div className={styles.inlineContainer}>
+                {hasInlineToolbar && (
+                    <div className={styles.inlineToolbar}>
+                        <span className={styles.inlineLabel}>{extLabel} Preview</span>
+                        {headerControls}
+                    </div>
+                )}
+                <div className={styles.inlineContent}>{renderBody()}</div>
+            </div>
+        );
+    }
+
+    return (
+        <div
+            className={`${styles.overlay} ${isExiting ? styles.exiting : ''}`}
+            onClick={(e) => {
+                if (e.target === e.currentTarget) handleClose();
+            }}
+        >
+            <div className={`${styles.modal} ${isExiting ? styles.exiting : ''}`} tabIndex={-1} ref={modalRef}>
+                <div className={styles.header}>
+                    <div className={styles.titleBlock}>
+                        <div className={styles.title} title={file.original_name}>{file.original_name}</div>
+                        <span className={styles.headerMeta}>{fileService.formatFileSize(file.size)}</span>
+                    </div>
+                    {headerControls}
+                </div>
+
+                <div className={styles.content}>{renderBody()}</div>
             </div>
         </div>
     );

@@ -1,4 +1,5 @@
 services:
+  # PostgreSQL 16 (internal network only, SCRAM-SHA-256 auth)
   postgres:
     image: postgres:16-alpine
     container_name: 0x40-postgres
@@ -6,82 +7,96 @@ services:
     environment:
       POSTGRES_DB: 0x40_cloud
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_HOST_AUTH_METHOD: md5
-      POSTGRES_INITDB_ARGS: "--auth-host=md5"
-    ports:
-      - "5433:5432"
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d 0x40_cloud"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
     networks:
       - 0x40-network
 
-  # Redis Cache
+  # Redis 7 (internal network only, password protected, AOF persistence)
   redis:
     image: redis:7-alpine
     container_name: 0x40-redis
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 5s
     networks:
       - 0x40-network
 
-  # Backend API
+  # Backend API (internal network only, proxied by Caddy)
   backend:
     image: ghcr.io/dreamer0iq/0x40-cloud/backend:latest
+    build: ./backend
     container_name: 0x40-backend
     restart: unless-stopped
-    ports:
-      - "${BACKEND_PORT:-8080}:8080"
     environment:
       # Server
       - ENV=production
       - PORT=8080
-      
+      - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+
       # Database
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=postgres
-      - DB_PASSWORD=${DB_PASSWORD:-postgres}
+      - DB_PASSWORD=${DB_PASSWORD:?DB_PASSWORD is required}
       - DB_NAME=0x40_cloud
       - DB_SSLMODE=disable
-      
+
       # Redis
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is required}
       - REDIS_DB=0
-      
-      # JWT - ВАЖНО: используем переменную из .env!
-      - JWT_SECRET=${JWT_SECRET:-change-this-in-production}
-      - JWT_EXPIRATION=24h
-      
-      # CORS - используем переменную из .env с публичным IP!
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
-      
-      # Auth
+
+      # Security & Auth (no weak defaults allowed)
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:?ENCRYPTION_KEY is required}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost}
       - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
-      
-      # Storage - ВАЖНО: используем переменную из .env!
+
+      # Storage & Quotas
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - STORAGE_PATH=/app/storage
-      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-12345678901234567890123456789012}
+      - TEMP_UPLOAD_DIR=/tmp/0x40-uploads
       - STORAGE_LIMIT_BYTES=${STORAGE_LIMIT_BYTES:-10737418240}
-      - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-1073741824}
+      - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-5368709120}
+
+      # S3-Compatible Storage (used when STORAGE_BACKEND=s3)
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_REGION=${S3_REGION:-us-east-1}
+      - S3_BUCKET=${S3_BUCKET:-}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:-}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:-}
+      - S3_USE_PATH_STYLE=${S3_USE_PATH_STYLE:-false}
+      - S3_PREFIX=${S3_PREFIX:-}
     volumes:
       - ./backend/storage:/app/storage
+      - upload_tmp:/tmp/0x40-uploads
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       postgres:
         condition: service_healthy
@@ -90,15 +105,38 @@ services:
     networks:
       - 0x40-network
 
-  # Frontend
+  # Frontend SPA (internal network only, unprivileged nginx on port 8080)
   frontend:
     image: ghcr.io/dreamer0iq/0x40-cloud/frontend:latest
+    build: ./frontend/vite-project
     container_name: 0x40-frontend
     restart: unless-stopped
-    ports:
-      - "${FRONTEND_PORT:-3000}:80"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    networks:
+      - 0x40-network
+
+  # Caddy 2 Reverse Proxy (automatic HTTPS when DOMAIN is configured)
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: 0x40-caddy
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    environment:
+      - DOMAIN=${DOMAIN:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
     networks:
       - 0x40-network
 
@@ -106,6 +144,12 @@ volumes:
   postgres_data:
     driver: local
   redis_data:
+    driver: local
+  upload_tmp:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
     driver: local
 
 networks:

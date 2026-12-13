@@ -1,13 +1,20 @@
 package repositories
 
 import (
+	"sort"
 	"strings"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// UserStorageUsageRow holds aggregated file usage for a single user.
+type UserStorageUsageRow struct {
+	UserID    uint
+	UsedBytes int64
+	FileCount int64
+}
 
 type FileRepository struct {
 	db *gorm.DB
@@ -17,13 +24,33 @@ func NewFileRepository(db *gorm.DB) *FileRepository {
 	return &FileRepository{db: db}
 }
 
+func normalizeDirPath(p string) string {
+	if p == "" || p == "/" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (r *FileRepository) Create(file *models.File) error {
 	return r.db.Create(file).Error
 }
 
 func (r *FileRepository) FindByID(id uuid.UUID) (*models.File, error) {
 	var file models.File
-	err := r.db.Preload("User").Where("id = ?", id).First(&file).Error
+	err := r.db.Where("id = ?", id).First(&file).Error
 	if err != nil {
 		return nil, err
 	}
@@ -32,7 +59,7 @@ func (r *FileRepository) FindByID(id uuid.UUID) (*models.File, error) {
 
 func (r *FileRepository) FindByIDUnscoped(id uuid.UUID) (*models.File, error) {
 	var file models.File
-	err := r.db.Unscoped().Preload("User").Where("id = ?", id).First(&file).Error
+	err := r.db.Unscoped().Where("id = ?", id).First(&file).Error
 	if err != nil {
 		return nil, err
 	}
@@ -45,111 +72,199 @@ func (r *FileRepository) FindByUserID(userID uint) ([]models.File, error) {
 	return files, err
 }
 
+func (r *FileRepository) FindAllByUserIDUnscoped(userID uint) ([]models.File, error) {
+	var files []models.File
+	err := r.db.Unscoped().Where("user_id = ?", userID).Find(&files).Error
+	return files, err
+}
+
 func (r *FileRepository) FindByIDs(fileIDs []uuid.UUID, userID uint) ([]models.File, error) {
+	if len(fileIDs) == 0 {
+		return []models.File{}, nil
+	}
 	var files []models.File
 	err := r.db.Where("id IN ? AND user_id = ?", fileIDs, userID).Find(&files).Error
 	return files, err
 }
 
-func (r *FileRepository) FindRecentByUserID(userID uint, limit int) ([]models.File, error) {
+func (r *FileRepository) FindByIDsUnscoped(fileIDs []uuid.UUID, userID uint) ([]models.File, error) {
+	if len(fileIDs) == 0 {
+		return []models.File{}, nil
+	}
 	var files []models.File
-	err := r.db.Where("user_id = ?", userID).
-		Order("created_at DESC").
-		Limit(limit).
-		Find(&files).Error
+	err := r.db.Unscoped().Where("id IN ? AND user_id = ?", fileIDs, userID).Find(&files).Error
 	return files, err
 }
 
-func (r *FileRepository) FindBySHA256AndUserID(sha256 string, userID uint) (*models.File, error) {
-	var file models.File
-	err := r.db.Where("sha256 = ? AND user_id = ?", sha256, userID).First(&file).Error
-	if err != nil {
-		return nil, err
+func (r *FileRepository) FindRecentByUserID(userID uint, limit int) ([]models.File, error) {
+	var files []models.File
+	q := r.db.Where("user_id = ? AND mime_type != ?", userID, "inode/directory").
+		Order("created_at DESC")
+	if limit > 0 {
+		q = q.Limit(limit)
 	}
-	return &file, nil
-}
-
-func (r *FileRepository) CountBySHA256(sha256 string) (int64, error) {
-	var count int64
-	err := r.db.Model(&models.File{}).Where("sha256 = ?", sha256).Count(&count).Error
-	return count, err
+	err := q.Find(&files).Error
+	return files, err
 }
 
 func (r *FileRepository) Update(file *models.File) error {
 	return r.db.Save(file).Error
 }
 
+func (r *FileRepository) UpdateThumbnail(fileID uuid.UUID, thumbnailKey string) error {
+	return r.db.Model(&models.File{}).
+		Where("id = ?", fileID).
+		Updates(map[string]any{
+			"has_thumbnail": thumbnailKey != "",
+			"thumbnail_key": thumbnailKey,
+		}).Error
+}
+
 func (r *FileRepository) Delete(id uuid.UUID) error {
 	return r.db.Where("id = ?", id).Delete(&models.File{}).Error
 }
 
-func (r *FileRepository) FindByUserIDAndPath(userID uint, virtualPath string) ([]models.File, error) {
-	var files []models.File
-
-	// Нормализуем путь - он должен заканчиваться на /
-	if virtualPath != "/" && len(virtualPath) > 0 && virtualPath[len(virtualPath)-1] != '/' {
-		virtualPath += "/"
+func (r *FileRepository) DeleteBatch(ids []uuid.UUID, userID uint) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
 	}
+	res := r.db.Where("id IN ? AND user_id = ?", ids, userID).Delete(&models.File{})
+	return res.RowsAffected, res.Error
+}
 
-	// Получаем файлы в текущем пути
+func (r *FileRepository) RestoreBatch(ids []uuid.UUID, userID uint) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := r.db.Unscoped().Model(&models.File{}).
+		Where("id IN ? AND user_id = ? AND deleted_at IS NOT NULL", ids, userID).
+		Update("deleted_at", nil)
+	return res.RowsAffected, res.Error
+}
+
+func (r *FileRepository) MoveBatch(ids []uuid.UUID, userID uint, newPath string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	newPath = normalizeDirPath(newPath)
+	res := r.db.Model(&models.File{}).
+		Where("id IN ? AND user_id = ? AND mime_type != ?", ids, userID, "inode/directory").
+		Update("virtual_path", newPath)
+	return res.RowsAffected, res.Error
+}
+
+// FindByUserIDAndPath lists direct files, explicit folder markers, and implicit
+// virtual folders at virtualPath without duplicating explicit folder markers.
+func (r *FileRepository) FindByUserIDAndPath(userID uint, virtualPath string) ([]models.File, error) {
+	virtualPath = normalizeDirPath(virtualPath)
+
+	var files []models.File
 	err := r.db.Where("user_id = ? AND virtual_path = ?", userID, virtualPath).
-		Order("folder_name ASC, original_name ASC").
+		Order("CASE WHEN mime_type = 'inode/directory' THEN 0 ELSE 1 END, original_name ASC").
 		Find(&files).Error
-
 	if err != nil {
 		return nil, err
+	}
+
+	explicitFolders := make(map[string]bool)
+	for _, f := range files {
+		if f.MimeType == "inode/directory" {
+			explicitFolders[f.OriginalName] = true
+		}
 	}
 
 	var subPaths []struct {
 		VirtualPath string
 	}
-	searchPattern := virtualPath + "%"
-
+	searchPattern := escapeLikePattern(virtualPath) + "%"
 	err = r.db.Model(&models.File{}).
 		Select("DISTINCT virtual_path").
-		Where("user_id = ? AND virtual_path LIKE ? AND virtual_path != ?", userID, searchPattern, virtualPath).
+		Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\' AND virtual_path != ?", userID, searchPattern, virtualPath).
 		Find(&subPaths).Error
-
 	if err != nil {
-		return files, nil
+		return nil, err
 	}
 
-	folderMap := make(map[string]bool)
+	virtualFolderSet := make(map[string]bool)
 	pathLen := len(virtualPath)
-
 	for _, sp := range subPaths {
-		subPath := sp.VirtualPath[pathLen:]
-
-		slashIdx := 0
-		for i, c := range subPath {
-			if c == '/' {
-				slashIdx = i
-				break
-			}
+		if !strings.HasPrefix(sp.VirtualPath, virtualPath) || len(sp.VirtualPath) <= pathLen {
+			continue
 		}
-
+		subPath := sp.VirtualPath[pathLen:]
+		slashIdx := strings.IndexByte(subPath, '/')
 		if slashIdx > 0 {
 			folderName := subPath[:slashIdx]
-			folderMap[folderName] = true
+			if !explicitFolders[folderName] {
+				virtualFolderSet[folderName] = true
+			}
 		}
 	}
 
-	for folderName := range folderMap {
-		folderFile := models.File{
-			OriginalName: folderName,
-			VirtualPath:  virtualPath,
-			FolderName:   folderName,
-			MimeType:     "inode/directory", // Специальный MIME-тип для папок
+	if len(virtualFolderSet) > 0 {
+		virtualNames := make([]string, 0, len(virtualFolderSet))
+		for name := range virtualFolderSet {
+			virtualNames = append(virtualNames, name)
 		}
-		files = append(files, folderFile)
+		sort.Strings(virtualNames)
+
+		for _, folderName := range virtualNames {
+			files = append(files, models.File{
+				UserID:       userID,
+				OriginalName: folderName,
+				VirtualPath:  virtualPath,
+				FolderName:   folderName,
+				MimeType:     "inode/directory",
+			})
+		}
 	}
 
 	return files, nil
 }
 
+func (r *FileRepository) FindFolderMarker(userID uint, parentPath, folderName string) (*models.File, error) {
+	parentPath = normalizeDirPath(parentPath)
+	var file models.File
+	err := r.db.Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type = ?",
+		userID, parentPath, folderName, "inode/directory").
+		First(&file).Error
+	if err != nil {
+		return nil, err
+	}
+	return &file, nil
+}
+
+func (r *FileRepository) FolderExists(userID uint, parentPath, folderName, folderPrefix string) (bool, error) {
+	parentPath = normalizeDirPath(parentPath)
+	folderPrefix = normalizeDirPath(folderPrefix)
+
+	var markerCount int64
+	if err := r.db.Model(&models.File{}).
+		Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type = ?",
+			userID, parentPath, folderName, "inode/directory").
+		Count(&markerCount).Error; err != nil {
+		return false, err
+	}
+	if markerCount > 0 {
+		return true, nil
+	}
+
+	var childCount int64
+	searchPattern := escapeLikePattern(folderPrefix) + "%"
+	if err := r.db.Model(&models.File{}).
+		Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		Count(&childCount).Error; err != nil {
+		return false, err
+	}
+	return childCount > 0, nil
+}
+
 func (r *FileRepository) FindDeletedByUserID(userID uint) ([]models.File, error) {
 	var files []models.File
-	err := r.db.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID).Order("deleted_at DESC").Find(&files).Error
+	err := r.db.Unscoped().
+		Where("user_id = ? AND deleted_at IS NOT NULL", userID).
+		Order("deleted_at DESC").
+		Find(&files).Error
 	return files, err
 }
 
@@ -158,87 +273,259 @@ func (r *FileRepository) Restore(id uuid.UUID) error {
 }
 
 func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
-	return r.db.Unscoped().Where("id = ?", id).Delete(&models.File{}).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("file_id = ?", id).Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("file_id = ?", id).Delete(&models.StarredFile{}).Error; err != nil {
+			return err
+		}
+		return tx.Unscoped().Where("id = ?", id).Delete(&models.File{}).Error
+	})
 }
 
-func (r *FileRepository) CountBySHA256Unscoped(sha256 string) (int64, error) {
-	var count int64
-	err := r.db.Unscoped().Model(&models.File{}).Where("sha256 = ?", sha256).Count(&count).Error
-	return count, err
+func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
+	var deleted []models.File
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().
+			Where("user_id = ? AND deleted_at IS NOT NULL", userID).
+			Find(&deleted).Error; err != nil {
+			return err
+		}
+		if len(deleted) == 0 {
+			return nil
+		}
+
+		ids := make([]uuid.UUID, len(deleted))
+		for i, f := range deleted {
+			ids[i] = f.ID
+		}
+		if err := tx.Where("file_id IN ?", ids).Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("file_id IN ?", ids).Delete(&models.StarredFile{}).Error; err != nil {
+			return err
+		}
+		return tx.Unscoped().
+			Where("user_id = ? AND deleted_at IS NOT NULL", userID).
+			Delete(&models.File{}).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
+func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("user_id = ?", userID).Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFolder{}).Error; err != nil {
+			return err
+		}
+		return tx.Unscoped().Where("user_id = ?", userID).Delete(&models.File{}).Error
+	})
 }
 
 func (r *FileRepository) FindImagesByUserID(userID uint, limit int) ([]models.File, error) {
 	var files []models.File
-	// MIME types for images: image/jpeg, image/png, image/gif, etc.
-	err := r.db.Where("user_id = ? AND mime_type LIKE ?", userID, "image/%").
-		Order("created_at DESC").
-		Limit(limit).
-		Find(&files).Error
+	q := r.db.Where("user_id = ? AND mime_type LIKE ?", userID, "image/%").
+		Order("created_at DESC")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	err := q.Find(&files).Error
 	return files, err
 }
 
-// SearchByName searches files by original_name (case-insensitive)
+// SearchByName searches non-directory files by original_name (case-insensitive).
 func (r *FileRepository) SearchByName(userID uint, query string, limit int) ([]models.File, error) {
 	var files []models.File
-	searchPattern := "%" + query + "%"
-	err := r.db.Where("user_id = ? AND original_name ILIKE ? AND mime_type != ?",
+	searchPattern := "%" + escapeLikePattern(query) + "%"
+	q := r.db.Where("user_id = ? AND original_name ILIKE ? ESCAPE '\\' AND mime_type != ?",
 		userID, searchPattern, "inode/directory").
-		Order("updated_at DESC").
-		Limit(limit).
-		Find(&files).Error
+		Order("updated_at DESC")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	err := q.Find(&files).Error
 	return files, err
 }
 
+// FindAllRecursively returns all non-deleted files and folder markers whose
+// virtual_path begins with virtualPathPrefix.
 func (r *FileRepository) FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error) {
+	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
+	searchPattern := escapeLikePattern(virtualPathPrefix) + "%"
+
 	var files []models.File
-
-	// Ensure prefix ends with / if not root
-	if virtualPathPrefix != "/" && len(virtualPathPrefix) > 0 && virtualPathPrefix[len(virtualPathPrefix)-1] != '/' {
-		virtualPathPrefix += "/"
-	}
-
-	searchPattern := virtualPathPrefix + "%"
-
-	err := r.db.Where("user_id = ? AND virtual_path LIKE ?", userID, searchPattern).
+	err := r.db.Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		Order("virtual_path ASC, original_name ASC").
 		Find(&files).Error
-
 	if err != nil {
 		return nil, err
 	}
 	return files, nil
 }
 
+// SoftDeleteFolderRecursively soft-deletes all files and subfolders inside
+// virtualPathPrefix as well as the explicit folder marker (if present) in one transaction.
+func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error) {
+	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
+	parentPath = normalizeDirPath(parentPath)
+	searchPattern := escapeLikePattern(virtualPathPrefix) + "%"
+
+	var totalAffected int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		res1 := tx.Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+			Delete(&models.File{})
+		if res1.Error != nil {
+			return res1.Error
+		}
+		totalAffected += res1.RowsAffected
+
+		res2 := tx.Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type = ?",
+			userID, parentPath, folderName, "inode/directory").
+			Delete(&models.File{})
+		if res2.Error != nil {
+			return res2.Error
+		}
+		totalAffected += res2.RowsAffected
+
+		return nil
+	})
+	return totalAffected, err
+}
+
+// RenameFolderPaths atomically updates an explicit folder marker, all descendant
+// virtual_path values, starred folder paths, and folder shares inside a DB transaction.
+func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, parentPath, oldFolderName, newFolderName string) error {
+	oldPrefix = normalizeDirPath(oldPrefix)
+	newPrefix = normalizeDirPath(newPrefix)
+	parentPath = normalizeDirPath(parentPath)
+	searchPattern := escapeLikePattern(oldPrefix) + "%"
+
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type = ?",
+				userID, parentPath, oldFolderName, "inode/directory").
+			Updates(map[string]any{
+				"original_name": newFolderName,
+				"folder_name":   newFolderName,
+			}).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+			Update("virtual_path", gorm.Expr("?::text || substring(virtual_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.StarredFolder{}).
+			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.SharedFile{}).
+			Where("user_id = ? AND share_type = ? AND folder_path = ?", userID, models.ShareTypeFolder, oldPrefix).
+			Updates(map[string]any{
+				"folder_path": newPrefix,
+				"folder_name": newFolderName,
+			}).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.SharedFile{}).
+			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\' AND folder_path != ?",
+				userID, models.ShareTypeFolder, searchPattern, oldPrefix).
+			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+}
+
+// MoveFolderPaths atomically moves an explicit folder marker and all descendants
+// from oldPrefix to newPrefix inside a DB transaction.
+func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldParentPath, newParentPath, folderName string) error {
+	oldPrefix = normalizeDirPath(oldPrefix)
+	newPrefix = normalizeDirPath(newPrefix)
+	oldParentPath = normalizeDirPath(oldParentPath)
+	newParentPath = normalizeDirPath(newParentPath)
+	searchPattern := escapeLikePattern(oldPrefix) + "%"
+
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ? AND virtual_path = ? AND original_name = ? AND mime_type = ?",
+				userID, oldParentPath, folderName, "inode/directory").
+			Update("virtual_path", newParentPath).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+			Update("virtual_path", gorm.Expr("?::text || substring(virtual_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.StarredFolder{}).
+			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.SharedFile{}).
+			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\'", userID, models.ShareTypeFolder, searchPattern).
+			Update("folder_path", gorm.Expr("?::text || substring(folder_path from char_length(?::text) + 1)", newPrefix, oldPrefix)).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+}
+
 func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, error) {
 	stats := &models.StorageStats{}
 
-	// Calculate active files stats
-	type Result struct {
+	type fileSizeRow struct {
 		MimeType string
 		Size     int64
 	}
 
-	var results []Result
+	var results []fileSizeRow
 	err := r.db.Model(&models.File{}).
 		Select("mime_type, size").
-		Where("user_id = ?", userID).
+		Where("user_id = ? AND mime_type != ?", userID, "inode/directory").
 		Find(&results).Error
-
 	if err != nil {
 		return nil, err
 	}
 
 	for _, res := range results {
 		stats.TotalUsed += res.Size
-		if strings.HasPrefix(res.MimeType, "image/") {
+		mime := strings.ToLower(res.MimeType)
+		switch {
+		case strings.HasPrefix(mime, "image/"):
 			stats.ImageSize += res.Size
-		} else if strings.HasPrefix(res.MimeType, "video/") {
+		case strings.HasPrefix(mime, "video/"):
 			stats.VideoSize += res.Size
-		} else if strings.HasPrefix(res.MimeType, "application/pdf") ||
-			strings.HasPrefix(res.MimeType, "application/msword") ||
-			strings.HasPrefix(res.MimeType, "application/vnd.openxmlformats-officedocument.wordprocessingml.document") ||
-			strings.HasPrefix(res.MimeType, "text/") {
+		case strings.HasPrefix(mime, "audio/"):
+			stats.AudioSize += res.Size
+		case strings.HasPrefix(mime, "application/pdf"),
+			strings.HasPrefix(mime, "application/msword"),
+			strings.HasPrefix(mime, "application/vnd.openxmlformats-officedocument."),
+			strings.HasPrefix(mime, "application/vnd.ms-"),
+			strings.HasPrefix(mime, "application/vnd.oasis.opendocument."),
+			strings.HasPrefix(mime, "text/"):
 			stats.DocSize += res.Size
-		} else {
+		default:
 			stats.OtherSize += res.Size
 		}
 	}
@@ -247,14 +534,41 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 		TotalSize int64
 	}
 	err = r.db.Unscoped().Model(&models.File{}).
-		Select("COALESCE(SUM(size), 0) as total_size").
+		Select("COALESCE(SUM(size), 0) AS total_size").
 		Where("user_id = ? AND deleted_at IS NOT NULL", userID).
 		Scan(&trashResult).Error
-
 	if err != nil {
 		return nil, err
 	}
 	stats.TrashSize = trashResult.TotalSize
 
 	return stats, nil
+}
+
+func (r *FileRepository) GetGlobalFileStats() (totalFiles int64, totalUsed int64, err error) {
+	var row struct {
+		TotalFiles int64
+		TotalUsed  int64
+	}
+	err = r.db.Model(&models.File{}).
+		Select("COUNT(*) AS total_files, COALESCE(SUM(size), 0) AS total_used").
+		Where("mime_type != ?", "inode/directory").
+		Scan(&row).Error
+	if err != nil {
+		return 0, 0, err
+	}
+	return row.TotalFiles, row.TotalUsed, nil
+}
+
+func (r *FileRepository) GetAllUsersStorageUsage() ([]UserStorageUsageRow, error) {
+	var rows []UserStorageUsageRow
+	err := r.db.Model(&models.File{}).
+		Select("user_id, COALESCE(SUM(size), 0) AS used_bytes, COUNT(*) AS file_count").
+		Where("mime_type != ?", "inode/directory").
+		Group("user_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }

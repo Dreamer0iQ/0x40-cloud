@@ -1,65 +1,189 @@
 package services
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/bhop_dynasty/0x40_cloud/internal/config"
-	"github.com/bhop_dynasty/0x40_cloud/internal/models"
-	"github.com/bhop_dynasty/0x40_cloud/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 )
 
-const BcryptCost = 12
+const (
+	BcryptCost             = 12
+	twoFAChallengeTTL      = 5 * time.Minute
+	twoFAMaxAttempts       = 5
+	lastUsedUpdateThrottle = time.Minute
+	backupCodeCount        = 8
+	backupCodeAlphabet     = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // 31 unambiguous chars (no 0/O/1/I/L)
+	totpIssuer             = "0x40 Cloud"
+)
+
+var (
+	ErrRegistrationDisabled = errors.New("registration is disabled")
+	ErrInvalidCredentials   = errors.New("invalid credentials")
+	ErrAccountDeactivated   = errors.New("account is deactivated")
+	ErrEmailAlreadyExists   = errors.New("user with this email already exists")
+	ErrUsernameAlreadyTaken = errors.New("username already taken")
+	ErrPasswordTooLong      = errors.New("password must be at most 72 bytes")
+	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
+	ErrInvalid2FACode       = errors.New("invalid 2FA code")
+	ErrTooMany2FAAttempts   = errors.New("too many failed 2FA attempts")
+	Err2FAAlreadyEnabled    = errors.New("2FA is already enabled")
+	Err2FANotEnabled        = errors.New("2FA is not enabled")
+	Err2FANotSetup          = errors.New("2FA setup has not been initiated")
+	ErrInvalidPassword      = errors.New("current password is incorrect")
+	ErrSessionNotFound      = errors.New("session not found")
+	ErrUserNotFound         = errors.New("user not found")
+	ErrInvalidToken         = errors.New("invalid or expired token")
+)
+
+type SessionClaims struct {
+	UserID    uint
+	SessionID uuid.UUID
+	Email     string
+	Username  string
+	Role      string
+	ExpiresAt time.Time
+}
+
+type jwtClaims struct {
+	UserID   uint   `json:"user_id"`
+	Role     string `json:"role"`
+	Email    string `json:"email"`
+	Username string `json:"username"`
+	jwt.RegisteredClaims
+}
 
 type AuthService struct {
-	userRepo *repositories.UserRepository
-	Config   *config.Config
+	userRepo        *repositories.UserRepository
+	sessionRepo     *repositories.SessionRepository
+	settingsService *SettingsService
+	redisClient     *redis.Client
+	Config          *config.Config
 }
 
-func NewAuthService(userRepo *repositories.UserRepository, cfg *config.Config) *AuthService {
+func NewAuthService(
+	userRepo *repositories.UserRepository,
+	sessionRepo *repositories.SessionRepository,
+	settingsService *SettingsService,
+	redisClient *redis.Client,
+	cfg *config.Config,
+) *AuthService {
 	return &AuthService{
-		userRepo: userRepo,
-		Config:   cfg,
+		userRepo:        userRepo,
+		sessionRepo:     sessionRepo,
+		settingsService: settingsService,
+		redisClient:     redisClient,
+		Config:          cfg,
 	}
 }
 
-func (s *AuthService) Register(req *models.RegisterRequest) (*models.AuthResponse, error) {
-	existingUser, err := s.userRepo.FindByEmail(req.Email)
+func revokedSessionKey(sessionID uuid.UUID) string {
+	return fmt.Sprintf("revoked:session:%s", sessionID.String())
+}
+
+func twoFAChallengeKey(token string) string {
+	return fmt.Sprintf("2fa:challenge:%s", token)
+}
+
+func twoFAAttemptsKey(token string) string {
+	return fmt.Sprintf("2fa:attempts:%s", token)
+}
+
+func totpAAD(userID uint) string {
+	return fmt.Sprintf("totp:%d", userID)
+}
+
+func (s *AuthService) TokenDuration() time.Duration {
+	if s.Config == nil {
+		return 24 * time.Hour
+	}
+	d, err := time.ParseDuration(s.Config.JWT.Expiration)
+	if err != nil || d <= 0 {
+		return 24 * time.Hour
+	}
+	return d
+}
+
+func (s *AuthService) IsRegistrationDisabled() bool {
+	if s.settingsService != nil {
+		return s.settingsService.IsRegistrationDisabled()
+	}
+	if s.Config != nil {
+		return s.Config.Auth.DisableRegistration
+	}
+	return false
+}
+
+func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest, userAgent, ip string) (*models.AuthResponse, error) {
+	if s.IsRegistrationDisabled() {
+		return nil, ErrRegistrationDisabled
+	}
+
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+	username := strings.TrimSpace(req.Username)
+
+	existingUser, err := s.userRepo.FindByEmail(email)
+	if err != nil {
+		return nil, err
+	}
+	if existingUser != nil {
+		return nil, ErrEmailAlreadyExists
+	}
+
+	existingUser, err = s.userRepo.FindByUsername(username)
+	if err != nil {
+		return nil, err
+	}
+	if existingUser != nil {
+		return nil, ErrUsernameAlreadyTaken
+	}
+
+	hashedPassword, err := hashPassword(req.Password)
 	if err != nil {
 		return nil, err
 	}
 
-	if existingUser != nil {
-		return nil, errors.New("user with this email already exists")
-	}
-
-	existingUser, err = s.userRepo.FindByUsername(req.Username)
+	totalUsers, err := s.userRepo.Count()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to count users: %w", err)
 	}
 
-	if existingUser != nil {
-		return nil, errors.New("username already taken")
-	}
-
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), BcryptCost)
-	if err != nil {
-		return nil, errors.New("failed to hash password")
+	role := models.RoleUser
+	if totalUsers == 0 {
+		role = models.RoleAdmin
 	}
 
 	user := &models.User{
-		Username: req.Username,
-		Email:    req.Email,
-		Password: string(hashedPassword),
+		Username:     username,
+		Email:        email,
+		Password:     hashedPassword,
+		Role:         role,
+		IsActive:     true,
+		StorageLimit: 0,
 	}
 
 	if err := s.userRepo.Create(user); err != nil {
-		return nil, errors.New("failed to create user")
+		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
 
-	token, err := s.generateToken(user)
+	token, err := s.createSessionAndToken(user, userAgent, ip)
 	if err != nil {
 		return nil, err
 	}
@@ -70,21 +194,51 @@ func (s *AuthService) Register(req *models.RegisterRequest) (*models.AuthRespons
 	}, nil
 }
 
-func (s *AuthService) Login(req *models.LoginRequest) (*models.AuthResponse, error) {
-	user, err := s.userRepo.FindByEmail(req.Email)
+func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userAgent, ip string) (*models.AuthResponse, error) {
+	email := strings.ToLower(strings.TrimSpace(req.Email))
+
+	user, err := s.userRepo.FindByEmail(email)
 	if err != nil {
 		return nil, err
 	}
-
 	if user == nil {
-		return nil, errors.New("invalid credentials")
+		return nil, ErrInvalidCredentials
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
-		return nil, errors.New("invalid credentials")
+		return nil, ErrInvalidCredentials
 	}
 
-	token, err := s.generateToken(user)
+	if !user.IsActive {
+		return nil, ErrAccountDeactivated
+	}
+
+	if user.TOTPEnabled {
+		if s.redisClient == nil {
+			return nil, errors.New("2FA challenge store unavailable")
+		}
+		challengeToken, err := generateRandomHex(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate 2FA challenge: %w", err)
+		}
+
+		if err := s.redisClient.Set(
+			ctx,
+			twoFAChallengeKey(challengeToken),
+			strconv.FormatUint(uint64(user.ID), 10),
+			twoFAChallengeTTL,
+		).Err(); err != nil {
+			return nil, fmt.Errorf("failed to store 2FA challenge: %w", err)
+		}
+
+		return &models.AuthResponse{
+			Requires2FA:    true,
+			ChallengeToken: challengeToken,
+			User:           user.ToResponse(),
+		}, nil
+	}
+
+	token, err := s.createSessionAndToken(user, userAgent, ip)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +247,398 @@ func (s *AuthService) Login(req *models.LoginRequest) (*models.AuthResponse, err
 		Token: token,
 		User:  user.ToResponse(),
 	}, nil
+}
+
+func (s *AuthService) CompleteLogin2FA(ctx context.Context, challengeToken, code, userAgent, ip string) (*models.AuthResponse, error) {
+	challengeToken = strings.TrimSpace(challengeToken)
+	code = strings.TrimSpace(code)
+	if challengeToken == "" || code == "" {
+		return nil, ErrInvalid2FAChallenge
+	}
+	if s.redisClient == nil {
+		return nil, errors.New("2FA challenge store unavailable")
+	}
+
+	challengeKey := twoFAChallengeKey(challengeToken)
+	attemptsKey := twoFAAttemptsKey(challengeToken)
+
+	// Check rate limit on this challenge token before validating.
+	if attempts, err := s.redisClient.Get(ctx, attemptsKey).Int(); err == nil && attempts >= twoFAMaxAttempts {
+		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		return nil, ErrTooMany2FAAttempts
+	}
+
+	userIDStr, err := s.redisClient.Get(ctx, challengeKey).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, ErrInvalid2FAChallenge
+		}
+		return nil, fmt.Errorf("failed to read 2FA challenge: %w", err)
+	}
+
+	userID64, err := strconv.ParseUint(userIDStr, 10, 64)
+	if err != nil || userID64 == 0 {
+		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		return nil, ErrInvalid2FAChallenge
+	}
+
+	user, err := s.userRepo.FindByID(uint(userID64))
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		return nil, ErrInvalid2FAChallenge
+	}
+	if !user.IsActive {
+		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		return nil, ErrAccountDeactivated
+	}
+	if !user.TOTPEnabled || user.TOTPSecret == "" {
+		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		return nil, ErrInvalid2FAChallenge
+	}
+
+	valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(user, code)
+	if err != nil {
+		return nil, err
+	}
+	if !valid {
+		attempts, incrErr := s.redisClient.Incr(ctx, attemptsKey).Result()
+		if incrErr == nil {
+			if attempts == 1 {
+				_ = s.redisClient.Expire(ctx, attemptsKey, twoFAChallengeTTL).Err()
+			}
+			if attempts >= twoFAMaxAttempts {
+				_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+				return nil, ErrTooMany2FAAttempts
+			}
+		}
+		return nil, ErrInvalid2FACode
+	}
+
+	// Atomically consume the challenge token so concurrent requests cannot reuse it.
+	deleted, err := s.redisClient.Del(ctx, challengeKey).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to consume 2FA challenge: %w", err)
+	}
+	_ = s.redisClient.Del(ctx, attemptsKey).Err()
+	if deleted == 0 {
+		return nil, ErrInvalid2FAChallenge
+	}
+
+	// If a one-time backup code was used, consume it permanently.
+	if backupIdx >= 0 {
+		remaining := append(hashes[:backupIdx], hashes[backupIdx+1:]...)
+		encoded, marshalErr := json.Marshal(remaining)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("failed to update backup codes: %w", marshalErr)
+		}
+		user.BackupCodes = string(encoded)
+		if err := s.userRepo.Update(user); err != nil {
+			return nil, fmt.Errorf("failed to persist consumed backup code: %w", err)
+		}
+	}
+
+	token, err := s.createSessionAndToken(user, userAgent, ip)
+	if err != nil {
+		return nil, err
+	}
+
+	return &models.AuthResponse{
+		Token: token,
+		User:  user.ToResponse(),
+	}, nil
+}
+
+func (s *AuthService) ValidateSessionToken(ctx context.Context, tokenString string) (*SessionClaims, error) {
+	claims, sessionID, err := s.parseJWT(tokenString, false)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+
+	// Fast-path check against Redis revocation cache.
+	if s.redisClient != nil {
+		exists, redisErr := s.redisClient.Exists(ctx, revokedSessionKey(sessionID)).Result()
+		if redisErr == nil && exists > 0 {
+			return nil, ErrInvalidToken
+		}
+	}
+
+	// Verify session exists in DB, is not revoked, and is not expired.
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil || session == nil {
+		return nil, ErrInvalidToken
+	}
+	if session.RevokedAt != nil {
+		s.cacheRevokedSession(ctx, session.ID, session.ExpiresAt)
+		return nil, ErrInvalidToken
+	}
+	now := time.Now()
+	if now.After(session.ExpiresAt) || session.UserID != claims.UserID {
+		return nil, ErrInvalidToken
+	}
+
+	// Verify user still exists and is active.
+	user, err := s.userRepo.FindByID(session.UserID)
+	if err != nil || user == nil || !user.IsActive {
+		return nil, ErrInvalidToken
+	}
+
+	// Throttle LastUsedAt updates to avoid DB writes on every request.
+	if now.Sub(session.LastUsedAt) >= lastUsedUpdateThrottle {
+		_ = s.sessionRepo.UpdateLastUsed(session.ID, now)
+	}
+
+	role := user.Role
+	if role == "" {
+		role = models.RoleUser
+	}
+
+	return &SessionClaims{
+		UserID:    user.ID,
+		SessionID: session.ID,
+		Email:     user.Email,
+		Username:  user.Username,
+		Role:      role,
+		ExpiresAt: session.ExpiresAt,
+	}, nil
+}
+
+func (s *AuthService) Logout(ctx context.Context, sessionID uuid.UUID) error {
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil {
+		return err
+	}
+
+	if err := s.sessionRepo.Revoke(sessionID); err != nil {
+		return err
+	}
+
+	expiresAt := time.Now().Add(s.TokenDuration())
+	if session != nil {
+		expiresAt = session.ExpiresAt
+	}
+	s.cacheRevokedSession(ctx, sessionID, expiresAt)
+	return nil
+}
+
+// RevokeToken extracts a signed token's session ID and revokes it in DB and Redis.
+// Used by the public logout endpoint where middleware may not have populated session_id.
+func (s *AuthService) RevokeToken(ctx context.Context, tokenString string) error {
+	if strings.TrimSpace(tokenString) == "" {
+		return nil
+	}
+	_, sessionID, err := s.parseJWT(tokenString, true)
+	if err != nil {
+		return nil
+	}
+	return s.Logout(ctx, sessionID)
+}
+
+func (s *AuthService) ListSessions(userID uint, currentSessionID uuid.UUID) ([]models.SessionResponse, error) {
+	sessions, err := s.sessionRepo.FindActiveByUserID(userID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]models.SessionResponse, 0, len(sessions))
+	for i := range sessions {
+		result = append(result, sessions[i].ToResponse(currentSessionID))
+	}
+	return result, nil
+}
+
+func (s *AuthService) RevokeSession(ctx context.Context, userID uint, sessionID uuid.UUID) error {
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil {
+		return err
+	}
+	if session == nil || session.UserID != userID {
+		return ErrSessionNotFound
+	}
+	return s.Logout(ctx, sessionID)
+}
+
+func (s *AuthService) RevokeOtherSessions(ctx context.Context, userID uint, currentSessionID uuid.UUID) error {
+	activeSessions, err := s.sessionRepo.FindActiveByUserID(userID)
+	if err != nil {
+		return err
+	}
+	if err := s.sessionRepo.RevokeAllExcept(userID, currentSessionID); err != nil {
+		return err
+	}
+	for _, sess := range activeSessions {
+		if sess.ID != currentSessionID {
+			s.cacheRevokedSession(ctx, sess.ID, sess.ExpiresAt)
+		}
+	}
+	return nil
+}
+
+func (s *AuthService) RevokeAllUserSessions(ctx context.Context, userID uint) error {
+	activeSessions, err := s.sessionRepo.FindActiveByUserID(userID)
+	if err != nil {
+		return err
+	}
+	if err := s.sessionRepo.RevokeAllForUser(userID); err != nil {
+		return err
+	}
+	for _, sess := range activeSessions {
+		s.cacheRevokedSession(ctx, sess.ID, sess.ExpiresAt)
+	}
+	return nil
+}
+
+func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSessionID uuid.UUID, req *models.ChangePasswordRequest) error {
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.CurrentPassword)); err != nil {
+		return ErrInvalidPassword
+	}
+
+	hashedPassword, err := hashPassword(req.NewPassword)
+	if err != nil {
+		return err
+	}
+
+	user.Password = hashedPassword
+	if err := s.userRepo.Update(user); err != nil {
+		return fmt.Errorf("failed to update password: %w", err)
+	}
+
+	if req.RevokeOtherSessions {
+		if err := s.RevokeOtherSessions(ctx, userID, currentSessionID); err != nil {
+			return fmt.Errorf("password changed but failed to revoke other sessions: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func (s *AuthService) Setup2FA(userID uint) (secret string, otpauthURL string, err error) {
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return "", "", err
+	}
+	if user == nil {
+		return "", "", ErrUserNotFound
+	}
+	if user.TOTPEnabled {
+		return "", "", Err2FAAlreadyEnabled
+	}
+
+	key, err := totp.Generate(totp.GenerateOpts{
+		Issuer:      totpIssuer,
+		AccountName: user.Email,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("failed to generate TOTP key: %w", err)
+	}
+
+	encryptedSecret, err := appcrypto.EncryptBytes(
+		s.Config.Storage.EncryptionKeyBytes,
+		totpAAD(user.ID),
+		[]byte(key.Secret()),
+	)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to encrypt TOTP secret: %w", err)
+	}
+
+	user.TOTPSecret = encryptedSecret
+	user.TOTPEnabled = false
+	if err := s.userRepo.Update(user); err != nil {
+		return "", "", fmt.Errorf("failed to save TOTP secret: %w", err)
+	}
+
+	return key.Secret(), key.URL(), nil
+}
+
+func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, error) {
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		return nil, ErrUserNotFound
+	}
+	if user.TOTPEnabled {
+		return nil, Err2FAAlreadyEnabled
+	}
+	if user.TOTPSecret == "" {
+		return nil, Err2FANotSetup
+	}
+
+	secretBytes, err := appcrypto.DecryptBytes(
+		s.Config.Storage.EncryptionKeyBytes,
+		totpAAD(user.ID),
+		user.TOTPSecret,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt TOTP secret: %w", err)
+	}
+
+	cleanCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
+	if !totp.Validate(cleanCode, string(secretBytes)) {
+		return nil, ErrInvalid2FACode
+	}
+
+	plaintextCodes, hashedCodes, err := generateBackupCodes(backupCodeCount)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate backup codes: %w", err)
+	}
+
+	encodedHashes, err := json.Marshal(hashedCodes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode backup codes: %w", err)
+	}
+
+	user.BackupCodes = string(encodedHashes)
+	user.TOTPEnabled = true
+	if err := s.userRepo.Update(user); err != nil {
+		return nil, fmt.Errorf("failed to enable 2FA: %w", err)
+	}
+
+	return plaintextCodes, nil
+}
+
+func (s *AuthService) Disable2FA(userID uint, password, code string) error {
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+	if !user.TOTPEnabled {
+		return Err2FANotEnabled
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(password)); err != nil {
+		return ErrInvalidPassword
+	}
+
+	valid, _, _, err := s.checkTOTPOrBackupCode(user, code)
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return ErrInvalid2FACode
+	}
+
+	user.TOTPSecret = ""
+	user.BackupCodes = ""
+	user.TOTPEnabled = false
+	if err := s.userRepo.Update(user); err != nil {
+		return fmt.Errorf("failed to disable 2FA: %w", err)
+	}
+
+	return nil
 }
 
 func (s *AuthService) GetUserByID(id uint) (*models.User, error) {
@@ -100,47 +646,217 @@ func (s *AuthService) GetUserByID(id uint) (*models.User, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	if user == nil {
-		return nil, errors.New("user not found")
+		return nil, ErrUserNotFound
 	}
-
 	return user, nil
 }
 
-func (s *AuthService) generateToken(user *models.User) (string, error) {
-	duration, err := time.ParseDuration(s.Config.JWT.Expiration)
-	if err != nil {
-		duration = 24 * time.Hour
+func (s *AuthService) createSessionAndToken(user *models.User, userAgent, ip string) (string, error) {
+	now := time.Now()
+	expiresAt := now.Add(s.TokenDuration())
+	sessionID := uuid.New()
+
+	session := &models.Session{
+		ID:         sessionID,
+		UserID:     user.ID,
+		UserAgent:  truncateString(userAgent, 512),
+		IPAddress:  truncateString(ip, 64),
+		LastUsedAt: now,
+		ExpiresAt:  expiresAt,
 	}
 
-	claims := jwt.MapClaims{
-		"user_id":  user.ID,
-		"email":    user.Email,
-		"username": user.Username,
-		"exp":      time.Now().Add(duration).Unix(),
-		"iat":      time.Now().Unix(),
+	if err := s.sessionRepo.Create(session); err != nil {
+		return "", fmt.Errorf("failed to create session: %w", err)
+	}
+
+	role := user.Role
+	if role == "" {
+		role = models.RoleUser
+	}
+
+	claims := jwtClaims{
+		UserID:   user.ID,
+		Role:     role,
+		Email:    user.Email,
+		Username: user.Username,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        sessionID.String(),
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+			IssuedAt:  jwt.NewNumericDate(now),
+		},
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString([]byte(s.Config.JWT.Secret))
+	signed, err := token.SignedString([]byte(s.Config.JWT.Secret))
+	if err != nil {
+		return "", fmt.Errorf("failed to sign token: %w", err)
+	}
+	return signed, nil
 }
 
-func (s *AuthService) ValidateToken(tokenString string) (jwt.MapClaims, error) {
-	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+func (s *AuthService) parseJWT(tokenString string, allowExpired bool) (*jwtClaims, uuid.UUID, error) {
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	}
+	if allowExpired {
+		opts = append(opts, jwt.WithoutClaimsValidation())
+	}
+
+	claims := &jwtClaims{}
+	token, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("invalid signing method")
+			return nil, ErrInvalidToken
 		}
 		return []byte(s.Config.JWT.Secret), nil
-	})
+	}, opts...)
+	if err != nil || !token.Valid {
+		return nil, uuid.Nil, ErrInvalidToken
+	}
 
+	sessionID, err := uuid.Parse(claims.ID)
+	if err != nil || sessionID == uuid.Nil || claims.UserID == 0 {
+		return nil, uuid.Nil, ErrInvalidToken
+	}
+
+	return claims, sessionID, nil
+}
+
+func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UUID, expiresAt time.Time) {
+	if s.redisClient == nil {
+		return
+	}
+	ttl := time.Until(expiresAt)
+	if ttl <= 0 {
+		return
+	}
+	_ = s.redisClient.Set(ctx, revokedSessionKey(sessionID), "1", ttl).Err()
+}
+
+// checkTOTPOrBackupCode validates a TOTP code or a backup code against the user.
+// Returns (valid, matchedBackupIndex, parsedBackupHashes, err).
+// matchedBackupIndex is -1 if matched via TOTP or if invalid.
+func (s *AuthService) checkTOTPOrBackupCode(user *models.User, code string) (bool, int, []string, error) {
+	cleanCode := strings.TrimSpace(code)
+	if cleanCode == "" {
+		return false, -1, nil, nil
+	}
+
+	if user.TOTPSecret != "" {
+		secretBytes, err := appcrypto.DecryptBytes(
+			s.Config.Storage.EncryptionKeyBytes,
+			totpAAD(user.ID),
+			user.TOTPSecret,
+		)
+		if err != nil {
+			return false, -1, nil, fmt.Errorf("failed to decrypt TOTP secret: %w", err)
+		}
+		totpCandidate := strings.ReplaceAll(cleanCode, " ", "")
+		if totp.Validate(totpCandidate, string(secretBytes)) {
+			return true, -1, nil, nil
+		}
+	}
+
+	// Fallback: check one-time backup codes.
+	if user.BackupCodes == "" {
+		return false, -1, nil, nil
+	}
+
+	var hashes []string
+	if err := json.Unmarshal([]byte(user.BackupCodes), &hashes); err != nil {
+		return false, -1, nil, nil
+	}
+
+	candidateHash := hashBackupCode(cleanCode)
+	matchedIdx := -1
+	for i, storedHash := range hashes {
+		if len(storedHash) == len(candidateHash) &&
+			subtle.ConstantTimeCompare([]byte(storedHash), []byte(candidateHash)) == 1 {
+			matchedIdx = i
+		}
+	}
+	if matchedIdx >= 0 {
+		return true, matchedIdx, hashes, nil
+	}
+
+	return false, -1, hashes, nil
+}
+
+func hashPassword(password string) (string, error) {
+	hashed, err := bcrypt.GenerateFromPassword([]byte(password), BcryptCost)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, bcrypt.ErrPasswordTooLong) {
+			return "", ErrPasswordTooLong
+		}
+		return "", fmt.Errorf("failed to hash password: %w", err)
 	}
+	return string(hashed), nil
+}
 
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		return claims, nil
+func generateRandomHex(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
 	}
+	return hex.EncodeToString(buf), nil
+}
 
-	return nil, errors.New("invalid token")
+func generateBackupCodes(count int) (plaintext []string, hashes []string, err error) {
+	plaintext = make([]string, 0, count)
+	hashes = make([]string, 0, count)
+
+	for i := 0; i < count; i++ {
+		code, genErr := generateSingleBackupCode()
+		if genErr != nil {
+			return nil, nil, genErr
+		}
+		plaintext = append(plaintext, code)
+		hashes = append(hashes, hashBackupCode(code))
+	}
+	return plaintext, hashes, nil
+}
+
+func generateSingleBackupCode() (string, error) {
+	const rawLen = 8
+	chars := make([]byte, rawLen)
+	alphabetLen := byte(len(backupCodeAlphabet))
+	maxUnbiased := 255 - (256 % int(alphabetLen))
+
+	buf := make([]byte, 16)
+	pos := 0
+	for pos < rawLen {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if int(b) > maxUnbiased {
+				continue
+			}
+			chars[pos] = backupCodeAlphabet[b%alphabetLen]
+			pos++
+			if pos == rawLen {
+				break
+			}
+		}
+	}
+	return string(chars[:4]) + "-" + string(chars[4:]), nil
+}
+
+func normalizeBackupCode(code string) string {
+	cleaned := strings.ToUpper(strings.TrimSpace(code))
+	cleaned = strings.ReplaceAll(cleaned, "-", "")
+	cleaned = strings.ReplaceAll(cleaned, " ", "")
+	return cleaned
+}
+
+func hashBackupCode(code string) string {
+	sum := sha256.Sum256([]byte(normalizeBackupCode(code)))
+	return hex.EncodeToString(sum[:])
+}
+
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
 }

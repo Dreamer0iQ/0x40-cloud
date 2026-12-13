@@ -1,16 +1,26 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { shareService } from '../../services/shareService';
-import type { SharedFile } from '../../services/shareService';
+import type { PublicShareInfo, PublicFileMeta } from '../../services/shareService';
+import { fileService } from '../../services/fileService';
 import Logo from '../../elements/Logo/Logo';
+import FilePreview, { detectPreviewKind } from '../../elements/filePreview/filePreview';
 import styles from './download.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
+import { useTheme } from '../../contexts/ThemeContext';
 
 export default function DownloadPage() {
     const { token } = useParams<{ token: string }>();
-    const [share, setShare] = useState<SharedFile | null>(null);
+    const { theme, toggleTheme } = useTheme();
+    const [share, setShare] = useState<PublicShareInfo | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+
+    const [password, setPassword] = useState('');
+    const [unlocking, setUnlocking] = useState(false);
+    const [unlockError, setUnlockError] = useState<string | null>(null);
+
+    const [modalPreviewFile, setModalPreviewFile] = useState<PublicFileMeta | null>(null);
 
     useEffect(() => {
         if (token) {
@@ -18,113 +28,307 @@ export default function DownloadPage() {
         }
     }, [token]);
 
-    const loadShare = async (token: string) => {
+    const loadShare = async (shareToken: string) => {
         try {
             setLoading(true);
-            const data = await shareService.getSharedFile(token);
+            setError(null);
+            const data = await shareService.getPublicShare(shareToken);
             setShare(data);
-        } catch (err: any) {
-            console.error('Failed to load shared file:', err);
-            setError(err.response?.data?.error || 'Failed to load file info. Link might be expired.');
+        } catch (err: unknown) {
+            console.error('Failed to load shared item:', err);
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to load shared link. It may have expired or been revoked.';
+            setError(msg);
         } finally {
             setLoading(false);
         }
     };
 
-    const handleDownload = async () => {
-        if (!token || !share?.file) return;
-
-        // For large files (>500MB), open in new tab to avoid memory issues
-        if (share.file.size > 500 * 1024 * 1024) {
-            const url = shareService.downloadSharedFile(token);
-            window.open(url, '_blank');
-            return;
-        }
-
+    const handleUnlock = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!token || !password.trim()) return;
         try {
-            // For smaller files, download as blob to handle errors gracefully
-            const blob = await shareService.downloadSharedFileBlob(token);
-            const url = window.URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.setAttribute('download', share.file.original_name);
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            window.URL.revokeObjectURL(url);
-        } catch (err: any) {
-            console.error('Download failed:', err);
-            /* try to parse blob error */
-            if (err.response?.data instanceof Blob) {
-                const text = await err.response.data.text();
-                try {
-                    const json = JSON.parse(text);
-                    alert(json.error || 'Download failed');
-                } catch {
-                    alert('Download failed');
-                }
-            } else {
-                alert('Download failed');
-            }
+            setUnlocking(true);
+            setUnlockError(null);
+            await shareService.unlockShare(token, password);
+            setPassword('');
+            await loadShare(token);
+        } catch (err: unknown) {
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Incorrect password';
+            setUnlockError(msg);
+        } finally {
+            setUnlocking(false);
         }
     };
 
-    const formatSize = (bytes: number) => {
-        if (bytes === 0) return '0 Bytes';
-        const k = 1024;
-        const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    const triggerDownload = (url: string, filename?: string) => {
+        const link = document.createElement('a');
+        link.href = url;
+        if (filename) {
+            link.setAttribute('download', filename);
+        }
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+    };
+
+    const handleDownloadMain = () => {
+        if (!token || !share) return;
+        const url = shareService.getPublicDownloadUrl(token);
+        const filename =
+            share.share_type === 'folder'
+                ? `${share.name || 'folder'}.zip`
+                : share.file?.original_name || share.name;
+        triggerDownload(url, filename);
+    };
+
+    const handleDownloadFolderFile = (file: PublicFileMeta) => {
+        if (!token) return;
+        triggerDownload(shareService.getPublicDownloadUrl(token, file.id), file.original_name);
     };
 
     if (loading) {
         return <FullPageLoader />;
     }
 
+    const canInlinePreview =
+        !!share &&
+        !share.locked &&
+        share.share_type === 'file' &&
+        share.allow_preview &&
+        !!share.file &&
+        detectPreviewKind(share.file.original_name, share.file.mime_type) !== 'none';
+
+    const folderFiles = share?.files || [];
+    const folderTotalSize = folderFiles.reduce((sum, f) => sum + (f.size || 0), 0);
+
     return (
         <div className={styles.container}>
             <header className={styles.header}>
-                <Logo width={40} height={40} />
+                <div className={styles.brand}>
+                    <Logo width={36} height={36} />
+                    <span>0x40 Cloud</span>
+                </div>
+                <button
+                    type="button"
+                    className={styles.themeBtn}
+                    onClick={toggleTheme}
+                    title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                >
+                    {theme === 'dark' ? (
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                        </svg>
+                    ) : (
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <circle cx="12" cy="12" r="5" />
+                            <line x1="12" y1="1" x2="12" y2="3" />
+                            <line x1="12" y1="21" x2="12" y2="23" />
+                            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
+                            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
+                            <line x1="1" y1="12" x2="3" y2="12" />
+                            <line x1="21" y1="12" x2="23" y2="12" />
+                            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
+                            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
+                        </svg>
+                    )}
+                </button>
             </header>
 
             <main className={styles.content}>
-                <div className={styles.card}>
-                    {error ? (
+                {error ? (
+                    <div className={styles.card}>
                         <div className={styles.error}>
-                            <h3>Error</h3>
+                            <h3>Unavailable</h3>
                             <p>{error}</p>
                         </div>
-                    ) : share && share.file ? (
-                        <>
-                            <div className={styles.iconWrapper}>
-                                {/* Generic File Icon */}
-                                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path>
-                                    <polyline points="13 2 13 9 20 9"></polyline>
-                                </svg>
-                            </div>
-
-                            <div className={styles.fileInfo}>
-                                <h1>{share.file.original_name}</h1>
-                                <p>{formatSize(share.file.size)}</p>
-                            </div>
-
-                            <button className={styles.downloadButton} onClick={handleDownload}>
-                                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                                    <polyline points="7 10 12 15 17 10"></polyline>
-                                    <line x1="12" y1="15" x2="12" y2="3"></line>
-                                </svg>
-                                Download
-                            </button>
-                        </>
-                    ) : (
+                    </div>
+                ) : !share ? (
+                    <div className={styles.card}>
                         <div className={styles.error}>
-                            <p>File not found</p>
+                            <p>Shared resource not found</p>
                         </div>
-                    )}
-                </div>
+                    </div>
+                ) : share.locked ? (
+                    <div className={styles.card}>
+                        <div className={styles.iconWrapper}>
+                            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                            </svg>
+                        </div>
+                        <div className={styles.fileInfo}>
+                            <span className={styles.badge}>
+                                {share.share_type === 'folder' ? 'Protected Folder' : 'Protected File'}
+                            </span>
+                            <h1>{share.name || 'Password Required'}</h1>
+                            <p>Enter the password to access this shared link.</p>
+                        </div>
+
+                        {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
+
+                        <form className={styles.unlockForm} onSubmit={handleUnlock}>
+                            <input
+                                type="password"
+                                placeholder="Enter password"
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                autoFocus
+                                required
+                            />
+                            <button type="submit" className={styles.downloadButton} disabled={unlocking}>
+                                {unlocking ? 'Unlocking...' : 'Unlock'}
+                            </button>
+                        </form>
+                    </div>
+                ) : share.share_type === 'folder' ? (
+                    <div className={styles.wideCard}>
+                        <div className={styles.wideHeader}>
+                            <div className={styles.wideTitleGroup}>
+                                <div className={`${styles.smallIcon} ${styles.folderIcon}`}>
+                                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M3 7C3 5.89543 3.89543 5 5 5H9L11 7H19C20.1046 7 21 7.89543 21 9V17C21 18.1046 20.1046 19 19 19H5C3.89543 19 3 18.1046 3 17V7Z" />
+                                    </svg>
+                                </div>
+                                <div className={styles.wideTitleText}>
+                                    <h1>{share.name || 'Shared Folder'}</h1>
+                                    <p>
+                                        {folderFiles.length} file{folderFiles.length !== 1 ? 's' : ''} •{' '}
+                                        {fileService.formatFileSize(folderTotalSize)}
+                                        {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
+                                    </p>
+                                </div>
+                            </div>
+                            <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="7 10 12 15 17 10" />
+                                    <line x1="12" y1="15" x2="12" y2="3" />
+                                </svg>
+                                <span>Download All (ZIP)</span>
+                            </button>
+                        </div>
+
+                        {folderFiles.length === 0 ? (
+                            <div className={styles.emptyFolder}>This shared folder is empty.</div>
+                        ) : (
+                            <div className={styles.folderFileList}>
+                                {folderFiles.map((f) => {
+                                    const canPreviewItem =
+                                        share.allow_preview && detectPreviewKind(f.original_name, f.mime_type) !== 'none';
+                                    return (
+                                        <div key={f.id} className={styles.folderFileRow}>
+                                            <div className={styles.folderFileInfo}>
+                                                <span className={styles.folderFileName} title={f.original_name}>
+                                                    {f.original_name}
+                                                </span>
+                                                <span className={styles.folderFileMeta}>
+                                                    {fileService.formatFileSize(f.size)}
+                                                    {f.virtual_path && f.virtual_path !== '/' ? ` • ${f.virtual_path}` : ''}
+                                                </span>
+                                            </div>
+                                            <div className={styles.folderFileActions}>
+                                                {canPreviewItem && (
+                                                    <button
+                                                        type="button"
+                                                        className={styles.secondaryBtn}
+                                                        onClick={() => setModalPreviewFile(f)}
+                                                    >
+                                                        Preview
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    className={styles.secondaryBtn}
+                                                    onClick={() => handleDownloadFolderFile(f)}
+                                                >
+                                                    Download
+                                                </button>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+                ) : canInlinePreview && share.file && token ? (
+                    <div className={styles.wideCard}>
+                        <div className={styles.wideHeader}>
+                            <div className={styles.wideTitleGroup}>
+                                <div className={styles.smallIcon}>
+                                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+                                        <polyline points="13 2 13 9 20 9" />
+                                    </svg>
+                                </div>
+                                <div className={styles.wideTitleText}>
+                                    <h1>{share.file.original_name}</h1>
+                                    <p>
+                                        {fileService.formatFileSize(share.file.size)}
+                                        {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                        {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
+                                    </p>
+                                </div>
+                            </div>
+                            <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="7 10 12 15 17 10" />
+                                    <line x1="12" y1="15" x2="12" y2="3" />
+                                </svg>
+                                <span>Download</span>
+                            </button>
+                        </div>
+
+                        <FilePreview
+                            file={share.file}
+                            customStreamUrl={shareService.getPublicPreviewUrl(token)}
+                            customDownloadUrl={shareService.getPublicDownloadUrl(token)}
+                            inline
+                        />
+                    </div>
+                ) : (
+                    <div className={styles.card}>
+                        <div className={styles.iconWrapper}>
+                            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path>
+                                <polyline points="13 2 13 9 20 9"></polyline>
+                            </svg>
+                        </div>
+
+                        <div className={styles.fileInfo}>
+                            <h1>{share.file?.original_name || share.name}</h1>
+                            <p>
+                                {fileService.formatFileSize(share.file?.size ?? share.size)}
+                                {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
+                            </p>
+                        </div>
+
+                        <button type="button" className={styles.downloadButton} onClick={handleDownloadMain}>
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                                <polyline points="7 10 12 15 17 10"></polyline>
+                                <line x1="12" y1="15" x2="12" y2="3"></line>
+                            </svg>
+                            <span>Download</span>
+                        </button>
+                    </div>
+                )}
             </main>
+
+            {modalPreviewFile && token && (
+                <FilePreview
+                    file={modalPreviewFile}
+                    customStreamUrl={shareService.getPublicPreviewUrl(token, modalPreviewFile.id)}
+                    customDownloadUrl={shareService.getPublicDownloadUrl(token, modalPreviewFile.id)}
+                    onClose={() => setModalPreviewFile(null)}
+                />
+            )}
         </div>
     );
 }
