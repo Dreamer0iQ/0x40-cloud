@@ -2,9 +2,9 @@ package services
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,6 +28,7 @@ const (
 	BcryptCost             = 12
 	twoFAChallengeTTL      = 5 * time.Minute
 	twoFAMaxAttempts       = 5
+	totpReplayTTL          = 90 * time.Second
 	lastUsedUpdateThrottle = time.Minute
 	backupCodeCount        = 8
 	backupCodeAlphabet     = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // 31 unambiguous chars (no 0/O/1/I/L)
@@ -35,6 +36,10 @@ const (
 )
 
 var (
+	// Precomputed valid cost-12 bcrypt hash used to equalize login response timing
+	// when a submitted email does not match any existing user account.
+	dummyBcryptHash []byte
+
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
@@ -52,6 +57,14 @@ var (
 	ErrUserNotFound         = errors.New("user not found")
 	ErrInvalidToken         = errors.New("invalid or expired token")
 )
+
+func init() {
+	hash, err := bcrypt.GenerateFromPassword([]byte("0x40-dummy-timing-guard"), BcryptCost)
+	if err != nil {
+		panic(fmt.Sprintf("auth: failed to generate dummy bcrypt hash: %v", err))
+	}
+	dummyBcryptHash = hash
+}
 
 type SessionClaims struct {
 	UserID    uint
@@ -76,6 +89,8 @@ type AuthService struct {
 	settingsService *SettingsService
 	redisClient     *redis.Client
 	Config          *config.Config
+	totpKey         []byte
+	backupPepper    []byte
 }
 
 func NewAuthService(
@@ -85,13 +100,45 @@ func NewAuthService(
 	redisClient *redis.Client,
 	cfg *config.Config,
 ) *AuthService {
+	var totpKey, backupPepper []byte
+	if cfg != nil && len(cfg.Storage.EncryptionKeyBytes) == 32 {
+		if k, err := appcrypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeTOTPSecret); err == nil {
+			totpKey = k
+		}
+		if p, err := appcrypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeBackupPepper); err == nil {
+			backupPepper = p
+		}
+	}
+
 	return &AuthService{
 		userRepo:        userRepo,
 		sessionRepo:     sessionRepo,
 		settingsService: settingsService,
 		redisClient:     redisClient,
 		Config:          cfg,
+		totpKey:         totpKey,
+		backupPepper:    backupPepper,
 	}
+}
+
+func (s *AuthService) totpEncryptionKey() ([]byte, error) {
+	if len(s.totpKey) == 32 {
+		return s.totpKey, nil
+	}
+	if s.Config != nil && len(s.Config.Storage.EncryptionKeyBytes) == 32 {
+		return appcrypto.DeriveSubkey(s.Config.Storage.EncryptionKeyBytes, appcrypto.PurposeTOTPSecret)
+	}
+	return nil, appcrypto.ErrInvalidKey
+}
+
+func (s *AuthService) backupCodePepper() ([]byte, error) {
+	if len(s.backupPepper) == 32 {
+		return s.backupPepper, nil
+	}
+	if s.Config != nil && len(s.Config.Storage.EncryptionKeyBytes) == 32 {
+		return appcrypto.DeriveSubkey(s.Config.Storage.EncryptionKeyBytes, appcrypto.PurposeBackupPepper)
+	}
+	return nil, appcrypto.ErrInvalidKey
 }
 
 func revokedSessionKey(sessionID uuid.UUID) string {
@@ -106,8 +153,29 @@ func twoFAAttemptsKey(token string) string {
 	return fmt.Sprintf("2fa:attempts:%s", token)
 }
 
+func totpUsedKey(userID uint, normalizedCode string) string {
+	return fmt.Sprintf("totp:used:%d:%s", userID, normalizedCode)
+}
+
 func totpAAD(userID uint) string {
 	return fmt.Sprintf("totp:%d", userID)
+}
+
+// consumeTOTPCode prevents replay of a valid 6-digit TOTP code within its ±30s skew window
+// by atomically marking it used in Redis for 90 seconds via SetNX.
+func (s *AuthService) consumeTOTPCode(ctx context.Context, userID uint, code string) error {
+	if s.redisClient == nil {
+		return nil
+	}
+	normalizedCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
+	ok, err := s.redisClient.SetNX(ctx, totpUsedKey(userID, normalizedCode), "1", totpReplayTTL).Result()
+	if err != nil {
+		return fmt.Errorf("failed to record TOTP replay protection: %w", err)
+	}
+	if !ok {
+		return ErrInvalid2FACode
+	}
+	return nil
 }
 
 func (s *AuthService) TokenDuration() time.Duration {
@@ -160,26 +228,16 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 		return nil, err
 	}
 
-	totalUsers, err := s.userRepo.Count()
-	if err != nil {
-		return nil, fmt.Errorf("failed to count users: %w", err)
-	}
-
-	role := models.RoleUser
-	if totalUsers == 0 {
-		role = models.RoleAdmin
-	}
-
 	user := &models.User{
 		Username:     username,
 		Email:        email,
 		Password:     hashedPassword,
-		Role:         role,
+		Role:         models.RoleUser,
 		IsActive:     true,
 		StorageLimit: 0,
 	}
 
-	if err := s.userRepo.Create(user); err != nil {
+	if err := s.userRepo.CreateWithFirstAdminRole(user); err != nil {
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
 
@@ -202,6 +260,7 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 		return nil, err
 	}
 	if user == nil {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password))
 		return nil, ErrInvalidCredentials
 	}
 
@@ -299,7 +358,7 @@ func (s *AuthService) CompleteLogin2FA(ctx context.Context, challengeToken, code
 		return nil, ErrInvalid2FAChallenge
 	}
 
-	valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(user, code)
+	valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, code)
 	if err != nil {
 		return nil, err
 	}
@@ -541,8 +600,13 @@ func (s *AuthService) Setup2FA(userID uint) (secret string, otpauthURL string, e
 		return "", "", fmt.Errorf("failed to generate TOTP key: %w", err)
 	}
 
+	totpKey, err := s.totpEncryptionKey()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to derive TOTP encryption key: %w", err)
+	}
+
 	encryptedSecret, err := appcrypto.EncryptBytes(
-		s.Config.Storage.EncryptionKeyBytes,
+		totpKey,
 		totpAAD(user.ID),
 		[]byte(key.Secret()),
 	)
@@ -574,21 +638,36 @@ func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, er
 		return nil, Err2FANotSetup
 	}
 
+	totpKey, err := s.totpEncryptionKey()
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive TOTP encryption key: %w", err)
+	}
+
 	secretBytes, err := appcrypto.DecryptBytes(
-		s.Config.Storage.EncryptionKeyBytes,
+		totpKey,
 		totpAAD(user.ID),
 		user.TOTPSecret,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt TOTP secret: %w", err)
 	}
+	defer clear(secretBytes)
 
 	cleanCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	if !totp.Validate(cleanCode, string(secretBytes)) {
 		return nil, ErrInvalid2FACode
 	}
 
-	plaintextCodes, hashedCodes, err := generateBackupCodes(backupCodeCount)
+	if err := s.consumeTOTPCode(context.Background(), user.ID, cleanCode); err != nil {
+		return nil, err
+	}
+
+	pepper, err := s.backupCodePepper()
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive backup code pepper: %w", err)
+	}
+
+	plaintextCodes, hashedCodes, err := generateBackupCodes(pepper, backupCodeCount)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate backup codes: %w", err)
 	}
@@ -623,7 +702,7 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 		return ErrInvalidPassword
 	}
 
-	valid, _, _, err := s.checkTOTPOrBackupCode(user, code)
+	valid, _, _, err := s.checkTOTPOrBackupCode(context.Background(), user, code)
 	if err != nil {
 		return err
 	}
@@ -736,15 +815,19 @@ func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UU
 // checkTOTPOrBackupCode validates a TOTP code or a backup code against the user.
 // Returns (valid, matchedBackupIndex, parsedBackupHashes, err).
 // matchedBackupIndex is -1 if matched via TOTP or if invalid.
-func (s *AuthService) checkTOTPOrBackupCode(user *models.User, code string) (bool, int, []string, error) {
+func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.User, code string) (bool, int, []string, error) {
 	cleanCode := strings.TrimSpace(code)
 	if cleanCode == "" {
 		return false, -1, nil, nil
 	}
 
 	if user.TOTPSecret != "" {
+		totpKey, err := s.totpEncryptionKey()
+		if err != nil {
+			return false, -1, nil, fmt.Errorf("failed to derive TOTP encryption key: %w", err)
+		}
 		secretBytes, err := appcrypto.DecryptBytes(
-			s.Config.Storage.EncryptionKeyBytes,
+			totpKey,
 			totpAAD(user.ID),
 			user.TOTPSecret,
 		)
@@ -752,12 +835,20 @@ func (s *AuthService) checkTOTPOrBackupCode(user *models.User, code string) (boo
 			return false, -1, nil, fmt.Errorf("failed to decrypt TOTP secret: %w", err)
 		}
 		totpCandidate := strings.ReplaceAll(cleanCode, " ", "")
-		if totp.Validate(totpCandidate, string(secretBytes)) {
+		matchedTOTP := totp.Validate(totpCandidate, string(secretBytes))
+		clear(secretBytes)
+		if matchedTOTP {
+			if err := s.consumeTOTPCode(ctx, user.ID, totpCandidate); err != nil {
+				if errors.Is(err, ErrInvalid2FACode) {
+					return false, -1, nil, nil
+				}
+				return false, -1, nil, err
+			}
 			return true, -1, nil, nil
 		}
 	}
 
-	// Fallback: check one-time backup codes.
+	// Fallback: check one-time backup codes (keyed HMAC-SHA256).
 	if user.BackupCodes == "" {
 		return false, -1, nil, nil
 	}
@@ -767,11 +858,19 @@ func (s *AuthService) checkTOTPOrBackupCode(user *models.User, code string) (boo
 		return false, -1, nil, nil
 	}
 
-	candidateHash := hashBackupCode(cleanCode)
+	pepper, err := s.backupCodePepper()
+	if err != nil {
+		return false, -1, nil, fmt.Errorf("failed to derive backup code pepper: %w", err)
+	}
+
+	candidateMAC := computeBackupCodeMAC(pepper, cleanCode)
 	matchedIdx := -1
 	for i, storedHash := range hashes {
-		if len(storedHash) == len(candidateHash) &&
-			subtle.ConstantTimeCompare([]byte(storedHash), []byte(candidateHash)) == 1 {
+		storedMAC, decErr := hex.DecodeString(storedHash)
+		if decErr != nil {
+			continue
+		}
+		if hmac.Equal(storedMAC, candidateMAC) {
 			matchedIdx = i
 		}
 	}
@@ -801,7 +900,7 @@ func generateRandomHex(numBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func generateBackupCodes(count int) (plaintext []string, hashes []string, err error) {
+func generateBackupCodes(pepper []byte, count int) (plaintext []string, hashes []string, err error) {
 	plaintext = make([]string, 0, count)
 	hashes = make([]string, 0, count)
 
@@ -811,7 +910,7 @@ func generateBackupCodes(count int) (plaintext []string, hashes []string, err er
 			return nil, nil, genErr
 		}
 		plaintext = append(plaintext, code)
-		hashes = append(hashes, hashBackupCode(code))
+		hashes = append(hashes, hashBackupCode(pepper, code))
 	}
 	return plaintext, hashes, nil
 }
@@ -849,9 +948,14 @@ func normalizeBackupCode(code string) string {
 	return cleaned
 }
 
-func hashBackupCode(code string) string {
-	sum := sha256.Sum256([]byte(normalizeBackupCode(code)))
-	return hex.EncodeToString(sum[:])
+func computeBackupCodeMAC(pepper []byte, code string) []byte {
+	mac := hmac.New(sha256.New, pepper)
+	mac.Write([]byte(normalizeBackupCode(code)))
+	return mac.Sum(nil)
+}
+
+func hashBackupCode(pepper []byte, code string) string {
+	return hex.EncodeToString(computeBackupCodeMAC(pepper, code))
 }
 
 func truncateString(s string, maxLen int) string {

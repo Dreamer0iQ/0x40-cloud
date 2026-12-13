@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	mathrand "math/rand"
 	"testing"
@@ -385,6 +387,340 @@ func TestParseKey(t *testing.T) {
 	} {
 		if _, err := ParseKey(bad); err == nil {
 			t.Fatalf("expected ParseKey(%q) to fail", bad)
+		}
+	}
+}
+
+func TestHeaderMetadataTampering(t *testing.T) {
+	kek := mustRandomBytes(t, 32)
+	objectKey := "users/77/header-auth.enc"
+
+	cases := []struct {
+		name string
+		size int
+	}{
+		{name: "zero-byte file", size: 0},
+		{name: "multi-chunk file", size: DefaultChunkSize + 321},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := mustRandomBytes(t, tc.size)
+			var encBuf bytes.Buffer
+			if _, _, err := EncryptStream(kek, objectKey, int64(len(plain)), bytes.NewReader(plain), &encBuf); err != nil {
+				t.Fatalf("EncryptStream: %v", err)
+			}
+			orig := encBuf.Bytes()
+
+			mutations := []struct {
+				field  string
+				mutate func([]byte)
+			}{
+				{
+					field: "ChunkSize",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint32(b[10:14], DefaultChunkSize/2)
+					},
+				},
+				{
+					field: "Flags (FlagE2EE)",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint16(b[14:16], FlagE2EE)
+					},
+				},
+				{
+					field: "Flags (FlagExtHeader without len)",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint16(b[14:16], FlagExtHeader)
+					},
+				},
+				{
+					field: "Flags (unknown bit)",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint16(b[14:16], 1<<4)
+					},
+				},
+				{
+					field: "BaseNonce",
+					mutate: func(b []byte) {
+						b[76] ^= 0x01
+					},
+				},
+				{
+					field: "PlaintextSize",
+					mutate: func(b []byte) {
+						cur := binary.BigEndian.Uint64(b[88:96])
+						binary.BigEndian.PutUint64(b[88:96], cur+1)
+					},
+				},
+				{
+					field: "KEKID",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint32(b[96:100], 1)
+					},
+				},
+				{
+					field: "ExtHeaderLen (without flag)",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint32(b[100:104], 16)
+					},
+				},
+				{
+					field: "ExtHeaderLen + FlagExtHeader together",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint16(b[14:16], FlagExtHeader)
+						binary.BigEndian.PutUint32(b[100:104], 16)
+					},
+				},
+				{
+					field: "ExtHeaderLen exceeds MaxExtHeaderSize",
+					mutate: func(b []byte) {
+						binary.BigEndian.PutUint16(b[14:16], FlagExtHeader)
+						binary.BigEndian.PutUint32(b[100:104], MaxExtHeaderSize+1)
+					},
+				},
+				{
+					field: "Reserved byte",
+					mutate: func(b []byte) {
+						b[104] ^= 0x01
+					},
+				},
+			}
+
+			for _, m := range mutations {
+				t.Run(m.field, func(t *testing.T) {
+					tampered := append([]byte(nil), orig...)
+					m.mutate(tampered)
+
+					if _, _, err := ReadHeader(kek, objectKey, tampered[:HeaderSize]); err == nil {
+						t.Fatalf("ReadHeader succeeded despite tampered %s", m.field)
+					}
+
+					var out bytes.Buffer
+					if err := DecryptStream(kek, objectKey, bytes.NewReader(tampered), &out); err == nil {
+						t.Fatalf("DecryptStream succeeded despite tampered %s", m.field)
+					}
+				})
+			}
+		})
+	}
+}
+
+// buildTestStreamWithExt builds a valid 0X40V2 encrypted stream carrying an extended TLV header
+// (e.g. a future ML-KEM-1024 hybrid encapsulation block) to test forward compatibility.
+func buildTestStreamWithExt(t *testing.T, kek []byte, objectKey string, kekID uint32, flags uint16, extHeader []byte, plain []byte) []byte {
+	t.Helper()
+
+	kekGCM, err := newAESGCM(kek)
+	if err != nil {
+		t.Fatalf("newAESGCM(kek): %v", err)
+	}
+	dek := mustRandomBytes(t, keySize)
+	var headerNonce, baseNonce [nonceSize]byte
+	copy(headerNonce[:], mustRandomBytes(t, nonceSize))
+	copy(baseNonce[:], mustRandomBytes(t, nonceSize))
+
+	extLen := uint32(len(extHeader))
+	var extHash []byte
+	if extLen > 0 {
+		flags |= FlagExtHeader
+		sum := sha256.Sum256(extHeader)
+		extHash = sum[:]
+	}
+
+	aad := buildHeaderAAD(objectKey, StreamVersion, DefaultChunkSize, flags, baseNonce, uint64(len(plain)), kekID, extLen, extHash)
+	wrappedDEK := kekGCM.Seal(nil, headerNonce[:], dek, aad)
+
+	var hdr [HeaderSize]byte
+	copy(hdr[0:8], streamMagic[:])
+	binary.BigEndian.PutUint16(hdr[8:10], StreamVersion)
+	binary.BigEndian.PutUint32(hdr[10:14], DefaultChunkSize)
+	binary.BigEndian.PutUint16(hdr[14:16], flags)
+	copy(hdr[16:28], headerNonce[:])
+	copy(hdr[28:76], wrappedDEK)
+	copy(hdr[76:88], baseNonce[:])
+	binary.BigEndian.PutUint64(hdr[88:96], uint64(len(plain)))
+	binary.BigEndian.PutUint32(hdr[96:100], kekID)
+	binary.BigEndian.PutUint32(hdr[100:104], extLen)
+
+	var out bytes.Buffer
+	out.Write(hdr[:])
+	out.Write(extHeader)
+
+	if len(plain) > 0 {
+		dekGCM, err := newAESGCM(dek)
+		if err != nil {
+			t.Fatalf("newAESGCM(dek): %v", err)
+		}
+		var chunkIdx uint64
+		for off := 0; off < len(plain); off += DefaultChunkSize {
+			end := off + DefaultChunkSize
+			if end > len(plain) {
+				end = len(plain)
+			}
+			isFinal := end == len(plain)
+			nonce := deriveChunkNonce(baseNonce, chunkIdx)
+			chunkAAD := buildChunkAAD(StreamVersion, chunkIdx, isFinal, objectKey)
+			out.Write(dekGCM.Seal(nil, nonce[:], plain[off:end], chunkAAD))
+			chunkIdx++
+		}
+	}
+
+	return out.Bytes()
+}
+
+func TestExtHeaderRoundtripAndRange(t *testing.T) {
+	kek := mustRandomBytes(t, 32)
+	objectKey := "users/12/pqc-hybrid.enc"
+	// Simulated ML-KEM-1024 TLV extended header (1568 bytes payload + 4 bytes TLV framing)
+	extHeader := mustRandomBytes(t, 1572)
+	plain := mustRandomBytes(t, DefaultChunkSize*2+1234)
+	const kekID uint32 = 42
+
+	streamBytes := buildTestStreamWithExt(t, kek, objectKey, kekID, FlagExtHeader, extHeader, plain)
+
+	wantEncSize := EncryptedSizeWithExt(int64(len(plain)), DefaultChunkSize, uint32(len(extHeader)))
+	if int64(len(streamBytes)) != wantEncSize {
+		t.Fatalf("stream size=%d, want EncryptedSizeWithExt=%d", len(streamBytes), wantEncSize)
+	}
+
+	// ReadHeader (without ext bytes) must reject ExtHeaderLen > 0.
+	if _, _, err := ReadHeader(kek, objectKey, streamBytes[:HeaderSize]); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader from ReadHeader when ExtHeaderLen > 0, got %v", err)
+	}
+
+	// ReadHeaderWithExt must succeed and parse KEKID and ExtHeaderLen.
+	hdr, dek, err := ReadHeaderWithExt(kek, objectKey, streamBytes[:HeaderSize], extHeader)
+	if err != nil {
+		t.Fatalf("ReadHeaderWithExt failed: %v", err)
+	}
+	if hdr.KEKID != kekID {
+		t.Fatalf("KEKID=%d, want %d", hdr.KEKID, kekID)
+	}
+	if hdr.ExtHeaderLen != uint32(len(extHeader)) {
+		t.Fatalf("ExtHeaderLen=%d, want %d", hdr.ExtHeaderLen, len(extHeader))
+	}
+	if hdr.Flags&FlagExtHeader == 0 {
+		t.Fatalf("expected FlagExtHeader to be set")
+	}
+
+	// Tampered ext header bytes must fail ReadHeaderWithExt and DecryptStream.
+	badExt := append([]byte(nil), extHeader...)
+	badExt[100] ^= 0xFF
+	if _, _, err := ReadHeaderWithExt(kek, objectKey, streamBytes[:HeaderSize], badExt); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed on tampered extHeader in ReadHeaderWithExt, got %v", err)
+	}
+
+	badStream := append([]byte(nil), streamBytes...)
+	badStream[HeaderSize+100] ^= 0xFF
+	var badOut bytes.Buffer
+	if err := DecryptStream(kek, objectKey, bytes.NewReader(badStream), &badOut); !errors.Is(err, ErrAuthFailed) {
+		t.Fatalf("expected ErrAuthFailed on tampered extHeader in DecryptStream, got %v", err)
+	}
+
+	// Full DecryptStream must succeed with extended header.
+	var decBuf bytes.Buffer
+	if err := DecryptStream(kek, objectKey, bytes.NewReader(streamBytes), &decBuf); err != nil {
+		t.Fatalf("DecryptStream with extHeader failed: %v", err)
+	}
+	if !bytes.Equal(decBuf.Bytes(), plain) {
+		t.Fatalf("DecryptStream with extHeader plaintext mismatch")
+	}
+
+	// CipherRangeForPlainRange must offset past HeaderSize + ExtHeaderLen and decrypt exact range.
+	start, end := int64(DefaultChunkSize-100), int64(DefaultChunkSize+500)
+	cOff, cLen, sChunk, eChunk, skip := CipherRangeForPlainRange(hdr, start, end)
+	expectedFirstChunkOff := int64(HeaderSize) + int64(len(extHeader))
+	if cOff != expectedFirstChunkOff {
+		t.Fatalf("cOff=%d, want %d (HeaderSize + ExtHeaderLen)", cOff, expectedFirstChunkOff)
+	}
+
+	var rangeBuf bytes.Buffer
+	if err := DecryptChunkRange(hdr, dek, objectKey, sChunk, eChunk, skip, end-start+1, bytes.NewReader(streamBytes[cOff:cOff+cLen]), &rangeBuf); err != nil {
+		t.Fatalf("DecryptChunkRange with extHeader failed: %v", err)
+	}
+	if !bytes.Equal(rangeBuf.Bytes(), plain[start:end+1]) {
+		t.Fatalf("DecryptChunkRange output mismatch with extHeader")
+	}
+
+	// Also test chunk > 0 offset.
+	start2, end2 := int64(DefaultChunkSize*2+10), int64(len(plain)-1)
+	cOff2, cLen2, sChunk2, eChunk2, skip2 := CipherRangeForPlainRange(hdr, start2, end2)
+	wantOff2 := int64(HeaderSize) + int64(len(extHeader)) + 2*(int64(DefaultChunkSize)+GCMTagSize)
+	if cOff2 != wantOff2 {
+		t.Fatalf("cOff2=%d, want %d", cOff2, wantOff2)
+	}
+	var rangeBuf2 bytes.Buffer
+	if err := DecryptChunkRange(hdr, dek, objectKey, sChunk2, eChunk2, skip2, end2-start2+1, bytes.NewReader(streamBytes[cOff2:cOff2+cLen2]), &rangeBuf2); err != nil {
+		t.Fatalf("DecryptChunkRange tail chunk failed: %v", err)
+	}
+	if !bytes.Equal(rangeBuf2.Bytes(), plain[start2:end2+1]) {
+		t.Fatalf("DecryptChunkRange tail chunk mismatch")
+	}
+}
+
+func TestDeriveSubkey(t *testing.T) {
+	masterKey := mustRandomBytes(t, 32)
+	otherMaster := mustRandomBytes(t, 32)
+
+	purposes := []string{
+		PurposeFileKEK,
+		PurposeTOTPSecret,
+		PurposeBackupPepper,
+		PurposeManifest,
+	}
+
+	derived := make(map[string][]byte, len(purposes))
+	for _, p := range purposes {
+		k1, err := DeriveSubkey(masterKey, p)
+		if err != nil {
+			t.Fatalf("DeriveSubkey(%q) failed: %v", p, err)
+		}
+		if len(k1) != 32 {
+			t.Fatalf("DeriveSubkey(%q) len=%d, want 32", p, len(k1))
+		}
+		if bytes.Equal(k1, masterKey) {
+			t.Fatalf("DeriveSubkey(%q) must not equal masterKey", p)
+		}
+
+		// Must be deterministic.
+		k2, err := DeriveSubkey(masterKey, p)
+		if err != nil {
+			t.Fatalf("DeriveSubkey(%q) second call failed: %v", p, err)
+		}
+		if !bytes.Equal(k1, k2) {
+			t.Fatalf("DeriveSubkey(%q) is not deterministic", p)
+		}
+
+		// Different master key must produce a different subkey.
+		kOther, err := DeriveSubkey(otherMaster, p)
+		if err != nil {
+			t.Fatalf("DeriveSubkey(other, %q) failed: %v", p, err)
+		}
+		if bytes.Equal(k1, kOther) {
+			t.Fatalf("DeriveSubkey(%q) produced identical keys for different masters", p)
+		}
+
+		// Distinct across all purposes.
+		for prevPurpose, prevKey := range derived {
+			if bytes.Equal(k1, prevKey) {
+				t.Fatalf("DeriveSubkey(%q) collided with DeriveSubkey(%q)", p, prevPurpose)
+			}
+		}
+		derived[p] = k1
+	}
+
+	// Reject invalid master key lengths.
+	for _, badKey := range [][]byte{nil, {}, make([]byte, 16), make([]byte, 31), make([]byte, 33)} {
+		if _, err := DeriveSubkey(badKey, PurposeFileKEK); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("DeriveSubkey(len=%d): expected ErrInvalidKey, got %v", len(badKey), err)
+		}
+	}
+
+	// Reject empty/blank purpose.
+	for _, badPurpose := range []string{"", "   ", "\t\n"} {
+		if _, err := DeriveSubkey(masterKey, badPurpose); !errors.Is(err, ErrInvalidPurpose) {
+			t.Fatalf("DeriveSubkey(purpose=%q): expected ErrInvalidPurpose, got %v", badPurpose, err)
 		}
 	}
 }

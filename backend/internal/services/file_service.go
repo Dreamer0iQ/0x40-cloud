@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -440,7 +441,23 @@ func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRan
 		return fmt.Errorf("failed to read full encrypted header: %w", readErr)
 	}
 
-	header, dek, err := crypto.ReadHeader(s.kek, file.ObjectKey, headerBytes)
+	var extHeaderBytes []byte
+	if flags := binary.BigEndian.Uint16(headerBytes[14:16]); flags&crypto.FlagExtHeader != 0 {
+		if extLen := binary.BigEndian.Uint32(headerBytes[100:104]); extLen > 0 && extLen <= crypto.MaxExtHeaderSize {
+			extRC, extErr := s.storageBackend.GetRange(ctx, file.ObjectKey, crypto.HeaderSize, int64(extLen))
+			if extErr != nil {
+				return fmt.Errorf("failed to read extended stream header: %w", extErr)
+			}
+			extHeaderBytes = make([]byte, extLen)
+			_, extReadErr := io.ReadFull(extRC, extHeaderBytes)
+			_ = extRC.Close()
+			if extReadErr != nil {
+				return fmt.Errorf("failed to read full extended stream header: %w", extReadErr)
+			}
+		}
+	}
+
+	header, dek, err := crypto.ReadHeaderWithExt(s.kek, file.ObjectKey, headerBytes, extHeaderBytes)
 	if err != nil {
 		return fmt.Errorf("failed to authenticate stream header: %w", err)
 	}
