@@ -1,0 +1,512 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/google/uuid"
+)
+
+type memPasskeyStore struct {
+	mu    sync.Mutex
+	creds map[uuid.UUID]*models.PasskeyCredential
+}
+
+func newMemPasskeyStore() *memPasskeyStore {
+	return &memPasskeyStore{
+		creds: make(map[uuid.UUID]*models.PasskeyCredential),
+	}
+}
+
+func (m *memPasskeyStore) Create(cred *models.PasskeyCredential) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cred.ID == uuid.Nil {
+		cred.ID = uuid.New()
+	}
+	if cred.CreatedAt.IsZero() {
+		cred.CreatedAt = time.Now().UTC()
+	}
+	cp := *cred
+	m.creds[cp.ID] = &cp
+	return nil
+}
+
+func (m *memPasskeyStore) ListByUserID(userID uint) ([]models.PasskeyCredential, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []models.PasskeyCredential
+	for _, c := range m.creds {
+		if c.UserID == userID {
+			out = append(out, *c)
+		}
+	}
+	return out, nil
+}
+
+func (m *memPasskeyStore) FindByCredentialID(credentialID string) (*models.PasskeyCredential, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.creds {
+		if c.CredentialID == credentialID {
+			cp := *c
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+func (m *memPasskeyStore) UpdateCredentialJSON(id uuid.UUID, credentialJSON string, signCount uint32, lastUsedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.creds[id]
+	if !ok {
+		return ErrPasskeyNotFound
+	}
+	c.CredentialJSON = credentialJSON
+	c.SignCount = signCount
+	t := lastUsedAt
+	c.LastUsedAt = &t
+	return nil
+}
+
+func (m *memPasskeyStore) DeleteByIDAndUserID(id uuid.UUID, userID uint) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.creds[id]
+	if !ok || c.UserID != userID {
+		return false, nil
+	}
+	delete(m.creds, id)
+	return true, nil
+}
+
+type mockSessionIssuer struct {
+	mu          sync.Mutex
+	issuedUsers []uint
+	tokenPrefix string
+}
+
+func (m *mockSessionIssuer) IssueSessionForUser(user *models.User, userAgent, ipAddress string) (*models.AuthResponse, string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.issuedUsers = append(m.issuedUsers, user.ID)
+	tok := "hdr.payload." + user.Username
+	if m.tokenPrefix != "" {
+		tok = m.tokenPrefix + "." + user.Username + ".sig"
+	}
+	return &models.AuthResponse{
+		Token: tok,
+		User:  user.ToResponse(),
+	}, tok, nil
+}
+
+type mockAuditEvent struct {
+	ActorID       uint
+	ActorUsername string
+	Action        string
+	Target        string
+	IP            string
+	Metadata      map[string]any
+}
+
+type mockAuditRecorder struct {
+	mu     sync.Mutex
+	events []mockAuditEvent
+}
+
+func (m *mockAuditRecorder) Record(actorID uint, actorUsername, action, target, ip string, metadata map[string]any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.events = append(m.events, mockAuditEvent{
+		ActorID:       actorID,
+		ActorUsername: actorUsername,
+		Action:        action,
+		Target:        target,
+		IP:            ip,
+		Metadata:      metadata,
+	})
+}
+
+func (m *mockAuditRecorder) hasAction(action string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, ev := range m.events {
+		if ev.Action == action {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Minimal deterministic CBOR encoder & virtual ECDSA P-256 FIDO2 authenticator for tests ---
+
+func cborUint(major byte, n uint64) []byte {
+	switch {
+	case n < 24:
+		return []byte{(major << 5) | byte(n)}
+	case n <= 0xff:
+		return []byte{(major << 5) | 24, byte(n)}
+	case n <= 0xffff:
+		out := []byte{(major << 5) | 25, 0, 0}
+		binary.BigEndian.PutUint16(out[1:], uint16(n))
+		return out
+	default:
+		out := []byte{(major << 5) | 26, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(out[1:], uint32(n))
+		return out
+	}
+}
+
+func cborNegInt(v int64) []byte {
+	// CBOR major type 1 encodes -1 - n.
+	return cborUint(1, uint64(-1-v))
+}
+
+func cborBytes(b []byte) []byte {
+	return append(cborUint(2, uint64(len(b))), b...)
+}
+
+func cborText(s string) []byte {
+	return append(cborUint(3, uint64(len(s))), []byte(s)...)
+}
+
+type virtualAuthenticator struct {
+	priv       *ecdsa.PrivateKey
+	credID     []byte
+	userHandle []byte
+	signCount  uint32
+}
+
+func newVirtualAuthenticator(t *testing.T, userHandle any) *virtualAuthenticator {
+	t.Helper()
+	var handleBytes []byte
+	switch v := userHandle.(type) {
+	case []byte:
+		handleBytes = append([]byte(nil), v...)
+	case protocol.URLEncodedBase64:
+		handleBytes = append([]byte(nil), []byte(v)...)
+	case string:
+		handleBytes = []byte(v)
+	default:
+		t.Fatalf("unsupported userHandle type %T", userHandle)
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	credID := make([]byte, 32)
+	if _, err := rand.Read(credID); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	return &virtualAuthenticator{
+		priv:       priv,
+		credID:     credID,
+		userHandle: handleBytes,
+		signCount:  1,
+	}
+}
+
+func (a *virtualAuthenticator) encodeCOSEPublicKey() []byte {
+	xBytes := make([]byte, 32)
+	yBytes := make([]byte, 32)
+	a.priv.PublicKey.X.FillBytes(xBytes)
+	a.priv.PublicKey.Y.FillBytes(yBytes)
+
+	var buf bytes.Buffer
+	buf.Write(cborUint(5, 5)) // map(5)
+	// 1: 2 (kty: EC2)
+	buf.Write(cborUint(0, 1))
+	buf.Write(cborUint(0, 2))
+	// 3: -7 (alg: ES256)
+	buf.Write(cborUint(0, 3))
+	buf.Write(cborNegInt(-7))
+	// -1: 1 (crv: P-256)
+	buf.Write(cborNegInt(-1))
+	buf.Write(cborUint(0, 1))
+	// -2: x
+	buf.Write(cborNegInt(-2))
+	buf.Write(cborBytes(xBytes))
+	// -3: y
+	buf.Write(cborNegInt(-3))
+	buf.Write(cborBytes(yBytes))
+	return buf.Bytes()
+}
+
+func (a *virtualAuthenticator) makeAttestationJSON(t *testing.T, rpID, origin, challengeB64 string) []byte {
+	t.Helper()
+	clientData, err := json.Marshal(map[string]any{
+		"type":      "webauthn.create",
+		"challenge": challengeB64,
+		"origin":    origin,
+	})
+	if err != nil {
+		t.Fatalf("marshal clientData: %v", err)
+	}
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	coseKey := a.encodeCOSEPublicKey()
+
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	// Flags: UP (0x01) | UV (0x04) | AT (0x40) = 0x45
+	authData.WriteByte(0x45)
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], a.signCount)
+	authData.Write(cnt[:])
+	// 16-byte zero AAGUID
+	authData.Write(make([]byte, 16))
+	var idLen [2]byte
+	binary.BigEndian.PutUint16(idLen[:], uint16(len(a.credID)))
+	authData.Write(idLen[:])
+	authData.Write(a.credID)
+	authData.Write(coseKey)
+
+	// CBOR attestationObject: {"fmt":"none","attStmt":{},"authData":authData}
+	var attObj bytes.Buffer
+	attObj.Write(cborUint(5, 3))
+	attObj.Write(cborText("fmt"))
+	attObj.Write(cborText("none"))
+	attObj.Write(cborText("attStmt"))
+	attObj.Write(cborUint(5, 0))
+	attObj.Write(cborText("authData"))
+	attObj.Write(cborBytes(authData.Bytes()))
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(a.credID)
+	payload, err := json.Marshal(map[string]any{
+		"id":    credIDB64,
+		"rawId": credIDB64,
+		"type":  "public-key",
+		"response": map[string]any{
+			"attestationObject": base64.RawURLEncoding.EncodeToString(attObj.Bytes()),
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal attestation response: %v", err)
+	}
+	return payload
+}
+
+func (a *virtualAuthenticator) makeAssertionJSON(t *testing.T, rpID, origin, challengeB64 string, signCount uint32, includeUserHandle bool) []byte {
+	t.Helper()
+	clientData, err := json.Marshal(map[string]any{
+		"type":      "webauthn.get",
+		"challenge": challengeB64,
+		"origin":    origin,
+	})
+	if err != nil {
+		t.Fatalf("marshal assertion clientData: %v", err)
+	}
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	// Flags: UP (0x01) | UV (0x04) = 0x05
+	authData.WriteByte(0x05)
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], signCount)
+	authData.Write(cnt[:])
+
+	clientDataHash := sha256.Sum256(clientData)
+	signedPayload := append(append([]byte(nil), authData.Bytes()...), clientDataHash[:]...)
+	digest := sha256.Sum256(signedPayload)
+	sig, err := ecdsa.SignASN1(rand.Reader, a.priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1: %v", err)
+	}
+
+	respObj := map[string]any{
+		"authenticatorData": base64.RawURLEncoding.EncodeToString(authData.Bytes()),
+		"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+		"signature":         base64.RawURLEncoding.EncodeToString(sig),
+	}
+	if includeUserHandle && len(a.userHandle) > 0 {
+		respObj["userHandle"] = base64.RawURLEncoding.EncodeToString(a.userHandle)
+	}
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(a.credID)
+	payload, err := json.Marshal(map[string]any{
+		"id":       credIDB64,
+		"rawId":    credIDB64,
+		"type":     "public-key",
+		"response": respObj,
+	})
+	if err != nil {
+		t.Fatalf("marshal assertion response: %v", err)
+	}
+	return payload
+}
+
+func TestPasskeyRegisterLoginDiscoverableAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	alice := &models.User{
+		ID:       7,
+		Username: "alice",
+		Email:    "alice@example.com",
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	userStore := newMemAuthUserStore(alice)
+	pkStore := newMemPasskeyStore()
+	issuer := &mockSessionIssuer{}
+	audit := &mockAuditRecorder{}
+
+	// Dynamic RPID fallback (self-hosted setup: RPID empty, derived from Origin).
+	svc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{
+		RPDisplayName: "0x40 Cloud Test",
+	})
+	svc.SetAuditRecorder(audit)
+
+	const (
+		origin = "https://cloud.local.test"
+		rpID   = "cloud.local.test"
+	)
+
+	// 1. BeginRegistration derives RPID dynamically from Origin.
+	creation, regCeremonyID, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	if creation.Response.RelyingParty.ID != rpID {
+		t.Fatalf("expected dynamic RPID %q, got %q", rpID, creation.Response.RelyingParty.ID)
+	}
+
+	auth := newVirtualAuthenticator(t, creation.Response.User.ID)
+	attJSON := auth.makeAttestationJSON(t, rpID, origin, creation.Response.Challenge.String())
+
+	// 2. FinishRegistration stores credential and audits auth.passkey.register.
+	info, err := svc.FinishRegistration(ctx, alice.ID, regCeremonyID, "MacBook Touch ID", attJSON, "10.0.0.5")
+	if err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+	if info.Name != "MacBook Touch ID" || info.SignCount != 1 {
+		t.Fatalf("unexpected PasskeyInfo: %+v", info)
+	}
+	if !audit.hasAction("auth.passkey.register") {
+		t.Fatalf("expected auth.passkey.register audit event")
+	}
+
+	// Replaying the same ceremony ID must fail (single-use store).
+	if _, err := svc.FinishRegistration(ctx, alice.ID, regCeremonyID, "Replay", attJSON, "10.0.0.5"); !errors.Is(err, ErrPasskeyCeremonyInvalid) {
+		t.Fatalf("expected ErrPasskeyCeremonyInvalid on ceremony replay, got %v", err)
+	}
+
+	// ListPasskeys returns the registered passkey.
+	listed, err := svc.ListPasskeys(alice.ID)
+	if err != nil || len(listed) != 1 || listed[0].ID != info.ID {
+		t.Fatalf("ListPasskeys unexpected: len=%d err=%v", len(listed), err)
+	}
+
+	// 3. Targeted login with email updates SignCount (1 -> 2) & LastUsedAt and issues session.
+	assertionOpts, loginCeremonyID, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(email): %v", err)
+	}
+	assertJSON := auth.makeAssertionJSON(t, rpID, origin, assertionOpts.Response.Challenge.String(), 2, false)
+	authResp, tok, err := svc.FinishLogin(ctx, loginCeremonyID, assertJSON, "TestBrowser/1.0", "10.0.0.6")
+	if err != nil {
+		t.Fatalf("FinishLogin(email): %v", err)
+	}
+	if authResp.User.ID != alice.ID || tok == "" {
+		t.Fatalf("unexpected FinishLogin response: resp=%+v tok=%q", authResp, tok)
+	}
+	if !audit.hasAction("auth.passkey.login") {
+		t.Fatalf("expected auth.passkey.login audit event")
+	}
+	updatedList, _ := svc.ListPasskeys(alice.ID)
+	if updatedList[0].SignCount != 2 || updatedList[0].LastUsedAt == nil {
+		t.Fatalf("expected updated SignCount=2 and LastUsedAt!=nil, got %+v", updatedList[0])
+	}
+
+	// 4. Discoverable / usernameless login (empty email!) resolves resident passkey and updates SignCount (2 -> 5).
+	discOpts, discCeremonyID, err := svc.BeginLogin(ctx, "", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(discoverable): %v", err)
+	}
+	if len(discOpts.Response.AllowedCredentials) != 0 {
+		t.Fatalf("expected empty AllowedCredentials for discoverable login")
+	}
+	discAssertJSON := auth.makeAssertionJSON(t, rpID, origin, discOpts.Response.Challenge.String(), 5, true)
+	discResp, discTok, err := svc.FinishLogin(ctx, discCeremonyID, discAssertJSON, "TestBrowser/2.0", "10.0.0.7")
+	if err != nil {
+		t.Fatalf("FinishLogin(discoverable): %v", err)
+	}
+	if discResp.User.ID != alice.ID || discTok == "" {
+		t.Fatalf("unexpected discoverable login response: resp=%+v tok=%q", discResp, discTok)
+	}
+
+	// 5. Clone warning detection: counter regressing (5 -> 3) must be rejected!
+	cloneOpts, cloneCeremonyID, err := svc.BeginLogin(ctx, "", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(clone check): %v", err)
+	}
+	cloneAssertJSON := auth.makeAssertionJSON(t, rpID, origin, cloneOpts.Response.Challenge.String(), 3, true)
+	if _, _, err := svc.FinishLogin(ctx, cloneCeremonyID, cloneAssertJSON, "CloneUA", "10.0.0.8"); !errors.Is(err, ErrPasskeyCloneDetected) {
+		t.Fatalf("expected ErrPasskeyCloneDetected on non-increasing sign count, got %v", err)
+	}
+
+	// 6. Owner isolation on DeletePasskey + successful delete + audit event.
+	if err := svc.DeletePasskey(999, info.ID, "10.0.0.9"); !errors.Is(err, ErrPasskeyNotFound) {
+		t.Fatalf("expected ErrPasskeyNotFound when another user deletes passkey, got %v", err)
+	}
+	if err := svc.DeletePasskey(alice.ID, info.ID, "10.0.0.9"); err != nil {
+		t.Fatalf("DeletePasskey: %v", err)
+	}
+	if !audit.hasAction("auth.passkey.delete") {
+		t.Fatalf("expected auth.passkey.delete audit event")
+	}
+	afterDel, _ := svc.ListPasskeys(alice.ID)
+	if len(afterDel) != 0 {
+		t.Fatalf("expected 0 passkeys after delete, got %d", len(afterDel))
+	}
+}
+
+func TestPasskeyStrictRPIDAndDisabledMode(t *testing.T) {
+	ctx := context.Background()
+	alice := &models.User{ID: 1, Username: "alice", Email: "alice@example.com", IsActive: true}
+	userStore := newMemAuthUserStore(alice)
+	pkStore := newMemPasskeyStore()
+	issuer := &mockSessionIssuer{}
+
+	disabledSvc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{Disabled: true})
+	if disabledSvc.IsEnabled() {
+		t.Fatalf("expected IsEnabled=false when Disabled=true")
+	}
+	if _, _, err := disabledSvc.BeginRegistration(ctx, 1, "https://app.example.com", "app.example.com", "https"); !errors.Is(err, ErrPasskeyDisabled) {
+		t.Fatalf("expected ErrPasskeyDisabled, got %v", err)
+	}
+
+	strictSvc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{
+		RPDisplayName: "0x40 Cloud",
+		RPID:          "vault.example.com",
+		RPOrigins:     []string{"https://vault.example.com"},
+	})
+	creation, ceremonyID, err := strictSvc.BeginRegistration(ctx, 1, "https://evil.attacker.test", "evil.attacker.test", "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration(strict): %v", err)
+	}
+	if creation.Response.RelyingParty.ID != "vault.example.com" {
+		t.Fatalf("strict RPID must ignore untrusted request Origin, got %q", creation.Response.RelyingParty.ID)
+	}
+
+	// Attestation from wrong origin must be rejected!
+	auth := newVirtualAuthenticator(t, creation.Response.User.ID)
+	badOriginAtt := auth.makeAttestationJSON(t, "vault.example.com", "https://evil.attacker.test", creation.Response.Challenge.String())
+	if _, err := strictSvc.FinishRegistration(ctx, 1, ceremonyID, "Evil Key", badOriginAtt, "1.2.3.4"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected ErrPasskeyVerifyFailed for origin mismatch, got %v", err)
+	}
+}

@@ -12,7 +12,9 @@ import type {
     TokenScope,
     PersonalAccessToken,
     CreateTokenResponse,
+    PasskeyInfo,
 } from '../../types/auth';
+import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
 import { useToast } from '../../contexts/toastContext';
 import { useConfirm } from '../../contexts/confirmContext';
 import styles from './settings.module.scss';
@@ -113,6 +115,13 @@ export default function Settings() {
     const [disablePassword, setDisablePassword] = useState('');
     const [disableCode, setDisableCode] = useState('');
 
+    // Passkeys (WebAuthn) state
+    const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
+    const [passkeysLoading, setPasskeysLoading] = useState(false);
+    const [passkeyName, setPasskeyName] = useState('');
+    const [addingPasskey, setAddingPasskey] = useState(false);
+    const [revokingPasskeyId, setRevokingPasskeyId] = useState<string | number | null>(null);
+
     // Sessions state
     const [sessions, setSessions] = useState<SessionInfo[]>([]);
     const [sessionsLoading, setSessionsLoading] = useState(false);
@@ -147,6 +156,18 @@ export default function Settings() {
         }
     };
 
+    const loadPasskeys = async () => {
+        try {
+            setPasskeysLoading(true);
+            const list = await authService.listPasskeys();
+            setPasskeys(list);
+        } catch (err) {
+            console.error('Failed to load passkeys:', err);
+        } finally {
+            setPasskeysLoading(false);
+        }
+    };
+
     const loadSessions = async () => {
         try {
             setSessionsLoading(true);
@@ -178,7 +199,9 @@ export default function Settings() {
     }, []);
 
     useEffect(() => {
-        if (activeTab === 'sessions') {
+        if (activeTab === '2fa') {
+            loadPasskeys();
+        } else if (activeTab === 'sessions') {
             loadSessions();
         } else if (activeTab === 'api') {
             loadTokens();
@@ -291,6 +314,49 @@ export default function Settings() {
             addToast(msg, 'error');
         } finally {
             setTwoFaLoading(false);
+        }
+    };
+
+    const handleRegisterPasskey = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!isWebAuthnSupported()) {
+            addToast('Passkeys require a WebAuthn-capable browser over HTTPS or localhost', 'warning');
+            return;
+        }
+        try {
+            setAddingPasskey(true);
+            await authService.registerPasskey(passkeyName.trim() || 'Passkey');
+            setPasskeyName('');
+            await loadPasskeys();
+            addToast('Passkey registered', 'success');
+        } catch (err: unknown) {
+            addToast(formatWebAuthnError(err, 'Failed to register passkey'), 'error');
+        } finally {
+            setAddingPasskey(false);
+        }
+    };
+
+    const handleDeletePasskey = async (pk: PasskeyInfo) => {
+        const confirmed = await confirm({
+            title: 'Revoke Passkey',
+            message: `Remove passkey "${pk.name}"? You will no longer be able to sign in with this authenticator.`,
+            confirmLabel: 'Revoke Passkey',
+            danger: true,
+        });
+        if (!confirmed) return;
+
+        try {
+            setRevokingPasskeyId(pk.id);
+            await authService.deletePasskey(pk.id);
+            setPasskeys((prev) => prev.filter((item) => item.id !== pk.id));
+            addToast('Passkey revoked', 'success');
+        } catch (err: unknown) {
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to revoke passkey';
+            addToast(msg, 'error');
+        } finally {
+            setRevokingPasskeyId(null);
         }
     };
 
@@ -761,6 +827,100 @@ export default function Settings() {
                                     </form>
                                 </section>
                             )}
+
+                            <section className={styles.card}>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <div className={styles.titleInline}>
+                                            <h3 className={styles.cardTitle}>Passkeys (WebAuthn)</h3>
+                                            <span className={styles.countTag}>{passkeys.length}</span>
+                                        </div>
+                                        <p className={styles.cardDesc}>
+                                            Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key.
+                                        </p>
+                                    </div>
+                                </div>
+
+                                <div className={styles.cardBody}>
+                                    {!isWebAuthnSupported() ? (
+                                        <div className={styles.infoNote}>
+                                            Passkeys are unavailable in this browser context. Use a modern browser over HTTPS or <code>localhost</code>.
+                                        </div>
+                                    ) : (
+                                        <form className={styles.passkeyAddForm} onSubmit={handleRegisterPasskey}>
+                                            <input
+                                                type="text"
+                                                maxLength={64}
+                                                placeholder="Passkey label (e.g. MacBook Touch ID, YubiKey 5)"
+                                                value={passkeyName}
+                                                onChange={(e) => setPasskeyName(e.target.value)}
+                                                disabled={addingPasskey}
+                                                aria-label="Passkey name"
+                                            />
+                                            <button
+                                                type="submit"
+                                                className={styles.primaryBtn}
+                                                disabled={addingPasskey}
+                                            >
+                                                {addingPasskey ? 'Waiting for device...' : 'Add passkey'}
+                                            </button>
+                                        </form>
+                                    )}
+                                </div>
+
+                                {passkeysLoading ? (
+                                    <div className={styles.sessionsEmpty}>Loading passkeys...</div>
+                                ) : passkeys.length === 0 ? (
+                                    <div className={styles.sessionsEmpty}>
+                                        No passkeys registered yet. Add one above for one-tap biometric or hardware sign-in.
+                                    </div>
+                                ) : (
+                                    <div className={styles.flushList}>
+                                        {passkeys.map((pk) => (
+                                            <div key={String(pk.id)} className={styles.listRow}>
+                                                <div className={styles.passkeyRowLeft}>
+                                                    <div className={styles.passkeyIconWrap} aria-hidden="true">
+                                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                                            <circle cx="8" cy="15" r="4" />
+                                                            <path d="M10.85 12.15 19 4" />
+                                                            <path d="m18 5 2 2" />
+                                                            <path d="m15 8 2 2" />
+                                                        </svg>
+                                                    </div>
+                                                    <div className={styles.rowInfo}>
+                                                        <div className={styles.rowTop}>
+                                                            <span className={styles.rowTitle}>{pk.name || 'Passkey'}</span>
+                                                            {pk.backup_state && (
+                                                                <span className={styles.roleTag}>Synced</span>
+                                                            )}
+                                                        </div>
+                                                        <div className={styles.rowMeta}>
+                                                            <span>
+                                                                Added {new Date(pk.created_at).toLocaleDateString()}
+                                                            </span>
+                                                            <span>·</span>
+                                                            <span>
+                                                                Last used:{' '}
+                                                                {pk.last_used_at
+                                                                    ? formatRelativeTime(pk.last_used_at)
+                                                                    : 'Never'}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    className={styles.revokeGhostBtn}
+                                                    onClick={() => void handleDeletePasskey(pk)}
+                                                    disabled={revokingPasskeyId === pk.id}
+                                                >
+                                                    {revokingPasskeyId === pk.id ? 'Revoking...' : 'Revoke'}
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </section>
 
                             <section className={styles.card}>
                                 <div className={styles.cardHeader}>

@@ -1,0 +1,1190 @@
+package services
+
+import (
+	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/redis/go-redis/v9"
+)
+
+const (
+	oidcStateTTL           = 10 * time.Minute
+	oidcDiscoveryCacheTTL  = 1 * time.Hour
+	oidcJWKSCacheTTL       = 15 * time.Minute
+	oidcJWKSMinRefreshWait = 30 * time.Second
+	oidcMaxDiscoveryBytes  = 1 << 20 // 1 MiB
+	oidcMaxJWKSBytes       = 2 << 20 // 2 MiB
+	oidcMaxTokenRespBytes  = 1 << 20 // 1 MiB
+)
+
+var (
+	ErrOIDCDisabled             = errors.New("OIDC authentication is not configured")
+	ErrOIDCInvalidState         = errors.New("invalid or expired OIDC state")
+	ErrOIDCExchangeFailed       = errors.New("OIDC authorization code exchange failed")
+	ErrOIDCInvalidIDToken       = errors.New("invalid OIDC ID token")
+	ErrOIDCRegistrationDisabled = errors.New("automatic account provisioning via OIDC is disabled")
+	ErrOIDCIdentityConflict     = errors.New("account email is already linked to a different OIDC identity")
+
+	ErrForwardAuthDisabled       = errors.New("forward-auth login is disabled")
+	ErrForwardAuthUntrustedProxy = errors.New("forward-auth request rejected from untrusted source IP")
+	ErrForwardAuthMissingUser    = errors.New("forward-auth identity header is missing")
+	ErrForwardAuthUserNotFound   = errors.New("forward-auth user does not exist and auto-provisioning is disabled")
+)
+
+// OIDCUserStore abstracts user lookup and provisioning operations for OIDC & ForwardAuth.
+type OIDCUserStore interface {
+	FindByOIDC(issuer, subject string) (*models.User, error)
+	FindByEmail(email string) (*models.User, error)
+	FindByUsername(username string) (*models.User, error)
+	CreateWithFirstAdminRole(user *models.User) error
+	Update(user *models.User) error
+}
+
+var _ OIDCUserStore = (*repositories.UserRepository)(nil)
+
+// OIDCConfig configures standard OpenID Connect Authorization Code + PKCE SSO.
+type OIDCConfig struct {
+	DisplayName  string
+	IssuerURL    string
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+	Scopes       []string
+	AutoRegister bool
+	HTTPClient   *http.Client
+}
+
+// ForwardAuthConfig configures trusted reverse-proxy header SSO (e.g. Authelia / Authentik / Traefik).
+// Strictly fail-closed: disabled unless BOTH Header != "" AND len(TrustedCIDRs) > 0 with at least
+// one valid CIDR/IP prefix.
+type ForwardAuthConfig struct {
+	Header       string
+	EmailHeader  string
+	NameHeader   string
+	TrustedCIDRs []string
+	AutoRegister bool
+}
+
+type oidcDiscoveryDoc struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+	UserinfoEndpoint      string `json:"userinfo_endpoint"`
+}
+
+type oidcStateRecord struct {
+	Nonce        string `json:"nonce"`
+	CodeVerifier string `json:"code_verifier"`
+	RedirectURL  string `json:"redirect_url"`
+}
+
+type jwkDocument struct {
+	Keys []jwkKey `json:"keys"`
+}
+
+type jwkKey struct {
+	Kty string `json:"kty"`
+	Use string `json:"use"`
+	Kid string `json:"kid"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+type parsedJWK struct {
+	Kid string
+	Kty string
+	Alg string
+	Key any // *rsa.PublicKey or *ecdsa.PublicKey
+}
+
+type oidcTokenResponse struct {
+	AccessToken string `json:"access_token"`
+	IDToken     string `json:"id_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int    `json:"expires_in"`
+	Error       string `json:"error"`
+	ErrorDesc   string `json:"error_description"`
+}
+
+type oidcIDTokenClaims struct {
+	Nonce             string `json:"nonce"`
+	Email             string `json:"email"`
+	EmailVerified     bool   `json:"email_verified"`
+	PreferredUsername string `json:"preferred_username"`
+	Name              string `json:"name"`
+	AuthorizedParty   string `json:"azp"`
+	jwt.RegisteredClaims
+}
+
+type oidcUserinfoResponse struct {
+	Sub               string `json:"sub"`
+	Email             string `json:"email"`
+	EmailVerified     bool   `json:"email_verified"`
+	PreferredUsername string `json:"preferred_username"`
+	Name              string `json:"name"`
+}
+
+// OIDCService implements pure-Go OIDC Discovery + PKCE S256 + JWKS (RS256/ES256)
+// ID token verification AND fail-closed trusted ForwardAuth login.
+type OIDCService struct {
+	userRepo      OIDCUserStore
+	sessionIssuer SessionIssuer
+	audit         AuditRecorder
+	stateStore    *ephemeralStore
+	jwtSecret     string
+
+	oidcCfg         OIDCConfig
+	forwardCfg      ForwardAuthConfig
+	trustedPrefixes []netip.Prefix
+	httpClient      *http.Client
+
+	cacheMu         sync.RWMutex
+	discoveryDoc    *oidcDiscoveryDoc
+	discoveryExpiry time.Time
+	jwks            []parsedJWK
+	jwksURI         string
+	jwksExpiry      time.Time
+	jwksLastRefresh time.Time
+}
+
+func NewOIDCService(
+	userRepo OIDCUserStore,
+	sessionIssuer SessionIssuer,
+	redisClient *redis.Client,
+	jwtSecret string,
+	oidcCfg OIDCConfig,
+	forwardCfg ForwardAuthConfig,
+) *OIDCService {
+	client := oidcCfg.HTTPClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 10 * time.Second,
+		}
+	}
+
+	oidcCfg.IssuerURL = strings.TrimSpace(oidcCfg.IssuerURL)
+	oidcCfg.ClientID = strings.TrimSpace(oidcCfg.ClientID)
+	oidcCfg.ClientSecret = strings.TrimSpace(oidcCfg.ClientSecret)
+	oidcCfg.RedirectURL = strings.TrimSpace(oidcCfg.RedirectURL)
+	oidcCfg.DisplayName = strings.TrimSpace(oidcCfg.DisplayName)
+
+	forwardCfg.Header = strings.TrimSpace(forwardCfg.Header)
+	forwardCfg.EmailHeader = strings.TrimSpace(forwardCfg.EmailHeader)
+	forwardCfg.NameHeader = strings.TrimSpace(forwardCfg.NameHeader)
+
+	prefixes := parseTrustedCIDRs(forwardCfg.TrustedCIDRs)
+
+	return &OIDCService{
+		userRepo:        userRepo,
+		sessionIssuer:   sessionIssuer,
+		stateStore:      newEphemeralStore(redisClient, "oidc:state:"),
+		jwtSecret:       jwtSecret,
+		oidcCfg:         oidcCfg,
+		forwardCfg:      forwardCfg,
+		trustedPrefixes: prefixes,
+		httpClient:      client,
+	}
+}
+
+// SetAuditRecorder attaches an optional AuditRecorder for OIDC and ForwardAuth security events.
+func (s *OIDCService) SetAuditRecorder(recorder AuditRecorder) {
+	s.audit = recorder
+}
+
+func (s *OIDCService) recordAudit(actorID uint, actorUsername, action, target, ip string, metadata map[string]any) {
+	if s.audit != nil {
+		s.audit.Record(actorID, actorUsername, action, target, ip, metadata)
+	}
+}
+
+// IsOIDCEnabled reports whether OIDC SSO is configured.
+func (s *OIDCService) IsOIDCEnabled() bool {
+	return s.oidcCfg.IssuerURL != "" && s.oidcCfg.ClientID != ""
+}
+
+// OIDCDisplayName returns the human-readable SSO button label.
+func (s *OIDCService) OIDCDisplayName() string {
+	if s.oidcCfg.DisplayName != "" {
+		return s.oidcCfg.DisplayName
+	}
+	return "SSO"
+}
+
+// IsForwardAuthEnabled reports whether ForwardAuth is configured and safe to use.
+// Strictly fail-closed: requires BOTH a non-empty identity header AND at least one valid trusted CIDR.
+func (s *OIDCService) IsForwardAuthEnabled() bool {
+	return s.forwardCfg.Header != "" && len(s.trustedPrefixes) > 0
+}
+
+// SignStateCookie computes an HMAC-SHA256 signature binding an OIDC state token to the caller's cookie.
+func (s *OIDCService) SignStateCookie(state string) string {
+	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac.Write([]byte("oidc-state-v1:" + state))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyStateCookie validates an OIDC state cookie signature in constant time.
+func (s *OIDCService) VerifyStateCookie(state, sig string) bool {
+	if state == "" || sig == "" {
+		return false
+	}
+	expected := s.SignStateCookie(state)
+	return hmac.Equal([]byte(expected), []byte(sig))
+}
+
+// BeginOIDCLogin generates PKCE (S256), cryptographic state and nonce, persists them in the
+// single-use TTL store, and returns the IdP authorization URL and state value.
+func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL string) (authURL string, state string, err error) {
+	if !s.IsOIDCEnabled() {
+		return "", "", ErrOIDCDisabled
+	}
+
+	doc, err := s.getDiscovery(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to load OIDC discovery metadata: %w", err)
+	}
+
+	redirectURL := s.oidcCfg.RedirectURL
+	if redirectURL == "" {
+		redirectURL = strings.TrimSpace(fallbackRedirectURL)
+	}
+	if redirectURL == "" {
+		return "", "", fmt.Errorf("%w: redirect URL is required", ErrInvalidInput)
+	}
+
+	state, err = generateRandomBase64URL(32)
+	if err != nil {
+		return "", "", err
+	}
+	nonce, err := generateRandomBase64URL(32)
+	if err != nil {
+		return "", "", err
+	}
+	codeVerifier, err := generateRandomBase64URL(48)
+	if err != nil {
+		return "", "", err
+	}
+
+	challengeSum := sha256.Sum256([]byte(codeVerifier))
+	codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
+
+	rec := oidcStateRecord{
+		Nonce:        nonce,
+		CodeVerifier: codeVerifier,
+		RedirectURL:  redirectURL,
+	}
+	encodedRec, err := json.Marshal(rec)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to encode OIDC state: %w", err)
+	}
+	if err := s.stateStore.Set(ctx, state, encodedRec, oidcStateTTL); err != nil {
+		return "", "", fmt.Errorf("failed to persist OIDC state: %w", err)
+	}
+
+	parsedAuthURL, err := url.Parse(doc.AuthorizationEndpoint)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid OIDC authorization_endpoint: %w", err)
+	}
+
+	scopes := s.oidcCfg.Scopes
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile", "email"}
+	}
+
+	q := parsedAuthURL.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", s.oidcCfg.ClientID)
+	q.Set("redirect_uri", redirectURL)
+	q.Set("scope", strings.Join(scopes, " "))
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", codeChallenge)
+	q.Set("code_challenge_method", "S256")
+	parsedAuthURL.RawQuery = q.Encode()
+
+	return parsedAuthURL.String(), state, nil
+}
+
+// CompleteOIDCCallback consumes the single-use OIDC state, exchanges the authorization code
+// with PKCE verification, cryptographically verifies the ID token against the IdP's JWKS,
+// resolves or provisions the user, and issues a standard session via SessionIssuer.
+func (s *OIDCService) CompleteOIDCCallback(
+	ctx context.Context,
+	state string,
+	code string,
+	userAgent string,
+	ipAddress string,
+) (*models.AuthResponse, string, error) {
+	if !s.IsOIDCEnabled() {
+		return nil, "", ErrOIDCDisabled
+	}
+	if s.sessionIssuer == nil {
+		return nil, "", errors.New("oidc service: session issuer is not configured")
+	}
+
+	state = strings.TrimSpace(state)
+	code = strings.TrimSpace(code)
+	if state == "" || code == "" {
+		return nil, "", ErrOIDCInvalidState
+	}
+
+	rawRec, found, err := s.stateStore.Take(ctx, state)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to load OIDC state: %w", err)
+	}
+	if !found {
+		return nil, "", ErrOIDCInvalidState
+	}
+
+	var rec oidcStateRecord
+	if err := json.Unmarshal(rawRec, &rec); err != nil {
+		return nil, "", ErrOIDCInvalidState
+	}
+
+	doc, err := s.getDiscovery(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to load OIDC discovery metadata: %w", err)
+	}
+
+	tokenResp, err := s.exchangeCode(ctx, doc.TokenEndpoint, code, rec.CodeVerifier, rec.RedirectURL)
+	if err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(tokenResp.IDToken) == "" {
+		return nil, "", fmt.Errorf("%w: token endpoint response missing id_token", ErrOIDCInvalidIDToken)
+	}
+
+	claims, err := s.verifyIDToken(ctx, doc, tokenResp.IDToken, rec.Nonce)
+	if err != nil {
+		return nil, "", err
+	}
+
+	email := strings.ToLower(strings.TrimSpace(claims.Email))
+	emailVerified := claims.EmailVerified
+	preferredUsername := strings.TrimSpace(claims.PreferredUsername)
+	displayName := strings.TrimSpace(claims.Name)
+
+	// Optional fallback to userinfo_endpoint when the IdP omits profile/email claims from id_token.
+	if email == "" && doc.UserinfoEndpoint != "" && strings.TrimSpace(tokenResp.AccessToken) != "" {
+		if ui, uiErr := s.fetchUserinfo(ctx, doc.UserinfoEndpoint, tokenResp.AccessToken); uiErr == nil && ui != nil {
+			if ui.Sub == "" || ui.Sub == claims.Subject {
+				if ui.Email != "" {
+					email = strings.ToLower(strings.TrimSpace(ui.Email))
+					emailVerified = ui.EmailVerified
+				}
+				if preferredUsername == "" {
+					preferredUsername = strings.TrimSpace(ui.PreferredUsername)
+				}
+				if displayName == "" {
+					displayName = strings.TrimSpace(ui.Name)
+				}
+			}
+		}
+	}
+
+	canonicalIssuer := normalizeIssuer(doc.Issuer)
+	user, err := s.resolveOrProvisionOIDCUser(canonicalIssuer, claims.Subject, email, emailVerified, preferredUsername, displayName)
+	if err != nil {
+		return nil, "", err
+	}
+	if !user.IsActive {
+		return nil, "", ErrAccountDeactivated
+	}
+
+	authResp, token, err := s.sessionIssuer.IssueSessionForUser(user, userAgent, ipAddress)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to issue OIDC session: %w", err)
+	}
+	resolvedToken := ResolveIssuedToken(authResp, token)
+	if authResp == nil {
+		authResp = &models.AuthResponse{
+			Token: resolvedToken,
+			User:  user.ToResponse(),
+		}
+	} else if authResp.Token == "" {
+		authResp.Token = resolvedToken
+	}
+
+	s.recordAudit(user.ID, user.Username, "auth.oidc.login", canonicalIssuer, ipAddress, map[string]any{
+		"issuer":  canonicalIssuer,
+		"subject": claims.Subject,
+	})
+
+	return authResp, resolvedToken, nil
+}
+
+// IsTrustedForwardProxy verifies whether the direct TCP peer remoteAddr (NOT X-Forwarded-For)
+// belongs to one of the configured TrustedCIDRs.
+func (s *OIDCService) IsTrustedForwardProxy(remoteAddr string) bool {
+	if !s.IsForwardAuthEnabled() {
+		return false
+	}
+	addr, ok := parsePeerIP(remoteAddr)
+	if !ok {
+		return false
+	}
+	for _, prefix := range s.trustedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// LoginWithForwardAuth authenticates a user from a trusted reverse proxy identity header.
+// Strictly fail-closed: verifies RemoteAddr directly against TrustedCIDRs before trusting
+// any proxy header.
+func (s *OIDCService) LoginWithForwardAuth(
+	ctx context.Context,
+	remoteAddr string,
+	headers http.Header,
+	userAgent string,
+	clientIP string,
+) (*models.AuthResponse, string, error) {
+	if !s.IsForwardAuthEnabled() {
+		return nil, "", ErrForwardAuthDisabled
+	}
+	if s.sessionIssuer == nil {
+		return nil, "", errors.New("oidc service: session issuer is not configured")
+	}
+
+	if !s.IsTrustedForwardProxy(remoteAddr) {
+		s.recordAudit(0, "", "auth.forward_auth.rejected", remoteAddr, remoteAddr, map[string]any{
+			"reason": "untrusted_peer_ip",
+		})
+		return nil, "", ErrForwardAuthUntrustedProxy
+	}
+
+	rawIdentity := strings.TrimSpace(headers.Get(s.forwardCfg.Header))
+	if rawIdentity == "" {
+		return nil, "", ErrForwardAuthMissingUser
+	}
+
+	var headerEmail string
+	if s.forwardCfg.EmailHeader != "" {
+		headerEmail = strings.ToLower(strings.TrimSpace(headers.Get(s.forwardCfg.EmailHeader)))
+	}
+
+	user, err := s.resolveOrProvisionForwardUser(rawIdentity, headerEmail)
+	if err != nil {
+		return nil, "", err
+	}
+	if !user.IsActive {
+		return nil, "", ErrAccountDeactivated
+	}
+
+	auditIP := strings.TrimSpace(clientIP)
+	if auditIP == "" {
+		auditIP = remoteAddr
+	}
+
+	authResp, token, err := s.sessionIssuer.IssueSessionForUser(user, userAgent, auditIP)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to issue forward-auth session: %w", err)
+	}
+	resolvedToken := ResolveIssuedToken(authResp, token)
+	if authResp == nil {
+		authResp = &models.AuthResponse{
+			Token: resolvedToken,
+			User:  user.ToResponse(),
+		}
+	} else if authResp.Token == "" {
+		authResp.Token = resolvedToken
+	}
+
+	s.recordAudit(user.ID, user.Username, "auth.forward_auth.login", s.forwardCfg.Header, auditIP, map[string]any{
+		"peer_addr": remoteAddr,
+		"header":    s.forwardCfg.Header,
+	})
+
+	return authResp, resolvedToken, nil
+}
+
+func (s *OIDCService) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.discoveryDoc != nil && now.Before(s.discoveryExpiry) {
+		doc := *s.discoveryDoc
+		s.cacheMu.RUnlock()
+		return &doc, nil
+	}
+	s.cacheMu.RUnlock()
+
+	wellKnownURL := strings.TrimRight(s.oidcCfg.IssuerURL, "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnownURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oidcMaxDiscoveryBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	var doc oidcDiscoveryDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("invalid discovery JSON: %w", err)
+	}
+	if doc.Issuer == "" {
+		doc.Issuer = s.oidcCfg.IssuerURL
+	}
+	if normalizeIssuer(doc.Issuer) != normalizeIssuer(s.oidcCfg.IssuerURL) {
+		return nil, fmt.Errorf("OIDC discovery issuer mismatch: got %q, expected %q", doc.Issuer, s.oidcCfg.IssuerURL)
+	}
+	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
+		return nil, errors.New("OIDC discovery document missing required endpoints")
+	}
+
+	s.cacheMu.Lock()
+	docCopy := doc
+	s.discoveryDoc = &docCopy
+	s.discoveryExpiry = now.Add(oidcDiscoveryCacheTTL)
+	s.cacheMu.Unlock()
+
+	return &doc, nil
+}
+
+func (s *OIDCService) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool) ([]parsedJWK, error) {
+	now := time.Now()
+	s.cacheMu.RLock()
+	if s.jwksURI == jwksURI && len(s.jwks) > 0 && now.Before(s.jwksExpiry) {
+		if !forceRefresh || now.Sub(s.jwksLastRefresh) < oidcJWKSMinRefreshWait {
+			out := make([]parsedJWK, len(s.jwks))
+			copy(out, s.jwks)
+			s.cacheMu.RUnlock()
+			return out, nil
+		}
+	}
+	s.cacheMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("JWKS endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oidcMaxJWKSBytes))
+	if err != nil {
+		return nil, err
+	}
+
+	var doc jwkDocument
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("invalid JWKS JSON: %w", err)
+	}
+
+	parsed := make([]parsedJWK, 0, len(doc.Keys))
+	for _, k := range doc.Keys {
+		if k.Use != "" && k.Use != "sig" {
+			continue
+		}
+		pub, parseErr := parseJWKPublicKey(k)
+		if parseErr != nil {
+			continue
+		}
+		parsed = append(parsed, parsedJWK{
+			Kid: k.Kid,
+			Kty: k.Kty,
+			Alg: k.Alg,
+			Key: pub,
+		})
+	}
+	if len(parsed) == 0 {
+		return nil, errors.New("JWKS contained no usable RS256/ES256 signing keys")
+	}
+
+	s.cacheMu.Lock()
+	s.jwks = parsed
+	s.jwksURI = jwksURI
+	s.jwksExpiry = now.Add(oidcJWKSCacheTTL)
+	s.jwksLastRefresh = now
+	out := make([]parsedJWK, len(parsed))
+	copy(out, parsed)
+	s.cacheMu.Unlock()
+
+	return out, nil
+}
+
+func parseJWKPublicKey(k jwkKey) (any, error) {
+	switch k.Kty {
+	case "RSA":
+		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+		if err != nil || len(nBytes) < 128 {
+			return nil, errors.New("invalid RSA modulus")
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+		if err != nil || len(eBytes) == 0 || len(eBytes) > 8 {
+			return nil, errors.New("invalid RSA exponent")
+		}
+		var e uint64
+		for _, b := range eBytes {
+			e = (e << 8) | uint64(b)
+		}
+		if e < 3 || e%2 == 0 || e > uint64(^uint(0)>>1) {
+			return nil, errors.New("invalid RSA public exponent value")
+		}
+		return &rsa.PublicKey{
+			N: new(big.Int).SetBytes(nBytes),
+			E: int(e),
+		}, nil
+
+	case "EC":
+		var (
+			curve     elliptic.Curve
+			ecdhCurve ecdh.Curve
+			coordLen  int
+		)
+		switch k.Crv {
+		case "P-256":
+			curve = elliptic.P256()
+			ecdhCurve = ecdh.P256()
+			coordLen = 32
+		case "P-384":
+			curve = elliptic.P384()
+			ecdhCurve = ecdh.P384()
+			coordLen = 48
+		case "P-521":
+			curve = elliptic.P521()
+			ecdhCurve = ecdh.P521()
+			coordLen = 66
+		default:
+			return nil, fmt.Errorf("unsupported EC curve %q", k.Crv)
+		}
+
+		xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+		if err != nil || len(xBytes) == 0 || len(xBytes) > coordLen {
+			return nil, errors.New("invalid EC X coordinate")
+		}
+		yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
+		if err != nil || len(yBytes) == 0 || len(yBytes) > coordLen {
+			return nil, errors.New("invalid EC Y coordinate")
+		}
+
+		// Validate the uncompressed SEC1 point is on the curve using crypto/ecdh.
+		uncompressed := make([]byte, 1+2*coordLen)
+		uncompressed[0] = 0x04
+		copy(uncompressed[1+(coordLen-len(xBytes)):1+coordLen], xBytes)
+		copy(uncompressed[1+coordLen+(coordLen-len(yBytes)):], yBytes)
+		if _, err := ecdhCurve.NewPublicKey(uncompressed); err != nil {
+			return nil, fmt.Errorf("EC point not on curve: %w", err)
+		}
+
+		return &ecdsa.PublicKey{
+			Curve: curve,
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported JWK key type %q", k.Kty)
+	}
+}
+
+func (s *OIDCService) exchangeCode(
+	ctx context.Context,
+	tokenEndpoint string,
+	code string,
+	codeVerifier string,
+	redirectURL string,
+) (*oidcTokenResponse, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", redirectURL)
+	form.Set("client_id", s.oidcCfg.ClientID)
+	form.Set("code_verifier", codeVerifier)
+	if s.oidcCfg.ClientSecret != "" {
+		form.Set("client_secret", s.oidcCfg.ClientSecret)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCExchangeFailed, err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCExchangeFailed, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oidcMaxTokenRespBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCExchangeFailed, err)
+	}
+
+	var tokenResp oidcTokenResponse
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return nil, fmt.Errorf("%w: invalid token endpoint JSON (status %d)", ErrOIDCExchangeFailed, resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || tokenResp.Error != "" {
+		return nil, fmt.Errorf("%w: status=%d error=%s", ErrOIDCExchangeFailed, resp.StatusCode, tokenResp.Error)
+	}
+	return &tokenResp, nil
+}
+
+func (s *OIDCService) verifyIDToken(
+	ctx context.Context,
+	doc *oidcDiscoveryDoc,
+	rawIDToken string,
+	expectedNonce string,
+) (*oidcIDTokenClaims, error) {
+	validAlgs := []string{
+		jwt.SigningMethodRS256.Alg(),
+		jwt.SigningMethodRS384.Alg(),
+		jwt.SigningMethodRS512.Alg(),
+		jwt.SigningMethodES256.Alg(),
+		jwt.SigningMethodES384.Alg(),
+		jwt.SigningMethodES512.Alg(),
+	}
+
+	parseWithKeys := func(keys []parsedJWK) (*oidcIDTokenClaims, bool, error) {
+		claims := &oidcIDTokenClaims{}
+		keyNotFound := false
+		tok, err := jwt.ParseWithClaims(
+			rawIDToken,
+			claims,
+			func(token *jwt.Token) (any, error) {
+				alg := token.Method.Alg()
+				kid, _ := token.Header["kid"].(string)
+				k, ok := selectJWK(keys, kid, alg)
+				if !ok {
+					keyNotFound = true
+					return nil, errors.New("matching JWK not found")
+				}
+				return k, nil
+			},
+			jwt.WithValidMethods(validAlgs),
+			jwt.WithExpirationRequired(),
+			jwt.WithLeeway(30*time.Second),
+		)
+		if err != nil || !tok.Valid {
+			return nil, keyNotFound, err
+		}
+		return claims, false, nil
+	}
+
+	keys, err := s.getJWKS(ctx, doc.JWKSURI, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: failed to fetch JWKS: %v", ErrOIDCInvalidIDToken, err)
+	}
+
+	claims, keyNotFound, err := parseWithKeys(keys)
+	if err != nil && keyNotFound {
+		// Retry once after forcing a JWKS refresh to handle IdP key rotation.
+		if refreshed, refErr := s.getJWKS(ctx, doc.JWKSURI, true); refErr == nil {
+			claims, _, err = parseWithKeys(refreshed)
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCInvalidIDToken, err)
+	}
+
+	// Verify iss matches discovery issuer.
+	if normalizeIssuer(claims.Issuer) != normalizeIssuer(doc.Issuer) {
+		return nil, fmt.Errorf("%w: issuer mismatch", ErrOIDCInvalidIDToken)
+	}
+
+	// Verify aud contains ClientID (and azp matches ClientID when multiple audiences exist).
+	audMatched := false
+	for _, aud := range claims.Audience {
+		if aud == s.oidcCfg.ClientID {
+			audMatched = true
+			break
+		}
+	}
+	if !audMatched {
+		return nil, fmt.Errorf("%w: audience mismatch", ErrOIDCInvalidIDToken)
+	}
+	if len(claims.Audience) > 1 && claims.AuthorizedParty != s.oidcCfg.ClientID {
+		return nil, fmt.Errorf("%w: authorized party mismatch", ErrOIDCInvalidIDToken)
+	}
+
+	// Verify nonce in constant time.
+	if expectedNonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+		return nil, fmt.Errorf("%w: nonce mismatch", ErrOIDCInvalidIDToken)
+	}
+
+	if strings.TrimSpace(claims.Subject) == "" {
+		return nil, fmt.Errorf("%w: missing subject claim", ErrOIDCInvalidIDToken)
+	}
+
+	return claims, nil
+}
+
+func selectJWK(keys []parsedJWK, kid, alg string) (any, bool) {
+	wantKty := ""
+	switch {
+	case strings.HasPrefix(alg, "RS"):
+		wantKty = "RSA"
+	case strings.HasPrefix(alg, "ES"):
+		wantKty = "EC"
+	default:
+		return nil, false
+	}
+
+	if kid != "" {
+		for _, k := range keys {
+			if k.Kid == kid && k.Kty == wantKty && (k.Alg == "" || k.Alg == alg) {
+				return k.Key, true
+			}
+		}
+		return nil, false
+	}
+
+	// When token omits kid, accept only if there is an unambiguous matching key.
+	var matched any
+	matches := 0
+	for _, k := range keys {
+		if k.Kty == wantKty && (k.Alg == "" || k.Alg == alg) {
+			matched = k.Key
+			matches++
+		}
+	}
+	if matches == 1 {
+		return matched, true
+	}
+	return nil, false
+}
+
+func (s *OIDCService) fetchUserinfo(ctx context.Context, userinfoURL, accessToken string) (*oidcUserinfoResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userinfoURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("userinfo returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, oidcMaxTokenRespBytes))
+	if err != nil {
+		return nil, err
+	}
+	var ui oidcUserinfoResponse
+	if err := json.Unmarshal(body, &ui); err != nil {
+		return nil, err
+	}
+	return &ui, nil
+}
+
+func (s *OIDCService) resolveOrProvisionOIDCUser(
+	issuer string,
+	subject string,
+	email string,
+	emailVerified bool,
+	preferredUsername string,
+	displayName string,
+) (*models.User, error) {
+	// 1. Primary lookup by immutable (oidc_issuer, oidc_subject) pair.
+	existing, err := s.userRepo.FindByOIDC(issuer, subject)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lookup OIDC user: %w", err)
+	}
+	if existing != nil {
+		return existing, nil
+	}
+
+	// 2. Link an existing local account ONLY when email is verified by the IdP.
+	if email != "" && emailVerified {
+		byEmail, err := s.userRepo.FindByEmail(email)
+		if err != nil {
+			return nil, fmt.Errorf("failed to lookup user by email: %w", err)
+		}
+		if byEmail != nil {
+			if byEmail.OIDCSubject != "" && (byEmail.OIDCIssuer != issuer || byEmail.OIDCSubject != subject) {
+				return nil, ErrOIDCIdentityConflict
+			}
+			byEmail.OIDCIssuer = issuer
+			byEmail.OIDCSubject = subject
+			if err := s.userRepo.Update(byEmail); err != nil {
+				return nil, fmt.Errorf("failed to link OIDC identity: %w", err)
+			}
+			return byEmail, nil
+		}
+	}
+
+	// 3. Auto-provision if enabled.
+	if !s.oidcCfg.AutoRegister {
+		return nil, ErrOIDCRegistrationDisabled
+	}
+
+	username, err := s.allocateUniqueUsername(preferredUsername, displayName, email)
+	if err != nil {
+		return nil, err
+	}
+
+	userEmail := email
+	if userEmail == "" {
+		userEmail = username + "@oidc.local"
+	} else {
+		// If unverified email collides with an existing local user, do not link; generate isolated synthetic email.
+		if dup, findErr := s.userRepo.FindByEmail(userEmail); findErr == nil && dup != nil {
+			return nil, ErrOIDCIdentityConflict
+		}
+	}
+
+	passwordHash, err := generateUnguessablePasswordHash()
+	if err != nil {
+		return nil, err
+	}
+
+	newUser := &models.User{
+		Username:     username,
+		Email:        userEmail,
+		Password:     passwordHash,
+		Role:         models.RoleUser,
+		IsActive:     true,
+		StorageLimit: 0,
+		OIDCIssuer:   issuer,
+		OIDCSubject:  subject,
+	}
+	if err := s.userRepo.CreateWithFirstAdminRole(newUser); err != nil {
+		return nil, fmt.Errorf("failed to provision OIDC user: %w", err)
+	}
+	return newUser, nil
+}
+
+func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail string) (*models.User, error) {
+	// Lookup by username first.
+	user, err := s.userRepo.FindByUsername(rawIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lookup forward-auth user: %w", err)
+	}
+	if user != nil {
+		return user, nil
+	}
+
+	// If header carries an email address (common with Authentik/Cloudflare Access), look up by email.
+	if strings.Contains(rawIdentity, "@") {
+		user, err = s.userRepo.FindByEmail(strings.ToLower(rawIdentity))
+		if err != nil {
+			return nil, fmt.Errorf("failed to lookup forward-auth user by email: %w", err)
+		}
+		if user != nil {
+			return user, nil
+		}
+	}
+
+	if headerEmail != "" {
+		user, err = s.userRepo.FindByEmail(headerEmail)
+		if err != nil {
+			return nil, fmt.Errorf("failed to lookup forward-auth user by email header: %w", err)
+		}
+		if user != nil {
+			return user, nil
+		}
+	}
+
+	if !s.forwardCfg.AutoRegister {
+		return nil, ErrForwardAuthUserNotFound
+	}
+
+	email := headerEmail
+	if email == "" && strings.Contains(rawIdentity, "@") {
+		email = strings.ToLower(rawIdentity)
+	}
+
+	username, err := s.allocateUniqueUsername(rawIdentity, "", email)
+	if err != nil {
+		return nil, err
+	}
+	if email == "" {
+		email = username + "@forwardauth.local"
+	}
+
+	passwordHash, err := generateUnguessablePasswordHash()
+	if err != nil {
+		return nil, err
+	}
+
+	newUser := &models.User{
+		Username:     username,
+		Email:        email,
+		Password:     passwordHash,
+		Role:         models.RoleUser,
+		IsActive:     true,
+		StorageLimit: 0,
+	}
+	if err := s.userRepo.CreateWithFirstAdminRole(newUser); err != nil {
+		return nil, fmt.Errorf("failed to provision forward-auth user: %w", err)
+	}
+	return newUser, nil
+}
+
+func (s *OIDCService) allocateUniqueUsername(candidates ...string) (string, error) {
+	base := ""
+	for _, cand := range candidates {
+		cleaned := sanitizeUsernameCandidate(cand)
+		if len(cleaned) >= 3 {
+			base = cleaned
+			break
+		}
+	}
+	if base == "" {
+		base = "user"
+	}
+	if len(base) > 40 {
+		base = base[:40]
+	}
+
+	if existing, err := s.userRepo.FindByUsername(base); err != nil {
+		return "", fmt.Errorf("failed to check username availability: %w", err)
+	} else if existing == nil {
+		return base, nil
+	}
+
+	for i := 0; i < 10; i++ {
+		suffix, err := generateRandomHex(4)
+		if err != nil {
+			return "", err
+		}
+		candidate := base + "_" + suffix
+		if len(candidate) > 50 {
+			candidate = candidate[:50]
+		}
+		existing, err := s.userRepo.FindByUsername(candidate)
+		if err != nil {
+			return "", fmt.Errorf("failed to check username availability: %w", err)
+		}
+		if existing == nil {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("unable to allocate unique username")
+}
+
+func sanitizeUsernameCandidate(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(s, '@'); idx > 0 {
+		s = s[:idx]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
+			b.WriteRune(unicode.ToLower(r))
+		case unicode.IsSpace(r):
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "._-")
+}
+
+func generateUnguessablePasswordHash() (string, error) {
+	rawPass, err := generateRandomBase64URL(48)
+	if err != nil {
+		return "", err
+	}
+	hashed, err := appcrypto.HashPassword(rawPass)
+	if err != nil {
+		return "", fmt.Errorf("failed to hash provisioned password: %w", err)
+	}
+	return hashed, nil
+}
+
+func normalizeIssuer(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func parseTrustedCIDRs(rawCIDRs []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(rawCIDRs))
+	for _, raw := range rawCIDRs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+			addr := prefix.Addr().Unmap()
+			bits := prefix.Bits()
+			if prefix.Addr().Is4In6() && bits >= 96 {
+				bits -= 96
+			}
+			if normPrefix, normErr := addr.Prefix(bits); normErr == nil {
+				out = append(out, normPrefix.Masked())
+				continue
+			}
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			unmapped := addr.Unmap()
+			out = append(out, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+		}
+	}
+	return out
+}
+
+func parsePeerIP(remoteAddr string) (netip.Addr, bool) {
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return netip.Addr{}, false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}

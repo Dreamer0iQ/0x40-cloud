@@ -185,3 +185,77 @@ export interface CreateTokenResponse {
     raw_token: string;
 }
 
+export interface SetupStatusResponse {
+    needs_setup: boolean;
+    db_driver?: string;
+    storage_backend?: string;
+    version?: string;
+}
+
+export interface SetupInitRequest {
+    username: string;
+    email: string;
+    password: string;
+    confirm_password?: string;
+    disable_registration?: boolean;
+}
+
+export interface SetupInitResponse {
+    user: User;
+    message?: string;
+}
+
+export interface AuthProvidersResponse {
+    password_enabled?: boolean;
+    registration_enabled?: boolean;
+    registration_disabled?: boolean;
+    passkeys_enabled: boolean;
+    oidc_enabled: boolean;
+    oidc_display_name?: string;
+    forward_auth_enabled: boolean;
+    forward_auth_display_name?: string;
+}
+
+export interface PasskeyInfo {
+    id: string | number;
+    name: string;
+    credential_id?: string;
+    sign_count?: number;
+    transports?: string[];
+    backup_eligible?: boolean;
+    backup_state?: boolean;
+    last_used_at?: string | null;
+    created_at: string;
+}
+
+export interface AuditLogEntry {
+    id: number;
+    created_at: string;
+    actor_id?: number;
+    actor_username?: string;
+    action: string;
+    target?: string;
+    ip_address?: string;
+    metadata_json?: string;
+    prev_hash?: string;
+    entry_hash: string;
+}
+
+export interface AuditLogListResponse {
+    entries: AuditLogEntry[];
+    total: number;
+    limit: number;
+    offset: number;
+}
+
+export interface AuditVerifyResponse {
+    valid: boolean;
+    verified_count: number;
+    checked_entries?: number;
+    head_hash?: string;
+    broken_at_id?: number | null;
+    reason?: string;
+    error?: string;
+}
+
+

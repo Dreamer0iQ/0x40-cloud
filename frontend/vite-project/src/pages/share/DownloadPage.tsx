@@ -1,13 +1,73 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
+import api from '../../api/axios';
 import { shareService } from '../../services/shareService';
 import type { PublicShareInfo, PublicFileMeta } from '../../services/shareService';
 import { fileService } from '../../services/fileService';
+import { wasmCrypto } from '../../utils/wasmCrypto';
 import Logo from '../../elements/Logo/Logo';
 import FilePreview, { detectPreviewKind } from '../../elements/filePreview/filePreview';
 import styles from './download.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useTheme } from '../../contexts/ThemeContext';
+
+type ZKPreviewKind = 'image' | 'pdf' | 'text' | 'binary';
+
+interface ZKDecryptedPreview {
+    blobUrl: string;
+    kind: ZKPreviewKind;
+    text?: string;
+    sha256: string;
+    filename: string;
+    size: number;
+}
+
+const MAX_ZK_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
+const ZK_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
+const ZK_TEXT_EXTS = new Set([
+    'txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'toml', 'xml',
+    'ini', 'conf', 'sh', 'js', 'jsx', 'ts', 'tsx', 'css', 'scss', 'html', 'go',
+    'py', 'rs', 'c', 'h', 'cpp', 'java', 'sql',
+]);
+
+function extractKeyFromHash(): string {
+    if (typeof window === 'undefined') return '';
+    const rawHash = window.location.hash.replace(/^#/, '');
+    if (!rawHash) return '';
+    const params = new URLSearchParams(rawHash);
+    const keyParam = params.get('key');
+    if (keyParam) return keyParam.trim();
+    if (rawHash.startsWith('key=')) {
+        try {
+            return decodeURIComponent(rawHash.slice(4)).trim();
+        } catch {
+            return rawHash.slice(4).trim();
+        }
+    }
+    return '';
+}
+
+function getExt(filename: string): string {
+    const clean = filename.toLowerCase();
+    const dot = clean.lastIndexOf('.');
+    return dot >= 0 ? clean.slice(dot + 1) : '';
+}
+
+function detectZKPreviewKind(filename: string, mimeType: string): ZKPreviewKind {
+    const mime = (mimeType || '').toLowerCase();
+    const ext = getExt(filename);
+    if (mime.startsWith('image/') || ZK_IMAGE_EXTS.has(ext)) return 'image';
+    if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+    if (
+        mime.startsWith('text/') ||
+        mime === 'application/json' ||
+        mime === 'application/xml' ||
+        ZK_TEXT_EXTS.has(ext)
+    ) {
+        return 'text';
+    }
+    return 'binary';
+}
 
 export default function DownloadPage() {
     const { token } = useParams<{ token: string }>();
@@ -23,8 +83,40 @@ export default function DownloadPage() {
     const [modalPreviewFile, setModalPreviewFile] = useState<PublicFileMeta | null>(null);
     const [burned, setBurned] = useState(false);
 
+    // Zero-Knowledge (#key=) state — key stays strictly client-side.
+    const [hashKey, setHashKey] = useState<string>(() => extractKeyFromHash());
+    const [manualKey, setManualKey] = useState('');
+    const [zkBusy, setZkBusy] = useState<'download' | 'preview' | null>(null);
+    const [zkStage, setZkStage] = useState<string | null>(null);
+    const [zkError, setZkError] = useState<string | null>(null);
+    const [zkPreview, setZkPreview] = useState<ZKDecryptedPreview | null>(null);
+    const zkBlobUrlRef = useRef<string | null>(null);
+
+    useEffect(() => {
+        const syncHash = () => setHashKey(extractKeyFromHash());
+        syncHash();
+        window.addEventListener('hashchange', syncHash);
+        return () => window.removeEventListener('hashchange', syncHash);
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            if (zkBlobUrlRef.current) {
+                window.URL.revokeObjectURL(zkBlobUrlRef.current);
+                zkBlobUrlRef.current = null;
+            }
+        };
+    }, []);
+
     useEffect(() => {
         setBurned(false);
+        setZkError(null);
+        setZkStage(null);
+        if (zkBlobUrlRef.current) {
+            window.URL.revokeObjectURL(zkBlobUrlRef.current);
+            zkBlobUrlRef.current = null;
+        }
+        setZkPreview(null);
         if (token) {
             loadShare(token);
         }
@@ -99,13 +191,105 @@ export default function DownloadPage() {
         }
     };
 
+    const effectiveZkKey = (hashKey || manualKey).trim();
+
+    const handleZKDecrypt = async (mode: 'download' | 'preview') => {
+        if (!token || !share) return;
+        if (!effectiveZkKey) {
+            setZkError('Decryption key is missing. Paste the key from the share URL #key= fragment.');
+            return;
+        }
+
+        setZkError(null);
+        setZkBusy(mode);
+        setZkStage('Downloading ciphertext...');
+
+        try {
+            const endpoint =
+                mode === 'preview' && share.allow_preview
+                    ? `/public/share/${encodeURIComponent(token)}/preview`
+                    : `/public/share/${encodeURIComponent(token)}/download`;
+            const resp = await api.get<ArrayBuffer>(endpoint, { responseType: 'arraybuffer' });
+
+            const headerObjKey =
+                typeof resp.headers?.['x-0x40-object-key'] === 'string'
+                    ? resp.headers['x-0x40-object-key']
+                    : undefined;
+            const objectKey = share.zk_object_key || headerObjKey || '';
+            if (!objectKey) {
+                throw new Error('Missing zk_object_key required to authenticate 0X40V2 ciphertext.');
+            }
+
+            setZkStage('Decrypting in browser via WebAssembly...');
+            const ctBytes = new Uint8Array(resp.data);
+            const decrypted = await wasmCrypto.decryptZKFile(ctBytes, effectiveZkKey, objectKey);
+
+            const filename = share.file?.original_name || share.name || 'decrypted-file';
+            const mimeType = share.file?.mime_type || share.mime_type || 'application/octet-stream';
+            const plainCopy = new Uint8Array(decrypted.plaintext);
+            const blob = new Blob([plainCopy], { type: mimeType });
+
+            if (mode === 'download') {
+                const url = window.URL.createObjectURL(blob);
+                triggerDownload(url, filename);
+                setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+                if (share.burn_after_read) {
+                    setBurned(true);
+                }
+            } else {
+                const kind = detectZKPreviewKind(filename, mimeType);
+                let text: string | undefined;
+                if (kind === 'text' && plainCopy.byteLength <= MAX_ZK_TEXT_PREVIEW_BYTES) {
+                    text = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
+                }
+                if (zkBlobUrlRef.current) {
+                    window.URL.revokeObjectURL(zkBlobUrlRef.current);
+                }
+                const blobUrl = window.URL.createObjectURL(blob);
+                zkBlobUrlRef.current = blobUrl;
+                setZkPreview({
+                    blobUrl,
+                    kind,
+                    text,
+                    sha256: decrypted.sha256,
+                    filename,
+                    size: plainCopy.byteLength,
+                });
+            }
+        } catch (err: unknown) {
+            const msg =
+                (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
+                    ?.error ||
+                (err as { message?: string })?.message ||
+                'Decryption failed. Verify that the #key= fragment is intact and unmodified.';
+            setZkError(msg);
+        } finally {
+            setZkBusy(null);
+            setZkStage(null);
+        }
+    };
+
+    const handleSaveZKPreview = () => {
+        if (!zkPreview) return;
+        triggerDownload(zkPreview.blobUrl, zkPreview.filename);
+    };
+
     if (loading) {
         return <FullPageLoader />;
     }
 
+    const zkFilename = share?.file?.original_name || share?.name || 'file';
+    const zkMime = share?.file?.mime_type || share?.mime_type || 'application/octet-stream';
+    const zkPreviewable =
+        Boolean(share?.is_zk) &&
+        share?.allow_preview !== false &&
+        !share?.burn_after_read &&
+        detectZKPreviewKind(zkFilename, zkMime) !== 'binary';
+
     const canInlinePreview =
         !!share &&
         !share.locked &&
+        !share.is_zk &&
         !share.burn_after_read &&
         share.share_type === 'file' &&
         share.allow_preview &&
@@ -182,7 +366,7 @@ export default function DownloadPage() {
                             <span className={`${styles.badge} ${styles.burnBadge}`}>Self-Destructed</span>
                             <h1>Downloaded — this link has now self-destructed</h1>
                             <p>
-                                Your download of "{share.file?.original_name || share.name}" has started. This link has been permanently removed and can no longer be accessed.
+                                Your download of &ldquo;{share.file?.original_name || share.name}&rdquo; has started. This link has been permanently removed and can no longer be accessed.
                             </p>
                         </div>
                     </div>
@@ -196,7 +380,11 @@ export default function DownloadPage() {
                         </div>
                         <div className={styles.fileInfo}>
                             <span className={styles.badge}>
-                                {share.share_type === 'folder' ? 'Protected Folder' : 'Protected File'}
+                                {share.is_zk
+                                    ? 'Zero-Knowledge Protected File'
+                                    : share.share_type === 'folder'
+                                      ? 'Protected Folder'
+                                      : 'Protected File'}
                             </span>
                             <h1>{share.name || 'Password Required'}</h1>
                             <p>Enter the password to access this shared link.</p>
@@ -219,6 +407,144 @@ export default function DownloadPage() {
                                 {unlocking ? 'Unlocking...' : 'Unlock'}
                             </button>
                         </form>
+                    </div>
+                ) : share.is_zk ? (
+                    <div className={zkPreview ? styles.wideCard : styles.card}>
+                        {burnWarningBanner}
+
+                        <div className={styles.zkBadgeBanner}>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                            </svg>
+                            <span>Zero-Knowledge E2EE · Decrypted in browser</span>
+                        </div>
+
+                        {!zkPreview ? (
+                            <>
+                                <div className={styles.iconWrapper}>
+                                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                                    </svg>
+                                </div>
+
+                                <div className={styles.fileInfo}>
+                                    <h1>{zkFilename}</h1>
+                                    <p>
+                                        {fileService.formatFileSize(share.file?.size ?? share.size)}
+                                        {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                        {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
+                                    </p>
+                                </div>
+
+                                {!hashKey && (
+                                    <div className={styles.zkKeyPrompt}>
+                                        <label htmlFor="zk-manual-key">
+                                            Decryption key missing from URL <code>#key=</code> fragment
+                                        </label>
+                                        <input
+                                            id="zk-manual-key"
+                                            type="password"
+                                            placeholder="Paste decryption key"
+                                            value={manualKey}
+                                            onChange={(e) => setManualKey(e.target.value)}
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                        />
+                                    </div>
+                                )}
+
+                                {zkError && <div className={styles.inlineError}>{zkError}</div>}
+
+                                {zkStage && (
+                                    <div className={styles.zkStageBar}>
+                                        <span className={styles.zkDot} aria-hidden="true" />
+                                        <span>{zkStage}</span>
+                                    </div>
+                                )}
+
+                                <div className={styles.zkActionsStack}>
+                                    <button
+                                        type="button"
+                                        className={styles.downloadButton}
+                                        onClick={() => void handleZKDecrypt('download')}
+                                        disabled={zkBusy !== null || !effectiveZkKey}
+                                    >
+                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                            <polyline points="7 10 12 15 17 10" />
+                                            <line x1="12" y1="15" x2="12" y2="3" />
+                                        </svg>
+                                        <span>
+                                            {zkBusy === 'download'
+                                                ? 'Decrypting...'
+                                                : share.burn_after_read
+                                                  ? 'Decrypt, Download & Burn Link'
+                                                  : 'Decrypt & Download'}
+                                        </span>
+                                    </button>
+
+                                    {zkPreviewable && (
+                                        <button
+                                            type="button"
+                                            className={styles.secondaryFullBtn}
+                                            onClick={() => void handleZKDecrypt('preview')}
+                                            disabled={zkBusy !== null || !effectiveZkKey}
+                                        >
+                                            {zkBusy === 'preview' ? 'Decrypting...' : 'Decrypt & Preview'}
+                                        </button>
+                                    )}
+                                </div>
+                            </>
+                        ) : (
+                            <>
+                                <div className={styles.wideHeader}>
+                                    <div className={styles.wideTitleGroup}>
+                                        <div className={styles.smallIcon}>
+                                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                                <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                                            </svg>
+                                        </div>
+                                        <div className={styles.wideTitleText}>
+                                            <h1>{zkPreview.filename}</h1>
+                                            <p>
+                                                {fileService.formatFileSize(zkPreview.size)} · Decrypted locally · SHA-256{' '}
+                                                <code>{zkPreview.sha256.slice(0, 12)}…</code>
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <button type="button" className={styles.primaryActionBtn} onClick={handleSaveZKPreview}>
+                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                            <polyline points="7 10 12 15 17 10" />
+                                            <line x1="12" y1="15" x2="12" y2="3" />
+                                        </svg>
+                                        <span>Save decrypted file</span>
+                                    </button>
+                                </div>
+
+                                <div className={styles.zkPreviewBox}>
+                                    {zkPreview.kind === 'image' && (
+                                        <img
+                                            src={zkPreview.blobUrl}
+                                            alt={zkPreview.filename}
+                                            className={styles.zkPreviewImg}
+                                        />
+                                    )}
+                                    {zkPreview.kind === 'pdf' && (
+                                        <iframe
+                                            src={zkPreview.blobUrl}
+                                            title={zkPreview.filename}
+                                            className={styles.zkPreviewPdf}
+                                        />
+                                    )}
+                                    {zkPreview.kind === 'text' && zkPreview.text !== undefined && (
+                                        <pre className={styles.zkPreviewText}>{zkPreview.text}</pre>
+                                    )}
+                                </div>
+                            </>
+                        )}
                     </div>
                 ) : share.share_type === 'folder' ? (
                     <div className={styles.wideCard}>
@@ -372,3 +698,4 @@ export default function DownloadPage() {
         </div>
     );
 }
+

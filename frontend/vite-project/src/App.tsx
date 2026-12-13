@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import Login from './pages/login/login';
+import SetupPage from './pages/setup/SetupPage';
 import Dashboard from './pages/dashboard/dashboard';
 import Storage from './pages/storage/storage';
 import Favourites from './pages/favourites/favourites';
@@ -29,6 +30,7 @@ function App() {
           <BrowserRouter>
           <Routes>
             {/* Public routes */}
+            <Route path="/setup" element={<SetupPage />} />
             <Route path="/login" element={<Login onAuthSuccess={() => {
               window.location.href = '/dashboard';
             }} />} />

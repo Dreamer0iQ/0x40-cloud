@@ -63,6 +63,7 @@ type PublicDropBoxInfo struct {
 	HasPassword    bool       `json:"has_password"`
 	Locked         bool       `json:"locked"`
 	IsPQEncrypted  bool       `json:"is_pq_encrypted"`
+	PQPublicKey    string     `json:"pq_public_key,omitempty"`
 	PQFingerprint  string     `json:"pq_fingerprint,omitempty"`
 	MaxFileSize    int64      `json:"max_file_size"`
 	MaxTotalSize   int64      `json:"max_total_size"`
@@ -71,6 +72,16 @@ type PublicDropBoxInfo struct {
 	UploadCount    int        `json:"upload_count"`
 	ExpiresAt      *time.Time `json:"expires_at"`
 	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// DropBoxPreEncryptInit is returned by POST /api/public/drop/:token/init to provide
+// client-side WASM encryption with the bound object_key, PQ public key, fingerprint,
+// and short-lived HMAC-signed upload_token.
+type DropBoxPreEncryptInit struct {
+	UploadToken   string `json:"upload_token"`
+	ObjectKey     string `json:"object_key"`
+	PQPublicKey   string `json:"pq_public_key"`
+	PQFingerprint string `json:"pq_fingerprint"`
 }
 
 // DropBoxUploadReceipt is the safe minimal confirmation returned to anonymous uploaders.

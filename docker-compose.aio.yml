@@ -1,0 +1,71 @@
+# 0x40 Cloud v2.5.0 — 15-Second Single-Container All-in-One Quickstart
+# Zero external database or Redis required (embedded SQLite WAL + in-memory cache + SPA + PQC WASM).
+#
+# Quickstart:
+#   docker compose -f docker-compose.aio.yml up -d
+#   Open http://localhost:8080 and complete the First-Run Setup Wizard.
+
+services:
+  0x40-cloud:
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: Dockerfile.aio
+    container_name: 0x40-cloud
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      # Core AIO defaults (SQLite WAL + local encrypted storage + zero-Redis memory cache)
+      - ENV=production
+      - PORT=8080
+      - DB_DRIVER=sqlite
+      - DB_SQLITE_PATH=/data/0x40.db
+      - REDIS_HOST=
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - STORAGE_PATH=/data/storage
+      - TEMP_UPLOAD_DIR=/data/tmp
+      - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080}
+
+      # Optional: Supply explicit secrets (otherwise auto-generated once into /data/.0x40-secrets.env)
+      # - JWT_SECRET=
+      # - ENCRYPTION_KEY=
+
+      # Optional: S3 / Cloudflare R2 / MinIO / Backblaze B2 object storage
+      # - STORAGE_BACKEND=s3
+      # - S3_ENDPOINT=https://s3.example.com
+      # - S3_REGION=us-east-1
+      # - S3_BUCKET=my-0x40-bucket
+      # - S3_ACCESS_KEY=your-access-key
+      # - S3_SECRET_KEY=your-secret-key
+      # - S3_USE_PATH_STYLE=true
+      # - S3_PREFIX=
+
+      # Optional: Prometheus /metrics bearer token (if unset, only loopback/RFC1918 allowed)
+      # - METRICS_TOKEN=
+
+      # Optional: OIDC / SSO (Authelia, Authentik, Keycloak, Pocket ID, Google, etc.)
+      # - OIDC_ISSUER_URL=https://auth.example.com
+      # - OIDC_CLIENT_ID=0x40-cloud
+      # - OIDC_CLIENT_SECRET=your-oidc-secret
+      # - OIDC_REDIRECT_URL=https://cloud.example.com/api/auth/oidc/callback
+      # - OIDC_DISPLAY_NAME=SSO
+      # - OIDC_AUTO_REGISTER=true
+
+      # Optional: WebAuthn / Passkeys RP override (auto-derived from request origin if empty)
+      # - WEBAUTHN_RP_DISPLAY_NAME=0x40 Cloud
+      # - WEBAUTHN_RP_ID=cloud.example.com
+      # - WEBAUTHN_RP_ORIGINS=https://cloud.example.com
+    volumes:
+      - 0x40_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  0x40_data:
+    driver: local

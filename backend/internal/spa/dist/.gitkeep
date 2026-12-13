@@ -1,0 +1,1 @@
+# Placeholder so `go build -tags embedspa` succeeds before Vite dist/ is copied here.

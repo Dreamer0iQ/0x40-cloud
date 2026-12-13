@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -9,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"mime/multipart"
 	"path"
 	"strings"
 	"time"
@@ -32,16 +35,52 @@ var (
 
 // PublicShareTarget describes the resolved target for a public share download or preview request.
 type PublicShareTarget struct {
-	Share      *models.SharedFile
-	File       *models.File
-	IsZip      bool
-	FolderName string
+	Share           *models.SharedFile
+	File            *models.File
+	IsZip           bool
+	IsZK            bool
+	ZKObjectKey     string
+	ZKCiphertextLen int64
+	FolderName      string
 }
 
+// ShareStore defines persistence operations required by ShareService.
+type ShareStore interface {
+	Create(share *models.SharedFile) error
+	GetByToken(token string) (*models.SharedFile, error)
+	GetByUserID(userID uint) ([]models.SharedFile, error)
+	Delete(token string) error
+	TryIncrementDownloads(token string) (bool, error)
+	DeleteIfBurnAfterRead(token string) error
+}
+
+// ShareFileStore defines file metadata lookup operations required by ShareService.
+type ShareFileStore interface {
+	FindByID(id uuid.UUID) (*models.File, error)
+	FolderExists(userID uint, parentPath, folderName, folderPrefix string) (bool, error)
+	FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error)
+}
+
+// ShareFileService defines streaming and ZK raw-ciphertext operations required by ShareService.
+type ShareFileService interface {
+	StreamFile(ctx context.Context, file *models.File, byteRange *utils.ByteRange, dst io.Writer) error
+	DownloadFolderAsZip(ctx context.Context, folderPath string, userID uint, dst io.Writer) error
+	StoreRawCiphertext(ctx context.Context, userID uint, objectKey string, plaintextSize int64, encryptedSize int64, r io.Reader) error
+	StatRawObjectKey(ctx context.Context, objectKey string) (int64, error)
+	StreamRawObjectKey(ctx context.Context, objectKey string, byteRange *utils.ByteRange, dst io.Writer) error
+	DeleteRawObjectKey(ctx context.Context, objectKey string) error
+}
+
+var (
+	_ ShareStore       = (*repositories.SharedFileRepository)(nil)
+	_ ShareFileStore   = (*repositories.FileRepository)(nil)
+	_ ShareFileService = (*FileService)(nil)
+)
+
 type ShareService struct {
-	repo        *repositories.SharedFileRepository
-	fileRepo    *repositories.FileRepository
-	fileService *FileService
+	repo        ShareStore
+	fileRepo    ShareFileStore
+	fileService ShareFileService
 	jwtSecret   string
 }
 
@@ -49,6 +88,29 @@ func NewShareService(
 	repo *repositories.SharedFileRepository,
 	fileRepo *repositories.FileRepository,
 	fileService *FileService,
+	jwtSecret string,
+) *ShareService {
+	var (
+		sRepo ShareStore
+		fRepo ShareFileStore
+		fSvc  ShareFileService
+	)
+	if repo != nil {
+		sRepo = repo
+	}
+	if fileRepo != nil {
+		fRepo = fileRepo
+	}
+	if fileService != nil {
+		fSvc = fileService
+	}
+	return newShareServiceWithStores(sRepo, fRepo, fSvc, jwtSecret)
+}
+
+func newShareServiceWithStores(
+	repo ShareStore,
+	fileRepo ShareFileStore,
+	fileService ShareFileService,
 	jwtSecret string,
 ) *ShareService {
 	return &ShareService{
@@ -194,6 +256,148 @@ func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderSha
 	return share, nil
 }
 
+// CreateZKShare validates and stores a client-encrypted 0X40V2 ciphertext blob for a
+// Zero-Knowledge `#key=` share link. The server verifies the 0X40V2 header magic and exact
+// ciphertext byte length, enforces user quota, and never sees the decryption key (which
+// stays exclusively in the client URL fragment).
+func (s *ShareService) CreateZKShare(
+	ctx context.Context,
+	userID uint,
+	fileHeader *multipart.FileHeader,
+	originalName string,
+	mimeType string,
+	plaintextSize int64,
+	objectKey string,
+	req models.CreateShareRequest,
+) (*models.SharedFile, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	if fileHeader.Size < crypto.HeaderSize {
+		return nil, fmt.Errorf("%w: ciphertext shorter than 0X40V2 header", ErrInvalidInput)
+	}
+	if plaintextSize < 0 {
+		return nil, fmt.Errorf("%w: negative plaintext size", ErrInvalidInput)
+	}
+	if s.fileService == nil {
+		return nil, errors.New("share service: file service is not configured")
+	}
+
+	rawName := strings.TrimSpace(originalName)
+	if rawName == "" {
+		rawName = fileHeader.Filename
+	}
+	cleanName, err := utils.SanitizeFilename(rawName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	safeMime := utils.DetectSafeMimeType(nil, cleanName, mimeType)
+
+	resolvedObjectKey, err := resolveZKObjectKey(userID, objectKey)
+	if err != nil {
+		return nil, err
+	}
+
+	limit, allowPreview, err := resolveShareOptions(req.Limit, req.AllowPreview, req.BurnAfterRead)
+	if err != nil {
+		return nil, err
+	}
+
+	passwordHash, err := hashOptionalPassword(req.Password)
+	if err != nil {
+		return nil, err
+	}
+
+	rc, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded ZK ciphertext: %w", err)
+	}
+	defer rc.Close()
+
+	inspected, err := crypto.InspectStreamHeader(rc)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid 0X40V2 header: %v", ErrInvalidInput, err)
+	}
+	hdr := inspected.Header
+	headerPlaintextSize := int64(hdr.PlaintextSize)
+	if plaintextSize > 0 && plaintextSize != headerPlaintextSize {
+		return nil, fmt.Errorf("%w: plaintext_size %d does not match 0X40V2 header (%d)", ErrInvalidInput, plaintextSize, headerPlaintextSize)
+	}
+
+	expectedCiphertextLen := crypto.EncryptedSizeWithExt(headerPlaintextSize, hdr.ChunkSize, hdr.ExtHeaderLen)
+	if fileHeader.Size != expectedCiphertextLen {
+		return nil, fmt.Errorf("%w: ciphertext size mismatch (got %d bytes, expected %d bytes)", ErrInvalidInput, fileHeader.Size, expectedCiphertextLen)
+	}
+
+	token, err := generateToken(32)
+	if err != nil {
+		return nil, err
+	}
+
+	fullCiphertext := io.MultiReader(
+		bytes.NewReader(inspected.RawHeader[:]),
+		bytes.NewReader(inspected.ExtHeaderBytes),
+		rc,
+	)
+
+	if err := s.fileService.StoreRawCiphertext(ctx, userID, resolvedObjectKey, headerPlaintextSize, expectedCiphertextLen, fullCiphertext); err != nil {
+		return nil, err
+	}
+
+	share := &models.SharedFile{
+		Token:         token,
+		UserID:        userID,
+		ShareType:     models.ShareTypeFile,
+		FileID:        nil,
+		PasswordHash:  passwordHash,
+		HasPassword:   passwordHash != "",
+		AllowPreview:  allowPreview,
+		BurnAfterRead: req.BurnAfterRead,
+		Limit:         limit,
+		ExpiresAt:     req.ExpiresAt,
+		IsZK:          true,
+		ZKObjectKey:   resolvedObjectKey,
+		ZKFileName:    cleanName,
+		ZKMimeType:    safeMime,
+		ZKSize:        headerPlaintextSize,
+	}
+
+	if err := s.repo.Create(share); err != nil {
+		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), resolvedObjectKey); delErr != nil {
+			log.Printf("Warning: failed to clean up ZK object %s after DB error: %v", resolvedObjectKey, delErr)
+		}
+		return nil, fmt.Errorf("failed to create ZK share: %w", err)
+	}
+
+	return share, nil
+}
+
+func resolveZKObjectKey(userID uint, requested string) (string, error) {
+	trimmed := strings.TrimSpace(requested)
+	userPrefix := fmt.Sprintf("users/%d/zk/", userID)
+	if trimmed == "" {
+		return userPrefix + uuid.New().String() + ".enc", nil
+	}
+
+	var idPart string
+	switch {
+	case strings.HasPrefix(trimmed, userPrefix) && strings.HasSuffix(trimmed, ".enc"):
+		idPart = strings.TrimSuffix(strings.TrimPrefix(trimmed, userPrefix), ".enc")
+	case strings.HasPrefix(trimmed, "zk/") && strings.HasSuffix(trimmed, ".enc"):
+		idPart = strings.TrimSuffix(strings.TrimPrefix(trimmed, "zk/"), ".enc")
+	default:
+		return "", fmt.Errorf("%w: object_key must be under %s<uuid>.enc or zk/<uuid>.enc", ErrInvalidInput, userPrefix)
+	}
+
+	if idPart == "" || strings.ContainsAny(idPart, "/\\.") {
+		return "", fmt.Errorf("%w: invalid object_key UUID segment", ErrInvalidInput)
+	}
+	if parsed, err := uuid.Parse(idPart); err != nil || parsed == uuid.Nil {
+		return "", fmt.Errorf("%w: invalid object_key UUID", ErrInvalidInput)
+	}
+	return trimmed, nil
+}
+
 // SignShareAccess computes an HMAC-SHA256 cookie value proving the caller unlocked token.
 func (s *ShareService) SignShareAccess(token string) string {
 	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
@@ -232,6 +436,13 @@ func (s *ShareService) loadActiveShare(token string) (*models.SharedFile, error)
 		share.ShareType = shareType
 	}
 
+	if share.IsZK {
+		if strings.TrimSpace(share.ZKObjectKey) == "" {
+			return nil, ErrFileNotFound
+		}
+		return share, nil
+	}
+
 	if shareType == models.ShareTypeFile && share.File == nil {
 		return nil, ErrFileNotFound
 	}
@@ -240,7 +451,8 @@ func (s *ShareService) loadActiveShare(token string) (*models.SharedFile, error)
 }
 
 // GetPublicShareInfo returns sanitized metadata safe for unauthenticated public clients.
-// It never exposes ObjectKey, PasswordHash, internal FolderPath, or owner Email.
+// It never exposes ObjectKey (except ZKObjectKey for unlocked ZK shares), PasswordHash,
+// internal FolderPath, or owner Email.
 func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.PublicShareInfo, error) {
 	share, err := s.loadActiveShare(token)
 	if err != nil {
@@ -257,14 +469,27 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 		Locked:        locked,
 		AllowPreview:  share.AllowPreview,
 		BurnAfterRead: share.BurnAfterRead,
+		IsZK:          share.IsZK,
 		Downloads:     share.Downloads,
 		Limit:         share.Limit,
 		ExpiresAt:     share.ExpiresAt,
 		CreatedAt:     share.CreatedAt,
 	}
 
+	if share.IsZK {
+		info.Name = share.ZKFileName
+		info.Filename = share.ZKFileName
+		info.Size = share.ZKSize
+		info.MimeType = share.ZKMimeType
+		if !locked {
+			info.ZKObjectKey = share.ZKObjectKey
+		}
+		return info, nil
+	}
+
 	if share.ShareType == models.ShareTypeFile {
 		info.Name = share.File.OriginalName
+		info.Filename = share.File.OriginalName
 		info.Size = share.File.Size
 		info.MimeType = share.File.MimeType
 		if !locked {
@@ -341,7 +566,7 @@ func (s *ShareService) VerifySharePassword(token, password string) error {
 }
 
 // ResolvePublicShareTarget validates share access (active, unlocked, preview permission)
-// and resolves the target file or folder ZIP before HTTP headers are written.
+// and resolves the target file, ZK ciphertext blob, or folder ZIP before HTTP headers are written.
 func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID, unlocked bool, isDownload bool) (*PublicShareTarget, error) {
 	share, err := s.loadActiveShare(token)
 	if err != nil {
@@ -353,6 +578,25 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 	}
 	if !isDownload && (!share.AllowPreview || share.BurnAfterRead) {
 		return nil, ErrSharePreviewDisabled
+	}
+
+	if share.IsZK {
+		if fileID != nil {
+			return nil, ErrFileNotFound
+		}
+		if s.fileService == nil {
+			return nil, ErrFileNotFound
+		}
+		ctLen, statErr := s.fileService.StatRawObjectKey(context.Background(), share.ZKObjectKey)
+		if statErr != nil {
+			return nil, statErr
+		}
+		return &PublicShareTarget{
+			Share:           share,
+			IsZK:            true,
+			ZKObjectKey:     share.ZKObjectKey,
+			ZKCiphertextLen: ctLen,
+		}, nil
 	}
 
 	if share.ShareType == models.ShareTypeFile {
@@ -427,18 +671,35 @@ func (s *ShareService) ConsumeDownloadSlot(token string) error {
 	return nil
 }
 
-// BurnIfRequired permanently deletes a Burn-After-Read share record once its download completes.
+// BurnIfRequired permanently deletes a Burn-After-Read share record (and its stored ZK
+// ciphertext object, if applicable) once its download completes.
 func (s *ShareService) BurnIfRequired(token string) error {
 	if token == "" {
 		return nil
 	}
-	return s.repo.DeleteIfBurnAfterRead(token)
+	var zkKeyToDelete string
+	if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead && share.IsZK {
+		zkKeyToDelete = share.ZKObjectKey
+	}
+	if err := s.repo.DeleteIfBurnAfterRead(token); err != nil {
+		return err
+	}
+	if zkKeyToDelete != "" && s.fileService != nil {
+		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), zkKeyToDelete); delErr != nil {
+			log.Printf("Warning: failed to delete burned ZK object %s: %v", zkKeyToDelete, delErr)
+		}
+	}
+	return nil
 }
 
-// StreamTarget writes the resolved target file (with optional byteRange) or folder ZIP to dst.
+// StreamTarget writes the resolved target file (with optional byteRange), raw ZK ciphertext
+// object, or folder ZIP to dst.
 func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarget, byteRange *utils.ByteRange, dst io.Writer) error {
 	if target == nil {
 		return ErrShareNotFound
+	}
+	if target.IsZK {
+		return s.fileService.StreamRawObjectKey(ctx, target.ZKObjectKey, byteRange, dst)
 	}
 	if target.IsZip {
 		return s.fileService.DownloadFolderAsZip(ctx, target.Share.FolderPath, target.Share.UserID, dst)
@@ -447,7 +708,8 @@ func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarg
 }
 
 // StreamPublicShare enforces share rules, atomically increments downloads when isDownload is true,
-// and streams either a single file (with Range support) or a recursive folder ZIP to dst.
+// and streams either a single file (with Range support), a raw ZK ciphertext blob, or a
+// recursive folder ZIP to dst.
 func (s *ShareService) StreamPublicShare(
 	ctx context.Context,
 	token string,
@@ -500,7 +762,16 @@ func (s *ShareService) RevokeShare(userID uint, token string) error {
 		return ErrAccessDenied
 	}
 
-	return s.repo.Delete(token)
+	if err := s.repo.Delete(token); err != nil {
+		return err
+	}
+
+	if share.IsZK && share.ZKObjectKey != "" && s.fileService != nil {
+		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), share.ZKObjectKey); delErr != nil {
+			log.Printf("Warning: failed to clean up revoked ZK object %s: %v", share.ZKObjectKey, delErr)
+		}
+	}
+	return nil
 }
 
 func hashOptionalPassword(password string) (string, error) {

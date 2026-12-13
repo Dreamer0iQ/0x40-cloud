@@ -12,10 +12,12 @@ import (
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/metrics"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/spa"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/webdav"
 	"github.com/gin-gonic/gin"
@@ -37,11 +39,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize Redis: %v", err)
 	}
-	defer func() {
-		if err := redisClient.Close(); err != nil {
-			log.Printf("Warning: failed to close Redis client: %v", err)
-		}
-	}()
+	if redisClient != nil {
+		defer func() {
+			if err := redisClient.Close(); err != nil {
+				log.Printf("Warning: failed to close Redis client: %v", err)
+			}
+		}()
+	}
 
 	storageCtx, storageCancel := context.WithTimeout(ctx, 15*time.Second)
 	storageBackend, err := storage.NewFromConfig(storageCtx, cfg.Storage)
@@ -62,6 +66,7 @@ func main() {
 
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
+	r.Use(metrics.Middleware())
 	r.MaxMultipartMemory = 32 << 20 // 32 MiB before spilling to disk
 
 	// Trust RFC1918 / loopback reverse proxies (e.g. Caddy in Docker network)
@@ -83,6 +88,8 @@ func main() {
 	userRepo := repositories.NewUserRepository(db)
 	sessionRepo := repositories.NewSessionRepository(db)
 	tokenRepo := repositories.NewAPITokenRepository(db)
+	passkeyRepo := repositories.NewPasskeyRepository(db)
+	auditRepo := repositories.NewAuditRepository(db)
 	settingsRepo := repositories.NewSettingsRepository(db)
 	fileRepo := repositories.NewFileRepository(db)
 	fileVersionRepo := repositories.NewFileVersionRepository(db)
@@ -92,7 +99,25 @@ func main() {
 	sharedFileRepo := repositories.NewSharedFileRepository(db)
 	dropBoxRepo := repositories.NewDropBoxRepository(db)
 
+	// Wire database stats into Prometheus /metrics collector
+	metrics.SetDBStatsFunc(func() (metrics.DBStats, error) {
+		var stats metrics.DBStats
+		if err := db.Model(&models.User{}).Count(&stats.UsersTotal).Error; err != nil {
+			return stats, err
+		}
+		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Count(&stats.FilesTotal).Error; err != nil {
+			return stats, err
+		}
+		var used int64
+		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Select("COALESCE(SUM(size), 0)").Scan(&used).Error; err != nil {
+			return stats, err
+		}
+		stats.StorageUsedBytes = used
+		return stats, nil
+	})
+
 	// Services
+	auditService := services.NewAuditService(auditRepo)
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
 
@@ -172,8 +197,54 @@ func main() {
 	)
 	janitorService.SetTempUploadDir(cfg.Storage.TempUploadDir)
 
+	passkeyService := services.NewPasskeyService(
+		passkeyRepo,
+		userRepo,
+		authService,
+		redisClient,
+		services.PasskeyConfig{
+			RPDisplayName: cfg.WebAuthn.RPDisplayName,
+			RPID:          cfg.WebAuthn.RPID,
+			RPOrigins:     cfg.WebAuthn.RPOrigins,
+		},
+	)
+	passkeyService.SetAuditRecorder(auditService)
+
+	oidcService := services.NewOIDCService(
+		userRepo,
+		authService,
+		redisClient,
+		cfg.JWT.Secret,
+		services.OIDCConfig{
+			DisplayName:  cfg.OIDC.DisplayName,
+			IssuerURL:    cfg.OIDC.IssuerURL,
+			ClientID:     cfg.OIDC.ClientID,
+			ClientSecret: cfg.OIDC.ClientSecret,
+			RedirectURL:  cfg.OIDC.RedirectURL,
+			AutoRegister: cfg.OIDC.AutoRegister,
+		},
+		services.ForwardAuthConfig{
+			Header:       cfg.ForwardAuth.Header,
+			EmailHeader:  cfg.ForwardAuth.EmailHeader,
+			TrustedCIDRs: cfg.ForwardAuth.TrustedCIDRs,
+			AutoRegister: cfg.OIDC.AutoRegister,
+		},
+	)
+	oidcService.SetAuditRecorder(auditService)
+
 	// Handlers
+	healthHandler := handlers.NewHealthHandler(db, redisClient, storageBackend, cfg)
+	setupHandler := handlers.NewSetupHandler(userRepo, settingsService, authService, auditService, cfg)
+	auditHandler := handlers.NewAuditHandler(auditService)
 	authHandler := handlers.NewAuthHandler(authService)
+	passkeyHandler := handlers.NewPasskeyHandler(passkeyService, cfg.Server.CookieSecure, authService.TokenDuration())
+	oidcHandler := handlers.NewOIDCHandler(
+		oidcService,
+		passkeyService.IsEnabled(),
+		authService.IsRegistrationDisabled,
+		cfg.Server.CookieSecure,
+		authService.TokenDuration(),
+	)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
 	adminHandler := handlers.NewAdminHandler(adminService)
 	cryptoAdminHandler := handlers.NewCryptoAdminHandler(cryptoService, janitorService)
@@ -201,7 +272,7 @@ func main() {
 	)
 	davHandler.RegisterRoutes(r)
 
-	// Rate limiters
+	// Rate limiters (automatically fall back to in-memory when Redis is disabled)
 	authLimiter := middleware.RateLimitMiddleware(redisClient, "auth", 15, time.Minute)
 	shareUnlockLimiter := middleware.RateLimitMiddleware(redisClient, "share_unlock", 8, time.Minute)
 	publicShareLimiter := middleware.RateLimitMiddleware(redisClient, "public_share", 60, time.Minute)
@@ -214,24 +285,23 @@ func main() {
 	filesWrite := middleware.RequireScope(models.ScopeFilesWrite)
 	sharesWrite := middleware.RequireScope(models.ScopeSharesWrite)
 
-	healthHandler := func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status":          "ok",
-			"version":         "2.3.0",
-			"storage_backend": storageBackend.Name(),
-			"pqc_ready":       true,
-			"pqc_hybrid_kem":  "X25519+ML-KEM-768",
-			"argon2id":        true,
-			"webdav":          true,
-			"message":         "0x40 cloud API is running",
-		})
-	}
-	r.GET("/health", healthHandler)
-	r.HEAD("/health", healthHandler)
+	// Operational probes & Prometheus metrics
+	r.GET("/health", healthHandler.Health)
+	r.HEAD("/health", healthHandler.Health)
+	r.GET("/readyz", healthHandler.Readyz)
+	r.HEAD("/readyz", healthHandler.Readyz)
+	r.GET("/metrics", metrics.Handler(cfg.Server.MetricsToken))
 
 	api := r.Group("/api")
 	{
-		// Public Auth endpoints
+		// First-Run Setup Wizard (locks automatically with 409 once admin exists)
+		setup := api.Group("/setup")
+		{
+			setup.GET("/status", setupHandler.Status)
+			setup.POST("/init", authLimiter, setupHandler.Init)
+		}
+
+		// Public Auth endpoints (Password, 2FA, OIDC/SSO, ForwardAuth, Passkeys)
 		auth := api.Group("/auth")
 		{
 			auth.POST("/register", authLimiter, authHandler.Register)
@@ -239,6 +309,13 @@ func main() {
 			auth.POST("/login/2fa", authLimiter, authHandler.Login2FA)
 			auth.POST("/logout", authHandler.Logout)
 			auth.GET("/registration-status", authHandler.GetRegistrationStatus)
+			auth.GET("/providers", oidcHandler.GetProviders)
+			auth.GET("/oidc/login", authLimiter, oidcHandler.BeginOIDCLogin)
+			auth.GET("/oidc/callback", authLimiter, oidcHandler.OIDCCallback)
+			auth.POST("/forward-login", authLimiter, oidcHandler.ForwardAuthLogin)
+			auth.GET("/forward-login", authLimiter, oidcHandler.ForwardAuthLogin)
+			auth.POST("/passkeys/login/begin", authLimiter, passkeyHandler.BeginLogin)
+			auth.POST("/passkeys/login/finish", authLimiter, passkeyHandler.FinishLogin)
 		}
 
 		// Public Share & Drop-Box endpoints
@@ -251,6 +328,7 @@ func main() {
 
 			public.GET("/drop/:token", publicShareLimiter, dropBoxHandler.GetPublicDropBox)
 			public.POST("/drop/:token/unlock", shareUnlockLimiter, dropBoxHandler.UnlockDropBox)
+			public.POST("/drop/:token/init", publicShareLimiter, dropBoxHandler.InitDropBoxUpload)
 			public.POST("/drop/:token/upload", publicShareLimiter, dropBoxHandler.UploadToDropBox)
 		}
 
@@ -279,14 +357,24 @@ func main() {
 			protected.POST("/auth/2fa/verify", sessionOnly, authHandler.Verify2FA)
 			protected.POST("/auth/2fa/disable", sessionOnly, authHandler.Disable2FA)
 
+			// Passkeys / WebAuthn management (session-only)
+			protected.POST("/auth/passkeys/register/begin", sessionOnly, passkeyHandler.BeginRegistration)
+			protected.POST("/auth/passkeys/register/finish", sessionOnly, passkeyHandler.FinishRegistration)
+			protected.GET("/auth/passkeys", sessionOnly, passkeyHandler.ListPasskeys)
+			protected.DELETE("/auth/passkeys/:id", sessionOnly, passkeyHandler.DeletePasskey)
+
+			// User's own security audit log (session-only)
+			protected.GET("/auth/audit", sessionOnly, auditHandler.ListUserAudit)
+
 			// Scoped Personal Access Tokens (session-only)
 			protected.POST("/auth/tokens", sessionOnly, tokenHandler.CreateToken)
 			protected.GET("/auth/tokens", sessionOnly, tokenHandler.ListTokens)
 			protected.DELETE("/auth/tokens/:id", sessionOnly, tokenHandler.RevokeToken)
 
-			// Share management
+			// Share management (including Zero-Knowledge #key= shares)
 			protected.POST("/files/:id/share", sharesWrite, shareHandler.CreateShare)
 			protected.POST("/files/folder/share", sharesWrite, shareHandler.CreateFolderShare)
+			protected.POST("/shares/zk", sharesWrite, shareHandler.CreateZKShare)
 			protected.GET("/shares", sharesWrite, shareHandler.ListShares)
 			protected.DELETE("/shares/:token", sharesWrite, shareHandler.RevokeShare)
 
@@ -351,6 +439,10 @@ func main() {
 				admin.GET("/settings", adminHandler.GetSettings)
 				admin.PATCH("/settings", adminHandler.UpdateSettings)
 
+				// Tamper-evident hash-chained Audit Log
+				admin.GET("/audit", auditHandler.ListAdminAudit)
+				admin.GET("/audit/verify", auditHandler.VerifyAuditChain)
+
 				// Cryptography, O(1) KEK rotation, PQ Disaster Recovery & Storage Janitor
 				admin.GET("/crypto/status", cryptoAdminHandler.GetCryptoStatus)
 				admin.POST("/crypto/rotate-kek", cryptoAdminHandler.RotateKEK)
@@ -361,6 +453,9 @@ func main() {
 			}
 		}
 	}
+
+	// Single-container All-in-One embedded/directory SPA serving (mounted last)
+	spa.RegisterRoutes(r, cfg.Server.SPADir)
 
 	// Periodic cleanup of expired sessions and expired API tokens
 	go func() {
@@ -420,7 +515,12 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("🚀 0x40 Cloud v2.3.0 starting on :%s (env=%s, storage=%s, webdav=/dav/, active_kek=%d)", cfg.Server.Port, cfg.Server.Env, storageBackend.Name(), activeKEKID)
+		cacheMode := "memory"
+		if redisClient != nil {
+			cacheMode = "redis"
+		}
+		log.Printf("🚀 0x40 Cloud v%s starting on :%s (env=%s, db=%s, cache=%s, storage=%s, webdav=/dav/, active_kek=%d)",
+			handlers.AppVersion, cfg.Server.Port, cfg.Server.Env, cfg.Database.Driver, cacheMode, storageBackend.Name(), activeKEKID)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("Server failed: %v", err)
 		}

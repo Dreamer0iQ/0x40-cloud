@@ -1,0 +1,126 @@
+package spa
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
+	"github.com/gin-gonic/gin"
+)
+
+func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	fsys := fstest.MapFS{
+		"index.html":          {Data: []byte("<!doctype html><html><body>0x40 SPA</body></html>")},
+		"0x40-crypto.wasm":    {Data: []byte("\x00asm\x01\x00\x00\x00")},
+		"assets/app-12345.js": {Data: []byte("console.log('0x40');")},
+		".gitkeep":            {Data: []byte("secret")},
+	}
+
+	r := gin.New()
+	r.Use(middleware.SecurityHeadersMiddleware())
+	r.GET("/api/ping", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"pong": true})
+	})
+	RegisterRoutesWithFS(r, fsys)
+
+	// 1. /assets/* gets immutable 1-year cache + CSP with 'wasm-unsafe-eval'.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/assets/app-12345.js", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /assets/app-12345.js: status=%d", w.Code)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("Cache-Control = %q, want immutable 1y", got)
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "'wasm-unsafe-eval'") {
+		t.Fatalf("expected CSP with 'wasm-unsafe-eval', got %q", w.Header().Get("Content-Security-Policy"))
+	}
+
+	// 2. .wasm gets Content-Type: application/wasm.
+	wWasm := httptest.NewRecorder()
+	r.ServeHTTP(wWasm, httptest.NewRequest(http.MethodGet, "/0x40-crypto.wasm", nil))
+	if wWasm.Code != http.StatusOK {
+		t.Fatalf("GET /0x40-crypto.wasm: status=%d", wWasm.Code)
+	}
+	if ct := wWasm.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/wasm") {
+		t.Fatalf("Content-Type = %q, want application/wasm", ct)
+	}
+
+	// 3. SPA client-side route falls back to index.html with no-cache and SPA CSP.
+	wRoute := httptest.NewRecorder()
+	r.ServeHTTP(wRoute, httptest.NewRequest(http.MethodGet, "/files/folder/work", nil))
+	if wRoute.Code != http.StatusOK {
+		t.Fatalf("GET /files/folder/work: status=%d", wRoute.Code)
+	}
+	if !strings.Contains(wRoute.Body.String(), "0x40 SPA") {
+		t.Fatalf("expected index.html body, got %q", wRoute.Body.String())
+	}
+	if got := wRoute.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("index.html Cache-Control = %q, want no-cache", got)
+	}
+	if !strings.Contains(wRoute.Header().Get("Content-Security-Policy"), "'wasm-unsafe-eval'") {
+		t.Fatalf("expected SPA CSP on fallback index.html, got %q", wRoute.Header().Get("Content-Security-Policy"))
+	}
+
+	// 4. Unknown /api/*, /dav/*, /readyz, /metrics return 404 JSON (never index.html).
+	for _, reserved := range []string{"/api/does-not-exist", "/dav/missing", "/readyz", "/metrics"} {
+		wRes := httptest.NewRecorder()
+		r.ServeHTTP(wRes, httptest.NewRequest(http.MethodGet, reserved, nil))
+		if wRes.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404, got %d", reserved, wRes.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(wRes.Body.Bytes(), &body); err != nil || body["error"] == nil {
+			t.Fatalf("GET %s: expected JSON error body, got %q", reserved, wRes.Body.String())
+		}
+	}
+
+	// 5. Missing asset under /assets/* returns 404 JSON instead of HTML.
+	wMiss := httptest.NewRecorder()
+	r.ServeHTTP(wMiss, httptest.NewRequest(http.MethodGet, "/assets/missing.js", nil))
+	if wMiss.Code != http.StatusNotFound {
+		t.Fatalf("GET /assets/missing.js: expected 404, got %d", wMiss.Code)
+	}
+
+	// 6. Hidden files like /.gitkeep are not served directly (fall back to SPA index).
+	wHidden := httptest.NewRecorder()
+	r.ServeHTTP(wHidden, httptest.NewRequest(http.MethodGet, "/.gitkeep", nil))
+	if strings.Contains(wHidden.Body.String(), "secret") {
+		t.Fatalf("hidden .gitkeep must never be served")
+	}
+}
+
+func TestSPA_RegisterRoutesWithDir(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>dir-spa</html>"), 0644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+
+	r := gin.New()
+	RegisterRoutes(r, dir)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/setup", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "dir-spa") {
+		t.Fatalf("expected dir SPA response, got status=%d body=%q", w.Code, w.Body.String())
+	}
+
+	// Non-existent dir & no embedded index.html -> safe no-op.
+	rEmpty := gin.New()
+	RegisterRoutes(rEmpty, filepath.Join(t.TempDir(), "does-not-exist"))
+	wEmpty := httptest.NewRecorder()
+	rEmpty.ServeHTTP(wEmpty, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wEmpty.Code != http.StatusNotFound {
+		t.Fatalf("expected default 404 when no SPA available, got %d", wEmpty.Code)
+	}
+}

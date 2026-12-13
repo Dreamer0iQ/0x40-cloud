@@ -4,8 +4,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 )
 
 func TestParseEncryptionKey(t *testing.T) {
@@ -54,5 +58,128 @@ func TestParseEncryptionKey(t *testing.T) {
 		if _, err := ParseEncryptionKey(k); err == nil {
 			t.Errorf("expected invalid key %q to fail, but succeeded", k)
 		}
+	}
+}
+
+func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	t.Setenv("JWT_SECRET", strings.Repeat("a", 48))
+	t.Setenv("ENCRYPTION_KEY", hex.EncodeToString(raw))
+	t.Setenv("DB_DRIVER", "sqlite")
+	t.Setenv("DB_SQLITE_PATH", "/tmp/test-0x40.db")
+	t.Setenv("REDIS_HOST", "")
+	t.Setenv("OIDC_ISSUER_URL", "https://auth.example.com")
+	t.Setenv("OIDC_CLIENT_ID", "client-1")
+	t.Setenv("OIDC_CLIENT_SECRET", "secret-1")
+	t.Setenv("OIDC_REDIRECT_URL", "https://cloud.example.com/api/auth/oidc/callback")
+	t.Setenv("TRUSTED_PROXY_AUTH_HEADER", "Remote-User")
+	t.Setenv("TRUSTED_PROXY_EMAIL_HEADER", "Remote-Email")
+	t.Setenv("TRUSTED_PROXY_CIDRS", "127.0.0.1/32, 10.0.0.0/8")
+	t.Setenv("WEBAUTHN_RP_ID", "cloud.example.com")
+	t.Setenv("WEBAUTHN_RP_ORIGINS", "https://cloud.example.com, https://alt.example.com")
+	t.Setenv("METRICS_TOKEN", "prom-secret-token")
+	t.Setenv("SPA_DIR", "/srv/spa")
+
+	cfg := Load()
+
+	if cfg.Database.Driver != "sqlite" {
+		t.Fatalf("expected DB_DRIVER=sqlite, got %q", cfg.Database.Driver)
+	}
+	if cfg.Database.SQLitePath != "/tmp/test-0x40.db" {
+		t.Fatalf("expected DB_SQLITE_PATH=/tmp/test-0x40.db, got %q", cfg.Database.SQLitePath)
+	}
+	if cfg.Redis.Host != "" {
+		t.Fatalf("expected empty REDIS_HOST when explicitly set empty, got %q", cfg.Redis.Host)
+	}
+	if !cfg.OIDC.Enabled() || cfg.OIDC.DisplayName != "SSO" || !cfg.OIDC.AutoRegister {
+		t.Fatalf("unexpected OIDC config: %+v", cfg.OIDC)
+	}
+	if !cfg.ForwardAuth.Enabled() || cfg.ForwardAuth.Header != "Remote-User" || cfg.ForwardAuth.EmailHeader != "Remote-Email" {
+		t.Fatalf("unexpected ForwardAuth config: %+v", cfg.ForwardAuth)
+	}
+	if !slices.Equal(cfg.ForwardAuth.TrustedCIDRs, []string{"127.0.0.1/32", "10.0.0.0/8"}) {
+		t.Fatalf("unexpected TrustedCIDRs: %v", cfg.ForwardAuth.TrustedCIDRs)
+	}
+	if !cfg.WebAuthn.Enabled() || cfg.WebAuthn.RPDisplayName != "0x40 Cloud" || cfg.WebAuthn.RPID != "cloud.example.com" {
+		t.Fatalf("unexpected WebAuthn config: %+v", cfg.WebAuthn)
+	}
+	if !slices.Equal(cfg.WebAuthn.RPOrigins, []string{"https://cloud.example.com", "https://alt.example.com"}) {
+		t.Fatalf("unexpected RPOrigins: %v", cfg.WebAuthn.RPOrigins)
+	}
+	if cfg.Server.MetricsToken != "prom-secret-token" || cfg.Metrics.Token != "prom-secret-token" {
+		t.Fatalf("unexpected MetricsToken: server=%q metrics=%q", cfg.Server.MetricsToken, cfg.Metrics.Token)
+	}
+	if cfg.Server.SPADir != "/srv/spa" || cfg.SPA.Dir != "/srv/spa" {
+		t.Fatalf("unexpected SPADir: server=%q spa=%q", cfg.Server.SPADir, cfg.SPA.Dir)
+	}
+}
+
+func TestInitDatabase_SQLiteWALAndMigrations(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", "data", "0x40.db")
+	cfg := &Config{
+		Server: ServerConfig{Env: "test"},
+		Database: DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	}
+
+	db, err := InitDatabase(cfg)
+	if err != nil {
+		t.Fatalf("InitDatabase(sqlite): %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	var journalMode string
+	if err := db.Raw("PRAGMA journal_mode;").Scan(&journalMode).Error; err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("expected WAL journal_mode, got %q", journalMode)
+	}
+
+	var foreignKeys int
+	if err := db.Raw("PRAGMA foreign_keys;").Scan(&foreignKeys).Error; err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("expected foreign_keys=1, got %d", foreignKeys)
+	}
+
+	for _, model := range []any{
+		&models.User{},
+		&models.Session{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+		&models.DropBox{},
+		&models.AuditLog{},
+	} {
+		if !db.Migrator().HasTable(model) {
+			t.Errorf("expected table for %T to exist after RunMigrations", model)
+		}
+	}
+}
+
+func TestInitRedis_InMemoryFallback(t *testing.T) {
+	client, err := InitRedis(&Config{Redis: RedisConfig{Host: ""}})
+	if err != nil || client != nil {
+		t.Fatalf("expected (nil, nil) for empty Redis host, got client=%v err=%v", client, err)
+	}
+
+	t.Setenv("CACHE_DRIVER", "memory")
+	client, err = InitRedis(&Config{Redis: RedisConfig{Host: "127.0.0.1", Port: "6379"}})
+	if err != nil || client != nil {
+		t.Fatalf("expected (nil, nil) for CACHE_DRIVER=memory, got client=%v err=%v", client, err)
 	}
 }

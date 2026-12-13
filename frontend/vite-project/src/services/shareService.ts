@@ -1,64 +1,21 @@
 import { api } from '../api/axios';
+import type {
+    PublicFileMeta,
+    SharedFile,
+    PublicShareInfo,
+    CreateShareRequest,
+    CreateFolderShareRequest,
+    CreateZKShareMeta,
+} from '../types/share';
 
-export interface PublicFileMeta {
-    id: string;
-    filename: string;
-    original_name: string;
-    size: number;
-    mime_type: string;
-    virtual_path?: string;
-    has_thumbnail?: boolean;
-    created_at?: string;
-}
-
-export interface SharedFile {
-    id: number;
-    created_at: string;
-    updated_at: string;
-    token: string;
-    share_type: 'file' | 'folder';
-    file_id?: string | null;
-    folder_path?: string;
-    folder_name?: string;
-    user_id: number;
-    has_password?: boolean;
-    allow_preview?: boolean;
-    burn_after_read?: boolean;
-    downloads: number;
-    limit?: number | null;
-    expires_at?: string | null;
-    file?: PublicFileMeta;
-}
-
-export interface PublicShareInfo {
-    token: string;
-    share_type: 'file' | 'folder';
-    name: string;
-    size: number;
-    mime_type: string;
-    has_password: boolean;
-    locked: boolean;
-    allow_preview: boolean;
-    burn_after_read?: boolean;
-    downloads: number;
-    limit?: number | null;
-    expires_at?: string | null;
-    created_at: string;
-    file?: PublicFileMeta;
-    files?: PublicFileMeta[];
-}
-
-export interface CreateShareRequest {
-    password?: string;
-    limit?: number;
-    expires_at?: string;
-    allow_preview?: boolean;
-    burn_after_read?: boolean;
-}
-
-export interface CreateFolderShareRequest extends CreateShareRequest {
-    path: string;
-}
+export type {
+    PublicFileMeta,
+    SharedFile,
+    PublicShareInfo,
+    CreateShareRequest,
+    CreateFolderShareRequest,
+    CreateZKShareMeta,
+};
 
 const getApiBaseUrl = (): string => {
     const base = api.defaults.baseURL || '/api';
@@ -101,6 +58,47 @@ export const shareService = {
         return response.data;
     },
 
+    createZKShare: async (encryptedBlob: Blob, meta: CreateZKShareMeta): Promise<SharedFile> => {
+        const formData = new FormData();
+        formData.append('file', encryptedBlob, `${meta.original_name}.0x40enc`);
+        formData.append('object_key', meta.object_key);
+        formData.append('original_name', meta.original_name);
+        formData.append('mime_type', meta.mime_type || 'application/octet-stream');
+        formData.append('plaintext_size', String(meta.size));
+        formData.append('size', String(meta.size));
+        if (meta.password) {
+            formData.append('password', meta.password);
+        }
+        const resolvedExpiresAt =
+            meta.expires_at ||
+            (meta.expires_in_hours && meta.expires_in_hours > 0
+                ? new Date(Date.now() + meta.expires_in_hours * 3600 * 1000).toISOString()
+                : undefined);
+        if (resolvedExpiresAt) {
+            formData.append('expires_at', resolvedExpiresAt);
+        }
+        if (meta.expires_in_hours !== undefined && meta.expires_in_hours > 0) {
+            formData.append('expires_in_hours', String(meta.expires_in_hours));
+        }
+        if (meta.download_limit !== undefined && meta.download_limit > 0) {
+            formData.append('limit', String(meta.download_limit));
+            formData.append('download_limit', String(meta.download_limit));
+        }
+        if (meta.allow_preview !== undefined) {
+            formData.append('allow_preview', meta.allow_preview ? 'true' : 'false');
+        }
+        if (meta.burn_after_read) {
+            formData.append('burn_after_read', 'true');
+        }
+
+        const response = await api.post<SharedFile>('/shares/zk', formData, {
+            headers: {
+                'Content-Type': 'multipart/form-data',
+            },
+        });
+        return response.data;
+    },
+
     listShares: async (): Promise<SharedFile[]> => {
         const response = await api.get<SharedFile[]>('/shares');
         return response.data || [];
@@ -110,3 +108,4 @@ export const shareService = {
         await api.delete(`/shares/${encodeURIComponent(token)}`);
     },
 };
+

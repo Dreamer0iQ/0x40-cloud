@@ -86,6 +86,11 @@ type twoFAAttemptRecord struct {
 	expiresAt time.Time
 }
 
+type local2FAChallenge struct {
+	userID    uint
+	expiresAt time.Time
+}
+
 type AuthService struct {
 	userRepo        authUserStore
 	sessionRepo     *repositories.SessionRepository
@@ -98,8 +103,11 @@ type AuthService struct {
 	pepperMu              sync.RWMutex
 	fallbackBackupPeppers [][]byte
 
-	attemptsMu    sync.Mutex
-	localAttempts map[string]twoFAAttemptRecord
+	attemptsMu           sync.Mutex
+	localAttempts        map[string]twoFAAttemptRecord
+	local2FAChallenges   map[string]local2FAChallenge
+	localTOTPUsed        map[string]time.Time
+	localRevokedSessions map[uuid.UUID]time.Time
 }
 
 func NewAuthService(
@@ -153,6 +161,9 @@ func newAuthServiceWithStore(
 		backupPepper:          backupPepper,
 		fallbackBackupPeppers: fallbackPeppers,
 		localAttempts:         make(map[string]twoFAAttemptRecord),
+		local2FAChallenges:    make(map[string]local2FAChallenge),
+		localTOTPUsed:         make(map[string]time.Time),
+		localRevokedSessions:  make(map[uuid.UUID]time.Time),
 	}
 }
 
@@ -358,20 +369,138 @@ func totpAAD(userID uint) string {
 }
 
 // consumeTOTPCode prevents replay of a valid 6-digit TOTP code within its ±30s skew window
-// by atomically marking it used in Redis for 90 seconds via SetNX.
+// by atomically marking it used in Redis (or an in-memory TTL map when Redis is disabled) for 90 seconds.
 func (s *AuthService) consumeTOTPCode(ctx context.Context, userID uint, code string) error {
-	if s.redisClient == nil {
+	normalizedCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
+	key := totpUsedKey(userID, normalizedCode)
+
+	if s.redisClient != nil {
+		ok, err := s.redisClient.SetNX(ctx, key, "1", totpReplayTTL).Result()
+		if err != nil {
+			return fmt.Errorf("failed to record TOTP replay protection: %w", err)
+		}
+		if !ok {
+			return ErrInvalid2FACode
+		}
 		return nil
 	}
-	normalizedCode := strings.ReplaceAll(strings.TrimSpace(code), " ", "")
-	ok, err := s.redisClient.SetNX(ctx, totpUsedKey(userID, normalizedCode), "1", totpReplayTTL).Result()
-	if err != nil {
-		return fmt.Errorf("failed to record TOTP replay protection: %w", err)
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localTOTPUsed == nil {
+		s.localTOTPUsed = make(map[string]time.Time)
 	}
-	if !ok {
+	now := time.Now()
+	if len(s.localTOTPUsed) > 1024 {
+		for k, exp := range s.localTOTPUsed {
+			if !now.Before(exp) {
+				delete(s.localTOTPUsed, k)
+			}
+		}
+	}
+	if exp, exists := s.localTOTPUsed[key]; exists && now.Before(exp) {
 		return ErrInvalid2FACode
 	}
+	s.localTOTPUsed[key] = now.Add(totpReplayTTL)
 	return nil
+}
+
+func (s *AuthService) store2FAChallenge(ctx context.Context, challengeToken string, userID uint) error {
+	if s.redisClient != nil {
+		if err := s.redisClient.Set(
+			ctx,
+			twoFAChallengeKey(challengeToken),
+			strconv.FormatUint(uint64(userID), 10),
+			twoFAChallengeTTL,
+		).Err(); err != nil {
+			return fmt.Errorf("failed to store 2FA challenge: %w", err)
+		}
+		return nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.local2FAChallenges == nil {
+		s.local2FAChallenges = make(map[string]local2FAChallenge)
+	}
+	now := time.Now()
+	if len(s.local2FAChallenges) > 1024 {
+		for k, ch := range s.local2FAChallenges {
+			if !now.Before(ch.expiresAt) {
+				delete(s.local2FAChallenges, k)
+			}
+		}
+	}
+	s.local2FAChallenges[challengeToken] = local2FAChallenge{
+		userID:    userID,
+		expiresAt: now.Add(twoFAChallengeTTL),
+	}
+	return nil
+}
+
+func (s *AuthService) lookup2FAChallenge(ctx context.Context, challengeToken string) (uint, error) {
+	if s.redisClient != nil {
+		userIDStr, err := s.redisClient.Get(ctx, twoFAChallengeKey(challengeToken)).Result()
+		if err != nil {
+			if errors.Is(err, redis.Nil) {
+				return 0, ErrInvalid2FAChallenge
+			}
+			return 0, fmt.Errorf("failed to read 2FA challenge: %w", err)
+		}
+		userID64, err := strconv.ParseUint(userIDStr, 10, 64)
+		if err != nil || userID64 == 0 {
+			s.delete2FAChallenge(ctx, challengeToken)
+			return 0, ErrInvalid2FAChallenge
+		}
+		return uint(userID64), nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.local2FAChallenges == nil {
+		return 0, ErrInvalid2FAChallenge
+	}
+	ch, ok := s.local2FAChallenges[challengeToken]
+	if !ok {
+		return 0, ErrInvalid2FAChallenge
+	}
+	if !time.Now().Before(ch.expiresAt) || ch.userID == 0 {
+		delete(s.local2FAChallenges, challengeToken)
+		return 0, ErrInvalid2FAChallenge
+	}
+	return ch.userID, nil
+}
+
+func (s *AuthService) consume2FAChallenge(ctx context.Context, challengeToken string) (bool, error) {
+	if s.redisClient != nil {
+		deleted, err := s.redisClient.Del(ctx, twoFAChallengeKey(challengeToken)).Result()
+		if err != nil {
+			return false, fmt.Errorf("failed to consume 2FA challenge: %w", err)
+		}
+		_ = s.redisClient.Del(ctx, twoFAAttemptsKey(challengeToken)).Err()
+		return deleted > 0, nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	ch, ok := s.local2FAChallenges[challengeToken]
+	delete(s.local2FAChallenges, challengeToken)
+	delete(s.localAttempts, challengeToken)
+	if !ok || !time.Now().Before(ch.expiresAt) {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (s *AuthService) delete2FAChallenge(ctx context.Context, challengeToken string) {
+	if s.redisClient != nil {
+		_ = s.redisClient.Del(ctx, twoFAChallengeKey(challengeToken), twoFAAttemptsKey(challengeToken)).Err()
+		return
+	}
+	s.attemptsMu.Lock()
+	delete(s.local2FAChallenges, challengeToken)
+	delete(s.localAttempts, challengeToken)
+	s.attemptsMu.Unlock()
 }
 
 func (s *AuthService) TokenDuration() time.Duration {
@@ -478,21 +607,13 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 	}
 
 	if user.TOTPEnabled {
-		if s.redisClient == nil {
-			return nil, errors.New("2FA challenge store unavailable")
-		}
 		challengeToken, err := generateRandomHex(32)
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate 2FA challenge: %w", err)
 		}
 
-		if err := s.redisClient.Set(
-			ctx,
-			twoFAChallengeKey(challengeToken),
-			strconv.FormatUint(uint64(user.ID), 10),
-			twoFAChallengeTTL,
-		).Err(); err != nil {
-			return nil, fmt.Errorf("failed to store 2FA challenge: %w", err)
+		if err := s.store2FAChallenge(ctx, challengeToken, user.ID); err != nil {
+			return nil, err
 		}
 
 		return &models.AuthResponse{
@@ -519,47 +640,32 @@ func (s *AuthService) CompleteLogin2FA(ctx context.Context, challengeToken, code
 	if challengeToken == "" || code == "" {
 		return nil, ErrInvalid2FAChallenge
 	}
-	if s.redisClient == nil {
-		return nil, errors.New("2FA challenge store unavailable")
-	}
-
-	challengeKey := twoFAChallengeKey(challengeToken)
-	attemptsKey := twoFAAttemptsKey(challengeToken)
 
 	// Check rate limit on this challenge token before validating.
-	if attempts, err := s.redisClient.Get(ctx, attemptsKey).Int(); err == nil && attempts >= twoFAMaxAttempts {
-		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
-		return nil, ErrTooMany2FAAttempts
+	if err := s.Check2FAAttempt(ctx, challengeToken); err != nil {
+		s.delete2FAChallenge(ctx, challengeToken)
+		return nil, err
 	}
 
-	userIDStr, err := s.redisClient.Get(ctx, challengeKey).Result()
+	userID, err := s.lookup2FAChallenge(ctx, challengeToken)
 	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, ErrInvalid2FAChallenge
-		}
-		return nil, fmt.Errorf("failed to read 2FA challenge: %w", err)
+		return nil, err
 	}
 
-	userID64, err := strconv.ParseUint(userIDStr, 10, 64)
-	if err != nil || userID64 == 0 {
-		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
-		return nil, ErrInvalid2FAChallenge
-	}
-
-	user, err := s.userRepo.FindByID(uint(userID64))
+	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		return nil, err
 	}
 	if user == nil {
-		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		s.delete2FAChallenge(ctx, challengeToken)
 		return nil, ErrInvalid2FAChallenge
 	}
 	if !user.IsActive {
-		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		s.delete2FAChallenge(ctx, challengeToken)
 		return nil, ErrAccountDeactivated
 	}
 	if !user.TOTPEnabled || user.TOTPSecret == "" {
-		_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
+		s.delete2FAChallenge(ctx, challengeToken)
 		return nil, ErrInvalid2FAChallenge
 	}
 
@@ -568,32 +674,27 @@ func (s *AuthService) CompleteLogin2FA(ctx context.Context, challengeToken, code
 		return nil, err
 	}
 	if !valid {
-		attempts, incrErr := s.redisClient.Incr(ctx, attemptsKey).Result()
-		if incrErr == nil {
-			if attempts == 1 {
-				_ = s.redisClient.Expire(ctx, attemptsKey, twoFAChallengeTTL).Err()
-			}
-			if attempts >= twoFAMaxAttempts {
-				_ = s.redisClient.Del(ctx, challengeKey, attemptsKey).Err()
-				return nil, ErrTooMany2FAAttempts
-			}
+		if limitErr := s.record2FAFailure(ctx, challengeToken); errors.Is(limitErr, ErrTooMany2FAAttempts) {
+			s.delete2FAChallenge(ctx, challengeToken)
+			return nil, ErrTooMany2FAAttempts
 		}
 		return nil, ErrInvalid2FACode
 	}
 
 	// Atomically consume the challenge token so concurrent requests cannot reuse it.
-	deleted, err := s.redisClient.Del(ctx, challengeKey).Result()
+	consumed, err := s.consume2FAChallenge(ctx, challengeToken)
 	if err != nil {
-		return nil, fmt.Errorf("failed to consume 2FA challenge: %w", err)
+		return nil, err
 	}
-	_ = s.redisClient.Del(ctx, attemptsKey).Err()
-	if deleted == 0 {
+	if !consumed {
 		return nil, ErrInvalid2FAChallenge
 	}
 
 	// If a one-time backup code was used, consume it permanently.
 	if backupIdx >= 0 {
-		remaining := append(hashes[:backupIdx], hashes[backupIdx+1:]...)
+		remaining := make([]string, 0, len(hashes)-1)
+		remaining = append(remaining, hashes[:backupIdx]...)
+		remaining = append(remaining, hashes[backupIdx+1:]...)
 		encoded, marshalErr := json.Marshal(remaining)
 		if marshalErr != nil {
 			return nil, fmt.Errorf("failed to update backup codes: %w", marshalErr)
@@ -621,12 +722,9 @@ func (s *AuthService) ValidateSessionToken(ctx context.Context, tokenString stri
 		return nil, ErrInvalidToken
 	}
 
-	// Fast-path check against Redis revocation cache.
-	if s.redisClient != nil {
-		exists, redisErr := s.redisClient.Exists(ctx, revokedSessionKey(sessionID)).Result()
-		if redisErr == nil && exists > 0 {
-			return nil, ErrInvalidToken
-		}
+	// Fast-path check against Redis or in-memory revocation cache.
+	if s.isSessionRevokedInCache(ctx, sessionID) {
+		return nil, ErrInvalidToken
 	}
 
 	// Verify session exists in DB, is not revoked, and is not expired.
@@ -966,6 +1064,28 @@ func (s *AuthService) GetUserByID(id uint) (*models.User, error) {
 	return user, nil
 }
 
+// IssueSessionForUser creates a persistent DB session and signed JWT token for an authenticated user.
+// Used by OIDC, ForwardAuth, Passkeys, and the first-run Setup Wizard.
+func (s *AuthService) IssueSessionForUser(user *models.User, userAgent, ipAddress string) (*models.AuthResponse, string, error) {
+	if user == nil {
+		return nil, "", ErrUserNotFound
+	}
+	if !user.IsActive {
+		return nil, "", ErrAccountDeactivated
+	}
+
+	token, err := s.createSessionAndToken(user, userAgent, ipAddress)
+	if err != nil {
+		return nil, "", err
+	}
+
+	resp := &models.AuthResponse{
+		Token: token,
+		User:  user.ToResponse(),
+	}
+	return resp, token, nil
+}
+
 func (s *AuthService) createSessionAndToken(user *models.User, userAgent, ip string) (string, error) {
 	now := time.Now()
 	expiresAt := now.Add(s.TokenDuration())
@@ -1036,15 +1156,50 @@ func (s *AuthService) parseJWT(tokenString string, allowExpired bool) (*jwtClaim
 	return claims, sessionID, nil
 }
 
-func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UUID, expiresAt time.Time) {
-	if s.redisClient == nil {
-		return
+func (s *AuthService) isSessionRevokedInCache(ctx context.Context, sessionID uuid.UUID) bool {
+	if s.redisClient != nil {
+		exists, redisErr := s.redisClient.Exists(ctx, revokedSessionKey(sessionID)).Result()
+		return redisErr == nil && exists > 0
 	}
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localRevokedSessions == nil {
+		return false
+	}
+	exp, ok := s.localRevokedSessions[sessionID]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(exp) {
+		delete(s.localRevokedSessions, sessionID)
+		return false
+	}
+	return true
+}
+
+func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UUID, expiresAt time.Time) {
 	ttl := time.Until(expiresAt)
 	if ttl <= 0 {
 		return
 	}
-	_ = s.redisClient.Set(ctx, revokedSessionKey(sessionID), "1", ttl).Err()
+	if s.redisClient != nil {
+		_ = s.redisClient.Set(ctx, revokedSessionKey(sessionID), "1", ttl).Err()
+		return
+	}
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localRevokedSessions == nil {
+		s.localRevokedSessions = make(map[uuid.UUID]time.Time)
+	}
+	now := time.Now()
+	if len(s.localRevokedSessions) > 2048 {
+		for id, exp := range s.localRevokedSessions {
+			if !now.Before(exp) {
+				delete(s.localRevokedSessions, id)
+			}
+		}
+	}
+	s.localRevokedSessions[sessionID] = expiresAt
 }
 
 // checkTOTPOrBackupCode validates a TOTP code or a backup code against the user.

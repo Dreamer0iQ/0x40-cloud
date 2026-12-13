@@ -347,12 +347,12 @@ func (q SpotlightQuery) ApplyToDB(db *gorm.DB) *gorm.DB {
 	}
 
 	if q.InFolder != "" {
-		db = db.Where("virtual_path ILIKE ? ESCAPE '\\'", escapeLikePattern(q.InFolder)+"%")
+		db = db.Where("LOWER(virtual_path) LIKE LOWER(?) ESCAPE '\\'", escapeLikePattern(q.InFolder)+"%")
 	}
 
 	for _, term := range q.Terms {
 		pattern := "%" + escapeLikePattern(term) + "%"
-		db = db.Where("original_name ILIKE ? ESCAPE '\\'", pattern)
+		db = db.Where("LOWER(original_name) LIKE LOWER(?) ESCAPE '\\'", pattern)
 	}
 
 	return db

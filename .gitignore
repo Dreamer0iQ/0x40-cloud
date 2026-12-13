@@ -20,6 +20,9 @@ tmp/
 # Node.js / Frontend
 node_modules/
 dist/
+!/backend/internal/spa/dist/
+/backend/internal/spa/dist/*
+!/backend/internal/spa/dist/.gitkeep
 
 # OS & editor metadata
 .DS_Store

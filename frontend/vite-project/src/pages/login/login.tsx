@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { authService } from '../../services/authService';
+import type { AuthProvidersResponse } from '../../types/auth';
+import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
 import styles from './login.module.scss';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
 
@@ -8,8 +11,12 @@ interface LoginProps {
 }
 
 export default function Login({ onAuthSuccess }: LoginProps) {
+    const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+
     const [isRegister, setIsRegister] = useState(false);
     const [registrationDisabled, setRegistrationDisabled] = useState(false);
+    const [providers, setProviders] = useState<AuthProvidersResponse | null>(null);
     const [username, setUsername] = useState('');
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
@@ -18,16 +25,40 @@ export default function Login({ onAuthSuccess }: LoginProps) {
     const [showConfirmPassword, setShowConfirmPassword] = useState(false);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
+    const [altAuthLoading, setAltAuthLoading] = useState<'passkey' | 'forward' | null>(null);
 
     // 2FA challenge state
     const [challengeToken, setChallengeToken] = useState<string | null>(null);
     const [totpCode, setTotpCode] = useState('');
 
+    const oidcErrorParam = searchParams.get('oidc_error');
+
     useEffect(() => {
+        if (oidcErrorParam) {
+            setError(oidcErrorParam);
+        }
+    }, [oidcErrorParam]);
+
+    useEffect(() => {
+        let active = true;
+
         authService
-            .getRegistrationStatus()
+            .getSetupStatus()
             .then((status) => {
-                if (status.disabled) {
+                if (active && status.needs_setup) {
+                    navigate('/setup', { replace: true });
+                }
+            })
+            .catch(() => {
+                // Ignore if setup endpoint is unavailable
+            });
+
+        authService
+            .getAuthProviders()
+            .then((data) => {
+                if (!active) return;
+                setProviders(data);
+                if (data.registration_enabled === false || data.registration_disabled) {
                     setRegistrationDisabled(true);
                     setIsRegister(false);
                 }
@@ -35,7 +66,54 @@ export default function Login({ onAuthSuccess }: LoginProps) {
             .catch(() => {
                 // Keep default if endpoint unreachable
             });
-    }, []);
+
+        authService
+            .getRegistrationStatus()
+            .then((status) => {
+                if (active && status.disabled) {
+                    setRegistrationDisabled(true);
+                    setIsRegister(false);
+                }
+            })
+            .catch(() => {
+                // Keep default if endpoint unreachable
+            });
+
+        return () => {
+            active = false;
+        };
+    }, [navigate]);
+
+    const handlePasskeyLogin = async () => {
+        setError('');
+        setAltAuthLoading('passkey');
+        try {
+            await authService.loginWithPasskey(email.trim() || undefined);
+            onAuthSuccess();
+        } catch (err: unknown) {
+            setError(formatWebAuthnError(err, 'Passkey sign-in failed'));
+        } finally {
+            setAltAuthLoading(null);
+        }
+    };
+
+    const handleOIDCLogin = () => {
+        window.location.href = authService.getOIDCLoginUrl();
+    };
+
+    const handleForwardAuthLogin = async () => {
+        setError('');
+        setAltAuthLoading('forward');
+        try {
+            await authService.forwardAuthLogin();
+            onAuthSuccess();
+        } catch (err: unknown) {
+            const e = err as { response?: { data?: { error?: string } }; message?: string };
+            setError(e.response?.data?.error || e.message || 'Proxy SSO sign-in failed');
+        } finally {
+            setAltAuthLoading(null);
+        }
+    };
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -130,6 +208,12 @@ export default function Login({ onAuthSuccess }: LoginProps) {
         setError('');
     };
 
+    const showPasskeyBtn = Boolean(providers?.passkeys_enabled && isWebAuthnSupported());
+    const showOidcBtn = Boolean(providers?.oidc_enabled);
+    const showForwardBtn = Boolean(providers?.forward_auth_enabled);
+    const hasAltProviders = !challengeToken && !isRegister && (showPasskeyBtn || showOidcBtn || showForwardBtn);
+    const isBusy = loading || altAuthLoading !== null;
+
     return (
         <div className={styles.container}>
             <div className={styles.leftSide}>
@@ -158,7 +242,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                     )}
 
                     {error && (
-                        <div className={styles.error}>
+                        <div className={styles.error} role="alert">
                             {error}
                         </div>
                     )}
@@ -203,6 +287,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                         value={email}
                                         onChange={(e) => setEmail(e.target.value)}
                                         placeholder="email@example.com"
+                                        autoComplete="username webauthn"
                                         required
                                     />
                                 </div>
@@ -259,7 +344,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                             </>
                         )}
 
-                        <button type="submit" className={styles.loginButton} disabled={loading}>
+                        <button type="submit" className={styles.loginButton} disabled={isBusy}>
                             {loading ? (
                                 <span className={styles.loadingContainer}>
                                     <DataPulseLoader width={24} height={24} />
@@ -275,6 +360,70 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                         </button>
                     </form>
 
+                    {hasAltProviders && (
+                        <>
+                            <div className={styles.divider}>
+                                <span>Or continue with</span>
+                            </div>
+
+                            <div className={styles.altAuthStack}>
+                                {showPasskeyBtn && (
+                                    <button
+                                        type="button"
+                                        className={styles.providerButton}
+                                        onClick={() => void handlePasskeyLogin()}
+                                        disabled={isBusy}
+                                    >
+                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <circle cx="8" cy="15" r="4" />
+                                            <path d="M10.85 12.15 19 4" />
+                                            <path d="m18 5 2 2" />
+                                            <path d="m15 8 2 2" />
+                                        </svg>
+                                        <span>
+                                            {altAuthLoading === 'passkey' ? 'Waiting for passkey…' : 'Sign in with Passkey'}
+                                        </span>
+                                    </button>
+                                )}
+
+                                {showOidcBtn && (
+                                    <button
+                                        type="button"
+                                        className={styles.providerButton}
+                                        onClick={handleOIDCLogin}
+                                        disabled={isBusy}
+                                    >
+                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                        </svg>
+                                        <span>
+                                            Continue with {providers?.oidc_display_name || 'SSO'}
+                                        </span>
+                                    </button>
+                                )}
+
+                                {showForwardBtn && (
+                                    <button
+                                        type="button"
+                                        className={styles.subtleProviderButton}
+                                        onClick={() => void handleForwardAuthLogin()}
+                                        disabled={isBusy}
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                                        </svg>
+                                        <span>
+                                            {altAuthLoading === 'forward'
+                                                ? 'Authenticating…'
+                                                : `Sign in via ${providers?.forward_auth_display_name || 'Proxy SSO'}`}
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                        </>
+                    )}
+
                     {challengeToken ? (
                         <p className={styles.createAccount}>
                             <a href="#" onClick={(e) => { e.preventDefault(); handleBackToLogin(); }}>
@@ -283,15 +432,17 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                         </p>
                     ) : !registrationDisabled ? (
                         <>
-                            <div className={styles.divider}>
-                                <span>Or</span>
-                            </div>
+                            {!hasAltProviders && (
+                                <div className={styles.divider}>
+                                    <span>Or</span>
+                                </div>
+                            )}
 
                             <p className={styles.createAccount}>
                                 {isRegister ? (
                                     <>Already have account? <a href="#" onClick={(e) => { e.preventDefault(); setError(''); setIsRegister(false); }}>Login</a></>
                                 ) : (
-                                    <>Don't have account? <a href="#" onClick={(e) => { e.preventDefault(); setError(''); setIsRegister(true); }}>Create Account</a></>
+                                    <>Don&apos;t have account? <a href="#" onClick={(e) => { e.preventDefault(); setError(''); setIsRegister(true); }}>Create Account</a></>
                                 )}
                             </p>
                         </>

@@ -1,0 +1,96 @@
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.5.0
+# Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
+
+# Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS wasm-builder
+
+WORKDIR /src/backend
+
+RUN apk add --no-cache ca-certificates
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ ./
+
+RUN mkdir -p /out \
+    && GOOS=js GOARCH=wasm go build -trimpath -ldflags="-w -s" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
+    && if [ -f "$(go env GOROOT)/lib/wasm/wasm_exec.js" ]; then \
+           cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/wasm_exec.js; \
+       else \
+           cp "$(go env GOROOT)/misc/wasm/wasm_exec.js" /out/wasm_exec.js; \
+       fi
+
+# Stage 2: Build Vite React SPA with embedded WASM artifacts in public/
+FROM --platform=$BUILDPLATFORM node:22-alpine AS spa-builder
+
+WORKDIR /src/frontend
+
+COPY frontend/vite-project/package*.json ./
+RUN npm ci
+
+COPY frontend/vite-project/ ./
+COPY --from=wasm-builder /out/0x40-crypto.wasm ./public/0x40-crypto.wasm
+COPY --from=wasm-builder /out/wasm_exec.js ./public/wasm_exec.js
+
+RUN npm run build
+
+# Stage 3: Build static Go backend with embedded SPA (-tags embedspa) and storage migrator
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /src/backend
+
+RUN apk add --no-cache git ca-certificates
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ ./
+RUN rm -rf ./internal/spa/dist && mkdir -p ./internal/spa/dist
+COPY --from=spa-builder /src/frontend/dist/ ./internal/spa/dist/
+
+RUN mkdir -p /out \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -tags embedspa -trimpath -ldflags="-w -s" -o /out/0x40-server ./cmd/server \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o /out/0x40-migrate ./cmd/migrate
+
+# Stage 4: Minimal non-root runtime image
+FROM alpine:3.21
+
+RUN apk --no-cache add ca-certificates tzdata wget openssl su-exec
+
+WORKDIR /app
+
+RUN adduser -D -u 1000 appuser
+
+COPY --from=go-builder /out/0x40-server /app/0x40-server
+COPY --from=go-builder /out/0x40-migrate /app/0x40-migrate
+COPY backend/entrypoint-aio.sh /app/entrypoint-aio.sh
+
+RUN chmod +x /app/0x40-server /app/0x40-migrate /app/entrypoint-aio.sh \
+    && ln -sf /app/0x40-migrate /usr/local/bin/0x40-migrate \
+    && mkdir -p /data /data/storage /data/tmp \
+    && chown -R appuser:appuser /app /data \
+    && chmod 700 /data/storage /data/tmp
+
+ENV DB_DRIVER=sqlite \
+    DB_SQLITE_PATH=/data/0x40.db \
+    STORAGE_BACKEND=local \
+    STORAGE_PATH=/data/storage \
+    TEMP_UPLOAD_DIR=/data/tmp \
+    REDIS_HOST="" \
+    PORT=8080 \
+    ENV=production
+
+VOLUME ["/data"]
+
+EXPOSE 8080
+
+USER appuser
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health || exit 1
+
+ENTRYPOINT ["/app/entrypoint-aio.sh"]

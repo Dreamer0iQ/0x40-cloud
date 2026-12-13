@@ -746,12 +746,12 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 			t.Fatalf("ToggleDropBox(on) unexpected result: %+v err=%v", toggled, err)
 		}
 
-		// GetPublicDropBoxInfo exposes IsPQEncrypted & PQFingerprint without leaking raw key or folder path.
+		// GetPublicDropBoxInfo exposes IsPQEncrypted, PQPublicKey & PQFingerprint without leaking folder path.
 		pubInfo, err := pqSvc.GetPublicDropBoxInfo(box.Token, false)
 		if err != nil {
 			t.Fatalf("GetPublicDropBoxInfo: %v", err)
 		}
-		if !pubInfo.IsPQEncrypted || pubInfo.PQFingerprint != pub.Fingerprint() {
+		if !pubInfo.IsPQEncrypted || pubInfo.PQFingerprint != pub.Fingerprint() || pubInfo.PQPublicKey != pub.String() {
 			t.Fatalf("expected public info PQ fields set, got %+v", pubInfo)
 		}
 
@@ -790,4 +790,189 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 			t.Fatalf("expected regular dropbox upload dispatch, got usedPQ=%v pqCalls=%d regularCalls=%d", pqUploader.lastUsedPQ, pqUploader.pqCallCount, pqUploader.regularCallCount)
 		}
 	})
+}
+
+func TestDropBoxPreEncryptedPQUpload(t *testing.T) {
+	ctx := context.Background()
+	fileSvc, backend, _, fileRepo, _, qp := newTestFileServiceWithVersioning(t, 0)
+	store := newMemDropBoxStore()
+	svc := NewDropBoxService(store, fileSvc, qp, "preenc-pq-dropbox-secret")
+
+	priv, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	otherPriv, otherPub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair(other): %v", err)
+	}
+	defer otherPriv.Zeroize()
+
+	maxFile := int64(256 * 1024)
+	box, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:       "Zero-Knowledge PQ Drop",
+		FolderPath:  "/PQ/Incoming",
+		Password:    "VaultDrop!99",
+		MaxFileSize: &maxFile,
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+
+	// 1. Locked box must refuse InitPreEncryptedUpload.
+	if _, err := svc.InitPreEncryptedUpload(box.Token, false); !errors.Is(err, ErrDropBoxLocked) {
+		t.Fatalf("expected ErrDropBoxLocked for locked box init, got %v", err)
+	}
+
+	// Non-PQ box must refuse InitPreEncryptedUpload.
+	plainBox, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:      "Non-PQ Drop",
+		FolderPath: "/Plain",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox(plain): %v", err)
+	}
+	if _, err := svc.InitPreEncryptedUpload(plainBox.Token, false); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-PQ box init, got %v", err)
+	}
+
+	// 2. Valid client-side EncryptStreamPQ upload & offline private-key decryption round-trip!
+	initResp, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload: %v", err)
+	}
+	if initResp.UploadToken == "" || !strings.HasPrefix(initResp.ObjectKey, "users/11/") || initResp.PQPublicKey != pub.String() || initResp.PQFingerprint != pub.Fingerprint() {
+		t.Fatalf("unexpected DropBoxPreEncryptInit: %+v", initResp)
+	}
+
+	// Multi-chunk plaintext (> 64 KiB) encrypted strictly client-side with EncryptStreamPQ.
+	plaintext := bytes.Repeat([]byte("browser-wasm-pq-e2ee-classified-"), 4096) // 128 KiB
+	var ctBuf bytes.Buffer
+	encSize, plainSHA, err := crypto.EncryptStreamPQ(pub, initResp.ObjectKey, int64(len(plaintext)), bytes.NewReader(plaintext), &ctBuf)
+	if err != nil {
+		t.Fatalf("EncryptStreamPQ: %v", err)
+	}
+	if int64(ctBuf.Len()) != encSize {
+		t.Fatalf("encrypted buffer length mismatch: got %d, want %d", ctBuf.Len(), encSize)
+	}
+
+	fh := makeMultipartFileHeader(t, "encrypted.0x40", ctBuf.Bytes())
+	receipt, err := svc.UploadPreEncryptedToDropBox(
+		ctx,
+		box.Token,
+		true,
+		initResp.UploadToken,
+		fh,
+		"whistleblower-dossier.pdf",
+		"application/pdf",
+		plainSHA,
+		"Source A",
+	)
+	if err != nil {
+		t.Fatalf("UploadPreEncryptedToDropBox: %v", err)
+	}
+	if receipt.OriginalName != "Source A - whistleblower-dossier.pdf" || receipt.Size != int64(len(plaintext)) || receipt.MimeType != "application/pdf" {
+		t.Fatalf("unexpected pre-encrypted receipt: %+v", receipt)
+	}
+
+	// Verify persisted models.File metadata.
+	savedFile, err := fileRepo.FindByID(receipt.ID)
+	if err != nil {
+		t.Fatalf("fileRepo.FindByID: %v", err)
+	}
+	if !savedFile.IsE2EE || savedFile.PQKeyFingerprint != pub.Fingerprint() || savedFile.ObjectKey != initResp.ObjectKey || savedFile.Size != int64(len(plaintext)) || savedFile.EncryptedSize != encSize || savedFile.SHA256 != plainSHA {
+		t.Fatalf("unexpected stored E2EE file metadata: %+v", savedFile)
+	}
+
+	// Read raw ciphertext straight from storage and decrypt offline with recipient private key!
+	rc, storedLen, err := backend.Get(ctx, initResp.ObjectKey)
+	if err != nil {
+		t.Fatalf("backend.Get: %v", err)
+	}
+	defer rc.Close()
+	if storedLen != encSize {
+		t.Fatalf("stored ciphertext length %d != %d", storedLen, encSize)
+	}
+	var decrypted bytes.Buffer
+	if err := crypto.DecryptStreamPQ(priv, initResp.ObjectKey, rc, &decrypted); err != nil {
+		t.Fatalf("DecryptStreamPQ: %v", err)
+	}
+	if !bytes.Equal(decrypted.Bytes(), plaintext) {
+		t.Fatalf("decrypted pre-encrypted drop-box payload does not match original plaintext")
+	}
+
+	// 3. Tampered / mismatched recipient fingerprint MUST be rejected without consuming quota.
+	initBadFP, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(badFP): %v", err)
+	}
+	var wrongFPBuf bytes.Buffer
+	if _, _, err := crypto.EncryptStreamPQ(otherPub, initBadFP.ObjectKey, 32, bytes.NewReader(bytes.Repeat([]byte("Z"), 32)), &wrongFPBuf); err != nil {
+		t.Fatalf("EncryptStreamPQ(otherPub): %v", err)
+	}
+	wrongFPFH := makeMultipartFileHeader(t, "wrong-fp.enc", wrongFPBuf.Bytes())
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initBadFP.UploadToken, wrongFPFH, "wrong.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for mismatched PQ fingerprint, got %v", err)
+	}
+	mustObjectExists(t, backend, initBadFP.ObjectKey, false)
+
+	// 4. Truncated ciphertext MUST be rejected without storing object or consuming reservation.
+	initTrunc, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(trunc): %v", err)
+	}
+	var truncSource bytes.Buffer
+	if _, _, err := crypto.EncryptStreamPQ(pub, initTrunc.ObjectKey, 1024, bytes.NewReader(bytes.Repeat([]byte("T"), 1024)), &truncSource); err != nil {
+		t.Fatalf("EncryptStreamPQ(trunc): %v", err)
+	}
+	truncatedBytes := truncSource.Bytes()[:truncSource.Len()-16]
+	truncFH := makeMultipartFileHeader(t, "trunc.enc", truncatedBytes)
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initTrunc.UploadToken, truncFH, "trunc.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for truncated ciphertext, got %v", err)
+	}
+	mustObjectExists(t, backend, initTrunc.ObjectKey, false)
+
+	// 5. Non-E2EE 0X40V2 stream (missing FlagE2EE|FlagExtHeader) MUST be rejected.
+	initPlainV2, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(non-e2ee): %v", err)
+	}
+	var nonE2EEBuf bytes.Buffer
+	testKEK := bytes.Repeat([]byte{0x42}, 32)
+	if _, _, err := crypto.EncryptStream(testKEK, initPlainV2.ObjectKey, 64, bytes.NewReader(bytes.Repeat([]byte("N"), 64)), &nonE2EEBuf); err != nil {
+		t.Fatalf("EncryptStream: %v", err)
+	}
+	nonE2EEFH := makeMultipartFileHeader(t, "none2ee.enc", nonE2EEBuf.Bytes())
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initPlainV2.UploadToken, nonE2EEFH, "none2ee.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-E2EE 0X40V2 upload, got %v", err)
+	}
+
+	// 6. Tampered upload_token MUST be rejected.
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initResp.UploadToken+"ff", fh, "tampered.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for tampered upload_token, got %v", err)
+	}
+
+	// 7. Plaintext exceeding box.MaxFileSize MUST be rejected with ErrFileTooLarge.
+	initTooBig, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(tooBig): %v", err)
+	}
+	oversizePlain := make([]byte, maxFile+1)
+	var bigCT bytes.Buffer
+	if _, _, err := crypto.EncryptStreamPQ(pub, initTooBig.ObjectKey, int64(len(oversizePlain)), bytes.NewReader(oversizePlain), &bigCT); err != nil {
+		t.Fatalf("EncryptStreamPQ(oversize): %v", err)
+	}
+	bigFH := makeMultipartFileHeader(t, "big.enc", bigCT.Bytes())
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initTooBig.UploadToken, bigFH, "big.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected ErrFileTooLarge when plaintext exceeds box.MaxFileSize, got %v", err)
+	}
+
+	// Confirm drop-box counters only recorded the single valid upload.
+	afterBox, _ := store.GetByToken(box.Token)
+	if afterBox.UploadCount != 1 || afterBox.TotalUploadedBytes != int64(len(plaintext)) {
+		t.Fatalf("unexpected dropbox counters after rejected uploads: count=%d bytes=%d", afterBox.UploadCount, afterBox.TotalUploadedBytes)
+	}
 }

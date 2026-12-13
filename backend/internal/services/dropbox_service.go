@@ -1,15 +1,19 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"mime/multipart"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,14 +22,17 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
 const (
-	dropBoxMaxTitleRunes    = 120
-	dropBoxMaxDescRunes     = 500
-	dropBoxMaxSenderRunes   = 40
-	dropBoxMaxCombinedRunes = 200
+	dropBoxMaxTitleRunes       = 120
+	dropBoxMaxDescRunes        = 500
+	dropBoxMaxSenderRunes      = 40
+	dropBoxMaxCombinedRunes    = 200
+	dropBoxPreEncryptTokenTTL  = 15 * time.Minute
+	dropBoxPreEncryptMACPrefix = "dropbox-preenc-v1:"
 )
 
 var (
@@ -55,10 +62,30 @@ type DropBoxFileUploader interface {
 	CreateFolder(userID uint, virtualPath, folderName string) (*models.File, error)
 }
 
+// DropBoxPreEncryptedUploader is an optional extension of DropBoxFileUploader implemented
+// by FileService for storing client-side pre-encrypted PQ 0X40V2 ciphertext streams.
+type DropBoxPreEncryptedUploader interface {
+	StorePreEncryptedPQFromReader(
+		ctx context.Context,
+		userID uint,
+		fileID uuid.UUID,
+		objectKey string,
+		originalName string,
+		virtualPath string,
+		clientMime string,
+		plaintextSize int64,
+		encryptedSize int64,
+		plaintextSHA256 string,
+		pqKeyFingerprint string,
+		ciphertextReader io.Reader,
+	) (*models.File, error)
+}
+
 // Compile-time interface satisfaction checks.
 var (
-	_ DropBoxStore        = (*repositories.DropBoxRepository)(nil)
-	_ DropBoxFileUploader = (*FileService)(nil)
+	_ DropBoxStore                = (*repositories.DropBoxRepository)(nil)
+	_ DropBoxFileUploader         = (*FileService)(nil)
+	_ DropBoxPreEncryptedUploader = (*FileService)(nil)
 )
 
 type DropBoxService struct {
@@ -343,6 +370,11 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 		}
 	}
 
+	pqPublicKey := ""
+	if box.IsPQEncrypted {
+		pqPublicKey = box.PQPublicKey
+	}
+
 	return &models.PublicDropBoxInfo{
 		Token:          box.Token,
 		Title:          box.Title,
@@ -350,6 +382,7 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 		HasPassword:    hasPassword,
 		Locked:         locked,
 		IsPQEncrypted:  box.IsPQEncrypted,
+		PQPublicKey:    pqPublicKey,
 		PQFingerprint:  box.PQFingerprint,
 		MaxFileSize:    box.MaxFileSize,
 		MaxTotalSize:   box.MaxTotalSize,
@@ -388,6 +421,211 @@ func (s *DropBoxService) PreflightUpload(token string, unlocked bool) (*models.D
 		return nil, ErrDropBoxLocked
 	}
 	return box, nil
+}
+
+// InitPreEncryptedUpload pre-allocates a file UUID and objectKey for true client-side
+// browser WASM post-quantum encryption, returning an HMAC-SHA256 upload_token binding
+// (token | fileUUID | objectKey | exp) with a 15-minute TTL.
+func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*models.DropBoxPreEncryptInit, error) {
+	box, err := s.PreflightUpload(token, unlocked)
+	if err != nil {
+		return nil, err
+	}
+	enrichDropBoxPQFields(box)
+	if !box.IsPQEncrypted || strings.TrimSpace(box.PQPublicKey) == "" || box.PQFingerprint == "" {
+		return nil, fmt.Errorf("%w: drop-box is not configured for post-quantum encryption", ErrInvalidInput)
+	}
+
+	fileUUID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", box.UserID, fileUUID.String())
+	exp := time.Now().Add(dropBoxPreEncryptTokenTTL).Unix()
+	uploadToken := s.signPreEncryptToken(box.Token, fileUUID, objectKey, exp)
+
+	return &models.DropBoxPreEncryptInit{
+		UploadToken:   uploadToken,
+		ObjectKey:     objectKey,
+		PQPublicKey:   box.PQPublicKey,
+		PQFingerprint: box.PQFingerprint,
+	}, nil
+}
+
+func (s *DropBoxService) signPreEncryptToken(token string, fileUUID uuid.UUID, objectKey string, expUnix int64) string {
+	payload := fmt.Sprintf("%s|%s|%s|%d", token, fileUUID.String(), objectKey, expUnix)
+	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac.Write([]byte(dropBoxPreEncryptMACPrefix + payload))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
+}
+
+func (s *DropBoxService) verifyPreEncryptToken(expectedToken string, userID uint, uploadToken string) (uuid.UUID, string, error) {
+	trimmed := strings.TrimSpace(uploadToken)
+	if trimmed == "" {
+		return uuid.Nil, "", fmt.Errorf("%w: upload_token is required", ErrInvalidInput)
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return uuid.Nil, "", fmt.Errorf("%w: malformed upload_token", ErrInvalidInput)
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return uuid.Nil, "", fmt.Errorf("%w: invalid upload_token encoding", ErrInvalidInput)
+	}
+	payload := string(payloadBytes)
+
+	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac.Write([]byte(dropBoxPreEncryptMACPrefix + payload))
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expectedSig), []byte(parts[1])) {
+		return uuid.Nil, "", fmt.Errorf("%w: invalid upload_token signature", ErrInvalidInput)
+	}
+
+	fields := strings.Split(payload, "|")
+	if len(fields) != 4 {
+		return uuid.Nil, "", fmt.Errorf("%w: malformed upload_token payload", ErrInvalidInput)
+	}
+	tok, uuidStr, objectKey, expStr := fields[0], fields[1], fields[2], fields[3]
+	if tok != expectedToken {
+		return uuid.Nil, "", fmt.Errorf("%w: upload_token does not match drop-box", ErrInvalidInput)
+	}
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > expUnix {
+		return uuid.Nil, "", fmt.Errorf("%w: upload_token has expired", ErrInvalidInput)
+	}
+	fileUUID, err := uuid.Parse(uuidStr)
+	if err != nil || fileUUID == uuid.Nil {
+		return uuid.Nil, "", fmt.Errorf("%w: invalid file UUID in upload_token", ErrInvalidInput)
+	}
+	wantKey := fmt.Sprintf("users/%d/%s.enc", userID, fileUUID.String())
+	if objectKey != wantKey {
+		return uuid.Nil, "", fmt.Errorf("%w: upload_token object_key mismatch", ErrInvalidInput)
+	}
+	return fileUUID, objectKey, nil
+}
+
+// UploadPreEncryptedToDropBox validates a client-side PQ-encrypted 0X40V2 ciphertext upload
+// without ever seeing plaintext, verifies the HMAC upload_token, header flags, Hybrid KEM &
+// recipient fingerprint TLV entries, and exact ciphertext byte length, enforces Drop-Box &
+// owner storage quotas against hdr.PlaintextSize, and persists the raw ciphertext untouched.
+func (s *DropBoxService) UploadPreEncryptedToDropBox(
+	ctx context.Context,
+	token string,
+	unlocked bool,
+	uploadToken string,
+	fileHeader *multipart.FileHeader,
+	originalFilename string,
+	originalMime string,
+	plaintextSHA256 string,
+	senderName string,
+) (*models.DropBoxUploadReceipt, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	if fileHeader.Size < crypto.HeaderSize {
+		return nil, fmt.Errorf("%w: ciphertext shorter than 0X40V2 header", ErrInvalidInput)
+	}
+
+	box, err := s.PreflightUpload(token, unlocked)
+	if err != nil {
+		return nil, err
+	}
+	enrichDropBoxPQFields(box)
+	if !box.IsPQEncrypted || strings.TrimSpace(box.PQPublicKey) == "" || box.PQFingerprint == "" {
+		return nil, fmt.Errorf("%w: drop-box is not configured for post-quantum encryption", ErrInvalidInput)
+	}
+
+	fileUUID, objectKey, err := s.verifyPreEncryptToken(box.Token, box.UserID, uploadToken)
+	if err != nil {
+		return nil, err
+	}
+
+	preEncUploader, ok := s.fileService.(DropBoxPreEncryptedUploader)
+	if !ok || preEncUploader == nil {
+		return nil, errors.New("pre-encrypted drop-box uploads are not supported by configured file service")
+	}
+
+	rc, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded ciphertext: %w", err)
+	}
+	defer rc.Close()
+
+	inspected, err := crypto.InspectStreamHeader(rc)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid 0X40V2 header: %v", ErrInvalidInput, err)
+	}
+	hdr := inspected.Header
+	if hdr.Flags&crypto.FlagE2EE == 0 || hdr.Flags&crypto.FlagExtHeader == 0 {
+		return nil, fmt.Errorf("%w: pre-encrypted upload must set FlagE2EE and FlagExtHeader", ErrInvalidInput)
+	}
+	if !inspected.HasHybridKEM {
+		return nil, fmt.Errorf("%w: missing hybrid PQ KEM TLV entry in extended header", ErrInvalidInput)
+	}
+	if inspected.RecipientFP == "" || !strings.EqualFold(inspected.RecipientFP, box.PQFingerprint) {
+		return nil, fmt.Errorf("%w: recipient key fingerprint mismatch (got %q, expected %q)", ErrInvalidInput, inspected.RecipientFP, box.PQFingerprint)
+	}
+
+	plaintextSize := int64(hdr.PlaintextSize)
+	expectedCiphertextLen := crypto.EncryptedSizeWithExt(plaintextSize, hdr.ChunkSize, hdr.ExtHeaderLen)
+	if fileHeader.Size != expectedCiphertextLen {
+		return nil, fmt.Errorf("%w: ciphertext size mismatch (got %d bytes, expected %d bytes)", ErrInvalidInput, fileHeader.Size, expectedCiphertextLen)
+	}
+
+	if box.MaxFileSize > 0 && plaintextSize > box.MaxFileSize {
+		return nil, fmt.Errorf("%w: max file size for this drop-box is %d bytes", ErrFileTooLarge, box.MaxFileSize)
+	}
+
+	rawName := strings.TrimSpace(originalFilename)
+	if rawName == "" {
+		rawName = fileHeader.Filename
+	}
+	finalName, err := FormatDropBoxFilename(rawName, senderName)
+	if err != nil {
+		return nil, err
+	}
+
+	reserved, err := s.repo.TryReserveUpload(token, plaintextSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reserve drop-box upload slot: %w", err)
+	}
+	if !reserved {
+		return nil, s.classifyReservationFailure(token, plaintextSize)
+	}
+
+	fullCiphertext := io.MultiReader(
+		bytes.NewReader(inspected.RawHeader[:]),
+		bytes.NewReader(inspected.ExtHeaderBytes),
+		rc,
+	)
+
+	uploaded, err := preEncUploader.StorePreEncryptedPQFromReader(
+		ctx,
+		box.UserID,
+		fileUUID,
+		objectKey,
+		finalName,
+		box.FolderPath,
+		originalMime,
+		plaintextSize,
+		expectedCiphertextLen,
+		plaintextSHA256,
+		box.PQFingerprint,
+		fullCiphertext,
+	)
+	if err != nil {
+		if relErr := s.repo.ReleaseUploadReservation(token, plaintextSize); relErr != nil {
+			log.Printf("Warning: failed to release drop-box %s upload reservation: %v", token, relErr)
+		}
+		return nil, err
+	}
+
+	return &models.DropBoxUploadReceipt{
+		ID:           uploaded.ID,
+		OriginalName: uploaded.OriginalName,
+		Size:         uploaded.Size,
+		MimeType:     uploaded.MimeType,
+		CreatedAt:    uploaded.CreatedAt,
+	}, nil
 }
 
 // UploadToDropBox enforces access, file size, atomic quota reservation, filename sanitization,

@@ -112,6 +112,95 @@ func (l *redisAuthRateLimiter) RecordFailure(ctx context.Context, clientIP strin
 	return false, 0
 }
 
+type memAuthRateEntry struct {
+	count     int64
+	expiresAt time.Time
+}
+
+type memoryAuthRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]memAuthRateEntry
+	limit   int64
+	window  time.Duration
+	lastGC  time.Time
+}
+
+func newMemoryAuthRateLimiter(limit int64, window time.Duration) authRateLimiter {
+	if limit <= 0 || window <= 0 {
+		return nil
+	}
+	return &memoryAuthRateLimiter{
+		entries: make(map[string]memAuthRateEntry),
+		limit:   limit,
+		window:  window,
+		lastGC:  time.Now(),
+	}
+}
+
+func (l *memoryAuthRateLimiter) IsLimited(_ context.Context, clientIP string) (bool, int64) {
+	if l == nil || clientIP == "" {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	entry, ok := l.entries[clientIP]
+	if !ok {
+		return false, 0
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(l.entries, clientIP)
+		return false, 0
+	}
+	if entry.count <= l.limit {
+		return false, 0
+	}
+	retryAfter := int64(math.Ceil(entry.expiresAt.Sub(now).Seconds()))
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	return true, retryAfter
+}
+
+func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string) (bool, int64) {
+	if l == nil || clientIP == "" {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	if len(l.entries) > 1024 && now.Sub(l.lastGC) >= l.window {
+		for k, e := range l.entries {
+			if !now.Before(e.expiresAt) {
+				delete(l.entries, k)
+			}
+		}
+		l.lastGC = now
+	}
+
+	entry, ok := l.entries[clientIP]
+	if !ok || !now.Before(entry.expiresAt) {
+		entry = memAuthRateEntry{
+			count:     1,
+			expiresAt: now.Add(l.window),
+		}
+	} else {
+		entry.count++
+	}
+	l.entries[clientIP] = entry
+
+	if entry.count > l.limit {
+		retryAfter := int64(math.Ceil(entry.expiresAt.Sub(now).Seconds()))
+		if retryAfter < 1 {
+			retryAfter = 1
+		}
+		return true, retryAfter
+	}
+	return false, 0
+}
+
 // Handler serves an authenticated, per-user RFC 4918 WebDAV gateway at /dav.
 type Handler struct {
 	files         FileBackend
@@ -126,7 +215,7 @@ type Handler struct {
 }
 
 // NewHandler creates a WebDAV gateway handler backed by FileService, Basic Auth callback,
-// quota limits, Redis auth failure rate limiting, and a temp staging directory for uploads.
+// quota limits, Redis (or in-memory fallback) auth failure rate limiting, and a temp staging directory for uploads.
 func NewHandler(
 	fileService *services.FileService,
 	authFn AuthFunc,
@@ -134,11 +223,15 @@ func NewHandler(
 	redisClient *redis.Client,
 	tempDir string,
 ) *Handler {
+	limiter := newRedisAuthRateLimiter(redisClient, davAuthRateLimitMax, davAuthRateLimitWindow)
+	if limiter == nil {
+		limiter = newMemoryAuthRateLimiter(davAuthRateLimitMax, davAuthRateLimitWindow)
+	}
 	return newHandlerWithBackend(
 		fileService,
 		authFn,
 		quotaProvider,
-		newRedisAuthRateLimiter(redisClient, davAuthRateLimitMax, davAuthRateLimitWindow),
+		limiter,
 		tempDir,
 	)
 }
