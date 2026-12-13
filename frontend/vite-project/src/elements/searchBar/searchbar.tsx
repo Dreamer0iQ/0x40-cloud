@@ -52,20 +52,20 @@ export default function SearchBar() {
 
     const quickActions = useMemo<QuickAction[]>(() => {
         const actions: QuickAction[] = [
-            { id: 'nav-dashboard', label: 'Dashboard', hint: 'Jump to page', keywords: 'dashboard home overview', run: () => navigate('/dashboard') },
-            { id: 'nav-storage', label: 'Storage', hint: 'Jump to files', keywords: 'storage files folders drive', run: () => navigate('/storage') },
-            { id: 'nav-favourites', label: 'Favourites', hint: 'Starred items', keywords: 'favourites favorites starred', run: () => navigate('/favourites') },
-            { id: 'nav-images', label: 'Images', hint: 'Photo gallery', keywords: 'images photos gallery pictures', run: () => navigate('/images') },
-            { id: 'nav-shared', label: 'Shared Files', hint: 'Manage share links', keywords: 'shared links public', run: () => navigate('/shared') },
-            { id: 'nav-trash', label: 'Trash', hint: 'Deleted files', keywords: 'trash bin deleted recycle', run: () => navigate('/trash') },
-            { id: 'nav-settings', label: 'Settings', hint: 'Security, 2FA & sessions', keywords: 'settings account security 2fa password sessions', run: () => navigate('/settings') },
+            { id: 'nav-dashboard', label: 'Home', hint: 'Overview & storage', keywords: 'dashboard home overview', run: () => navigate('/dashboard') },
+            { id: 'nav-storage', label: 'All files', hint: 'Browse folders & files', keywords: 'storage files folders drive', run: () => navigate('/storage') },
+            { id: 'nav-favourites', label: 'Starred', hint: 'Starred items', keywords: 'favourites favorites starred', run: () => navigate('/favourites') },
+            { id: 'nav-images', label: 'Photos', hint: 'Photo timeline', keywords: 'images photos gallery pictures', run: () => navigate('/images') },
+            { id: 'nav-shared', label: 'Shared', hint: 'Links & Drop-Boxes', keywords: 'shared links public dropbox', run: () => navigate('/shared') },
+            { id: 'nav-trash', label: 'Deleted', hint: 'Trash & recovery', keywords: 'trash bin deleted recycle', run: () => navigate('/trash') },
+            { id: 'nav-settings', label: 'Settings', hint: 'Security, 2FA & WebDAV', keywords: 'settings account security 2fa password sessions webdav', run: () => navigate('/settings') },
         ];
         if (user?.role === 'admin') {
             actions.push({
                 id: 'nav-admin',
-                label: 'Admin Panel',
-                hint: 'Users, quotas & storage',
-                keywords: 'admin panel users quotas system settings',
+                label: 'Admin Console',
+                hint: 'Users, KEK rotation & PQ recovery',
+                keywords: 'admin panel users quotas crypto kek janitor',
                 run: () => navigate('/admin'),
             });
         }
@@ -94,7 +94,6 @@ export default function SearchBar() {
         return list;
     }, [results, filteredActions]);
 
-    // Global Cmd+K / Ctrl+K shortcut
     useEffect(() => {
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -112,7 +111,6 @@ export default function SearchBar() {
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
     }, []);
 
-    // Debounced file search
     useEffect(() => {
         if (!query.trim()) {
             setResults([])
@@ -138,14 +136,12 @@ export default function SearchBar() {
         return () => clearTimeout(timeoutId)
     }, [query])
 
-    // Keep activeIndex in bounds
     useEffect(() => {
         if (activeIndex >= entries.length) {
             setActiveIndex(0);
         }
     }, [entries.length, activeIndex]);
 
-    // Close on click outside
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
             if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
@@ -204,16 +200,6 @@ export default function SearchBar() {
         }
     }
 
-    const handleSearchClick = () => {
-        if (isExpanded) {
-            closePalette()
-        } else {
-            setIsExpanded(true)
-            setShowDropdown(true)
-            setTimeout(() => inputRef.current?.focus(), 60)
-        }
-    }
-
     const handleLogout = async () => {
         await authService.logout()
         window.location.href = '/login'
@@ -242,32 +228,26 @@ export default function SearchBar() {
                 ref={containerRef}
                 className={`${styles.searchContainer} ${isExpanded ? styles.expanded : ''}`}
             >
-                <button
-                    className={styles.searchButton}
-                    onClick={handleSearchClick}
-                    aria-label="Search or jump to page (Ctrl+K)"
-                    title="Search files & quick actions (⌘K)"
+                <svg
+                    className={styles.searchIcon}
+                    width="15"
+                    height="15"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
                 >
-                    <svg width="24" height="24" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M37.384 37.3645L52.5 52.5M42.5 25C42.5 34.665 34.665 42.5 25 42.5C15.335 42.5 7.5 34.665 7.5 25C7.5 15.335 15.335 7.5 25 7.5C34.665 7.5 42.5 15.335 42.5 25Z" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                </button>
-
-                {!isExpanded && (
-                    <button
-                        className={styles.shortcutBadge}
-                        onClick={handleSearchClick}
-                        title="Open search & quick actions"
-                    >
-                        ⌘K
-                    </button>
-                )}
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
 
                 <input
                     ref={inputRef}
                     className={styles.searchInput}
                     type="text"
-                    placeholder="Search files or jump to..."
+                    placeholder="Search files, folders, or jump to..."
                     value={query}
                     onChange={(e) => {
                         setQuery(e.target.value)
@@ -281,8 +261,10 @@ export default function SearchBar() {
                     onKeyDown={handleInputKeyDown}
                 />
 
-                {isExpanded && (
-                    <kbd className={styles.escHint}>ESC</kbd>
+                {isExpanded ? (
+                    <kbd className={styles.keycap}>ESC</kbd>
+                ) : (
+                    <kbd className={styles.keycap}>⌘K</kbd>
                 )}
 
                 {showDropdown && isExpanded && (
@@ -312,7 +294,7 @@ export default function SearchBar() {
                                         <div className={styles.fileInfo}>
                                             <span className={styles.fileName}>{file.original_name}</span>
                                             <span className={styles.filePath}>
-                                                in {formatPath(file.virtual_path)} • {fileService.formatFileSize(file.size)}
+                                                in {formatPath(file.virtual_path)} · {fileService.formatFileSize(file.size)}
                                             </span>
                                         </div>
                                     </div>
@@ -322,7 +304,7 @@ export default function SearchBar() {
 
                         {!loading && query.trim() && results.length === 0 && filteredActions.length === 0 && (
                             <div className={styles.emptyState}>
-                                No files or actions found for "{query}"
+                                No files or actions found for &ldquo;{query}&rdquo;
                             </div>
                         )}
 
@@ -355,12 +337,12 @@ export default function SearchBar() {
             </div>
 
             <button className={styles.logoutButton} onClick={handleLogout}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M9 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V5C3 4.46957 3.21071 3.96086 3.58579 3.58579C3.96086 3.21071 4.46957 3 5 3H9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                    <path d="M16 17L21 12L16 7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                    <path d="M21 12H9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                    <polyline points="16 17 21 12 16 7" />
+                    <line x1="21" y1="12" x2="9" y2="12" />
                 </svg>
-                <span>Logout</span>
+                <span>Log out</span>
             </button>
         </header>
     )

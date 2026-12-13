@@ -367,14 +367,16 @@ export default function Settings() {
             <ToolBar>
                 <SearchBar />
                 <div className={styles.container}>
-                    <div className={styles.pageHeader}>
+                    <header className={styles.pageHeader}>
                         <h1>Settings</h1>
                         <p>Manage your account security, two-factor authentication, active devices, and API / WebDAV access.</p>
-                    </div>
+                    </header>
 
-                    <div className={styles.tabs}>
+                    <div className={styles.tabs} role="tablist" aria-label="Settings sections">
                         <button
                             type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'profile'}
                             className={`${styles.tabBtn} ${activeTab === 'profile' ? styles.tabActive : ''}`}
                             onClick={() => setActiveTab('profile')}
                         >
@@ -382,14 +384,18 @@ export default function Settings() {
                         </button>
                         <button
                             type="button"
+                            role="tab"
+                            aria-selected={activeTab === '2fa'}
                             className={`${styles.tabBtn} ${activeTab === '2fa' ? styles.tabActive : ''}`}
                             onClick={() => setActiveTab('2fa')}
                         >
                             Security &amp; 2FA
-                            {user?.totp_enabled && <span className={styles.dotGreen} />}
+                            {user?.totp_enabled && <span className={`${styles.dot} ${styles.dotSuccess}`} />}
                         </button>
                         <button
                             type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'sessions'}
                             className={`${styles.tabBtn} ${activeTab === 'sessions' ? styles.tabActive : ''}`}
                             onClick={() => setActiveTab('sessions')}
                         >
@@ -397,6 +403,8 @@ export default function Settings() {
                         </button>
                         <button
                             type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'api'}
                             className={`${styles.tabBtn} ${activeTab === 'api' ? styles.tabActive : ''}`}
                             onClick={() => setActiveTab('api')}
                         >
@@ -407,85 +415,98 @@ export default function Settings() {
                     {activeTab === 'profile' && user && (
                         <div className={styles.stack}>
                             <section className={styles.card}>
-                                <div className={styles.profileRow}>
-                                    <div className={styles.avatar}>
-                                        {user.username.slice(0, 2).toUpperCase()}
-                                    </div>
-                                    <div className={styles.profileInfo}>
-                                        <div className={styles.profileNameRow}>
-                                            <h2>{user.username}</h2>
-                                            <span className={`${styles.pill} ${user.role === 'admin' ? styles.pillAccent : ''}`}>
-                                                {user.role === 'admin' ? 'Admin' : 'User'}
-                                            </span>
-                                            <span className={`${styles.pill} ${user.totp_enabled ? styles.pillSuccess : ''}`}>
-                                                {user.totp_enabled ? '2FA Enabled' : '2FA Off'}
-                                            </span>
+                                <div className={styles.cardBody}>
+                                    <div className={styles.profileRow}>
+                                        <div className={styles.avatar}>
+                                            {user.username.slice(0, 2).toUpperCase()}
                                         </div>
-                                        <div className={styles.profileEmail}>{user.email}</div>
-                                        <div className={styles.profileMeta}>
-                                            Member since {new Date(user.created_at).toLocaleDateString()} • Quota:{' '}
-                                            {user.storage_limit > 0
-                                                ? fileService.formatFileSize(user.storage_limit)
-                                                : 'System default'}
+                                        <div className={styles.profileInfo}>
+                                            <div className={styles.profileNameRow}>
+                                                <h2>{user.username}</h2>
+                                                <span className={styles.roleTag}>
+                                                    {user.role === 'admin' ? 'Admin' : 'User'}
+                                                </span>
+                                                <span
+                                                    className={`${styles.statusInline} ${!user.totp_enabled ? styles.statusMuted : ''}`}
+                                                >
+                                                    <span
+                                                        className={`${styles.dot} ${user.totp_enabled ? styles.dotSuccess : styles.dotHollow}`}
+                                                    />
+                                                    {user.totp_enabled ? '2FA Enabled' : '2FA Off'}
+                                                </span>
+                                            </div>
+                                            <div className={styles.profileEmail}>{user.email}</div>
+                                            <div className={styles.profileMeta}>
+                                                Member since {new Date(user.created_at).toLocaleDateString()} · Quota:{' '}
+                                                {user.storage_limit > 0
+                                                    ? fileService.formatFileSize(user.storage_limit)
+                                                    : 'System default'}
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
                             </section>
 
                             <section className={styles.card}>
-                                <h3 className={styles.cardTitle}>Change Password</h3>
-                                <p className={styles.cardDesc}>
-                                    Use a strong password you don't reuse anywhere else.
-                                </p>
-
-                                <form className={styles.form} onSubmit={handleChangePassword}>
-                                    <div className={styles.field}>
-                                        <label htmlFor="cur-pw">Current Password</label>
-                                        <input
-                                            id="cur-pw"
-                                            type="password"
-                                            value={currentPassword}
-                                            onChange={(e) => setCurrentPassword(e.target.value)}
-                                            placeholder="••••••••"
-                                            required
-                                        />
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <h3 className={styles.cardTitle}>Change Password</h3>
+                                        <p className={styles.cardDesc}>
+                                            Use a strong password you don&apos;t reuse anywhere else.
+                                        </p>
                                     </div>
+                                </div>
 
-                                    <div className={styles.twoCol}>
+                                <form onSubmit={handleChangePassword}>
+                                    <div className={styles.cardBody}>
                                         <div className={styles.field}>
-                                            <label htmlFor="new-pw">New Password</label>
+                                            <label htmlFor="cur-pw">Current Password</label>
                                             <input
-                                                id="new-pw"
+                                                id="cur-pw"
                                                 type="password"
-                                                value={newPassword}
-                                                onChange={(e) => setNewPassword(e.target.value)}
+                                                value={currentPassword}
+                                                onChange={(e) => setCurrentPassword(e.target.value)}
                                                 placeholder="••••••••"
                                                 required
                                             />
                                         </div>
-                                        <div className={styles.field}>
-                                            <label htmlFor="confirm-pw">Confirm New Password</label>
-                                            <input
-                                                id="confirm-pw"
-                                                type="password"
-                                                value={confirmPassword}
-                                                onChange={(e) => setConfirmPassword(e.target.value)}
-                                                placeholder="••••••••"
-                                                required
-                                            />
+
+                                        <div className={styles.twoCol}>
+                                            <div className={styles.field}>
+                                                <label htmlFor="new-pw">New Password</label>
+                                                <input
+                                                    id="new-pw"
+                                                    type="password"
+                                                    value={newPassword}
+                                                    onChange={(e) => setNewPassword(e.target.value)}
+                                                    placeholder="••••••••"
+                                                    required
+                                                />
+                                            </div>
+                                            <div className={styles.field}>
+                                                <label htmlFor="confirm-pw">Confirm New Password</label>
+                                                <input
+                                                    id="confirm-pw"
+                                                    type="password"
+                                                    value={confirmPassword}
+                                                    onChange={(e) => setConfirmPassword(e.target.value)}
+                                                    placeholder="••••••••"
+                                                    required
+                                                />
+                                            </div>
                                         </div>
+
+                                        <label className={styles.checkboxRow}>
+                                            <input
+                                                type="checkbox"
+                                                checked={revokeOtherDevices}
+                                                onChange={(e) => setRevokeOtherDevices(e.target.checked)}
+                                            />
+                                            <span>Log out all other devices after changing password</span>
+                                        </label>
                                     </div>
 
-                                    <label className={styles.checkboxRow}>
-                                        <input
-                                            type="checkbox"
-                                            checked={revokeOtherDevices}
-                                            onChange={(e) => setRevokeOtherDevices(e.target.checked)}
-                                        />
-                                        <span>Log out all other devices after changing password</span>
-                                    </label>
-
-                                    <div className={styles.formActions}>
+                                    <div className={styles.cardFooter}>
                                         <button type="submit" className={styles.primaryBtn} disabled={changingPassword}>
                                             {changingPassword ? 'Updating...' : 'Update Password'}
                                         </button>
@@ -499,21 +520,28 @@ export default function Settings() {
                         <div className={styles.stack}>
                             {backupCodes && backupCodes.length > 0 ? (
                                 <section className={styles.card}>
-                                    <div className={styles.statusBannerSuccess}>
-                                        Two-Factor Authentication is now enabled!
+                                    <div className={styles.statusStrip}>
+                                        <span className={`${styles.dot} ${styles.dotSuccess}`} />
+                                        <span>Two-Factor Authentication is now enabled.</span>
                                     </div>
-                                    <h3 className={styles.cardTitle}>Save Your Backup Codes</h3>
-                                    <p className={styles.cardDesc}>
-                                        Store these one-time recovery codes in a safe place. Each code can be used once if you lose access to your authenticator app. You won't be able to view them again.
-                                    </p>
-
-                                    <div className={styles.backupGrid}>
-                                        {backupCodes.map((code) => (
-                                            <code key={code} className={styles.backupCode}>{code}</code>
-                                        ))}
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <h3 className={styles.cardTitle}>Save Your Backup Codes</h3>
+                                            <p className={styles.cardDesc}>
+                                                Store these one-time recovery codes in a safe place. Each code can be used once if you lose access to your authenticator app. You won&apos;t be able to view them again.
+                                            </p>
+                                        </div>
                                     </div>
 
-                                    <div className={styles.formActions}>
+                                    <div className={styles.cardBody}>
+                                        <div className={styles.backupGrid}>
+                                            {backupCodes.map((code) => (
+                                                <code key={code} className={styles.backupCode}>{code}</code>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    <div className={styles.cardFooter}>
                                         <button
                                             type="button"
                                             className={styles.secondaryBtn}
@@ -526,19 +554,26 @@ export default function Settings() {
                                             className={styles.primaryBtn}
                                             onClick={() => setBackupCodes(null)}
                                         >
-                                            I've Saved Them
+                                            I&apos;ve Saved Them
                                         </button>
                                     </div>
                                 </section>
                             ) : !user.totp_enabled ? (
                                 <section className={styles.card}>
-                                    <h3 className={styles.cardTitle}>Two-Factor Authentication (TOTP)</h3>
-                                    <p className={styles.cardDesc}>
-                                        Protect your 0x40 Cloud account with an authenticator app such as Google Authenticator, 1Password, Bitwarden, or Authy.
-                                    </p>
-
-                                    {!setupData ? (
-                                        <div className={styles.formActions}>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <div className={styles.titleInline}>
+                                                <h3 className={styles.cardTitle}>Two-Factor Authentication (TOTP)</h3>
+                                                <span className={`${styles.statusInline} ${styles.statusMuted}`}>
+                                                    <span className={`${styles.dot} ${styles.dotHollow}`} />
+                                                    2FA Off
+                                                </span>
+                                            </div>
+                                            <p className={styles.cardDesc}>
+                                                Protect your 0x40 Cloud account with an authenticator app such as Google Authenticator, 1Password, Bitwarden, or Authy.
+                                            </p>
+                                        </div>
+                                        {!setupData && (
                                             <button
                                                 type="button"
                                                 className={styles.primaryBtn}
@@ -547,112 +582,123 @@ export default function Settings() {
                                             >
                                                 {twoFaLoading ? 'Preparing...' : 'Enable 2FA'}
                                             </button>
-                                        </div>
-                                    ) : (
-                                        <div className={styles.wizardGrid}>
-                                            <div className={styles.qrCol}>
-                                                <div className={styles.qrBox}>
-                                                    <QRCodeSVG
-                                                        value={setupData.otpauth_url}
-                                                        size={180}
-                                                        bgColor="#FFFFFF"
-                                                        fgColor="#1E1E1E"
-                                                        level="M"
-                                                    />
-                                                </div>
-                                                <span className={styles.qrLabel}>Scan with your authenticator app</span>
-                                            </div>
+                                        )}
+                                    </div>
 
-                                            <div className={styles.setupCol}>
-                                                <div className={styles.field}>
-                                                    <label>Manual Setup Secret</label>
-                                                    <div className={styles.secretRow}>
-                                                        <code className={styles.secretCode}>{setupData.secret}</code>
-                                                        <button
-                                                            type="button"
-                                                            className={styles.secondaryBtn}
-                                                            onClick={() => copyText(setupData.secret, 'Secret key')}
-                                                        >
-                                                            Copy
-                                                        </button>
-                                                    </div>
-                                                </div>
-
-                                                <form className={styles.form} onSubmit={handleVerify2FA}>
-                                                    <div className={styles.field}>
-                                                        <label htmlFor="verify-totp">Enter 6-Digit Code</label>
-                                                        <input
-                                                            id="verify-totp"
-                                                            type="text"
-                                                            inputMode="numeric"
-                                                            placeholder="000000"
-                                                            value={verifyCode}
-                                                            onChange={(e) => setVerifyCode(e.target.value)}
-                                                            className={styles.codeInput}
-                                                            autoFocus
-                                                            required
+                                    {setupData && (
+                                        <div className={styles.cardBody}>
+                                            <div className={styles.wizardGrid}>
+                                                <div className={styles.qrCol}>
+                                                    <div className={styles.qrBox}>
+                                                        <QRCodeSVG
+                                                            value={setupData.otpauth_url}
+                                                            size={172}
+                                                            bgColor="#FFFFFF"
+                                                            fgColor="#0A0A0A"
+                                                            level="M"
                                                         />
                                                     </div>
+                                                    <span className={styles.qrLabel}>Scan with your authenticator app</span>
+                                                </div>
 
-                                                    <div className={styles.formActions}>
-                                                        <button
-                                                            type="button"
-                                                            className={styles.secondaryBtn}
-                                                            onClick={() => setSetupData(null)}
-                                                            disabled={twoFaLoading}
-                                                        >
-                                                            Cancel
-                                                        </button>
-                                                        <button
-                                                            type="submit"
-                                                            className={styles.primaryBtn}
-                                                            disabled={twoFaLoading}
-                                                        >
-                                                            {twoFaLoading ? 'Verifying...' : 'Verify & Enable'}
-                                                        </button>
+                                                <div className={styles.setupCol}>
+                                                    <div className={styles.field}>
+                                                        <label>Manual Setup Secret</label>
+                                                        <div className={styles.secretRow}>
+                                                            <code className={styles.secretCode}>{setupData.secret}</code>
+                                                            <button
+                                                                type="button"
+                                                                className={styles.copyBtnSm}
+                                                                onClick={() => copyText(setupData.secret, 'Secret key')}
+                                                            >
+                                                                Copy
+                                                            </button>
+                                                        </div>
                                                     </div>
-                                                </form>
+
+                                                    <form className={styles.form} onSubmit={handleVerify2FA}>
+                                                        <div className={styles.field}>
+                                                            <label htmlFor="verify-totp">Enter 6-Digit Code</label>
+                                                            <input
+                                                                id="verify-totp"
+                                                                type="text"
+                                                                inputMode="numeric"
+                                                                placeholder="000000"
+                                                                value={verifyCode}
+                                                                onChange={(e) => setVerifyCode(e.target.value)}
+                                                                className={styles.codeInput}
+                                                                autoFocus
+                                                                required
+                                                            />
+                                                        </div>
+
+                                                        <div className={styles.formActions}>
+                                                            <button
+                                                                type="button"
+                                                                className={styles.secondaryBtn}
+                                                                onClick={() => setSetupData(null)}
+                                                                disabled={twoFaLoading}
+                                                            >
+                                                                Cancel
+                                                            </button>
+                                                            <button
+                                                                type="submit"
+                                                                className={styles.primaryBtn}
+                                                                disabled={twoFaLoading}
+                                                            >
+                                                                {twoFaLoading ? 'Verifying...' : 'Verify & Enable'}
+                                                            </button>
+                                                        </div>
+                                                    </form>
+                                                </div>
                                             </div>
                                         </div>
                                     )}
                                 </section>
                             ) : (
                                 <section className={styles.card}>
-                                    <div className={styles.statusBannerSuccess}>
-                                        Two-Factor Authentication is currently enabled on your account.
+                                    <div className={styles.statusStrip}>
+                                        <span className={`${styles.dot} ${styles.dotSuccess}`} />
+                                        <span>Two-Factor Authentication is currently enabled on your account.</span>
                                     </div>
-                                    <h3 className={styles.cardTitle}>Disable Two-Factor Authentication</h3>
-                                    <p className={styles.cardDesc}>
-                                        To turn off 2FA, confirm your account password and enter a current 6-digit authenticator code (or a backup code).
-                                    </p>
+                                    <div className={styles.cardHeader}>
+                                        <div>
+                                            <h3 className={styles.cardTitle}>Disable Two-Factor Authentication</h3>
+                                            <p className={styles.cardDesc}>
+                                                To turn off 2FA, confirm your account password and enter a current 6-digit authenticator code (or a backup code).
+                                            </p>
+                                        </div>
+                                    </div>
 
-                                    <form className={styles.form} onSubmit={handleDisable2FA}>
-                                        <div className={styles.twoCol}>
-                                            <div className={styles.field}>
-                                                <label htmlFor="disable-pw">Account Password</label>
-                                                <input
-                                                    id="disable-pw"
-                                                    type="password"
-                                                    value={disablePassword}
-                                                    onChange={(e) => setDisablePassword(e.target.value)}
-                                                    placeholder="••••••••"
-                                                    required
-                                                />
-                                            </div>
-                                            <div className={styles.field}>
-                                                <label htmlFor="disable-code">TOTP or Backup Code</label>
-                                                <input
-                                                    id="disable-code"
-                                                    type="text"
-                                                    value={disableCode}
-                                                    onChange={(e) => setDisableCode(e.target.value)}
-                                                    placeholder="000000"
-                                                    required
-                                                />
+                                    <form onSubmit={handleDisable2FA}>
+                                        <div className={styles.cardBody}>
+                                            <div className={styles.twoCol}>
+                                                <div className={styles.field}>
+                                                    <label htmlFor="disable-pw">Account Password</label>
+                                                    <input
+                                                        id="disable-pw"
+                                                        type="password"
+                                                        value={disablePassword}
+                                                        onChange={(e) => setDisablePassword(e.target.value)}
+                                                        placeholder="••••••••"
+                                                        required
+                                                    />
+                                                </div>
+                                                <div className={styles.field}>
+                                                    <label htmlFor="disable-code">TOTP or Backup Code</label>
+                                                    <input
+                                                        id="disable-code"
+                                                        type="text"
+                                                        value={disableCode}
+                                                        onChange={(e) => setDisableCode(e.target.value)}
+                                                        placeholder="000000"
+                                                        required
+                                                    />
+                                                </div>
                                             </div>
                                         </div>
-                                        <div className={styles.formActions}>
-                                            <button type="submit" className={styles.dangerBtn} disabled={twoFaLoading}>
+                                        <div className={styles.cardFooter}>
+                                            <button type="submit" className={styles.dangerGhostOutlinedBtn} disabled={twoFaLoading}>
                                                 {twoFaLoading ? 'Disabling...' : 'Disable 2FA'}
                                             </button>
                                         </div>
@@ -661,54 +707,80 @@ export default function Settings() {
                             )}
 
                             <section className={styles.card}>
-                                <div className={styles.cardHeaderInline}>
-                                    <h3 className={styles.cardTitle}>Cryptographic Posture</h3>
-                                    <span className={styles.monoBadge}>0X40V2</span>
-                                </div>
-                                <p className={styles.cardDesc}>
-                                    Files are encrypted at rest with per-file AES-256-GCM keys wrapped by versioned server KEKs. Drop-Boxes configured with an offline PQ public key are sealed directly to your key — the server never holds the private key.
-                                </p>
-
-                                <div className={styles.postureBar}>
-                                    TLS: X25519MLKEM768 · At-Rest: AES-256-GCM (0X40V2) · Hybrid KEM: X25519 + ML-KEM-768
-                                </div>
-
-                                <div className={styles.snippetBox}>
-                                    <div className={styles.snippetItem}>
-                                        <span className={styles.snippetLabel}>
-                                            Generate an offline post-quantum keypair (for PQ Drop-Boxes &amp; recovery)
-                                        </span>
-                                        <div className={styles.snippetRow}>
-                                            <code className={styles.snippetCode}>0x40 keygen</code>
-                                            <button
-                                                type="button"
-                                                className={styles.copyBtnSm}
-                                                onClick={() => copyText('0x40 keygen', 'keygen command')}
-                                            >
-                                                Copy
-                                            </button>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <div className={styles.titleInline}>
+                                            <h3 className={styles.cardTitle}>Cryptographic Posture</h3>
+                                            <code className={styles.monoTag}>0X40V2</code>
                                         </div>
+                                        <p className={styles.cardDesc}>
+                                            Files are encrypted at rest with per-file AES-256-GCM keys wrapped by versioned server KEKs. Drop-Boxes configured with an offline PQ public key are sealed directly to your key — the server never holds the private key.
+                                        </p>
                                     </div>
-                                    <div className={styles.snippetItem}>
-                                        <span className={styles.snippetLabel}>
-                                            Decrypt &amp; restore storage offline without a running server
-                                        </span>
-                                        <div className={styles.snippetRow}>
-                                            <code className={styles.snippetCode}>
-                                                0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored
-                                            </code>
-                                            <button
-                                                type="button"
-                                                className={styles.copyBtnSm}
-                                                onClick={() =>
-                                                    copyText(
-                                                        '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored',
-                                                        'rescue command'
-                                                    )
-                                                }
-                                            >
-                                                Copy
-                                            </button>
+                                </div>
+
+                                <dl className={styles.specList}>
+                                    <div className={styles.specRow}>
+                                        <dt>
+                                            <span className={styles.specKey}>At-Rest Encryption</span>
+                                            <span className={styles.specHint}>Per-file DEK envelope</span>
+                                        </dt>
+                                        <dd className={styles.specMono}>AES-256-GCM (0X40V2)</dd>
+                                    </div>
+                                    <div className={styles.specRow}>
+                                        <dt>
+                                            <span className={styles.specKey}>Transport TLS</span>
+                                            <span className={styles.specHint}>Post-quantum key exchange</span>
+                                        </dt>
+                                        <dd className={styles.specMono}>X25519MLKEM768</dd>
+                                    </div>
+                                    <div className={styles.specRow}>
+                                        <dt>
+                                            <span className={styles.specKey}>Hybrid KEM</span>
+                                            <span className={styles.specHint}>Offline PQ Drop-Box &amp; rescue</span>
+                                        </dt>
+                                        <dd className={styles.specMono}>X25519 + ML-KEM-768</dd>
+                                    </div>
+                                </dl>
+
+                                <div className={styles.commandFooter}>
+                                    <div className={styles.snippetBox}>
+                                        <div className={styles.snippetItem}>
+                                            <span className={styles.snippetLabel}>
+                                                Generate an offline post-quantum keypair (for PQ Drop-Boxes &amp; recovery)
+                                            </span>
+                                            <div className={styles.snippetRow}>
+                                                <code className={styles.snippetCode}>0x40 keygen</code>
+                                                <button
+                                                    type="button"
+                                                    className={styles.copyBtnSm}
+                                                    onClick={() => copyText('0x40 keygen', 'keygen command')}
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <div className={styles.snippetItem}>
+                                            <span className={styles.snippetLabel}>
+                                                Decrypt &amp; restore storage offline without a running server
+                                            </span>
+                                            <div className={styles.snippetRow}>
+                                                <code className={styles.snippetCode}>
+                                                    0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored
+                                                </code>
+                                                <button
+                                                    type="button"
+                                                    className={styles.copyBtnSm}
+                                                    onClick={() =>
+                                                        copyText(
+                                                            '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored',
+                                                            'rescue command'
+                                                        )
+                                                    }
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -718,21 +790,24 @@ export default function Settings() {
 
                     {activeTab === 'sessions' && (
                         <section className={styles.card}>
-                            <div className={styles.sessionsHeader}>
+                            <div className={styles.cardHeader}>
                                 <div>
-                                    <h3 className={styles.cardTitle}>Active Sessions</h3>
-                                    <p className={styles.cardDesc} style={{ marginBottom: 0 }}>
-                                        Devices currently signed in to your account ({sessions.length}).
+                                    <div className={styles.titleInline}>
+                                        <h3 className={styles.cardTitle}>Active Sessions</h3>
+                                        <span className={styles.countTag}>{sessions.length}</span>
+                                    </div>
+                                    <p className={styles.cardDesc}>
+                                        Devices currently signed in to your account.
                                     </p>
                                 </div>
                                 {otherSessionsCount > 0 && (
                                     <button
                                         type="button"
-                                        className={styles.dangerBtn}
+                                        className={styles.dangerGhostOutlinedBtn}
                                         onClick={handleRevokeAllOther}
                                         disabled={revokingId !== null}
                                     >
-                                        {revokingId === 'all' ? 'Revoking...' : 'Revoke All Other Sessions'}
+                                        {revokingId === 'all' ? 'Revoking...' : 'Revoke All Other'}
                                     </button>
                                 )}
                             </div>
@@ -742,27 +817,28 @@ export default function Settings() {
                             ) : sessions.length === 0 ? (
                                 <div className={styles.sessionsEmpty}>No active sessions found.</div>
                             ) : (
-                                <div className={styles.sessionsList}>
+                                <div className={styles.flushList}>
                                     {sessions.map((session) => {
                                         const parsed = parseUserAgent(session.user_agent);
                                         return (
-                                            <div key={session.id} className={styles.sessionRow}>
-                                                <div className={styles.sessionInfo}>
-                                                    <div className={styles.sessionTop}>
-                                                        <span className={styles.sessionDevice}>
+                                            <div key={session.id} className={styles.listRow}>
+                                                <div className={styles.rowInfo}>
+                                                    <div className={styles.rowTop}>
+                                                        <span className={styles.rowTitle}>
                                                             {parsed.browser} on {parsed.os}
                                                         </span>
                                                         {session.is_current && (
-                                                            <span className={`${styles.pill} ${styles.pillAccent}`}>
-                                                                Current session
+                                                            <span className={styles.statusInline}>
+                                                                <span className={`${styles.dot} ${styles.dotSuccess}`} />
+                                                                Current
                                                             </span>
                                                         )}
                                                     </div>
-                                                    <div className={styles.sessionMeta}>
+                                                    <div className={styles.rowMeta}>
                                                         <span>IP: {session.ip_address || 'Unknown'}</span>
-                                                        <span>•</span>
+                                                        <span>·</span>
                                                         <span>Last active {formatRelativeTime(session.last_used_at)}</span>
-                                                        <span>•</span>
+                                                        <span>·</span>
                                                         <span>Signed in {new Date(session.created_at).toLocaleDateString()}</span>
                                                     </div>
                                                 </div>
@@ -770,7 +846,7 @@ export default function Settings() {
                                                 {!session.is_current && (
                                                     <button
                                                         type="button"
-                                                        className={styles.revokeBtn}
+                                                        className={styles.revokeGhostBtn}
                                                         onClick={() => handleRevokeSession(session.id)}
                                                         disabled={revokingId !== null}
                                                     >
@@ -788,79 +864,93 @@ export default function Settings() {
                     {activeTab === 'api' && user && (
                         <div className={styles.stack}>
                             <section className={styles.card}>
-                                <h3 className={styles.cardTitle}>WebDAV &amp; CLI Connection</h3>
-                                <p className={styles.cardDesc}>
-                                    Mount your 0x40 Cloud drive natively via WebDAV or automate uploads with rclone and the 0x40 CLI.
-                                </p>
-
-                                <div className={styles.twoCol}>
-                                    <div className={styles.field}>
-                                        <label>WebDAV URL</label>
-                                        <div className={styles.secretRow}>
-                                            <code className={styles.secretCode}>{webdavUrl}</code>
-                                            <button
-                                                type="button"
-                                                className={styles.copyBtnSm}
-                                                onClick={() => copyText(webdavUrl, 'WebDAV URL')}
-                                            >
-                                                Copy
-                                            </button>
-                                        </div>
-                                    </div>
-
-                                    <div className={styles.field}>
-                                        <label>
-                                            Username
-                                            {user.username && user.username !== user.email
-                                                ? ` (or ${user.username})`
-                                                : ''}
-                                        </label>
-                                        <div className={styles.secretRow}>
-                                            <code className={styles.secretCode}>{user.email}</code>
-                                            <button
-                                                type="button"
-                                                className={styles.copyBtnSm}
-                                                onClick={() => copyText(user.email, 'Username')}
-                                            >
-                                                Copy
-                                            </button>
-                                        </div>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <h3 className={styles.cardTitle}>WebDAV &amp; CLI Connection</h3>
+                                        <p className={styles.cardDesc}>
+                                            Mount your 0x40 Cloud drive natively via WebDAV or automate uploads with rclone and the 0x40 CLI.
+                                        </p>
                                     </div>
                                 </div>
 
-                                <div className={styles.infoNote}>
-                                    Use a Personal Access Token with <code>dav:read</code> or <code>dav:write</code> scope
-                                    as your WebDAV password (your main account password is never accepted for WebDAV).
+                                <div className={styles.cardBody}>
+                                    <div className={styles.twoCol}>
+                                        <div className={styles.field}>
+                                            <label>WebDAV URL</label>
+                                            <div className={styles.secretRow}>
+                                                <code className={styles.secretCode}>{webdavUrl}</code>
+                                                <button
+                                                    type="button"
+                                                    className={styles.copyBtnSm}
+                                                    onClick={() => copyText(webdavUrl, 'WebDAV URL')}
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className={styles.field}>
+                                            <label>
+                                                Username
+                                                {user.username && user.username !== user.email
+                                                    ? ` (or ${user.username})`
+                                                    : ''}
+                                            </label>
+                                            <div className={styles.secretRow}>
+                                                <code className={styles.secretCode}>{user.email}</code>
+                                                <button
+                                                    type="button"
+                                                    className={styles.copyBtnSm}
+                                                    onClick={() => copyText(user.email, 'Username')}
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className={styles.infoNote}>
+                                        Use a Personal Access Token with <code>dav:read</code> or <code>dav:write</code> scope
+                                        as your WebDAV password (your main account password is never accepted for WebDAV).
+                                    </div>
                                 </div>
 
                                 <div className={styles.quickStartSection}>
                                     <div className={styles.quickStartHeader}>
                                         <h4 className={styles.subTitle}>Quick Start</h4>
-                                        <div className={styles.snippetTabs}>
+                                        <div className={styles.segmentedControl} role="tablist" aria-label="Quick start client">
                                             <button
                                                 type="button"
-                                                className={`${styles.snippetTabBtn} ${quickStartTab === 'macos' ? styles.snippetTabActive : ''}`}
+                                                role="tab"
+                                                aria-selected={quickStartTab === 'macos'}
+                                                className={`${styles.segmentBtn} ${quickStartTab === 'macos' ? styles.segmentActive : ''}`}
                                                 onClick={() => setQuickStartTab('macos')}
                                             >
                                                 macOS Finder
                                             </button>
                                             <button
                                                 type="button"
-                                                className={`${styles.snippetTabBtn} ${quickStartTab === 'windows' ? styles.snippetTabActive : ''}`}
+                                                role="tab"
+                                                aria-selected={quickStartTab === 'windows'}
+                                                className={`${styles.segmentBtn} ${quickStartTab === 'windows' ? styles.segmentActive : ''}`}
                                                 onClick={() => setQuickStartTab('windows')}
                                             >
                                                 Windows
                                             </button>
                                             <button
                                                 type="button"
-                                                className={`${styles.snippetTabBtn} ${quickStartTab === 'rclone' ? styles.snippetTabActive : ''}`}
+                                                role="tab"
+                                                aria-selected={quickStartTab === 'rclone'}
+                                                className={`${styles.segmentBtn} ${quickStartTab === 'rclone' ? styles.segmentActive : ''}`}
                                                 onClick={() => setQuickStartTab('rclone')}
                                             >
                                                 Linux / rclone
                                             </button>
                                             <button
                                                 type="button"
-                                                className={`${styles.snippetTabBtn} ${quickStartTab === 'cli' ? styles.snippetTabActive : ''}`}
+                                                role="tab"
+                                                aria-selected={quickStartTab === 'cli'}
+                                                className={`${styles.segmentBtn} ${quickStartTab === 'cli' ? styles.segmentActive : ''}`}
                                                 onClick={() => setQuickStartTab('cli')}
                                             >
                                                 0x40 CLI
@@ -969,117 +1059,122 @@ export default function Settings() {
                             </section>
 
                             <section className={styles.card}>
-                                <div className={styles.cardHeaderInline}>
-                                    <h3 className={styles.cardTitle}>Personal Access Tokens</h3>
-                                    <span className={styles.monoBadge}>0x40_pat_*</span>
-                                </div>
-                                <p className={styles.cardDesc}>
-                                    Scoped tokens authenticate WebDAV mounts, rclone, and the 0x40 CLI without exposing your account password or 2FA session.
-                                </p>
-
-                                {createdToken && (
-                                    <div className={styles.tokenRevealBanner}>
-                                        <div className={styles.tokenRevealHeader}>
-                                            <span className={styles.tokenRevealTitle}>
-                                                Token &ldquo;{createdToken.token.name}&rdquo; created
-                                            </span>
-                                            <button
-                                                type="button"
-                                                className={styles.dismissBtn}
-                                                onClick={() => setCreatedToken(null)}
-                                            >
-                                                Dismiss
-                                            </button>
+                                <div className={styles.cardHeader}>
+                                    <div>
+                                        <div className={styles.titleInline}>
+                                            <h3 className={styles.cardTitle}>Personal Access Tokens</h3>
+                                            <code className={styles.monoTag}>0x40_pat_*</code>
                                         </div>
-                                        <p className={styles.tokenRevealWarn}>
-                                            Copy this token now — it won&apos;t be shown again.
+                                        <p className={styles.cardDesc}>
+                                            Scoped tokens authenticate WebDAV mounts, rclone, and the 0x40 CLI without exposing your account password or 2FA session.
                                         </p>
-                                        <div className={styles.secretRow}>
-                                            <code className={styles.secretCode}>{createdToken.raw_token}</code>
+                                    </div>
+                                </div>
+
+                                <div className={styles.cardBody}>
+                                    {createdToken && (
+                                        <div className={styles.tokenRevealBanner}>
+                                            <div className={styles.tokenRevealHeader}>
+                                                <span className={styles.tokenRevealTitle}>
+                                                    Token &ldquo;{createdToken.token.name}&rdquo; created
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    className={styles.dismissBtn}
+                                                    onClick={() => setCreatedToken(null)}
+                                                >
+                                                    Dismiss
+                                                </button>
+                                            </div>
+                                            <p className={styles.tokenRevealWarn}>
+                                                Copy this token now — it won&apos;t be shown again.
+                                            </p>
+                                            <div className={styles.secretRow}>
+                                                <code className={styles.secretCodeReveal}>{createdToken.raw_token}</code>
+                                                <button
+                                                    type="button"
+                                                    className={styles.primaryBtn}
+                                                    onClick={() =>
+                                                        copyText(createdToken.raw_token, 'Personal Access Token')
+                                                    }
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <form className={styles.form} onSubmit={handleCreateToken}>
+                                        <div className={styles.twoCol}>
+                                            <div className={styles.field}>
+                                                <label htmlFor="pat-name">Token Name</label>
+                                                <input
+                                                    id="pat-name"
+                                                    type="text"
+                                                    value={tokenName}
+                                                    onChange={(e) => setTokenName(e.target.value)}
+                                                    placeholder="e.g. MacBook WebDAV, Backup CLI"
+                                                    maxLength={80}
+                                                    required
+                                                />
+                                            </div>
+
+                                            <div className={styles.field}>
+                                                <label htmlFor="pat-expiration">Expiration</label>
+                                                <select
+                                                    id="pat-expiration"
+                                                    value={expiresInDays}
+                                                    onChange={(e) => setExpiresInDays(Number(e.target.value))}
+                                                >
+                                                    {EXPIRATION_OPTIONS.map((opt) => (
+                                                        <option key={opt.value} value={opt.value}>
+                                                            {opt.label}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                        </div>
+
+                                        <div className={styles.field}>
+                                            <label>Scopes</label>
+                                            <div className={styles.scopesGrid}>
+                                                {TOKEN_SCOPES.map(({ scope, description }) => {
+                                                    const checked = selectedScopes.includes(scope);
+                                                    return (
+                                                        <label
+                                                            key={scope}
+                                                            className={`${styles.scopeTile} ${checked ? styles.scopeTileActive : ''}`}
+                                                        >
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={checked}
+                                                                onChange={() => toggleScope(scope)}
+                                                            />
+                                                            <span className={styles.scopeTileBody}>
+                                                                <span className={styles.scopeName}>{scope}</span>
+                                                                <span className={styles.scopeDesc}>{description}</span>
+                                                            </span>
+                                                        </label>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+
+                                        <div className={styles.formActions}>
                                             <button
-                                                type="button"
+                                                type="submit"
                                                 className={styles.primaryBtn}
-                                                onClick={() =>
-                                                    copyText(createdToken.raw_token, 'Personal Access Token')
-                                                }
+                                                disabled={creatingToken}
                                             >
-                                                Copy
+                                                {creatingToken ? 'Generating...' : 'Generate Token'}
                                             </button>
                                         </div>
-                                    </div>
-                                )}
+                                    </form>
+                                </div>
 
-                                <form className={styles.form} onSubmit={handleCreateToken}>
-                                    <div className={styles.twoCol}>
-                                        <div className={styles.field}>
-                                            <label htmlFor="pat-name">Token Name</label>
-                                            <input
-                                                id="pat-name"
-                                                type="text"
-                                                value={tokenName}
-                                                onChange={(e) => setTokenName(e.target.value)}
-                                                placeholder="e.g. MacBook WebDAV, Backup CLI"
-                                                maxLength={80}
-                                                required
-                                            />
-                                        </div>
-
-                                        <div className={styles.field}>
-                                            <label htmlFor="pat-expiration">Expiration</label>
-                                            <select
-                                                id="pat-expiration"
-                                                value={expiresInDays}
-                                                onChange={(e) => setExpiresInDays(Number(e.target.value))}
-                                            >
-                                                {EXPIRATION_OPTIONS.map((opt) => (
-                                                    <option key={opt.value} value={opt.value}>
-                                                        {opt.label}
-                                                    </option>
-                                                ))}
-                                            </select>
-                                        </div>
-                                    </div>
-
-                                    <div className={styles.field}>
-                                        <label>Scopes</label>
-                                        <div className={styles.scopesGrid}>
-                                            {TOKEN_SCOPES.map(({ scope, description }) => {
-                                                const checked = selectedScopes.includes(scope);
-                                                return (
-                                                    <label
-                                                        key={scope}
-                                                        className={`${styles.scopePill} ${checked ? styles.scopePillActive : ''}`}
-                                                    >
-                                                        <input
-                                                            type="checkbox"
-                                                            checked={checked}
-                                                            onChange={() => toggleScope(scope)}
-                                                        />
-                                                        <span className={styles.scopePillBody}>
-                                                            <span className={styles.scopeName}>{scope}</span>
-                                                            <span className={styles.scopeDesc}>{description}</span>
-                                                        </span>
-                                                    </label>
-                                                );
-                                            })}
-                                        </div>
-                                    </div>
-
-                                    <div className={styles.formActions}>
-                                        <button
-                                            type="submit"
-                                            className={styles.primaryBtn}
-                                            disabled={creatingToken}
-                                        >
-                                            {creatingToken ? 'Generating...' : 'Generate Token'}
-                                        </button>
-                                    </div>
-                                </form>
-
-                                <div className={styles.divider} />
-
-                                <div className={styles.tokensListHeader}>
-                                    <h4 className={styles.subTitle}>Active Tokens ({tokens.length})</h4>
+                                <div className={styles.listSubheader}>
+                                    <h4 className={styles.subTitle}>Active Tokens</h4>
+                                    <span className={styles.countTag}>{tokens.length}</span>
                                 </div>
 
                                 {tokensLoading ? (
@@ -1089,23 +1184,24 @@ export default function Settings() {
                                         No active personal access tokens yet. Generate one above to connect via WebDAV or CLI.
                                     </div>
                                 ) : (
-                                    <div className={styles.sessionsList}>
+                                    <div className={styles.flushList}>
                                         {tokens.map((token) => {
                                             const isExpired =
                                                 Boolean(token.expires_at) &&
                                                 new Date(token.expires_at as string).getTime() < Date.now();
                                             return (
-                                                <div key={token.id} className={styles.sessionRow}>
-                                                    <div className={styles.sessionInfo}>
-                                                        <div className={styles.sessionTop}>
-                                                            <span className={styles.sessionDevice}>
+                                                <div key={token.id} className={styles.listRow}>
+                                                    <div className={styles.rowInfo}>
+                                                        <div className={styles.rowTop}>
+                                                            <span className={styles.rowTitle}>
                                                                 {token.name}
                                                             </span>
                                                             <code className={styles.tokenPrefix}>
                                                                 {token.prefix}…
                                                             </code>
                                                             {isExpired && (
-                                                                <span className={`${styles.pill} ${styles.pillDanger}`}>
+                                                                <span className={styles.statusInline}>
+                                                                    <span className={`${styles.dot} ${styles.dotError}`} />
                                                                     Expired
                                                                 </span>
                                                             )}
@@ -1119,21 +1215,21 @@ export default function Settings() {
                                                             ))}
                                                         </div>
 
-                                                        <div className={styles.sessionMeta}>
+                                                        <div className={styles.rowMeta}>
                                                             <span>
                                                                 Last used:{' '}
                                                                 {token.last_used_at
                                                                     ? formatRelativeTime(token.last_used_at)
                                                                     : 'Never'}
                                                             </span>
-                                                            <span>•</span>
+                                                            <span>·</span>
                                                             <span>
                                                                 Expires:{' '}
                                                                 {token.expires_at
                                                                     ? new Date(token.expires_at).toLocaleDateString()
                                                                     : 'Never'}
                                                             </span>
-                                                            <span>•</span>
+                                                            <span>·</span>
                                                             <span>
                                                                 Created {new Date(token.created_at).toLocaleDateString()}
                                                             </span>
@@ -1142,7 +1238,7 @@ export default function Settings() {
 
                                                     <button
                                                         type="button"
-                                                        className={styles.revokeBtn}
+                                                        className={styles.revokeGhostBtn}
                                                         onClick={() => handleRevokeToken(token)}
                                                         disabled={revokingTokenId !== null}
                                                     >

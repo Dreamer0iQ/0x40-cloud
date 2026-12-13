@@ -295,14 +295,13 @@ export default function Images() {
                 <div className={styles.container}>
                     <div className={styles.galleryHeader}>
                         <div className={styles.galleryTitleGroup}>
-                            <h1>Images</h1>
+                            <h1>Photos</h1>
                             {!photosLoading && (
                                 <span className={styles.totalBadge}>
                                     {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
                                 </span>
                             )}
                         </div>
-                        <span className={styles.pasteHint}>Ctrl+V to paste & upload</span>
                     </div>
 
                     {photosLoading ? (

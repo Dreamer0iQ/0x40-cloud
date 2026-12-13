@@ -145,8 +145,10 @@ export default function VersionHistoryModal({
             <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
-                        <span className={styles.typeBadge}>History</span>
-                        <h2 title={file.original_name}>{file.original_name}</h2>
+                        <h2>Version history</h2>
+                        <p className={styles.subtitle} title={file.original_name}>
+                            {file.original_name}
+                        </p>
                     </div>
                     <button
                         type="button"
@@ -154,7 +156,7 @@ export default function VersionHistoryModal({
                         onClick={onClose}
                         aria-label="Close"
                     >
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -162,13 +164,18 @@ export default function VersionHistoryModal({
 
                 <div className={styles.currentBox}>
                     <div className={styles.currentTop}>
-                        <span className={styles.currentPill}>Current</span>
+                        <span className={styles.currentStatus}>
+                            <span className={styles.currentDot} aria-hidden="true" />
+                            <span>Current</span>
+                        </span>
                         <span className={styles.currentDate}>
                             Updated {new Date(current?.updated_at || file.updated_at).toLocaleString()}
                         </span>
                     </div>
                     <div className={styles.currentMeta}>
-                        <span>{fileService.formatFileSize(current?.size ?? file.size)}</span>
+                        <span className={styles.monoSize}>
+                            {fileService.formatFileSize(current?.size ?? file.size)}
+                        </span>
                         <span className={styles.dot}>·</span>
                         <code className={styles.sha} title={current?.sha256 || file.sha256}>
                             sha256:{shortHash(current?.sha256 || file.sha256)}
@@ -197,7 +204,7 @@ export default function VersionHistoryModal({
                         </div>
                     ) : versions.length === 0 ? (
                         <div className={styles.stateBox}>
-                            <p>No previous snapshots yet.</p>
+                            <p>No previous snapshots yet</p>
                             <span>Overwriting this file automatically preserves prior versions here.</span>
                         </div>
                     ) : (
@@ -217,7 +224,9 @@ export default function VersionHistoryModal({
                                                 </span>
                                             </div>
                                             <div className={styles.versionMeta}>
-                                                <span>{fileService.formatFileSize(version.size)}</span>
+                                                <span className={styles.monoSize}>
+                                                    {fileService.formatFileSize(version.size)}
+                                                </span>
                                                 <span className={styles.dot}>·</span>
                                                 <code className={styles.sha} title={version.sha256}>
                                                     sha256:{shortHash(version.sha256)}
@@ -267,3 +276,4 @@ export default function VersionHistoryModal({
         </div>
     );
 }
+

@@ -1,69 +1,66 @@
 .toastContainer {
     position: fixed;
-    bottom: 24px;
-    right: 24px;
+    bottom: 20px;
+    right: 20px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
     z-index: 9999;
     pointer-events: none;
 }
 
 .toast {
     pointer-events: auto;
-    min-width: 300px;
-    max-width: 440px;
-    background: rgba(24, 24, 24, 0.92);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 12px;
-    padding: 14px 16px;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+    min-width: 280px;
+    max-width: 400px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    padding: 12px 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
     display: flex;
     align-items: flex-start;
-    gap: 12px;
-    animation: slideIn 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    transition: all 0.3s ease;
-    color: white;
+    gap: 10px;
+    animation: slideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    color: var(--text-primary);
 
     &.success {
-        border-left: 4px solid #10B981;
+        border-color: rgba(48, 164, 108, 0.32);
     }
 
     &.error {
-        border-left: 4px solid #EF4444;
+        border-color: rgba(229, 72, 77, 0.35);
     }
 
     &.info {
-        border-left: 4px solid #3B82F6;
+        border-color: var(--border-secondary);
     }
 
     &.warning {
-        border-left: 4px solid #F59E0B;
+        border-color: rgba(245, 158, 11, 0.35);
     }
 }
 
 .icon {
     flex-shrink: 0;
-    width: 20px;
-    height: 20px;
+    width: 17px;
+    height: 17px;
     margin-top: 2px;
 
     &.success {
-        color: #10B981;
+        color: var(--accent-success);
     }
 
     &.error {
-        color: #EF4444;
+        color: var(--accent-error);
     }
 
     &.info {
-        color: #3B82F6;
+        color: var(--accent-primary);
     }
 
     &.warning {
-        color: #F59E0B;
+        color: #E5A00D;
     }
 }
 
@@ -73,41 +70,42 @@
 
     .title {
         font-weight: 600;
-        font-size: 14px;
-        margin-bottom: 4px;
-        color: #fff;
+        font-size: 13px;
+        margin-bottom: 2px;
+        color: var(--text-primary);
     }
 
     .message {
-        font-size: 13px;
-        color: rgba(255, 255, 255, 0.82);
-        line-height: 1.4;
+        font-size: 12.5px;
+        color: var(--text-secondary);
+        line-height: 1.45;
         word-break: break-word;
     }
 }
 
 .actionBtn {
-    margin-top: 10px;
+    margin-top: 8px;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    border: 1px solid rgba(0, 96, 255, 0.45);
-    background: rgba(0, 96, 255, 0.22);
-    color: #ffffff;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.2s, border-color 0.2s, opacity 0.2s;
+    transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 
     &:hover:not(:disabled) {
-        background: var(--accent-primary);
-        border-color: var(--accent-primary);
+        background: var(--btn-primary-bg);
+        color: var(--btn-primary-text);
+        border-color: transparent;
     }
 
     &:disabled {
-        opacity: 0.6;
+        opacity: 0.55;
         cursor: wait;
     }
 }
@@ -115,26 +113,26 @@
 .closeBtn {
     background: none;
     border: none;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--text-tertiary);
     cursor: pointer;
-    padding: 4px;
-    border-radius: 4px;
-    transition: all 0.2s;
+    padding: 3px;
+    border-radius: 5px;
+    transition: background-color 0.14s ease, color 0.14s ease;
 
     &:hover {
-        color: #fff;
-        background: rgba(255, 255, 255, 0.1);
+        color: var(--text-primary);
+        background: var(--bg-hover);
     }
 }
 
 @keyframes slideIn {
     from {
-        transform: translateX(100%);
+        transform: translateY(8px);
         opacity: 0;
     }
 
     to {
-        transform: translateX(0);
+        transform: translateY(0);
         opacity: 1;
     }
 }

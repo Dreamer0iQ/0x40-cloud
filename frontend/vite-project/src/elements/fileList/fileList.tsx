@@ -462,7 +462,7 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
               ? 'Deleted files will appear here'
               : mode === 'favourites'
                 ? 'Star files or folders to find them quickly here'
-                : 'Upload your first file using the buttons on the right'}
+                : 'Upload your first file using the Upload button above or drag & drop here'}
           </span>
         </div>
       </div>
@@ -470,10 +470,26 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
   }
 
   const hasSelection = selectedIds.size > 0;
+  const formatShortDate = (dateStr?: string) => {
+    if (!dateStr) return '—';
+    const d = new Date(dateStr);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  };
 
   return (
     <div className={styles.fileList}>
       <div className={`${styles.table} ${hasSelection ? styles.selectionActive : ''}`}>
+        <div className={styles.tableHeader}>
+          <div className={styles.colNameHeader}>
+            <span className={styles.checkboxSpacer} />
+            <span>Name</span>
+          </div>
+          <div className={styles.colModified}>Modified</div>
+          <div className={styles.colSize}>Size</div>
+          <div className={styles.colActions} />
+        </div>
+
         {/* Folders */}
         {folders.map((folder) => {
           const isRenaming = renamingKey === `folder:${folder.original_name}`;
@@ -491,8 +507,8 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
               >
                 <div className={styles.checkboxSpacer} />
                 <div className={`${styles.fileIcon} ${styles.folderIcon}`}>
-                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M3 7C3 5.89543 3.89543 5 5 5H9L11 7H19C20.1046 7 21 7.89543 21 9V17C21 18.1046 20.1046 19 19 19H5C3.89543 19 3 18.1046 3 17V7Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+                    <path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.172a2 2 0 0 1 1.414.586l1.328 1.328A1 1 0 0 0 12.621 6.2H19a2.5 2.5 0 0 1 2.5 2.5v8.8A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11Z" />
                   </svg>
                 </div>
                 <div className={styles.fileName}>
@@ -522,11 +538,13 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                   ) : (
                     <>
                       <span className={styles.name}>{folder.original_name}</span>
-                      <span className={styles.meta}>Folder</span>
+                      <span className={styles.mobileMeta}>Folder</span>
                     </>
                   )}
                 </div>
               </div>
+              <div className={styles.cellModified}>{formatShortDate(folder.updated_at || folder.created_at)}</div>
+              <div className={styles.cellSize}>—</div>
               <div className={styles.fileActions}>
                 <button onClick={() => handleDownloadFolder(folder)} title="Download Zip">
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -564,8 +582,8 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                   title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
                   className={folder.is_starred ? styles.starred : ''}
                 >
-                  <svg width="20" height="20" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M30 7.5L35.0892 20.4038C35.559 21.595 35.7938 22.1905 36.1535 22.6927C36.4723 23.1379 36.862 23.5277 37.3073 23.8465C37.8095 24.2061 38.405 24.441 39.5963 24.9108L52.5 30L39.5963 35.0892C38.405 35.559 37.8095 35.7938 37.3073 36.1535C36.862 36.4723 36.4723 36.862 36.1535 37.3073C35.7938 37.8095 35.559 38.405 35.0892 39.5963L30 52.5L24.9108 39.5963C24.441 38.405 24.2061 37.8095 23.8465 37.3073C23.5277 36.862 23.1379 36.4723 22.6927 36.1535C22.1905 35.7938 21.595 35.559 20.4038 35.0892L7.5 30L20.4038 24.9108C21.595 24.441 22.1905 24.2061 22.6927 23.8465C23.1379 23.5277 23.5277 23.1379 23.8465 22.6927C24.2061 22.1905 24.441 21.595 24.9108 20.4038L30 7.5Z" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                   </svg>
                 </button>
               </div>
@@ -635,24 +653,25 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                         {file.is_e2ee && (
                           <span
                             className={styles.e2eeBadge}
-                            title="Encrypted with offline X25519 + ML-KEM-768 key — decrypt locally with 0x40 CLI"
+                            title={
+                              file.pq_key_fingerprint
+                                ? `Offline X25519 + ML-KEM-768 encrypted (fp: ${file.pq_key_fingerprint})`
+                                : 'Encrypted with offline X25519 + ML-KEM-768 key'
+                            }
                           >
-                            PQ E2EE
+                            E2EE
                           </span>
                         )}
                       </div>
-                      <span className={styles.meta}>
-                        <span>{fileService.formatFileSize(file.size)} • {new Date(file.created_at).toLocaleDateString()}</span>
-                        {file.is_e2ee && file.pq_key_fingerprint && (
-                          <span className={styles.fpText} title={`Recipient PQ key fingerprint: ${file.pq_key_fingerprint}`}>
-                            • fp:{file.pq_key_fingerprint}
-                          </span>
-                        )}
+                      <span className={styles.mobileMeta}>
+                        {fileService.formatFileSize(file.size)} · {formatShortDate(file.updated_at || file.created_at)}
                       </span>
                     </>
                   )}
                 </div>
               </div>
+              <div className={styles.cellModified}>{formatShortDate(file.updated_at || file.created_at)}</div>
+              <div className={styles.cellSize}>{fileService.formatFileSize(file.size)}</div>
               <div className={styles.fileActions}>
                 {mode === 'trash' ? (
                   <>
@@ -664,10 +683,10 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                     </button>
                     <button onClick={() => handleDelete(file)} title="Delete Permanently" className={styles.danger}>
                       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M3 6H5H21" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M8 6V4C8 3.46957 8.21071 2.96086 8.58579 2.58579C8.96086 2.21071 9.46957 2 10 2H14C14.5304 2 15.0391 2.21071 15.4142 2.58579C15.7893 2.96086 16 3.46957 16 4V6M19 6V20C19 20.5304 18.7893 21.0391 18.4142 21.4142C18.0391 21.7893 17.5304 22 17 22H7C6.46957 22 5.96086 21.7893 5.58579 21.4142C5.21071 21.0391 5 20.5304 5 20V6H19Z" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M10 11L14 15" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M14 11L10 15" stroke="#EF4444" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        <path d="M3 6H5H21" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        <path d="M8 6V4C8 3.46957 8.21071 2.96086 8.58579 2.58579C8.96086 2.21071 9.46957 2 10 2H14C14.5304 2 15.0391 2.21071 15.4142 2.58579C15.7893 2.96086 16 3.46957 16 4V6M19 6V20C19 20.5304 18.7893 21.0391 18.4142 21.4142C18.0391 21.7893 17.5304 22 17 22H7C6.46957 22 5.96086 21.7893 5.58579 21.4142C5.21071 21.0391 5 20.5304 5 20V6H19Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        <path d="M10 11L14 15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        <path d="M14 11L10 15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                       </svg>
                     </button>
                   </>
@@ -710,8 +729,8 @@ export default function FileList({ refreshTrigger, currentPath = '/', mode = 'st
                       title={file.is_starred ? 'Remove from favorites' : 'Add to favorites'}
                       className={file.is_starred ? styles.starred : ''}
                     >
-                      <svg width="20" height="20" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M30 7.5L35.0892 20.4038C35.559 21.595 35.7938 22.1905 36.1535 22.6927C36.4723 23.1379 36.862 23.5277 37.3073 23.8465C37.8095 24.2061 38.405 24.441 39.5963 24.9108L52.5 30L39.5963 35.0892C38.405 35.559 37.8095 35.7938 37.3073 36.1535C36.862 36.4723 36.4723 36.862 36.1535 37.3073C35.7938 37.8095 35.559 38.405 35.0892 39.5963L30 52.5L24.9108 39.5963C24.441 38.405 24.2061 37.8095 23.8465 37.3073C23.5277 36.862 23.1379 36.4723 22.6927 36.1535C22.1905 35.7938 21.595 35.559 20.4038 35.0892L7.5 30L20.4038 24.9108C21.595 24.441 22.1905 24.2061 22.6927 23.8465C23.1379 23.5277 23.5277 23.1379 23.8465 22.6927C24.2061 22.1905 24.441 21.595 24.9108 20.4038L30 7.5Z" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill={file.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                       </svg>
                     </button>
                   </>

@@ -128,11 +128,11 @@
 }
 
 .activeBtn {
-    background: rgba(0, 96, 255, 0.24);
+    background: rgba(255, 255, 255, 0.14);
     color: #ffffff;
 
     &:hover:not(:disabled) {
-        background: rgba(0, 96, 255, 0.35);
+        background: rgba(255, 255, 255, 0.2);
     }
 }
 

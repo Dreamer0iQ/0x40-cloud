@@ -457,64 +457,63 @@ export default function Admin() {
             <ToolBar>
                 <SearchBar />
                 <div className={styles.container}>
-                    <div className={styles.pageHeader}>
-                        <div>
-                            <h1>Admin Panel</h1>
-                            <p>Monitor cloud storage, configure policies, manage users, and maintain cryptography.</p>
-                        </div>
-                        <div className={styles.tabSwitcher} role="tablist" aria-label="Admin sections">
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={activeTab === 'overview'}
-                                className={`${styles.tabBtn} ${activeTab === 'overview' ? styles.tabActive : ''}`}
-                                onClick={() => setActiveTab('overview')}
-                            >
-                                Overview &amp; Users
-                            </button>
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={activeTab === 'crypto'}
-                                className={`${styles.tabBtn} ${activeTab === 'crypto' ? styles.tabActive : ''}`}
-                                onClick={() => setActiveTab('crypto')}
-                            >
-                                Crypto &amp; Maintenance
-                            </button>
-                        </div>
+                    <header className={styles.pageHeader}>
+                        <h1>Admin Panel</h1>
+                        <p>Monitor cloud storage, configure policies, manage users, and maintain cryptography.</p>
+                    </header>
+
+                    <div className={styles.tabs} role="tablist" aria-label="Admin sections">
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'overview'}
+                            className={`${styles.tabBtn} ${activeTab === 'overview' ? styles.tabActive : ''}`}
+                            onClick={() => setActiveTab('overview')}
+                        >
+                            Overview &amp; Users
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeTab === 'crypto'}
+                            className={`${styles.tabBtn} ${activeTab === 'crypto' ? styles.tabActive : ''}`}
+                            onClick={() => setActiveTab('crypto')}
+                        >
+                            Crypto &amp; Maintenance
+                        </button>
                     </div>
 
                     {activeTab === 'overview' ? (
-                        <>
-                            {/* Overview Cards */}
+                        <div className={styles.stack}>
+                            {/* Summary Strip */}
                             {stats && (
-                                <div className={styles.metricsGrid}>
-                                    <div className={styles.metricCard}>
-                                        <span className={styles.metricLabel}>Total Users</span>
-                                        <span className={styles.metricValue}>{stats.total_users}</span>
-                                        <span className={styles.metricSub}>{stats.active_users} active</span>
+                                <div className={styles.summaryStrip}>
+                                    <div className={styles.summaryCell}>
+                                        <span className={styles.summaryLabel}>Total Users</span>
+                                        <span className={styles.summaryValue}>{stats.total_users}</span>
+                                        <span className={styles.summarySub}>{stats.active_users} active</span>
                                     </div>
-                                    <div className={styles.metricCard}>
-                                        <span className={styles.metricLabel}>Total Files</span>
-                                        <span className={styles.metricValue}>{stats.total_files}</span>
-                                        <span className={styles.metricSub}>Across all accounts</span>
+                                    <div className={styles.summaryCell}>
+                                        <span className={styles.summaryLabel}>Total Files</span>
+                                        <span className={styles.summaryValue}>{stats.total_files}</span>
+                                        <span className={styles.summarySub}>Across all accounts</span>
                                     </div>
-                                    <div className={styles.metricCard}>
-                                        <span className={styles.metricLabel}>Storage Used</span>
-                                        <span className={styles.metricValue}>
+                                    <div className={styles.summaryCell}>
+                                        <span className={styles.summaryLabel}>Storage Used</span>
+                                        <span className={styles.summaryValue}>
                                             {fileService.formatFileSize(stats.total_used_bytes)}
                                         </span>
-                                        <span className={styles.metricSub}>Plaintext footprint</span>
+                                        <span className={styles.summarySub}>Plaintext footprint</span>
                                     </div>
-                                    <div className={styles.metricCard}>
-                                        <span className={styles.metricLabel}>Storage Backend</span>
-                                        <span className={styles.metricValue}>{storageBackendName}</span>
-                                        <span className={styles.metricSub} title={diskSub}>{diskSub}</span>
+                                    <div className={styles.summaryCell}>
+                                        <span className={styles.summaryLabel}>Storage Backend</span>
+                                        <span className={styles.summaryValue}>{storageBackendName}</span>
+                                        <span className={styles.summarySub} title={diskSub}>{diskSub}</span>
                                     </div>
                                 </div>
                             )}
 
-                            {/* Cloud Settings Card */}
+                            {/* Cloud Settings */}
                             {settings && (
                                 <section className={styles.card}>
                                     <div className={styles.cardHeader}>
@@ -524,68 +523,70 @@ export default function Admin() {
                                         </div>
                                     </div>
 
-                                    <form className={styles.settingsForm} onSubmit={handleSaveSettings}>
-                                        <div className={styles.settingsGrid}>
-                                            <div className={styles.field}>
-                                                <label htmlFor="default-quota">Default User Quota (GB)</label>
-                                                <input
-                                                    id="default-quota"
-                                                    type="number"
-                                                    step="0.5"
-                                                    min="0.1"
-                                                    value={defaultQuotaGB}
-                                                    onChange={(e) => setDefaultQuotaGB(e.target.value)}
-                                                    required
-                                                />
+                                    <form onSubmit={handleSaveSettings}>
+                                        <div className={styles.cardBody}>
+                                            <div className={styles.settingsGrid}>
+                                                <div className={styles.field}>
+                                                    <label htmlFor="default-quota">Default User Quota (GB)</label>
+                                                    <input
+                                                        id="default-quota"
+                                                        type="number"
+                                                        step="0.5"
+                                                        min="0.1"
+                                                        value={defaultQuotaGB}
+                                                        onChange={(e) => setDefaultQuotaGB(e.target.value)}
+                                                        required
+                                                    />
+                                                </div>
+
+                                                <div className={styles.field}>
+                                                    <label htmlFor="max-upload">Max Upload Size (GB)</label>
+                                                    <input
+                                                        id="max-upload"
+                                                        type="number"
+                                                        step="0.5"
+                                                        min="0.1"
+                                                        value={maxUploadGB}
+                                                        onChange={(e) => setMaxUploadGB(e.target.value)}
+                                                        required
+                                                    />
+                                                </div>
+
+                                                <div className={styles.field}>
+                                                    <label htmlFor="trash-retention">
+                                                        Trash Retention Days <span className={styles.fieldHint}>(0 = disabled)</span>
+                                                    </label>
+                                                    <input
+                                                        id="trash-retention"
+                                                        type="number"
+                                                        step="1"
+                                                        min="0"
+                                                        value={trashRetentionDays}
+                                                        onChange={(e) => setTrashRetentionDays(e.target.value)}
+                                                        required
+                                                    />
+                                                </div>
+
+                                                <div className={styles.field}>
+                                                    <label htmlFor="max-versions">
+                                                        Max Versions per File <span className={styles.fieldHint}>(0 = disabled)</span>
+                                                    </label>
+                                                    <input
+                                                        id="max-versions"
+                                                        type="number"
+                                                        step="1"
+                                                        min="0"
+                                                        value={maxVersionsPerFile}
+                                                        onChange={(e) => setMaxVersionsPerFile(e.target.value)}
+                                                        required
+                                                    />
+                                                </div>
                                             </div>
 
-                                            <div className={styles.field}>
-                                                <label htmlFor="max-upload">Max Upload Size (GB)</label>
-                                                <input
-                                                    id="max-upload"
-                                                    type="number"
-                                                    step="0.5"
-                                                    min="0.1"
-                                                    value={maxUploadGB}
-                                                    onChange={(e) => setMaxUploadGB(e.target.value)}
-                                                    required
-                                                />
-                                            </div>
-
-                                            <div className={styles.field}>
-                                                <label htmlFor="trash-retention">
-                                                    Trash Retention Days <span className={styles.fieldHint}>(0 = disabled)</span>
-                                                </label>
-                                                <input
-                                                    id="trash-retention"
-                                                    type="number"
-                                                    step="1"
-                                                    min="0"
-                                                    value={trashRetentionDays}
-                                                    onChange={(e) => setTrashRetentionDays(e.target.value)}
-                                                    required
-                                                />
-                                            </div>
-
-                                            <div className={styles.field}>
-                                                <label htmlFor="max-versions">
-                                                    Max Versions per File <span className={styles.fieldHint}>(0 = disabled)</span>
-                                                </label>
-                                                <input
-                                                    id="max-versions"
-                                                    type="number"
-                                                    step="1"
-                                                    min="0"
-                                                    value={maxVersionsPerFile}
-                                                    onChange={(e) => setMaxVersionsPerFile(e.target.value)}
-                                                    required
-                                                />
-                                            </div>
-
-                                            <label className={styles.toggleBox}>
+                                            <label className={styles.toggleRow}>
                                                 <div className={styles.toggleInfo}>
                                                     <span className={styles.toggleTitle}>Disable Registration</span>
-                                                    <span className={styles.toggleDesc}>Block new public sign-ups</span>
+                                                    <span className={styles.toggleDesc}>Block new public sign-ups across the instance</span>
                                                 </div>
                                                 <input
                                                     type="checkbox"
@@ -597,7 +598,7 @@ export default function Admin() {
                                             </label>
                                         </div>
 
-                                        <div className={styles.settingsActions}>
+                                        <div className={styles.cardFooter}>
                                             <button type="submit" className={styles.primaryBtn} disabled={savingSettings}>
                                                 {savingSettings ? 'Saving...' : 'Save Settings'}
                                             </button>
@@ -606,11 +607,14 @@ export default function Admin() {
                                 </section>
                             )}
 
-                            {/* Users Table Card */}
+                            {/* Users Table */}
                             <section className={styles.card}>
                                 <div className={styles.cardHeader}>
                                     <div>
-                                        <h2>Users ({users.length})</h2>
+                                        <div className={styles.titleInline}>
+                                            <h2>Users</h2>
+                                            <span className={styles.countTag}>{users.length}</span>
+                                        </div>
                                         <p>Manage roles, custom storage quotas, and account status.</p>
                                     </div>
                                     <input
@@ -631,7 +635,7 @@ export default function Admin() {
                                                 <th>2FA</th>
                                                 <th>Storage</th>
                                                 <th>Status</th>
-                                                <th>Actions</th>
+                                                <th className={styles.alignRight}>Actions</th>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -650,7 +654,7 @@ export default function Admin() {
                                                             <div className={styles.userCell}>
                                                                 <span className={styles.userName}>
                                                                     {u.username}
-                                                                    {isSelf && <span className={styles.youTag}>you</span>}
+                                                                    {isSelf && <span className={styles.microTag}>you</span>}
                                                                 </span>
                                                                 <span className={styles.userEmail}>{u.email}</span>
                                                             </div>
@@ -667,7 +671,12 @@ export default function Admin() {
                                                             </select>
                                                         </td>
                                                         <td>
-                                                            <span className={`${styles.pill} ${u.totp_enabled ? styles.pillSuccess : ''}`}>
+                                                            <span
+                                                                className={`${styles.statusInline} ${!u.totp_enabled ? styles.statusMuted : ''}`}
+                                                            >
+                                                                <span
+                                                                    className={`${styles.dot} ${u.totp_enabled ? styles.dotSuccess : styles.dotHollow}`}
+                                                                />
                                                                 {u.totp_enabled ? 'Enabled' : 'Off'}
                                                             </span>
                                                         </td>
@@ -676,7 +685,9 @@ export default function Admin() {
                                                                 <div className={styles.quotaText}>
                                                                     <span>{fileService.formatFileSize(u.used_bytes)}</span>
                                                                     <span className={styles.quotaSep}>/</span>
-                                                                    <span>{fileService.formatFileSize(u.effective_limit)}</span>
+                                                                    <span className={styles.quotaLimit}>
+                                                                        {fileService.formatFileSize(u.effective_limit)}
+                                                                    </span>
                                                                 </div>
                                                                 <div className={styles.miniBar}>
                                                                     <div
@@ -686,22 +697,25 @@ export default function Admin() {
                                                                 </div>
                                                                 <span className={styles.quotaFiles}>
                                                                     {u.file_count} file{u.file_count !== 1 ? 's' : ''}
-                                                                    {u.storage_limit > 0 ? ' • Custom quota' : ''}
+                                                                    {u.storage_limit > 0 ? ' · Custom quota' : ''}
                                                                 </span>
                                                             </div>
                                                         </td>
                                                         <td>
                                                             <button
                                                                 type="button"
-                                                                className={`${styles.statusToggle} ${u.is_active ? styles.statusActive : styles.statusInactive}`}
+                                                                className={`${styles.statusToggle} ${!u.is_active ? styles.statusMuted : ''}`}
                                                                 onClick={() => handleToggleActive(u)}
                                                                 disabled={isSelf || isBusy}
                                                                 title={isSelf ? 'Cannot deactivate yourself' : 'Toggle active status'}
                                                             >
+                                                                <span
+                                                                    className={`${styles.dot} ${u.is_active ? styles.dotSuccess : styles.dotError}`}
+                                                                />
                                                                 {u.is_active ? 'Active' : 'Disabled'}
                                                             </button>
                                                         </td>
-                                                        <td>
+                                                        <td className={styles.alignRight}>
                                                             {isEditingQuota ? (
                                                                 <div className={styles.inlineQuotaEdit}>
                                                                     <input
@@ -710,7 +724,7 @@ export default function Admin() {
                                                                         min="0"
                                                                         value={editingQuotaGB}
                                                                         onChange={(e) => setEditingQuotaGB(e.target.value)}
-                                                                        placeholder="GB (0=default)"
+                                                                        placeholder="GB"
                                                                         title="Quota in GB (0 = system default)"
                                                                     />
                                                                     <button
@@ -725,6 +739,7 @@ export default function Admin() {
                                                                         type="button"
                                                                         className={styles.smallSecondaryBtn}
                                                                         onClick={() => setEditingQuotaUserId(null)}
+                                                                        aria-label="Cancel quota edit"
                                                                     >
                                                                         ✕
                                                                     </button>
@@ -742,7 +757,7 @@ export default function Admin() {
                                                                     {!isSelf && (
                                                                         <button
                                                                             type="button"
-                                                                            className={styles.smallDangerBtn}
+                                                                            className={styles.dangerGhostBtn}
                                                                             onClick={() => handleDeleteUser(u)}
                                                                             disabled={isBusy}
                                                                         >
@@ -766,9 +781,9 @@ export default function Admin() {
                                     </table>
                                 </div>
                             </section>
-                        </>
+                        </div>
                     ) : (
-                        <div className={styles.cryptoStack}>
+                        <div className={styles.stack}>
                             {cryptoLoading && !cryptoStatus ? (
                                 <section className={styles.card}>
                                     <div className={styles.stateNote}>Loading cryptographic posture...</div>
@@ -804,85 +819,92 @@ export default function Admin() {
                                             onClick={() => void handleRotateKEK()}
                                             disabled={rotatingKek}
                                         >
-                                            {rotatingKek ? 'Rotating...' : 'Rotate Active File KEK (O(1))'}
+                                            {rotatingKek ? 'Rotating...' : 'Rotate File KEK'}
                                         </button>
                                     </div>
 
-                                    <div className={styles.postureGrid}>
-                                        <div className={styles.postureItem}>
-                                            <span className={styles.metricLabel}>Active File KEK</span>
-                                            <span className={styles.postureValueMono}>
-                                                KEK #{cryptoStatus.active_kek_id}
-                                            </span>
-                                            <span className={styles.metricSub}>
-                                                {cryptoStatus.total_kek_versions} total version
-                                                {cryptoStatus.total_kek_versions === 1 ? '' : 's'}
-                                            </span>
+                                    <dl className={styles.specList}>
+                                        <div className={styles.specRow}>
+                                            <dt>
+                                                <span className={styles.specKey}>Active File KEK</span>
+                                                <span className={styles.specHint}>
+                                                    {cryptoStatus.total_kek_versions} total version
+                                                    {cryptoStatus.total_kek_versions === 1 ? '' : 's'}
+                                                </span>
+                                            </dt>
+                                            <dd className={styles.specMono}>KEK #{cryptoStatus.active_kek_id}</dd>
                                         </div>
-                                        <div className={styles.postureItem}>
-                                            <span className={styles.metricLabel}>At-Rest Cipher</span>
-                                            <span className={styles.postureValueMono}>
-                                                {cryptoStatus.at_rest_cipher}
-                                            </span>
-                                            <span className={styles.metricSub}>Per-file DEK envelope</span>
+                                        <div className={styles.specRow}>
+                                            <dt>
+                                                <span className={styles.specKey}>At-Rest Encryption</span>
+                                                <span className={styles.specHint}>Per-file DEK envelope</span>
+                                            </dt>
+                                            <dd className={styles.specMono}>{cryptoStatus.at_rest_cipher}</dd>
                                         </div>
-                                        <div className={styles.postureItem}>
-                                            <span className={styles.metricLabel}>TLS PQC Group</span>
-                                            <span className={styles.postureValueMono}>
-                                                {cryptoStatus.tls_pqc_group}
-                                            </span>
-                                            <span className={styles.metricSub}>Transport key exchange</span>
+                                        <div className={styles.specRow}>
+                                            <dt>
+                                                <span className={styles.specKey}>Transport TLS</span>
+                                                <span className={styles.specHint}>Transport key exchange</span>
+                                            </dt>
+                                            <dd className={styles.specMono}>{cryptoStatus.tls_pqc_group}</dd>
                                         </div>
-                                        <div className={styles.postureItem}>
-                                            <span className={styles.metricLabel}>Hybrid KEM</span>
-                                            <span className={styles.postureValueMono}>
-                                                {cryptoStatus.hybrid_kem}
-                                            </span>
-                                            <span className={styles.metricSub}>Offline PQ Drop-Box &amp; rescue</span>
+                                        <div className={styles.specRow}>
+                                            <dt>
+                                                <span className={styles.specKey}>Hybrid KEM</span>
+                                                <span className={styles.specHint}>Offline PQ Drop-Box &amp; rescue</span>
+                                            </dt>
+                                            <dd className={styles.specMono}>{cryptoStatus.hybrid_kem}</dd>
                                         </div>
-                                    </div>
+                                    </dl>
 
-                                    <div className={styles.tableWrapper}>
-                                        <table className={styles.compactTable}>
-                                            <thead>
-                                                <tr>
-                                                    <th>KEK Epoch</th>
-                                                    <th>Status</th>
-                                                    <th>Created</th>
-                                                    <th>Rotated</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {(cryptoStatus.kek_versions || []).map((k) => (
-                                                    <tr key={k.kek_id}>
-                                                        <td>
-                                                            <code className={styles.monoInline}>#{k.kek_id}</code>
-                                                        </td>
-                                                        <td>
-                                                            <span
-                                                                className={`${styles.pill} ${k.is_active ? styles.pillSuccess : ''}`}
-                                                            >
-                                                                {k.is_active ? 'Active' : 'Retired'}
-                                                            </span>
-                                                        </td>
-                                                        <td>{new Date(k.created_at).toLocaleString()}</td>
-                                                        <td>
-                                                            {k.rotated_at
-                                                                ? new Date(k.rotated_at).toLocaleString()
-                                                                : '—'}
-                                                        </td>
-                                                    </tr>
-                                                ))}
-                                                {(!cryptoStatus.kek_versions ||
-                                                    cryptoStatus.kek_versions.length === 0) && (
+                                    <div className={styles.tableSectionDivider}>
+                                        <div className={styles.tableWrapper}>
+                                            <table className={styles.compactTable}>
+                                                <thead>
                                                     <tr>
-                                                        <td colSpan={4} className={styles.emptyTable}>
-                                                            No KEK epochs recorded yet.
-                                                        </td>
+                                                        <th>Epoch</th>
+                                                        <th>Status</th>
+                                                        <th>Created</th>
+                                                        <th>Rotated</th>
                                                     </tr>
-                                                )}
-                                            </tbody>
-                                        </table>
+                                                </thead>
+                                                <tbody>
+                                                    {(cryptoStatus.kek_versions || []).map((k) => (
+                                                        <tr key={k.kek_id}>
+                                                            <td>
+                                                                <code className={styles.monoInline}>#{k.kek_id}</code>
+                                                            </td>
+                                                            <td>
+                                                                <span
+                                                                    className={`${styles.statusInline} ${!k.is_active ? styles.statusMuted : ''}`}
+                                                                >
+                                                                    <span
+                                                                        className={`${styles.dot} ${k.is_active ? styles.dotSuccess : styles.dotHollow}`}
+                                                                    />
+                                                                    {k.is_active ? 'Active' : 'Retired'}
+                                                                </span>
+                                                            </td>
+                                                            <td className={styles.tabularCell}>
+                                                                {new Date(k.created_at).toLocaleString()}
+                                                            </td>
+                                                            <td className={styles.tabularCell}>
+                                                                {k.rotated_at
+                                                                    ? new Date(k.rotated_at).toLocaleString()
+                                                                    : '—'}
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                    {(!cryptoStatus.kek_versions ||
+                                                        cryptoStatus.kek_versions.length === 0) && (
+                                                        <tr>
+                                                            <td colSpan={4} className={styles.emptyTable}>
+                                                                No KEK epochs recorded yet.
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </tbody>
+                                            </table>
+                                        </div>
                                     </div>
                                 </section>
                             )}
@@ -894,10 +916,13 @@ export default function Admin() {
                                         <div>
                                             <div className={styles.titleInline}>
                                                 <h2>PQ Disaster Recovery</h2>
-                                                <code className={styles.monoBadge}>_0x40/manifest.enc</code>
+                                                <code className={styles.monoTag}>_0x40/manifest.enc</code>
                                                 <span
-                                                    className={`${styles.pill} ${cryptoStatus.pq_recovery_configured ? styles.pillSuccess : ''}`}
+                                                    className={`${styles.statusInline} ${!cryptoStatus.pq_recovery_configured ? styles.statusMuted : ''}`}
                                                 >
+                                                    <span
+                                                        className={`${styles.dot} ${cryptoStatus.pq_recovery_configured ? styles.dotSuccess : styles.dotHollow}`}
+                                                    />
                                                     {cryptoStatus.pq_recovery_configured
                                                         ? 'Configured'
                                                         : 'Not configured'}
@@ -914,30 +939,28 @@ export default function Admin() {
                                             onClick={() => void handleSyncManifest()}
                                             disabled={!cryptoStatus.pq_recovery_configured || syncingManifest}
                                         >
-                                            {syncingManifest
-                                                ? 'Syncing Manifest...'
-                                                : 'Sync Encrypted Manifest Now'}
+                                            {syncingManifest ? 'Syncing...' : 'Sync Manifest'}
                                         </button>
                                     </div>
 
-                                    <div className={styles.statusStrip}>
-                                        <div className={styles.statusCell}>
-                                            <span className={styles.statusLabel}>Key Fingerprint</span>
-                                            <code className={styles.statusMono}>
+                                    <div className={styles.inlineSpecBar}>
+                                        <div className={styles.inlineSpecItem}>
+                                            <span className={styles.inlineSpecLabel}>Fingerprint</span>
+                                            <code className={styles.inlineSpecMono}>
                                                 {cryptoStatus.pq_recovery_fingerprint || '—'}
                                             </code>
                                         </div>
-                                        <div className={styles.statusCell}>
-                                            <span className={styles.statusLabel}>Manifest Size</span>
-                                            <span className={styles.statusVal}>
+                                        <div className={styles.inlineSpecItem}>
+                                            <span className={styles.inlineSpecLabel}>Size</span>
+                                            <span className={styles.inlineSpecVal}>
                                                 {cryptoStatus.manifest_exists
                                                     ? fileService.formatFileSize(cryptoStatus.manifest_size)
                                                     : 'Not synced'}
                                             </span>
                                         </div>
-                                        <div className={styles.statusCell}>
-                                            <span className={styles.statusLabel}>Last Synced</span>
-                                            <span className={styles.statusVal}>
+                                        <div className={styles.inlineSpecItem}>
+                                            <span className={styles.inlineSpecLabel}>Last synced</span>
+                                            <span className={styles.inlineSpecVal}>
                                                 {cryptoStatus.manifest_updated_at
                                                     ? new Date(cryptoStatus.manifest_updated_at).toLocaleString()
                                                     : 'Never'}
@@ -945,121 +968,124 @@ export default function Admin() {
                                         </div>
                                     </div>
 
-                                    {lastManifestSync && (
-                                        <div className={styles.syncReceipt}>
-                                            <span>
-                                                Synced <code className={styles.monoInline}>{lastManifestSync.object_key}</code>{' '}
-                                                ({fileService.formatFileSize(lastManifestSync.size)}) —{' '}
-                                                {lastManifestSync.files_count} files, {lastManifestSync.versions_count}{' '}
-                                                versions, {lastManifestSync.keks_count} KEKs · fp:
-                                                <code className={styles.monoInline}>{lastManifestSync.fingerprint}</code>
-                                            </span>
-                                        </div>
-                                    )}
-
-                                    {generatedKeypair && (
-                                        <div className={styles.secretRevealBox}>
-                                            <div className={styles.secretRevealHeader}>
-                                                <div className={styles.titleInline}>
-                                                    <span className={styles.secretRevealTitle}>
-                                                        One-Time Recovery Private Key
-                                                    </span>
-                                                    <code className={styles.monoBadge}>
-                                                        fp:{generatedKeypair.fingerprint}
-                                                    </code>
-                                                </div>
-                                                <button
-                                                    type="button"
-                                                    className={styles.smallSecondaryBtn}
-                                                    onClick={() => setGeneratedKeypair(null)}
-                                                >
-                                                    I&apos;ve Saved It
-                                                </button>
+                                    <div className={styles.cardBody}>
+                                        {lastManifestSync && (
+                                            <div className={styles.syncReceipt}>
+                                                <span className={`${styles.dot} ${styles.dotSuccess}`} />
+                                                <span>
+                                                    Synced <code className={styles.monoInline}>{lastManifestSync.object_key}</code>{' '}
+                                                    ({fileService.formatFileSize(lastManifestSync.size)}) —{' '}
+                                                    {lastManifestSync.files_count} files, {lastManifestSync.versions_count}{' '}
+                                                    versions, {lastManifestSync.keks_count} KEKs · fp:
+                                                    <code className={styles.monoInline}>{lastManifestSync.fingerprint}</code>
+                                                </span>
                                             </div>
-                                            <p className={styles.secretWarn}>
-                                                Store this private key offline right now. The server only saved the
-                                                public key — this secret will never be shown again.
-                                            </p>
-                                            <code className={styles.secretCodeBlock}>
-                                                {generatedKeypair.private_key}
-                                            </code>
+                                        )}
+
+                                        {generatedKeypair && (
+                                            <div className={styles.secretRevealBox}>
+                                                <div className={styles.secretRevealHeader}>
+                                                    <div className={styles.titleInline}>
+                                                        <span className={styles.secretRevealTitle}>
+                                                            One-Time Recovery Private Key
+                                                        </span>
+                                                        <code className={styles.monoTag}>
+                                                            fp:{generatedKeypair.fingerprint}
+                                                        </code>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        className={styles.smallSecondaryBtn}
+                                                        onClick={() => setGeneratedKeypair(null)}
+                                                    >
+                                                        I&apos;ve Saved It
+                                                    </button>
+                                                </div>
+                                                <p className={styles.secretWarn}>
+                                                    Store this private key offline right now. The server only saved the
+                                                    public key — this secret will never be shown again.
+                                                </p>
+                                                <code className={styles.secretCodeBlock}>
+                                                    {generatedKeypair.private_key}
+                                                </code>
+                                                <div className={styles.inlineActions}>
+                                                    <button
+                                                        type="button"
+                                                        className={styles.primaryBtn}
+                                                        onClick={() =>
+                                                            void copyText(
+                                                                generatedKeypair.private_key,
+                                                                'Recovery private key'
+                                                            )
+                                                        }
+                                                    >
+                                                        Copy Secret
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        className={styles.secondaryBtn}
+                                                        onClick={() =>
+                                                            downloadRecoveryKit(generatedKeypair.private_key)
+                                                        }
+                                                    >
+                                                        Download recovery-kit.txt
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        <form className={styles.pqKeyForm} onSubmit={handleSavePQPublicKey}>
+                                            <div className={styles.field}>
+                                                <label htmlFor="pq-recovery-pub">
+                                                    Offline PQ Public Key <span className={styles.fieldHintMono}>0x40_pqpub_...</span>
+                                                </label>
+                                                <textarea
+                                                    id="pq-recovery-pub"
+                                                    className={styles.monoTextarea}
+                                                    rows={3}
+                                                    spellCheck={false}
+                                                    placeholder="Paste offline-generated 0x40_pqpub_... public key, or click Generate Keypair"
+                                                    value={pqPubKeyInput}
+                                                    onChange={(e) => setPqPubKeyInput(e.target.value)}
+                                                />
+                                            </div>
                                             <div className={styles.inlineActions}>
                                                 <button
-                                                    type="button"
+                                                    type="submit"
                                                     className={styles.primaryBtn}
-                                                    onClick={() =>
-                                                        void copyText(
-                                                            generatedKeypair.private_key,
-                                                            'Recovery private key'
-                                                        )
-                                                    }
+                                                    disabled={savingPqKey || generatingPqKey}
                                                 >
-                                                    Copy Secret
+                                                    {savingPqKey ? 'Saving...' : 'Save Key'}
                                                 </button>
                                                 <button
                                                     type="button"
                                                     className={styles.secondaryBtn}
-                                                    onClick={() =>
-                                                        downloadRecoveryKit(generatedKeypair.private_key)
-                                                    }
+                                                    onClick={() => void handleGeneratePQKeypair()}
+                                                    disabled={generatingPqKey || savingPqKey}
                                                 >
-                                                    Download recovery-kit.txt
+                                                    {generatingPqKey ? 'Generating...' : 'Generate Keypair'}
                                                 </button>
+                                                {cryptoStatus.pq_recovery_configured && (
+                                                    <button
+                                                        type="button"
+                                                        className={styles.dangerGhostBtnMd}
+                                                        onClick={() => void handleClearPQPublicKey()}
+                                                        disabled={savingPqKey || generatingPqKey}
+                                                    >
+                                                        Clear
+                                                    </button>
+                                                )}
                                             </div>
-                                        </div>
-                                    )}
+                                        </form>
+                                    </div>
 
-                                    <form className={styles.pqKeyForm} onSubmit={handleSavePQPublicKey}>
-                                        <div className={styles.field}>
-                                            <label htmlFor="pq-recovery-pub">
-                                                Offline PQ Public Key <span className={styles.fieldHint}>(0x40_pqpub_...)</span>
-                                            </label>
-                                            <textarea
-                                                id="pq-recovery-pub"
-                                                className={styles.monoTextarea}
-                                                rows={3}
-                                                spellCheck={false}
-                                                placeholder="Paste offline-generated 0x40_pqpub_... public key, or click Generate Keypair"
-                                                value={pqPubKeyInput}
-                                                onChange={(e) => setPqPubKeyInput(e.target.value)}
-                                            />
-                                        </div>
-                                        <div className={styles.inlineActions}>
-                                            <button
-                                                type="submit"
-                                                className={styles.primaryBtn}
-                                                disabled={savingPqKey || generatingPqKey}
-                                            >
-                                                {savingPqKey ? 'Saving...' : 'Save Public Key'}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                className={styles.secondaryBtn}
-                                                onClick={() => void handleGeneratePQKeypair()}
-                                                disabled={generatingPqKey || savingPqKey}
-                                            >
-                                                {generatingPqKey ? 'Generating...' : 'Generate Keypair'}
-                                            </button>
-                                            {cryptoStatus.pq_recovery_configured && (
-                                                <button
-                                                    type="button"
-                                                    className={styles.dangerBtn}
-                                                    onClick={() => void handleClearPQPublicKey()}
-                                                    disabled={savingPqKey || generatingPqKey}
-                                                >
-                                                    Clear Key
-                                                </button>
-                                            )}
-                                        </div>
-                                    </form>
-
-                                    <div className={styles.commandBlock}>
+                                    <div className={styles.commandBar}>
                                         <span className={styles.commandLabel}>Offline Disaster Recovery Command</span>
                                         <div className={styles.commandRow}>
                                             <code className={styles.commandCode}>{RESCUE_CMD}</code>
                                             <button
                                                 type="button"
-                                                className={styles.secondaryBtn}
+                                                className={styles.smallSecondaryBtn}
                                                 onClick={() => void copyText(RESCUE_CMD, 'Rescue command')}
                                             >
                                                 Copy
@@ -1086,7 +1112,7 @@ export default function Admin() {
                                             onClick={() => void handleRunJanitor(true)}
                                             disabled={runningJanitor !== null}
                                         >
-                                            {runningJanitor === 'dry' ? 'Scanning...' : 'Preview GC (Dry Run)'}
+                                            {runningJanitor === 'dry' ? 'Scanning...' : 'Dry Run'}
                                         </button>
                                         <button
                                             type="button"
@@ -1094,66 +1120,71 @@ export default function Admin() {
                                             onClick={() => void handleRunJanitor(false)}
                                             disabled={runningJanitor !== null}
                                         >
-                                            {runningJanitor === 'live' ? 'Running...' : 'Run Janitor Now'}
+                                            {runningJanitor === 'live' ? 'Running...' : 'Run Janitor'}
                                         </button>
                                     </div>
                                 </div>
 
                                 {janitorReport ? (
-                                    <div className={styles.reportBox}>
-                                        <div className={styles.reportHeader}>
-                                            <div className={styles.titleInline}>
+                                    <div className={styles.reportSection}>
+                                        <div className={styles.reportBar}>
+                                            <span className={styles.statusInline}>
                                                 <span
-                                                    className={`${styles.pill} ${janitorReport.dry_run ? styles.pillWarn : styles.pillSuccess}`}
-                                                >
-                                                    {janitorReport.dry_run ? 'Dry Run Preview' : 'Executed'}
-                                                </span>
-                                                <span className={styles.reportMeta}>
-                                                    Ran {new Date(janitorReport.ran_at).toLocaleString()} ·{' '}
-                                                    {janitorReport.duration_ms} ms
-                                                </span>
-                                            </div>
+                                                    className={`${styles.dot} ${janitorReport.dry_run ? styles.dotWarn : styles.dotSuccess}`}
+                                                />
+                                                {janitorReport.dry_run ? 'Dry Run Preview' : 'Executed'}
+                                            </span>
+                                            <span className={styles.reportMeta}>
+                                                Ran {new Date(janitorReport.ran_at).toLocaleString()} ·{' '}
+                                                {janitorReport.duration_ms} ms
+                                            </span>
                                         </div>
 
-                                        <div className={styles.reportGrid}>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Trashed Purged</span>
-                                                <span className={styles.reportNum}>
-                                                    {janitorReport.trashed_purged}
-                                                </span>
+                                        <dl className={styles.specList}>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Trashed Purged</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>{janitorReport.trashed_purged}</dd>
                                             </div>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Orphans Found</span>
-                                                <span className={styles.reportNum}>
-                                                    {janitorReport.orphans_found}
-                                                </span>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Orphans Found</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>{janitorReport.orphans_found}</dd>
                                             </div>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Orphans Deleted</span>
-                                                <span className={styles.reportNum}>
-                                                    {janitorReport.orphans_deleted}
-                                                </span>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Orphans Deleted</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>{janitorReport.orphans_deleted}</dd>
                                             </div>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Bytes Reclaimed</span>
-                                                <span className={styles.reportNum}>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Bytes Reclaimed</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>
                                                     {fileService.formatFileSize(janitorReport.bytes_reclaimed)}
-                                                </span>
+                                                </dd>
                                             </div>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Expired Shares</span>
-                                                <span className={styles.reportNum}>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Expired Shares</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>
                                                     {janitorReport.expired_shares_deleted}
-                                                </span>
+                                                </dd>
                                             </div>
-                                            <div className={styles.reportStat}>
-                                                <span className={styles.statusLabel}>Expired Tokens / Sessions</span>
-                                                <span className={styles.reportNum}>
+                                            <div className={styles.specRow}>
+                                                <dt>
+                                                    <span className={styles.specKey}>Expired Tokens / Sessions</span>
+                                                </dt>
+                                                <dd className={styles.specMono}>
                                                     {janitorReport.expired_tokens_deleted} /{' '}
                                                     {janitorReport.expired_sessions_deleted}
-                                                </span>
+                                                </dd>
                                             </div>
-                                        </div>
+                                        </dl>
                                     </div>
                                 ) : (
                                     <div className={styles.stateNote}>

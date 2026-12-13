@@ -45,19 +45,21 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
     const limit = stats.limit || 10 * 1024 * 1024 * 1024; // Fallback to 10GB if zero
 
     const segments = [
-        { key: 'images', label: 'Images', size: stats.image_size, color: '#0060FF' },
-        { key: 'videos', label: 'Videos', size: stats.video_size, color: '#a18cd1' },
-        { key: 'audio', label: 'Audio', size: stats.audio_size || 0, color: '#F59E0B' },
-        { key: 'docs', label: 'Documents', size: stats.doc_size, color: '#34C759' },
-        { key: 'other', label: 'Other', size: stats.other_size, color: '#808080' },
+        { key: 'images', label: 'Images', size: stats.image_size, color: '#0061FF' },
+        { key: 'videos', label: 'Videos', size: stats.video_size, color: '#38BDF8' },
+        { key: 'audio', label: 'Audio', size: stats.audio_size || 0, color: '#D99B26' },
+        { key: 'docs', label: 'Documents', size: stats.doc_size, color: '#30A46C' },
+        { key: 'other', label: 'Other', size: stats.other_size, color: '#52525B' },
     ];
 
     const activeSegments = segments.filter(s => s.size > 0);
     const backendLabel = stats.storage_backend
         ? stats.storage_backend.toLowerCase() === 's3'
-            ? 'S3 Storage'
+            ? 'S3'
             : 'Local'
         : null;
+
+    const hasFooterMeta = stats.trash_size > 0 || stats.physical_total > 0;
 
     return (
         <div className={styles.container}>
@@ -69,7 +71,7 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
                     )}
                 </div>
                 <div className={styles.usageText}>
-                    <span>{formatSize(total)}</span> of {formatSize(limit)} used
+                    <span>{formatSize(total)}</span> of <span>{formatSize(limit)}</span> used
                 </div>
             </div>
 
@@ -86,37 +88,45 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
                 ))}
             </div>
 
-            <div className={styles.legend}>
-                {activeSegments.map(segment => (
-                    <div key={segment.key} className={styles.legendItem}>
-                        <div className={styles.dot} style={{ backgroundColor: segment.color }} />
-                        <span>{segment.label}</span>
-                        <span className={styles.size}>{formatSize(segment.size)}</span>
-                    </div>
-                ))}
-            </div>
-
-            {stats.trash_size > 0 && (
-                <div className={styles.trashAlert}>
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="3 6 5 6 21 6"></polyline>
-                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                    </svg>
-                    <span>Trash</span>
-                    <span className={styles.trashSize}>{formatSize(stats.trash_size)}</span>
-                    <span style={{ color: 'var(--text-tertiary)', fontSize: '13px' }}> • Clean up to free space</span>
+            {activeSegments.length > 0 && (
+                <div className={styles.legend}>
+                    {activeSegments.map(segment => (
+                        <div key={segment.key} className={styles.legendItem}>
+                            <div className={styles.dot} style={{ backgroundColor: segment.color }} />
+                            <span>{segment.label}</span>
+                            <span className={styles.size}>{formatSize(segment.size)}</span>
+                        </div>
+                    ))}
                 </div>
             )}
 
-            {(stats.physical_total > 0) && (
-                <div className={styles.trashAlert} style={{ marginTop: 0, borderTop: 'none', paddingTop: '8px' }}>
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
-                        <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
-                        <line x1="12" y1="22.08" x2="12" y2="12"></line>
-                    </svg>
-                    <span>Server Disk</span>
-                    <span className={styles.trashSize}>{formatSize(stats.physical_total - stats.physical_free)} / {formatSize(stats.physical_total)}</span>
+            {hasFooterMeta && (
+                <div className={styles.footerMeta}>
+                    {stats.trash_size > 0 && (
+                        <div className={styles.trashAlert}>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="3 6 5 6 21 6"></polyline>
+                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                            </svg>
+                            <span>Trash</span>
+                            <span className={styles.trashSize}>{formatSize(stats.trash_size)}</span>
+                            <span className={styles.metaHint}>· Clean up to free space</span>
+                        </div>
+                    )}
+
+                    {stats.physical_total > 0 && (
+                        <div className={styles.diskMeta}>
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+                                <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+                                <line x1="12" y1="22.08" x2="12" y2="12"></line>
+                            </svg>
+                            <span>Server Disk</span>
+                            <span className={styles.trashSize}>
+                                {formatSize(stats.physical_total - stats.physical_free)} / {formatSize(stats.physical_total)}
+                            </span>
+                        </div>
+                    )}
                 </div>
             )}
         </div>

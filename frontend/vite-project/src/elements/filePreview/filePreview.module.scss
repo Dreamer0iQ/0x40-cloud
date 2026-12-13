@@ -100,7 +100,7 @@
     display: inline-flex;
     background: var(--bg-primary);
     border: 1px solid var(--border-secondary);
-    border-radius: 8px;
+    border-radius: 7px;
     padding: 2px;
     gap: 2px;
 
@@ -108,12 +108,12 @@
         padding: 4px 10px !important;
         font-size: 12px;
         font-weight: 500;
-        border-radius: 6px !important;
+        border-radius: 5px !important;
         color: var(--text-secondary);
 
         &.segActive {
-            background: var(--accent-primary) !important;
-            color: #ffffff !important;
+            background: var(--bg-active) !important;
+            color: var(--text-primary) !important;
         }
     }
 }
@@ -128,8 +128,8 @@
     border-radius: 6px !important;
 
     &:hover {
-        border-color: var(--accent-primary) !important;
-        color: var(--accent-primary) !important;
+        border-color: var(--border-hover) !important;
+        background: var(--bg-hover) !important;
     }
 }
 
@@ -239,12 +239,12 @@
 }
 
 .audioArt {
-    width: 96px;
-    height: 96px;
-    border-radius: 20px;
-    background: rgba(0, 96, 255, 0.12);
-    border: 1px solid rgba(0, 96, 255, 0.25);
-    color: var(--accent-primary);
+    width: 88px;
+    height: 88px;
+    border-radius: 14px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-primary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -602,18 +602,18 @@
 }
 
 .fallbackDownloadBtn {
-    padding: 10px 20px;
-    border-radius: 10px;
-    border: none;
-    background: var(--accent-primary);
-    color: #ffffff;
-    font-size: 14px;
+    padding: 9px 18px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--btn-primary-bg);
+    color: var(--btn-primary-text);
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.2s;
+    transition: background-color 0.14s ease;
 
     &:hover {
-        background: var(--accent-primary-hover);
+        background: var(--btn-primary-hover);
     }
 }
 

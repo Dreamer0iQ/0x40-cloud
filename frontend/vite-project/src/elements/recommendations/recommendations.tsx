@@ -4,7 +4,6 @@ import { fileService } from '../../services/fileService';
 import styles from './recommendations.module.scss';
 import FileContextMenu from '../fileContextMenu/fileContextMenu';
 import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
-import LogoMonochrome from '../Logo/LogoMonochrome';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 
 interface RecommendationsProps {
@@ -183,40 +182,22 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         setNewFileName('');
     };
 
-    const getFileIcon = (extension: string) => {
+    const getFileIcon = (extension: string, isE2ee?: boolean) => {
         const ext = extension.toUpperCase();
 
+        if (isE2ee) {
+            return (
+                <div className={styles.iconWrapper}>
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                        <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                    <span className={styles.fileExtension}>E2EE</span>
+                </div>
+            );
+        }
+
         switch (ext) {
-            case 'DOCX':
-            case 'DOC':
-                return (
-                    <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="#3B82F6" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                        <span className={styles.fileExtension}>{ext}</span>
-                    </div>
-                );
-            case 'XLS':
-            case 'XLSX':
-            case 'CSV':
-                return (
-                    <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="#10B981" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                        <span className={styles.fileExtension}>{ext}</span>
-                    </div>
-                );
-            case 'PDF':
-                return (
-                    <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="#EF4444" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                        <span className={styles.fileExtension}>{ext}</span>
-                    </div>
-                );
             case 'MP3':
             case 'WAV':
             case 'FLAC':
@@ -226,7 +207,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             case 'OPUS':
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#F59E0B" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M9 18V5l12-2v13" />
                             <circle cx="6" cy="18" r="3" />
                             <circle cx="18" cy="16" r="3" />
@@ -241,7 +222,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             case 'AVI':
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#a18cd1" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                             <polygon points="5 3 19 12 5 21 5 3" />
                         </svg>
                         <span className={styles.fileExtension}>{ext}</span>
@@ -250,8 +231,11 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             default:
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="48" height="48" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="#808080" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                            <polyline points="14 2 14 8 20 8" />
+                            <line x1="8" y1="13" x2="16" y2="13" />
+                            <line x1="8" y1="17" x2="13" y2="17" />
                         </svg>
                         <span className={styles.fileExtension}>{ext}</span>
                     </div>
@@ -263,27 +247,28 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         if (type === 'suggested') return null;
 
         return (
-            <div className={styles.fileList} style={{ width: '80%' }}>
+            <div className={styles.fileList}>
                 <div className={styles.empty}>
-                    <svg width="80" height="80" viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M33.75 7.5H30H17.5C14.7386 7.5 12.5 9.73857 12.5 12.5V47.5C12.5 50.2615 14.7386 52.5 17.5 52.5H42.5C45.2615 52.5 47.5 50.2615 47.5 47.5V21.5625M33.75 7.5L47.5 21.5625M33.75 7.5V19.0625C33.75 20.4432 34.8693 21.5625 36.25 21.5625H47.5" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <polyline points="14 2 14 8 20 8" />
                     </svg>
                     <p>No files uploaded yet</p>
-                    <span>Upload your first file using the buttons on the right</span>
+                    <span>Upload your first file using the Upload button above</span>
                 </div>
             </div>
         );
     }
 
     return (
-        <div className={styles.recommendations}>
+        <section className={styles.recommendations}>
             <div className={styles.header}>
                 <h3>{title}</h3>
             </div>
 
             {loading ? (
                 <div className={styles.loading}>
-                    <DataPulseLoader width={60} height={60} />
+                    <DataPulseLoader width={48} height={48} />
                 </div>
             ) : (
                 <div className={styles.filesList}>
@@ -296,24 +281,21 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                 className={`${styles.fileIconContainer} ${activeMenuFileId === file.id ? styles.menuOpen : ''}`}
                             >
                                 <div onClick={() => handlePreview(file)} style={{ cursor: 'pointer' }}>
-                                    <FileThumbnail file={file} getFileIcon={getFileIcon} />
+                                    <FileThumbnail file={file} getFileIcon={(ext) => getFileIcon(ext, file.is_e2ee)} />
                                 </div>
                                 <button
                                     className={styles.moreButton}
                                     onClick={(e) => handleMenuOpen(e, file.id)}
                                     aria-label="More options"
                                 >
-                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <circle cx="12" cy="5" r="2" fill="currentColor" />
                                         <circle cx="12" cy="12" r="2" fill="currentColor" />
                                         <circle cx="12" cy="19" r="2" fill="currentColor" />
                                     </svg>
                                 </button>
                             </div>
-                            <div className={styles.fileInfo}>
-                                <div className={styles.iconSmall}>
-                                    <LogoMonochrome width={16} height={16} color="#808080" />
-                                </div>
+                            <div className={styles.fileInfo} onClick={() => handlePreview(file)}>
                                 <div className={styles.fileDetails}>
                                     {renamingFileId === file.id ? (
                                         <input
@@ -322,6 +304,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                             value={newFileName}
                                             onChange={(e) => setNewFileName(e.target.value)}
                                             onBlur={() => handleRenameSubmit(file.id)}
+                                            onClick={(e) => e.stopPropagation()}
                                             onKeyDown={(e) => {
                                                 if (e.key === 'Enter') handleRenameSubmit(file.id);
                                                 if (e.key === 'Escape') handleRenameCancel();
@@ -330,10 +313,14 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                         />
                                     ) : (
                                         <div className={styles.fileName} title={file.original_name}>
-                                            {file.original_name.slice(0, 30)}{file.original_name.length > 30 ? '...' : ''}
+                                            {file.original_name}
                                         </div>
                                     )}
-                                    <div className={styles.fileTime}>{getTimeAgo(file.created_at)}</div>
+                                    <div className={styles.fileMetaRow}>
+                                        <span className={styles.fileSize}>{fileService.formatFileSize(file.size)}</span>
+                                        <span className={styles.metaDot}>·</span>
+                                        <span className={styles.fileTime}>{getTimeAgo(file.created_at)}</span>
+                                    </div>
                                 </div>
                             </div>
 
@@ -354,6 +341,6 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                     onClose={() => setPreviewFile(null)}
                 />
             )}
-        </div>
+        </section>
     );
 }

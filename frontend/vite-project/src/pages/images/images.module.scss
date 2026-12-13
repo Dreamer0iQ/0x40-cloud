@@ -1,109 +1,94 @@
 .dashboardWrapper {
     width: 100%;
     min-height: 100vh;
-    background-color: var(--bg-secondary);
+    background-color: var(--bg-primary);
 }
 
 .dropOverlay {
     position: fixed;
-    top: 60px;
-    left: 80px;
-    right: 300px;
+    top: var(--header-h);
+    left: var(--sidebar-w);
+    right: 0;
     bottom: 0;
-    background: rgba(0, 96, 255, 0.1);
-    border: 4px dashed var(--accent-primary);
-    border-radius: 12px;
+    margin: 12px;
+    background: rgba(10, 10, 10, 0.78);
+    border: 1.5px dashed var(--accent-primary);
+    border-radius: 8px;
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 9999;
     pointer-events: none;
-    backdrop-filter: blur(2px);
-    animation: borderPulse 1.5s ease-in-out infinite;
+    backdrop-filter: blur(4px);
+
+    [data-theme="light"] & {
+        background: rgba(255, 255, 255, 0.86);
+    }
+
+    @media (max-width: 768px) {
+        left: 0;
+    }
 }
 
 .dropMessage {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 16px;
-    color: var(--accent-primary);
-    font-size: 1.5rem;
-    font-weight: 600;
+    gap: 10px;
+    color: var(--text-primary);
+    font-size: 14px;
+    font-weight: 500;
 
     svg {
-        width: 64px;
-        height: 64px;
+        width: 32px;
+        height: 32px;
         color: var(--accent-primary);
-    }
-
-    span {
-        text-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
-    }
-}
-
-@keyframes borderPulse {
-    0%,
-    100% {
-        border-color: var(--accent-primary);
-        border-width: 4px;
-        box-shadow: 0 0 0 0 rgba(0, 96, 255, 0.4),
-            inset 0 0 0 0 rgba(0, 96, 255, 0.4);
-    }
-
-    50% {
-        border-color: #4d8fff;
-        border-width: 6px;
-        box-shadow: 0 0 30px 5px rgba(0, 96, 255, 0.6),
-            inset 0 0 30px 5px rgba(0, 96, 255, 0.3);
     }
 }
 
 .container {
-    min-height: 100vh;
-    background: var(--bg-secondary);
+    flex: 1;
+    background: var(--bg-primary);
     color: var(--text-primary);
-    padding: 28px 32px 64px;
-    width: min(80%, calc(100% - 220px));
-    margin-top: 60px;
+    padding: 24px 32px 64px;
+    width: 100%;
+    max-width: 1240px;
 
     @media (max-width: 768px) {
-        width: 100%;
-        margin-top: 0;
-        padding: 16px 14px 48px;
+        padding: 16px 16px 48px;
     }
 }
 
 .galleryHeader {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+    padding-bottom: 14px;
     margin-bottom: 24px;
+    border-bottom: 1px solid var(--border-primary);
 }
 
 .galleryTitleGroup {
     display: flex;
-    align-items: center;
-    gap: 12px;
+    align-items: baseline;
+    gap: 10px;
 
     h1 {
-        font-size: 24px;
+        font-size: 18px;
         font-weight: 600;
+        letter-spacing: -0.02em;
         margin: 0;
         color: var(--text-primary);
     }
 }
 
 .totalBadge {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    padding: 3px 10px;
-    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 450;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
 }
 
 .pasteHint {
@@ -124,14 +109,14 @@
 
 .emptyState {
     text-align: center;
-    padding: 68px 24px;
-    background: var(--bg-primary);
+    padding: 64px 24px;
+    background: var(--bg-secondary);
     border: 1px solid var(--border-primary);
-    border-radius: 16px;
+    border-radius: 8px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
 
     svg {
         color: var(--text-muted);
@@ -139,13 +124,13 @@
 
     p {
         margin: 0;
-        font-size: 16px;
+        font-size: 15px;
         font-weight: 500;
         color: var(--text-primary);
     }
 
     span {
-        font-size: 14px;
+        font-size: 13px;
         color: var(--text-tertiary);
         max-width: 380px;
         line-height: 1.5;
@@ -155,7 +140,7 @@
 .timeline {
     display: flex;
     flex-direction: column;
-    gap: 32px;
+    gap: 28px;
 }
 
 .monthSection {
@@ -166,45 +151,44 @@
 
 .monthHeader {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    align-items: baseline;
+    gap: 8px;
 
     h2 {
         margin: 0;
-        font-size: 16px;
+        font-size: 14px;
         font-weight: 600;
         color: var(--text-primary);
-        letter-spacing: -0.1px;
+        letter-spacing: -0.01em;
     }
 }
 
 .monthCount {
-    font-size: 11px;
-    font-weight: 600;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 400;
     color: var(--text-tertiary);
-    background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    padding: 2px 8px;
-    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
 }
 
 .photoGrid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: 6px;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 8px;
 
     @media (max-width: 768px) {
-        grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
-        gap: 4px;
+        grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+        gap: 6px;
     }
 }
 
 .photoTile {
     position: relative;
     aspect-ratio: 1 / 1;
-    border-radius: 8px;
+    border-radius: 6px;
     overflow: hidden;
-    background: var(--bg-primary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
     cursor: pointer;
     outline: none;
 
@@ -213,8 +197,10 @@
     }
 
     &:hover {
+        border-color: var(--border-hover);
+
         .tileImg {
-            transform: scale(1.04);
+            transform: scale(1.03);
         }
 
         .tileOverlay,
@@ -241,14 +227,14 @@
     justify-content: center;
     gap: 6px;
     color: var(--text-tertiary);
-    background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    border-radius: 8px;
+    background: var(--bg-secondary);
+    border-radius: 6px;
 
     span {
+        font-family: var(--font-mono);
         font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 0.5px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
     }
 }
 
@@ -256,11 +242,12 @@
     position: absolute;
     top: 8px;
     right: 8px;
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-    border: none;
-    background: rgba(18, 18, 18, 0.65);
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(10, 10, 10, 0.72);
+    backdrop-filter: blur(6px);
     color: rgba(255, 255, 255, 0.85);
     display: flex;
     align-items: center;
@@ -268,12 +255,11 @@
     cursor: pointer;
     opacity: 0;
     z-index: 2;
-    transition: opacity 0.18s ease, background-color 0.15s, color 0.15s, transform 0.15s;
+    transition: opacity 0.15s ease, background-color 0.15s, color 0.15s;
 
     &:hover {
-        background: rgba(18, 18, 18, 0.88);
+        background: rgba(10, 10, 10, 0.92);
         color: #FACC15;
-        transform: scale(1.06);
     }
 
     @media (hover: none) {
@@ -284,7 +270,7 @@
 .starBtnActive {
     opacity: 1;
     color: #EAB308;
-    background: rgba(18, 18, 18, 0.72);
+    background: rgba(10, 10, 10, 0.76);
 }
 
 .tileOverlay {
@@ -293,9 +279,9 @@
     right: 0;
     bottom: 0;
     padding: 22px 10px 8px;
-    background: linear-gradient(to top, rgba(16, 16, 16, 0.82), rgba(16, 16, 16, 0));
+    background: linear-gradient(to top, rgba(10, 10, 10, 0.82), rgba(10, 10, 10, 0));
     opacity: 0;
-    transition: opacity 0.18s ease;
+    transition: opacity 0.16s ease;
     pointer-events: none;
 }
 

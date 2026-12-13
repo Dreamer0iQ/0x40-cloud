@@ -248,11 +248,27 @@ export default function DropBoxPage() {
         ((dropBox.max_files > 0 && dropBox.upload_count >= dropBox.max_files) ||
             (dropBox.max_total_size > 0 && dropBox.remaining_bytes <= 0));
 
+    const metaItems: string[] = [];
+    if (dropBox && !dropBox.locked) {
+        metaItems.push(`Max ${fileService.formatFileSize(dropBox.max_file_size)}`);
+        metaItems.push(`${fileService.formatFileSize(Math.max(0, dropBox.remaining_bytes))} remaining`);
+        if (dropBox.max_files > 0) {
+            metaItems.push(`${dropBox.upload_count}/${dropBox.max_files} files`);
+        }
+        if (dropBox.expires_at) {
+            metaItems.push(`Expires ${new Date(dropBox.expires_at).toLocaleDateString()}`);
+        }
+    }
+
+    const techFooterText = dropBox?.is_pq_encrypted
+        ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+        : '0X40V2 · AES-256-GCM';
+
     return (
         <div className={styles.container}>
             <header className={styles.header}>
                 <div className={styles.brand}>
-                    <Logo width={36} height={36} />
+                    <Logo width={24} height={24} />
                     <span>0x40 Cloud</span>
                 </div>
                 <button
@@ -260,13 +276,14 @@ export default function DropBoxPage() {
                     className={styles.themeBtn}
                     onClick={toggleTheme}
                     title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                    aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                 >
                     {theme === 'dark' ? (
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
                         </svg>
                     ) : (
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                             <circle cx="12" cy="12" r="5" />
                             <line x1="12" y1="1" x2="12" y2="3" />
                             <line x1="12" y1="21" x2="12" y2="23" />
@@ -285,6 +302,7 @@ export default function DropBoxPage() {
                 {error ? (
                     <div className={styles.card}>
                         <div className={styles.errorBox}>
+                            <span className={styles.eyebrow}>File Request</span>
                             <h3>Unavailable</h3>
                             <p>{error}</p>
                         </div>
@@ -292,33 +310,30 @@ export default function DropBoxPage() {
                 ) : !dropBox ? (
                     <div className={styles.card}>
                         <div className={styles.errorBox}>
+                            <span className={styles.eyebrow}>File Request</span>
+                            <h3>Not found</h3>
                             <p>Drop-Box not found</p>
                         </div>
                     </div>
                 ) : dropBox.locked ? (
                     <div className={styles.card}>
-                        <div className={styles.iconWrapper}>
-                            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                            </svg>
-                        </div>
-                        <div className={styles.titleBlock}>
-                            <span className={styles.badge}>Protected Drop-Box</span>
-                            <h1>{dropBox.title || 'Password Required'}</h1>
-                            {dropBox.description ? (
-                                <p>{dropBox.description}</p>
-                            ) : (
-                                <p>Enter the password to upload files to this encrypted Drop-Box.</p>
-                            )}
-                        </div>
-
-                        {dropBox.is_pq_encrypted && (
-                            <div className={styles.pqPill}>
-                                Offline PQ Key · X25519 + ML-KEM-768
-                                {dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}
+                        <div className={styles.lockedHeader}>
+                            <div className={styles.lockIconBox}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                                </svg>
                             </div>
-                        )}
+                            <div className={styles.titleBlock}>
+                                <span className={styles.eyebrow}>File Request</span>
+                                <h1>{dropBox.title || 'Password Required'}</h1>
+                                {dropBox.description ? (
+                                    <p>{dropBox.description}</p>
+                                ) : (
+                                    <p>Enter the password to upload files to this encrypted file request.</p>
+                                )}
+                            </div>
+                        </div>
 
                         {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
 
@@ -337,58 +352,40 @@ export default function DropBoxPage() {
                         </form>
 
                         <footer className={styles.techFooter}>
-                            {dropBox.is_pq_encrypted
-                                ? 'Encrypted on upload · 0X40V2 AES-256-GCM · Offline PQ Key'
-                                : 'Encrypted on upload · 0X40V2 AES-256-GCM'}
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                            </svg>
+                            <span>{techFooterText}</span>
                         </footer>
                     </div>
                 ) : (
-                    <div className={styles.uploadCard}>
+                    <div className={styles.card}>
                         <div className={styles.uploadHeader}>
-                            <div className={styles.badgeRow}>
-                                <span className={styles.badge}>Write-Only Drop-Box</span>
-                                {dropBox.is_pq_encrypted && (
-                                    <span
-                                        className={styles.pqPill}
-                                        title="Encrypted with recipient's offline X25519 + ML-KEM-768 public key"
-                                    >
-                                        Offline PQ Key · X25519 + ML-KEM-768
-                                        {dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}
-                                    </span>
-                                )}
-                            </div>
+                            <span className={styles.eyebrow}>File Request</span>
                             <h1>{dropBox.title}</h1>
                             {dropBox.description && (
                                 <p className={styles.description}>{dropBox.description}</p>
                             )}
-                        </div>
-
-                        <div className={styles.quotaRow}>
-                            <span className={styles.quotaPill}>
-                                Max file: {fileService.formatFileSize(dropBox.max_file_size)}
-                            </span>
-                            <span className={styles.quotaPill}>
-                                Remaining: {fileService.formatFileSize(Math.max(0, dropBox.remaining_bytes))}
-                            </span>
-                            {dropBox.max_files > 0 && (
-                                <span className={styles.quotaPill}>
-                                    Files: {dropBox.upload_count} / {dropBox.max_files}
-                                </span>
-                            )}
-                            {dropBox.expires_at && (
-                                <span className={styles.quotaPill}>
-                                    Expires {new Date(dropBox.expires_at).toLocaleDateString()}
-                                </span>
-                            )}
+                            <div className={styles.metaStrip}>
+                                {metaItems.map((entry, idx) => (
+                                    <span key={entry} className={styles.metaItem}>
+                                        {idx > 0 && <span className={styles.metaSep} aria-hidden="true">·</span>}
+                                        {entry}
+                                    </span>
+                                ))}
+                            </div>
                         </div>
 
                         <div className={styles.senderField}>
-                            <label htmlFor="dropbox-sender">Your name (optional)</label>
+                            <label htmlFor="dropbox-sender">
+                                Your name <span className={styles.optionalTag}>(optional)</span>
+                            </label>
                             <input
                                 id="dropbox-sender"
                                 type="text"
                                 maxLength={64}
-                                placeholder="Optional — helps identify your files"
+                                placeholder="Helps identify your files"
                                 value={senderName}
                                 onChange={(e) => setSenderName(e.target.value)}
                                 disabled={isUploading || quotaExhausted}
@@ -424,7 +421,7 @@ export default function DropBoxPage() {
                                 }}
                             />
                             <div className={styles.dropZoneIcon}>
-                                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                     <polyline points="17 8 12 3 7 8" />
                                     <line x1="12" y1="3" x2="12" y2="15" />
@@ -434,18 +431,18 @@ export default function DropBoxPage() {
                                 <>
                                     <span className={styles.dropZoneTitle}>Upload limit reached</span>
                                     <span className={styles.dropZoneSub}>
-                                        This Drop-Box has reached its quota and cannot accept additional files.
+                                        This file request has reached its quota and cannot accept additional files.
                                     </span>
                                 </>
                             ) : (
                                 <>
                                     <span className={styles.dropZoneTitle}>
-                                        {isDragging ? 'Drop files to upload' : 'Drop files here or click to select'}
+                                        {isDragging ? 'Drop files to upload' : 'Drop files here or click to browse'}
                                     </span>
                                     <span className={styles.dropZoneSub}>
                                         {dropBox.is_pq_encrypted
-                                            ? 'Files are sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
-                                            : 'Files are encrypted immediately. You will not see other uploaded files.'}
+                                            ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
+                                            : 'Files are encrypted immediately. Other uploaded files remain private.'}
                                     </span>
                                 </>
                             )}
@@ -454,7 +451,10 @@ export default function DropBoxPage() {
                         {queue.length > 0 && (
                             <div className={styles.queueSection}>
                                 <div className={styles.queueHeader}>
-                                    <span>Uploads ({queue.filter((q) => q.status === 'done').length}/{queue.length})</span>
+                                    <span>Uploads</span>
+                                    <span className={styles.queueCount}>
+                                        {queue.filter((q) => q.status === 'done').length}/{queue.length}
+                                    </span>
                                 </div>
                                 <div className={styles.queueList}>
                                     {queue.map((item) => (
@@ -466,7 +466,7 @@ export default function DropBoxPage() {
                                                 <span className={styles.queueStatus}>
                                                     {item.status === 'done' && (
                                                         <span className={styles.statusDone}>
-                                                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
                                                                 <polyline points="20 6 9 17 4 12" />
                                                             </svg>
                                                             Uploaded
@@ -484,7 +484,7 @@ export default function DropBoxPage() {
                                                 </span>
                                             </div>
                                             <div className={styles.queueMetaRow}>
-                                                <span>{fileService.formatFileSize(item.size)}</span>
+                                                <span className={styles.queueSize}>{fileService.formatFileSize(item.size)}</span>
                                                 {item.error && <span className={styles.queueErrorText}>{item.error}</span>}
                                             </div>
                                             {(item.status === 'uploading' || item.status === 'done') && (
@@ -502,15 +502,11 @@ export default function DropBoxPage() {
                         )}
 
                         <footer className={styles.techFooter}>
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                             </svg>
-                            <span>
-                                {dropBox.is_pq_encrypted
-                                    ? `Offline PQ Key · X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp: ${dropBox.pq_fingerprint}` : ''}`
-                                    : 'Encrypted on upload · 0X40V2 AES-256-GCM'}
-                            </span>
+                            <span>{techFooterText}</span>
                         </footer>
                     </div>
                 )}
@@ -518,3 +514,4 @@ export default function DropBoxPage() {
         </div>
     );
 }
+

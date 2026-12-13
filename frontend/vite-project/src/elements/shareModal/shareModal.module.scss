@@ -1,26 +1,23 @@
 .overlay {
     position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background-color: rgba(0, 0, 0, 0.55);
+    inset: 0;
+    background-color: rgba(0, 0, 0, 0.6);
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 1050;
-    backdrop-filter: blur(5px);
+    backdrop-filter: blur(4px);
     padding: 16px;
 }
 
 .modal {
     background-color: var(--bg-secondary);
-    border-radius: 16px;
+    border-radius: 8px;
     width: 100%;
-    max-width: 460px;
-    padding: 24px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
-    border: 1px solid var(--border-secondary);
+    max-width: 448px;
+    padding: 20px 22px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
+    border: 1px solid var(--border-primary);
     color: var(--text-primary);
 }
 
@@ -29,21 +26,27 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 12px;
-    margin-bottom: 20px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-primary);
 
     .titleWrap {
         display: flex;
-        align-items: center;
-        gap: 10px;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 3px;
         min-width: 0;
         flex: 1;
     }
 
     h2 {
-        font-size: 18px;
+        font-size: 15px;
         font-weight: 600;
+        letter-spacing: -0.015em;
+        line-height: 1.35;
         margin: 0;
         color: var(--text-primary);
+        width: 100%;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -52,30 +55,40 @@
 
 .typeBadge {
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 500;
     text-transform: uppercase;
-    letter-spacing: 0.4px;
-    padding: 3px 8px;
-    border-radius: 6px;
-    background: rgba(0, 96, 255, 0.14);
-    color: var(--accent-primary);
+    letter-spacing: 0.08em;
+    line-height: 1.2;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-tertiary);
     flex-shrink: 0;
 }
 
 .closeButton {
-    background: none;
+    width: 28px;
+    height: 28px;
+    background: transparent;
     border: none;
-    padding: 6px;
+    padding: 0;
     cursor: pointer;
-    color: var(--text-secondary);
-    border-radius: 8px;
-    transition: all 0.2s;
+    color: var(--text-tertiary);
+    border-radius: 6px;
+    transition: background-color 0.15s ease, color 0.15s ease;
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
+
+    svg {
+        width: 16px;
+        height: 16px;
+    }
 
     &:hover {
-        background-color: var(--bg-tertiary);
+        background-color: var(--bg-hover);
         color: var(--text-primary);
     }
 }
@@ -83,42 +96,42 @@
 .content {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
 }
 
 .field {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
 
     label {
-        font-size: 13px;
+        font-size: 12.5px;
         font-weight: 500;
         color: var(--text-secondary);
     }
 
     input {
         width: 100%;
-        padding: 10px 12px;
-        border-radius: 10px;
+        height: 36px;
+        padding: 0 11px;
+        border-radius: 6px;
         border: 1px solid var(--border-secondary);
         background-color: var(--bg-primary);
         color: var(--text-primary);
-        font-size: 14px;
+        font-size: 13.5px;
         outline: none;
-        transition: border-color 0.2s, box-shadow 0.2s;
+        transition: border-color 0.15s ease;
 
         &::placeholder {
             color: var(--text-muted);
         }
 
         &:focus {
-            border-color: var(--accent-primary);
-            box-shadow: 0 0 0 3px rgba(0, 96, 255, 0.15);
+            border-color: var(--text-primary);
         }
 
         &:disabled {
-            opacity: 0.55;
+            opacity: 0.5;
             cursor: not-allowed;
         }
     }
@@ -130,13 +143,13 @@
     align-items: center;
 
     input {
-        padding-right: 58px;
+        padding-right: 54px;
     }
 }
 
 .eyeBtn {
     position: absolute;
-    right: 10px;
+    right: 8px;
     background: none;
     border: none;
     color: var(--text-tertiary);
@@ -144,6 +157,8 @@
     font-weight: 500;
     cursor: pointer;
     padding: 4px 6px;
+    border-radius: 4px;
+    transition: color 0.15s ease;
 
     &:hover {
         color: var(--text-primary);
@@ -157,15 +172,17 @@
 }
 
 .presetBtn {
-    padding: 8px 6px;
-    border-radius: 8px;
+    height: 32px;
+    padding: 0 6px;
+    border-radius: 6px;
     border: 1px solid var(--border-secondary);
     background-color: var(--bg-primary);
     color: var(--text-secondary);
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 500;
+    font-variant-numeric: tabular-nums;
     cursor: pointer;
-    transition: all 0.2s;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 
     &:hover {
         border-color: var(--border-hover);
@@ -173,9 +190,9 @@
     }
 
     &.presetActive {
-        background-color: var(--accent-primary);
-        border-color: var(--accent-primary);
-        color: #ffffff;
+        background-color: var(--btn-primary-bg);
+        border-color: var(--btn-primary-bg);
+        color: var(--btn-primary-text);
     }
 }
 
@@ -184,22 +201,26 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px;
+    padding: 10px 12px;
     background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    border-radius: 10px;
+    border: 1px solid var(--border-primary);
+    border-radius: 6px;
     cursor: pointer;
     position: relative;
-    transition: border-color 0.2s, opacity 0.2s, background-color 0.2s;
+    transition: border-color 0.15s ease, opacity 0.15s ease, background-color 0.15s ease;
+
+    &:hover:not(.toggleDisabled) {
+        border-color: var(--border-secondary);
+    }
 }
 
 .burnRowActive {
-    border-color: rgba(245, 158, 11, 0.5);
-    background: rgba(245, 158, 11, 0.06);
+    border-color: rgba(217, 119, 6, 0.35);
+    background: rgba(217, 119, 6, 0.05);
 }
 
 .toggleDisabled {
-    opacity: 0.5;
+    opacity: 0.48;
     cursor: not-allowed;
 }
 
@@ -210,7 +231,7 @@
 }
 
 .toggleTitle {
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--text-primary);
 }
@@ -218,6 +239,7 @@
 .toggleDesc {
     font-size: 12px;
     color: var(--text-tertiary);
+    line-height: 1.4;
 }
 
 .toggleInput {
@@ -227,13 +249,13 @@
 }
 
 .toggleTrack {
-    width: 42px;
-    height: 24px;
+    width: 36px;
+    height: 20px;
     border-radius: 999px;
     background: var(--bg-tertiary);
     border: 1px solid var(--border-secondary);
     position: relative;
-    transition: background-color 0.2s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
     flex-shrink: 0;
 
     &::after {
@@ -241,71 +263,82 @@
         position: absolute;
         top: 2px;
         left: 2px;
-        width: 18px;
-        height: 18px;
+        width: 14px;
+        height: 14px;
         border-radius: 50%;
-        background: #ffffff;
-        transition: transform 0.2s ease;
+        background: var(--text-secondary);
+        transition: transform 0.15s ease, background-color 0.15s ease;
     }
 }
 
 .toggleInput:checked + .toggleTrack {
-    background: var(--accent-primary);
-    border-color: var(--accent-primary);
+    background: var(--btn-primary-bg);
+    border-color: var(--btn-primary-bg);
 
     &::after {
-        transform: translateX(18px);
+        background: var(--btn-primary-text);
+        transform: translateX(16px);
     }
 }
 
 .toggleInput:checked + .burnTrack {
-    background: #F59E0B;
-    border-color: #F59E0B;
+    background: #D97706;
+    border-color: #D97706;
+
+    &::after {
+        background: #FFFFFF;
+    }
 }
 
 .actions {
     display: flex;
     justify-content: flex-end;
-    gap: 10px;
-    margin-top: 22px;
+    gap: 8px;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-primary);
 }
 
 .cancelButton {
-    padding: 10px 16px;
-    border-radius: 10px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 6px;
     border: 1px solid var(--border-secondary);
     background: transparent;
-    color: var(--text-primary);
-    font-size: 14px;
+    color: var(--text-secondary);
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: all 0.2s;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 
     &:hover {
-        background-color: var(--bg-tertiary);
+        background-color: var(--bg-hover);
+        border-color: var(--border-hover);
+        color: var(--text-primary);
     }
 }
 
 .submitButton {
-    padding: 10px 18px;
-    border-radius: 10px;
-    border: none;
-    background-color: var(--accent-primary);
-    color: #ffffff;
-    font-size: 14px;
+    height: 34px;
+    padding: 0 16px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background-color: var(--btn-primary-bg);
+    color: var(--btn-primary-text);
+    font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: all 0.2s;
-    display: flex;
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
 
     &:hover:not(:disabled) {
-        background-color: var(--accent-primary-hover);
+        background-color: var(--btn-primary-hover);
     }
 
     &:disabled {
-        opacity: 0.55;
+        opacity: 0.5;
         cursor: not-allowed;
     }
 }
@@ -313,7 +346,7 @@
 .result {
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 14px;
 }
 
 .qrSection {
@@ -321,16 +354,17 @@
     flex-direction: column;
     align-items: center;
     gap: 10px;
-    padding: 18px;
+    padding: 16px;
     background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    border-radius: 12px;
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
 }
 
 .qrBox {
     background: #ffffff;
-    padding: 12px;
-    border-radius: 12px;
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-primary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -349,18 +383,20 @@
 }
 
 .pill {
-    font-size: 12px;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
     background: var(--bg-primary);
-    border: 1px solid var(--border-secondary);
-    padding: 4px 10px;
-    border-radius: 999px;
+    border: 1px solid var(--border-primary);
+    padding: 2px 7px;
+    border-radius: 4px;
 }
 
 .burnPill {
-    color: #F59E0B;
-    background: rgba(245, 158, 11, 0.12);
-    border-color: rgba(245, 158, 11, 0.35);
+    color: #D97706;
+    background: rgba(217, 119, 6, 0.08);
+    border-color: rgba(217, 119, 6, 0.28);
 }
 
 .linkGroup {
@@ -369,30 +405,37 @@
 
     input {
         flex: 1;
-        padding: 10px 12px;
-        border-radius: 10px;
+        min-width: 0;
+        height: 36px;
+        padding: 0 11px;
+        border-radius: 6px;
         border: 1px solid var(--border-secondary);
         background-color: var(--bg-primary);
         color: var(--text-primary);
-        font-size: 13px;
+        font-family: var(--font-mono);
+        font-size: 12px;
         outline: none;
+
+        &:focus {
+            border-color: var(--text-primary);
+        }
     }
 
     button {
-        padding: 10px 16px;
-        border-radius: 10px;
-        border: 1px solid var(--border-secondary);
-        background-color: var(--bg-tertiary);
-        color: var(--text-primary);
+        height: 36px;
+        padding: 0 14px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background-color: var(--btn-primary-bg);
+        color: var(--btn-primary-text);
         font-size: 13px;
         font-weight: 500;
         cursor: pointer;
-        transition: all 0.2s;
+        transition: background-color 0.15s ease;
         white-space: nowrap;
 
         &:hover {
-            border-color: var(--accent-primary);
-            color: var(--accent-primary);
+            background-color: var(--btn-primary-hover);
         }
     }
 }

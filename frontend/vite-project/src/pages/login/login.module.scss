@@ -1,26 +1,29 @@
-// Общий контейнер
 .container {
   display: flex;
   min-height: 100vh;
   width: 100%;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
 
   @media (max-width: 768px) {
     flex-direction: column;
   }
 }
 
-// Левая сторона
 .leftSide {
   flex: 1;
-  background: #272727;
-  padding: 3rem;
+  background-color: var(--bg-secondary);
+  border-right: 1px solid var(--border-primary);
+  padding: 48px;
   display: flex;
   flex-direction: column;
   position: relative;
 
   @media (max-width: 768px) {
-    min-height: 40vh;
-    padding: 2rem 1.5rem;
+    min-height: auto;
+    padding: 32px 24px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-primary);
   }
 
   @media (max-width: 480px) {
@@ -32,27 +35,24 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  max-width: 500px;
+  max-width: 460px;
 
   @media (max-width: 768px) {
     max-width: 100%;
+    gap: 24px;
   }
 }
 
 .logo {
-  font-size: 2rem;
-  font-weight: 700;
-  color: #0060FF;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
   margin: 0 0 auto 0;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
 
   @media (max-width: 768px) {
-    font-size: 2.5rem;
-    margin-bottom: 2rem;
-  }
-
-  @media (max-width: 480px) {
-    font-size: 2rem;
+    margin-bottom: 0;
   }
 }
 
@@ -60,61 +60,55 @@
   margin-bottom: auto;
 
   h2 {
-    font-size: 2.5rem;
+    font-size: 32px;
     font-weight: 600;
-    color: #FFFFFF;
-    margin: 0 0 1rem 0;
-    line-height: 1.2;
+    letter-spacing: -0.03em;
+    color: var(--text-primary);
+    margin: 0 0 12px 0;
+    line-height: 1.15;
 
     @media (max-width: 768px) {
-      font-size: 2rem;
-    }
-
-    @media (max-width: 480px) {
-      font-size: 1.75rem;
+      font-size: 24px;
     }
   }
 
   p {
-    font-size: 1.5rem;
+    font-size: 16px;
     margin: 0;
-    line-height: 1.4;
+    line-height: 1.55;
+    color: var(--text-secondary);
 
     @media (max-width: 768px) {
-      font-size: 1.25rem;
-    }
-
-    @media (max-width: 480px) {
-      font-size: 1.1rem;
+      font-size: 14.5px;
     }
   }
 }
 
 .bold {
-  font-weight: 600;
-  color: #FFFFFF;
+  font-weight: 500;
+  color: var(--text-primary);
 }
 
 .light {
-  font-weight: 300;
-  color: #B0B0B0;
+  font-weight: 400;
+  color: var(--text-secondary);
 }
 
 .backButton {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 6px;
   background: none;
   border: none;
-  color: #0060FF;
-  font-size: 1rem;
+  color: var(--text-secondary);
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  padding: 0.5rem 0;
-  transition: transform 0.2s;
+  padding: 6px 0;
+  transition: color 0.15s ease;
 
   &:hover {
-    transform: translateX(-4px);
+    color: var(--text-primary);
   }
 
   svg {
@@ -123,117 +117,111 @@
   }
 
   @media (max-width: 768px) {
-    margin-top: 1rem;
+    margin-top: 12px;
   }
 }
 
-// Правая сторона
 .rightSide {
   flex: 1;
-  background: #1E1E1E;
+  background-color: var(--bg-primary);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 2rem;
+  padding: 32px 24px;
   position: relative;
 
   @media (max-width: 768px) {
-    padding: 2rem 1.5rem;
+    padding: 28px 16px;
   }
-
 }
 
 .loginForm {
   width: 100%;
-  max-width: 400px;
+  max-width: 396px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  padding: 32px 28px;
 
   @media (max-width: 480px) {
     max-width: 100%;
+    padding: 24px 20px;
   }
 }
 
 .loginTitle {
-  font-size: 2rem;
+  font-size: 20px;
   font-weight: 600;
-  color: #FFFFFF;
-  margin: 0 0 2rem 0;
-  text-align: center;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  margin: 0 0 22px 0;
+  text-align: left;
 
   @media (max-width: 480px) {
-    font-size: 1.75rem;
-    margin-bottom: 1.5rem;
+    font-size: 18px;
+    margin-bottom: 18px;
   }
 }
 
 .twoFaSubtitle {
-  font-size: 0.9rem;
-  color: #B0B0B0;
-  text-align: center;
-  margin: -1.25rem 0 1.5rem 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  text-align: left;
+  margin: -14px 0 20px 0;
   line-height: 1.5;
 }
 
 .totpInput {
   text-align: center;
   letter-spacing: 0.28em;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 1.25rem !important;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-size: 18px !important;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
-// Сообщение об ошибке
 .error {
-  background: rgba(255, 59, 48, 0.1);
-  border: 1px solid rgba(255, 59, 48, 0.3);
-  color: #FF3B30;
-  padding: 0.875rem 1rem;
-  border-radius: 8px;
-  font-size: 0.875rem;
-  margin-bottom: 1.5rem;
-  text-align: center;
-
-  @media (max-width: 480px) {
-    font-size: 0.8125rem;
-    padding: 0.75rem 0.875rem;
-  }
+  background: rgba(229, 72, 77, 0.08);
+  border: 1px solid rgba(229, 72, 77, 0.28);
+  color: var(--accent-error);
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  margin-bottom: 18px;
+  text-align: left;
+  line-height: 1.45;
 }
 
-// Поля ввода
 .inputGroup {
-  margin-bottom: 1.5rem;
+  margin-bottom: 16px;
 
   label {
     display: block;
-    font-size: 0.875rem;
-    color: #B0B0B0;
-    margin-bottom: 0.5rem;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
     font-weight: 500;
   }
 
   input {
     width: 100%;
-    padding: 0.875rem 1rem;
-    border: 2px solid #3A3A3A;
-    border-radius: 12px;
-    font-size: 1rem;
-    color: #FFFFFF;
-    background: #272727;
-    transition: all 0.2s;
+    height: 38px;
+    padding: 0 12px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 6px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+    background-color: var(--bg-primary);
+    transition: border-color 0.15s ease;
     box-sizing: border-box;
 
     &::placeholder {
-      color: #6B6B6B;
+      color: var(--text-muted);
     }
 
     &:focus {
       outline: none;
-      border-color: #0060FF;
-      box-shadow: 0 0 0 3px rgba(0, 96, 255, 0.15);
-    }
-
-    @media (max-width: 480px) {
-      padding: 0.75rem 0.875rem;
-      font-size: 0.9375rem;
+      border-color: var(--text-primary);
     }
   }
 }
@@ -242,61 +230,60 @@
   position: relative;
 
   input {
-    padding-right: 3rem;
+    padding-right: 40px;
   }
 }
 
 .togglePassword {
   position: absolute;
-  right: 1rem;
+  right: 10px;
   top: 50%;
   transform: translateY(-50%);
   background: none;
   border: none;
-  color: #6B6B6B;
+  color: var(--text-tertiary);
   cursor: pointer;
-  padding: 0.25rem;
+  padding: 4px;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: color 0.2s;
+  transition: color 0.15s ease;
 
   &:hover {
-    color: #0060FF;
+    color: var(--text-primary);
   }
 
   svg {
-    width: 20px;
-    height: 20px;
+    width: 17px;
+    height: 17px;
   }
 }
 
-// Опции формы
 .formOptions {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 1.5rem;
+  margin-bottom: 16px;
 
   @media (max-width: 480px) {
     flex-wrap: wrap;
-    gap: 0.5rem;
+    gap: 8px;
   }
 }
 
 .checkbox {
   display: flex;
   align-items: flex-start;
-  gap: 0.5rem;
+  gap: 8px;
   cursor: pointer;
-  font-size: 0.875rem;
-  color: #B0B0B0;
+  font-size: 13px;
+  color: var(--text-secondary);
 
   input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     cursor: pointer;
-    accent-color: #0060FF;
+    accent-color: var(--text-primary);
     flex-shrink: 0;
     margin-top: 2px;
   }
@@ -304,68 +291,49 @@
   span {
     line-height: 1.4;
   }
-
-  @media (max-width: 480px) {
-    font-size: 0.8125rem;
-  }
 }
 
 .forgotPassword {
-  font-size: 0.875rem;
-  color: #B0B0B0;
+  font-size: 13px;
+  color: var(--text-secondary);
   text-decoration: none;
-  transition: color 0.2s;
+  transition: color 0.15s ease;
 
   &:hover {
-    color: #0060FF;
-  }
-
-  @media (max-width: 480px) {
-    font-size: 0.8125rem;
+    color: var(--text-primary);
   }
 }
 
-// Кнопка логина
 .loginButton {
   width: 100%;
-  padding: 1rem;
-  background: #0060FF;
-  color: white;
-  border: none;
-  border-radius: 12px;
-  font-size: 1rem;
-  font-weight: 600;
+  height: 38px;
+  padding: 0 16px;
+  margin-top: 4px;
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 13.5px;
+  font-weight: 500;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.5rem;
-  transition: all 0.3s;
-  box-shadow: 0 4px 12px rgba(0, 96, 255, 0.3);
+  gap: 6px;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
 
   &:hover:not(:disabled) {
-    background: #0052E0;
-    transform: translateY(-2px);
-    box-shadow: 0 6px 16px rgba(0, 96, 255, 0.4);
-  }
-
-  &:active:not(:disabled) {
-    transform: translateY(0);
+    background-color: var(--btn-primary-hover);
   }
 
   &:disabled {
-    opacity: 0.6;
+    opacity: 0.5;
     cursor: not-allowed;
   }
 
   svg {
-    width: 16px;
-    height: 16px;
-  }
-
-  @media (max-width: 480px) {
-    padding: 0.875rem;
-    font-size: 0.9375rem;
+    width: 14px;
+    height: 14px;
   }
 
   .loadingContainer {
@@ -375,11 +343,10 @@
   }
 }
 
-// Разделитель
 .divider {
   position: relative;
   text-align: center;
-  margin: 1.5rem 0;
+  margin: 20px 0;
 
   &::before {
     content: '';
@@ -388,111 +355,93 @@
     top: 50%;
     width: 100%;
     height: 1px;
-    background: #E5E7EB;
+    background-color: var(--border-primary);
   }
 
   span {
     position: relative;
-    background: #1E1E1E;
-    padding: 0 1rem;
-    color: #6B6B6B;
-    font-size: 0.875rem;
+    background-color: var(--bg-secondary);
+    padding: 0 10px;
+    color: var(--text-tertiary);
+    font-size: 12px;
   }
 }
 
-// Кнопка Google
 .googleButton {
   width: 100%;
-  padding: 1rem;
-  background: #EDE9FE;
-  color: #1F2937;
-  border: none;
-  border-radius: 12px;
-  font-size: 1rem;
+  height: 38px;
+  padding: 0 16px;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-secondary);
+  border-radius: 6px;
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.75rem;
-  transition: all 0.2s;
+  gap: 8px;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 
   &:hover {
-    background: #DDD6FE;
+    background-color: var(--bg-hover);
+    border-color: var(--border-hover);
   }
 
   svg {
-    width: 20px;
-    height: 20px;
-  }
-
-  @media (max-width: 480px) {
-    padding: 0.875rem;
-    font-size: 0.9375rem;
+    width: 16px;
+    height: 16px;
   }
 }
 
-// Создание аккаунта
 .createAccount {
   text-align: center;
-  margin-top: 1.5rem;
-  font-size: 0.875rem;
-  color: #B0B0B0;
+  margin-top: 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
 
   a {
-    color: #0060FF;
-    text-decoration: none;
-    font-weight: 600;
+    color: var(--text-primary);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: var(--border-hover);
+    font-weight: 500;
+    transition: text-decoration-color 0.15s ease;
 
     &:hover {
-      text-decoration: underline;
+      text-decoration-color: var(--text-primary);
     }
-  }
-
-  @media (max-width: 480px) {
-    font-size: 0.8125rem;
-    margin-top: 1.25rem;
   }
 }
 
-// Футер
 .footer {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.75rem;
-  margin-top: 2rem;
-  font-size: 0.75rem;
-  color: #6B6B6B;
+  gap: 10px;
+  margin-top: 24px;
+  font-size: 12px;
+  color: var(--text-tertiary);
 
   a {
-    color: #6B6B6B;
+    color: var(--text-tertiary);
     text-decoration: none;
-    transition: color 0.2s;
+    transition: color 0.15s ease;
 
     &:hover {
-      color: #0060FF;
+      color: var(--text-primary);
     }
   }
 
   span {
-    color: #4A4A4A;
-  }
-
-  @media (max-width: 768px) {
-    margin-top: 1.5rem;
-  }
-
-  @media (max-width: 480px) {
-    flex-wrap: wrap;
-    font-size: 0.6875rem;
+    color: var(--text-muted);
   }
 }
 
-// Кнопка ресурсов
 .visitResource {
   position: absolute;
-  bottom: 2rem;
+  bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
 
@@ -501,65 +450,35 @@
     transform: none;
     display: flex;
     justify-content: center;
-    margin-top: 2rem;
+    margin-top: 24px;
   }
 }
 
 .resourceButton {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  padding: 0.75rem 1.5rem;
-  background: #272727;
-  border-radius: 12px;
+  gap: 8px;
+  padding: 8px 14px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 6px;
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 
   &:hover {
-    background: #0060FF;
-    transform: translateY(-2px);
-  }
-
-  @media (max-width: 480px) {
-    padding: 0.625rem 1.25rem;
+    background-color: var(--bg-hover);
+    border-color: var(--border-hover);
   }
 }
 
 .resourceIcon {
-  font-size: 1.25rem;
-  font-weight: 700;
-  color: white;
-
-  @media (max-width: 480px) {
-    font-size: 1.125rem;
-  }
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .resourceText {
-  font-size: 0.9375rem;
+  font-size: 13px;
   font-weight: 500;
-  color: #FFFFFF;
-
-  @media (max-width: 480px) {
-    font-size: 0.875rem;
-  }
-}
-
-// Дополнительная адаптивность для очень маленьких экранов
-@media (max-width: 320px) {
-  .logo {
-    font-size: 1.75rem;
-  }
-
-  .welcomeText h2 {
-    font-size: 1.5rem;
-  }
-
-  .welcomeText p {
-    font-size: 1rem;
-  }
-
-  .loginTitle {
-    font-size: 1.5rem;
-  }
+  color: var(--text-primary);
 }
