@@ -1,5 +1,5 @@
 # Build stage (runs natively on host arch to produce arch-independent static assets)
-FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS builder
 
 WORKDIR /app
 
