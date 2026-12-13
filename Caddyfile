@@ -39,6 +39,7 @@
 
 	# Frontend SPA (non-root nginx unprivileged on port 8080)
 	# Scoped here so /api/* keeps backend's stricter API / SVG sandbox CSP.
+	# Self-hosted @fontsource fonts keep style-src and font-src strictly first-party (zero external font origins).
 	handle {
 		header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'self' blob:; frame-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
 		encode zstd gzip

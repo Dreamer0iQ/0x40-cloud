@@ -412,3 +412,86 @@ func TestJanitorService_ExpiredSessionsTokensAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestJanitorService_SweepsStaleAbandonedUploads(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+
+	uploadRoot := t.TempDir()
+	staleDir := filepath.Join(uploadRoot, uuid.New().String())
+	activeDir := filepath.Join(uploadRoot, uuid.New().String())
+	recentDir := filepath.Join(uploadRoot, uuid.New().String())
+	webdavDir := filepath.Join(uploadRoot, "webdav")
+
+	for _, d := range []string{staleDir, activeDir, recentDir, webdavDir} {
+		if err := os.MkdirAll(d, 0750); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", d, err)
+		}
+	}
+
+	staleChunk := filepath.Join(staleDir, "chunk_0")
+	stalePayload := bytes.Repeat([]byte("S"), 4096)
+	if err := os.WriteFile(staleChunk, stalePayload, 0600); err != nil {
+		t.Fatalf("WriteFile(staleChunk): %v", err)
+	}
+	oldTime := now.Add(-26 * time.Hour)
+	_ = os.Chtimes(staleChunk, oldTime, oldTime)
+	_ = os.Chtimes(staleDir, oldTime, oldTime)
+
+	// activeDir itself is old, but received a chunk 1 hour ago -> MUST be preserved!
+	activeChunk := filepath.Join(activeDir, "chunk_0")
+	if err := os.WriteFile(activeChunk, []byte("active"), 0600); err != nil {
+		t.Fatalf("WriteFile(activeChunk): %v", err)
+	}
+	freshTime := now.Add(-1 * time.Hour)
+	_ = os.Chtimes(activeDir, oldTime, oldTime)
+	_ = os.Chtimes(activeChunk, freshTime, freshTime)
+
+	// recentDir is < 24h old -> MUST be preserved!
+	recentChunk := filepath.Join(recentDir, "chunk_0")
+	if err := os.WriteFile(recentChunk, []byte("recent"), 0600); err != nil {
+		t.Fatalf("WriteFile(recentChunk): %v", err)
+	}
+	_ = os.Chtimes(recentChunk, freshTime, freshTime)
+	_ = os.Chtimes(recentDir, freshTime, freshTime)
+
+	// webdavDir is very old -> MUST NEVER be deleted!
+	veryOld := now.Add(-72 * time.Hour)
+	_ = os.Chtimes(webdavDir, veryOld, veryOld)
+
+	janitor := NewJanitorServiceWithStores(nil, nil, nil, nil, nil, nil, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetTempUploadDir(uploadRoot)
+
+	// Dry run must NOT remove any directory.
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if dryReport.StaleUploadsDeleted != 0 {
+		t.Fatalf("dry-run must not delete stale uploads, got %d", dryReport.StaleUploadsDeleted)
+	}
+	if _, err := os.Stat(staleDir); err != nil {
+		t.Fatalf("expected staleDir to remain after dry-run: %v", err)
+	}
+
+	// Live run sweeps ONLY staleDir and preserves activeDir, recentDir, webdavDir.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	if liveReport.StaleUploadsDeleted != 1 {
+		t.Fatalf("expected StaleUploadsDeleted=1, got %d", liveReport.StaleUploadsDeleted)
+	}
+	if liveReport.BytesReclaimed != int64(len(stalePayload)) {
+		t.Fatalf("expected BytesReclaimed=%d, got %d", len(stalePayload), liveReport.BytesReclaimed)
+	}
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected staleDir to be removed, stat err=%v", err)
+	}
+	for _, kept := range []string{activeDir, recentDir, webdavDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to be preserved, stat err=%v", kept, err)
+		}
+	}
+}

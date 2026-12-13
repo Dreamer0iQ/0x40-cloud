@@ -121,6 +121,13 @@ func main() {
 	if rewrapped {
 		log.Println("✓ O(1) Master Key rotation completed — all KEK versions & TOTP secrets re-wrapped (you may now remove ENCRYPTION_KEY_PREVIOUS from .env)")
 	}
+	if len(cfg.Storage.PreviousEncryptionKeyBytes) == 32 {
+		if err := tokenService.SetPreviousMasterKey(cfg.Storage.PreviousEncryptionKeyBytes); err != nil {
+			log.Printf("Warning: failed to register ENCRYPTION_KEY_PREVIOUS PAT fallback pepper: %v", err)
+		}
+	}
+	tokenService.SetFallbackPeppers(cryptoService.FallbackPATPeppers())
+	authService.SetFallbackBackupPeppers(cryptoService.FallbackBackupPeppers())
 	log.Printf("✓ Encryption KeyRing ready (active KEK ID=%d, total versions=%d)", activeKEKID, len(keyRing.IDs()))
 
 	thumbnailService, err := services.NewThumbnailServiceWithKeyRing(storageBackend, keyRing)
@@ -163,6 +170,7 @@ func main() {
 		settingsService.GetTrashRetentionDays,
 		24*time.Hour,
 	)
+	janitorService.SetTempUploadDir(cfg.Storage.TempUploadDir)
 
 	// Handlers
 	authHandler := handlers.NewAuthHandler(authService)
@@ -198,6 +206,7 @@ func main() {
 	shareUnlockLimiter := middleware.RateLimitMiddleware(redisClient, "share_unlock", 8, time.Minute)
 	publicShareLimiter := middleware.RateLimitMiddleware(redisClient, "public_share", 60, time.Minute)
 	apiLimiter := middleware.RateLimitMiddleware(redisClient, "api", 300, time.Minute)
+	uploadChunkLimiter := middleware.RateLimitMiddleware(redisClient, "upload_chunks", 2000, time.Minute)
 
 	// Scope & session guards
 	sessionOnly := middleware.SessionOnlyMiddleware()
@@ -245,6 +254,15 @@ func main() {
 			public.POST("/drop/:token/upload", publicShareLimiter, dropBoxHandler.UploadToDropBox)
 		}
 
+		// High-throughput chunked upload transfer endpoints: exempt from the 300/min general API
+		// bucket and governed by a dedicated 2000 req/min per-IP limiter for multi-GB transfers.
+		uploadTransfers := api.Group("")
+		uploadTransfers.Use(uploadChunkLimiter, middleware.AuthMiddleware(authService, tokenService))
+		{
+			uploadTransfers.PUT("/files/uploads/:upload_id/chunks/:index", filesWrite, uploadHandler.UploadChunk)
+			uploadTransfers.GET("/files/uploads/:upload_id/status", filesWrite, uploadHandler.GetUploadStatus)
+		}
+
 		// Protected endpoints (authenticated via session cookie/JWT or Scoped PAT)
 		protected := api.Group("")
 		protected.Use(apiLimiter, middleware.AuthMiddleware(authService, tokenService))
@@ -278,10 +296,8 @@ func main() {
 			protected.PATCH("/dropboxes/:token/toggle", sharesWrite, dropBoxHandler.ToggleDropBox)
 			protected.DELETE("/dropboxes/:token", sharesWrite, dropBoxHandler.DeleteDropBox)
 
-			// Chunked Resumable Uploads (must precede /files/:id)
+			// Chunked Resumable Upload lifecycle (must precede /files/:id)
 			protected.POST("/files/uploads/init", filesWrite, uploadHandler.InitUpload)
-			protected.PUT("/files/uploads/:upload_id/chunks/:index", filesWrite, uploadHandler.UploadChunk)
-			protected.GET("/files/uploads/:upload_id/status", filesWrite, uploadHandler.GetUploadStatus)
 			protected.POST("/files/uploads/:upload_id/complete", filesWrite, uploadHandler.CompleteUpload)
 			protected.DELETE("/files/uploads/:upload_id", filesWrite, uploadHandler.CancelUpload)
 
@@ -295,6 +311,7 @@ func main() {
 			protected.GET("/files/images", filesRead, fileHandler.GetImages)
 			protected.GET("/files/starred", filesRead, fileHandler.GetStarredFiles)
 			protected.GET("/files/search", filesRead, fileHandler.SearchFiles)
+			protected.GET("/files/duplicates", filesRead, fileHandler.GetDuplicates)
 			protected.GET("/files/trash", filesRead, fileHandler.GetDeletedFiles)
 			protected.DELETE("/files/trash", filesWrite, fileHandler.EmptyTrash)
 			protected.GET("/files/download-folder", filesRead, fileHandler.DownloadFolder)
@@ -302,12 +319,14 @@ func main() {
 			protected.PATCH("/files/folder/rename", filesWrite, fileHandler.RenameFolder)
 			protected.DELETE("/files/folder", filesWrite, fileHandler.DeleteFolder)
 			protected.POST("/files/folder/star", filesWrite, fileHandler.ToggleStarredFolder)
+			protected.POST("/files/copy", filesWrite, fileHandler.CopyFiles)
 			protected.POST("/files/batch", filesWrite, fileHandler.BatchAction)
 			protected.POST("/files/batch/download", filesRead, fileHandler.BatchDownload)
 
 			// Per-file routes
 			protected.POST("/files/:id/star", filesWrite, fileHandler.ToggleStarred)
 			protected.GET("/files/:id/download", filesRead, fileHandler.DownloadFile)
+			protected.PUT("/files/:id/content", filesWrite, fileHandler.UpdateFileContent)
 			protected.GET("/files/:id/thumbnail", filesRead, fileHandler.GetThumbnail)
 			protected.PATCH("/files/:id/rename", filesWrite, fileHandler.RenameFile)
 			protected.PATCH("/files/:id/move", filesWrite, fileHandler.MoveFile)
@@ -366,7 +385,7 @@ func main() {
 		}
 	}()
 
-	// Periodic storage janitor (trash auto-purge + orphan GC) & PQ recovery manifest sync
+	// Periodic storage janitor (trash auto-purge + orphan GC + stale upload sweep) & PQ recovery manifest sync
 	go func() {
 		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
@@ -378,9 +397,9 @@ func main() {
 				bgCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 				if report, err := janitorService.Run(bgCtx, false); err != nil {
 					log.Printf("Warning: background janitor failed: %v", err)
-				} else if report.TrashedPurged > 0 || report.OrphansDeleted > 0 {
-					log.Printf("Janitor completed: purged %d trashed files, deleted %d orphaned objects (%d bytes reclaimed)",
-						report.TrashedPurged, report.OrphansDeleted, report.BytesReclaimed)
+				} else if report.TrashedPurged > 0 || report.OrphansDeleted > 0 || report.StaleUploadsDeleted > 0 {
+					log.Printf("Janitor completed: purged %d trashed files, deleted %d orphaned objects, swept %d stale upload sessions (%d bytes reclaimed)",
+						report.TrashedPurged, report.OrphansDeleted, report.StaleUploadsDeleted, report.BytesReclaimed)
 				}
 				if syncRes, err := cryptoService.SyncManifest(bgCtx); err != nil && !errors.Is(err, services.ErrPQRecoveryNotConfigured) {
 					log.Printf("Warning: background PQ manifest sync failed: %v", err)

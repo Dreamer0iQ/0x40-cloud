@@ -2,9 +2,15 @@ import { useRef, useState, forwardRef, useImperativeHandle } from 'react';
 import { useLocation } from 'react-router-dom';
 import styles from './manageFiles.module.scss';
 import { fileService } from '../../services/fileService';
+import { normalizePath } from '../../utils/pathUtils';
 import FolderNameModal from '../folderNameModal/folderNameModal';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useToast } from '../../contexts/toastContext';
+
+export interface ManageFilesHandle {
+    handleDroppedFiles: (files: FileList) => void;
+    handleDroppedDataTransfer: (dataTransfer: DataTransfer) => void;
+}
 
 interface ManageFilesProps {
     onFileUploaded?: () => void;
@@ -17,13 +23,139 @@ interface ActiveUploadItem {
     totalBytes: number;
     loadedBytes: number;
     percent: number;
-    status: 'uploading' | 'done' | 'cancelled' | 'error';
+    status: 'queued' | 'uploading' | 'done' | 'cancelled' | 'error';
     isChunked: boolean;
 }
 
-const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024;
+interface QueuedUpload {
+    file: File;
+    virtualPath: string;
+    folderName?: string;
+    displayName: string;
+}
 
-const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProps, ref) => {
+interface EmptyFolderTarget {
+    parentPath: string;
+    name: string;
+}
+
+interface WebKitFileSystemEntry {
+    isFile: boolean;
+    isDirectory: boolean;
+    name: string;
+    fullPath: string;
+}
+
+interface WebKitFileSystemFileEntry extends WebKitFileSystemEntry {
+    isFile: true;
+    file: (success: (file: File) => void, error?: (err: DOMException) => void) => void;
+}
+
+interface WebKitFileSystemDirectoryReader {
+    readEntries: (
+        success: (entries: WebKitFileSystemEntry[]) => void,
+        error?: (err: DOMException) => void
+    ) => void;
+}
+
+interface WebKitFileSystemDirectoryEntry extends WebKitFileSystemEntry {
+    isDirectory: true;
+    createReader: () => WebKitFileSystemDirectoryReader;
+}
+
+type DataTransferItemWithEntry = Omit<DataTransferItem, 'webkitGetAsEntry'> & {
+    webkitGetAsEntry?: () => WebKitFileSystemEntry | null;
+};
+
+const CHUNK_THRESHOLD_BYTES = 5 * 1024 * 1024;
+const UPLOAD_CONCURRENCY = 3;
+
+const isMacPlatform = (): boolean => {
+    if (typeof navigator === 'undefined') return false;
+    return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+};
+
+const readAllDirectoryEntries = async (
+    reader: WebKitFileSystemDirectoryReader
+): Promise<WebKitFileSystemEntry[]> => {
+    const entries: WebKitFileSystemEntry[] = [];
+    while (true) {
+        const batch = await new Promise<WebKitFileSystemEntry[]>((resolve, reject) => {
+            reader.readEntries(resolve, reject);
+        });
+        if (batch.length === 0) break;
+        entries.push(...batch);
+    }
+    return entries;
+};
+
+const readFileFromEntry = (entry: WebKitFileSystemFileEntry): Promise<File> =>
+    new Promise<File>((resolve, reject) => {
+        entry.file(resolve, reject);
+    });
+
+const traverseEntries = async (
+    entries: WebKitFileSystemEntry[],
+    baseTargetPath: string
+): Promise<{ queued: QueuedUpload[]; emptyDirs: EmptyFolderTarget[] }> => {
+    const queued: QueuedUpload[] = [];
+    const emptyDirs: EmptyFolderTarget[] = [];
+    const normalizedBase = normalizePath(baseTargetPath || '/');
+
+    const resolveDirPath = (relDir: string): string => {
+        if (!relDir) return normalizedBase;
+        return normalizePath(
+            normalizedBase === '/' ? `/${relDir}/` : `${normalizedBase}${relDir}/`
+        );
+    };
+
+    const walk = async (entry: WebKitFileSystemEntry, parentRelDir: string): Promise<void> => {
+        if (entry.isFile) {
+            try {
+                const file = await readFileFromEntry(entry as WebKitFileSystemFileEntry);
+                const topFolder = parentRelDir ? parentRelDir.split('/')[0] : undefined;
+                queued.push({
+                    file,
+                    virtualPath: resolveDirPath(parentRelDir),
+                    folderName: topFolder,
+                    displayName: parentRelDir ? `${parentRelDir}/${file.name}` : file.name,
+                });
+            } catch (err) {
+                console.error(`Failed to read dropped file entry "${entry.name}":`, err);
+            }
+            return;
+        }
+
+        if (entry.isDirectory) {
+            const nextRelDir = parentRelDir ? `${parentRelDir}/${entry.name}` : entry.name;
+            try {
+                const children = await readAllDirectoryEntries(
+                    (entry as WebKitFileSystemDirectoryEntry).createReader()
+                );
+                if (children.length === 0) {
+                    emptyDirs.push({
+                        parentPath: resolveDirPath(parentRelDir),
+                        name: entry.name,
+                    });
+                    return;
+                }
+                for (const child of children) {
+                    await walk(child, nextRelDir);
+                }
+            } catch (err) {
+                console.error(`Failed to traverse dropped directory "${entry.name}":`, err);
+            }
+        }
+    };
+
+    for (const entry of entries) {
+        await walk(entry, '');
+    }
+
+    return { queued, emptyDirs };
+};
+
+const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUploaded, currentPath }, ref) => {
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
@@ -39,7 +171,235 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
     const { addToast } = useToast();
 
     const isStorageRoute = location.pathname.startsWith('/storage');
+    const isTrashRoute = location.pathname.startsWith('/trash');
+    const isFavouritesRoute = location.pathname.startsWith('/favourites');
     const canCreateFolder = isStorageRoute;
+    const pasteShortcut = isMacPlatform() ? '⌘V' : 'Ctrl+V';
+
+    const buildQueuedUploads = (
+        fileArray: File[],
+        isFolder: boolean,
+        customFolderName?: string,
+        targetPath?: string
+    ): QueuedUpload[] => {
+        const normalizedTarget = normalizePath(targetPath || '/');
+        return fileArray.map((file) => {
+            if (!isFolder) {
+                return {
+                    file,
+                    virtualPath: normalizedTarget,
+                    displayName: file.name,
+                };
+            }
+
+            const folderName = customFolderName || 'Uploaded Folder';
+            const relativePath =
+                (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+            const pathParts = relativePath.split('/').filter(Boolean);
+            pathParts.pop();
+            if (pathParts.length > 0 && folderName) {
+                pathParts[0] = folderName;
+            }
+            const relDir = pathParts.join('/');
+            const virtualPath = relDir
+                ? normalizePath(
+                      normalizedTarget === '/' ? `/${relDir}/` : `${normalizedTarget}${relDir}/`
+                  )
+                : normalizedTarget;
+
+            return {
+                file,
+                virtualPath,
+                folderName,
+                displayName: relDir ? `${relDir}/${file.name}` : file.name,
+            };
+        });
+    };
+
+    const uploadQueue = async (
+        queue: QueuedUpload[],
+        emptyDirs: EmptyFolderTarget[] = []
+    ) => {
+        if (queue.length === 0 && emptyDirs.length === 0) return;
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        if (queue.length === 0 && emptyDirs.length > 0) {
+            setIsUploading(true);
+            try {
+                let created = 0;
+                for (const dir of emptyDirs) {
+                    if (controller.signal.aborted) break;
+                    await fileService.createFolder(dir.parentPath, dir.name);
+                    created++;
+                }
+                if (created > 0) {
+                    onFileUploaded?.();
+                    addToast(
+                        created === 1
+                            ? `Folder "${emptyDirs[0].name}" created`
+                            : `Created ${created} folders`,
+                        'success'
+                    );
+                }
+            } catch (error) {
+                console.error('Folder creation error:', error);
+                addToast('Failed to create dropped folder', 'error');
+            } finally {
+                setIsUploading(false);
+                abortControllerRef.current = null;
+            }
+            return;
+        }
+
+        const initialItems: ActiveUploadItem[] = queue.map((entry, idx) => ({
+            id: `${Date.now()}-${idx}`,
+            name: entry.displayName,
+            totalBytes: entry.file.size,
+            loadedBytes: 0,
+            percent: 0,
+            status: 'queued',
+            isChunked: entry.file.size > CHUNK_THRESHOLD_BYTES,
+        }));
+
+        setUploadItems(initialItems);
+        setIsUploading(true);
+
+        let nextIndex = 0;
+        let uploadedCount = 0;
+        let firstError: unknown = null;
+        let wasCancelled = false;
+
+        const runWorker = async () => {
+            while (true) {
+                if (controller.signal.aborted) {
+                    wasCancelled = true;
+                    return;
+                }
+
+                const idx = nextIndex++;
+                if (idx >= queue.length) return;
+
+                const entry = queue[idx];
+                setUploadItems((prev) =>
+                    prev.map((item, i) =>
+                        i === idx ? { ...item, status: 'uploading' } : item
+                    )
+                );
+
+                try {
+                    await fileService.uploadFileSmart(
+                        entry.file,
+                        (percent, info) => {
+                            setUploadItems((prev) =>
+                                prev.map((item, i) =>
+                                    i === idx
+                                        ? {
+                                              ...item,
+                                              percent,
+                                              loadedBytes:
+                                                  info?.loadedBytes ??
+                                                  Math.round((percent / 100) * item.totalBytes),
+                                              status: percent === 100 ? 'done' : 'uploading',
+                                          }
+                                        : item
+                                )
+                            );
+                        },
+                        entry.virtualPath,
+                        entry.folderName,
+                        controller.signal
+                    );
+
+                    uploadedCount++;
+                    setUploadItems((prev) =>
+                        prev.map((item, i) =>
+                            i === idx
+                                ? { ...item, percent: 100, loadedBytes: item.totalBytes, status: 'done' }
+                                : item
+                        )
+                    );
+                } catch (error: unknown) {
+                    if (fileService.isAbortError(error) || controller.signal.aborted) {
+                        wasCancelled = true;
+                        setUploadItems((prev) =>
+                            prev.map((item, i) =>
+                                i === idx ? { ...item, status: 'cancelled' } : item
+                            )
+                        );
+                        return;
+                    }
+                    if (!firstError) {
+                        firstError = error;
+                    }
+                    setUploadItems((prev) =>
+                        prev.map((item, i) =>
+                            i === idx ? { ...item, status: 'error' } : item
+                        )
+                    );
+                }
+            }
+        };
+
+        try {
+            const workerCount = Math.min(UPLOAD_CONCURRENCY, queue.length);
+            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+            if (!wasCancelled && !controller.signal.aborted && emptyDirs.length > 0) {
+                for (const dir of emptyDirs) {
+                    try {
+                        await fileService.createFolder(dir.parentPath, dir.name);
+                    } catch {
+                        // Folder may already exist
+                    }
+                }
+            }
+
+            if (wasCancelled || controller.signal.aborted) {
+                addToast(
+                    uploadedCount > 0
+                        ? `Upload cancelled (${uploadedCount} already uploaded)`
+                        : 'Upload cancelled',
+                    'info'
+                );
+                if (uploadedCount > 0) {
+                    onFileUploaded?.();
+                }
+                setIsUploading(false);
+                setUploadItems([]);
+            } else if (firstError) {
+                console.error('File upload error:', firstError);
+                const failedCount = queue.length - uploadedCount;
+                const msg =
+                    (firstError as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                    (uploadedCount > 0
+                        ? `Uploaded ${uploadedCount} files, ${failedCount} failed`
+                        : 'Failed to upload file');
+                addToast(msg, 'error');
+                if (uploadedCount > 0) {
+                    onFileUploaded?.();
+                }
+                setIsUploading(false);
+                setUploadItems([]);
+            } else {
+                onFileUploaded?.();
+                addToast(
+                    queue.length === 1
+                        ? `Uploaded "${queue[0].file.name}"`
+                        : `Uploaded ${uploadedCount} files`,
+                    'success'
+                );
+
+                setTimeout(() => {
+                    setUploadItems([]);
+                    setIsUploading(false);
+                }, 900);
+            }
+        } finally {
+            abortControllerRef.current = null;
+        }
+    };
 
     const handleFileUpload = async (files: FileList | null, isFolder: boolean = false) => {
         if (!files || files.length === 0) return;
@@ -47,7 +407,9 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
         const fileArray = Array.from(files);
 
         if (isFolder && fileArray.length > 0) {
-            const firstFilePath = (fileArray[0] as File & { webkitRelativePath?: string }).webkitRelativePath || fileArray[0].name;
+            const firstFilePath =
+                (fileArray[0] as File & { webkitRelativePath?: string }).webkitRelativePath ||
+                fileArray[0].name;
             const pathParts = firstFilePath.split('/');
             const detectedFolderName = pathParts.length > 1 ? pathParts[0] : 'My Folder';
 
@@ -56,11 +418,48 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
             setIsCreatingNewFolder(false);
             setShowFolderModal(true);
         } else {
-            await uploadFiles(fileArray, false, undefined, currentPath);
+            await uploadQueue(buildQueuedUploads(fileArray, false, undefined, currentPath));
         }
 
         if (fileInputRef.current) fileInputRef.current.value = '';
         if (folderInputRef.current) folderInputRef.current.value = '';
+    };
+
+    const handleDroppedDataTransfer = (dataTransfer: DataTransfer) => {
+        const targetPath = currentPath || '/';
+        const items = dataTransfer.items;
+
+        // Extract entries synchronously before the browser clears DataTransfer after the drop event
+        const entries: WebKitFileSystemEntry[] = [];
+        if (items && items.length > 0) {
+            for (let i = 0; i < items.length; i++) {
+                const item = items[i] as DataTransferItemWithEntry;
+                if (typeof item.webkitGetAsEntry === 'function') {
+                    const entry = item.webkitGetAsEntry();
+                    if (entry) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+
+        const fallbackFiles = Array.from(dataTransfer.files || []);
+
+        if (entries.length > 0) {
+            void (async () => {
+                const { queued, emptyDirs } = await traverseEntries(entries, targetPath);
+                if (queued.length > 0 || emptyDirs.length > 0) {
+                    await uploadQueue(queued, emptyDirs);
+                } else if (fallbackFiles.length > 0) {
+                    await uploadQueue(buildQueuedUploads(fallbackFiles, false, undefined, targetPath));
+                }
+            })();
+            return;
+        }
+
+        if (fallbackFiles.length > 0) {
+            void uploadQueue(buildQueuedUploads(fallbackFiles, false, undefined, targetPath));
+        }
     };
 
     const handleFolderNameConfirm = async (folderName: string) => {
@@ -80,7 +479,7 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                 setIsCreatingNewFolder(false);
             }
         } else {
-            await uploadFiles(pendingFiles, true, folderName, currentPath);
+            await uploadQueue(buildQueuedUploads(pendingFiles, true, folderName, currentPath));
             setPendingFiles([]);
         }
     };
@@ -97,127 +496,6 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
     const handleCancelUpload = () => {
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
-        }
-    };
-
-    const uploadFiles = async (
-        fileArray: File[],
-        isFolder: boolean = false,
-        customFolderName?: string,
-        targetPath?: string
-    ) => {
-        if (fileArray.length === 0) return;
-
-        const controller = new AbortController();
-        abortControllerRef.current = controller;
-
-        const initialItems: ActiveUploadItem[] = fileArray.map((f, idx) => ({
-            id: `${Date.now()}-${idx}`,
-            name: f.name,
-            totalBytes: f.size,
-            loadedBytes: 0,
-            percent: 0,
-            status: 'uploading',
-            isChunked: f.size > CHUNK_THRESHOLD_BYTES,
-        }));
-
-        setUploadItems(initialItems);
-        setIsUploading(true);
-
-        let uploadedCount = 0;
-
-        try {
-            for (let i = 0; i < fileArray.length; i++) {
-                if (controller.signal.aborted) {
-                    throw new DOMException('Upload cancelled', 'AbortError');
-                }
-
-                const file = fileArray[i];
-                let virtualPath = targetPath || '/';
-                let folderName: string | undefined = undefined;
-
-                if (isFolder) {
-                    folderName = customFolderName || 'Uploaded Folder';
-                    const relativePath =
-                        (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-                    const pathParts = relativePath.split('/');
-                    pathParts.pop();
-                    if (pathParts.length > 0 && folderName) {
-                        pathParts[0] = folderName;
-                    }
-                    if (targetPath && targetPath !== '/') {
-                        const prefix = targetPath.endsWith('/') ? targetPath : targetPath + '/';
-                        virtualPath = prefix + (pathParts.length > 0 ? pathParts.join('/') + '/' : '');
-                    } else {
-                        virtualPath = pathParts.length > 0 ? '/' + pathParts.join('/') + '/' : '/';
-                    }
-                }
-
-                await fileService.uploadFileSmart(
-                    file,
-                    (percent, info) => {
-                        setUploadItems((prev) =>
-                            prev.map((item, idx) =>
-                                idx === i
-                                    ? {
-                                          ...item,
-                                          percent,
-                                          loadedBytes: info?.loadedBytes ?? Math.round((percent / 100) * item.totalBytes),
-                                          status: percent === 100 ? 'done' : 'uploading',
-                                      }
-                                    : item
-                            )
-                        );
-                    },
-                    virtualPath,
-                    folderName,
-                    controller.signal
-                );
-
-                uploadedCount++;
-                setUploadItems((prev) =>
-                    prev.map((item, idx) =>
-                        idx === i
-                            ? { ...item, percent: 100, loadedBytes: item.totalBytes, status: 'done' }
-                            : item
-                    )
-                );
-            }
-
-            onFileUploaded?.();
-            addToast(
-                fileArray.length === 1
-                    ? `Uploaded "${fileArray[0].name}"`
-                    : `Uploaded ${uploadedCount} files`,
-                'success'
-            );
-
-            setTimeout(() => {
-                setUploadItems([]);
-                setIsUploading(false);
-            }, 900);
-        } catch (error: unknown) {
-            if (fileService.isAbortError(error)) {
-                addToast(
-                    uploadedCount > 0
-                        ? `Upload cancelled (${uploadedCount} already uploaded)`
-                        : 'Upload cancelled',
-                    'info'
-                );
-                if (uploadedCount > 0) {
-                    onFileUploaded?.();
-                }
-            } else {
-                console.error('File upload error:', error);
-                const msg =
-                    (error as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                    'Failed to upload file';
-                addToast(msg, 'error');
-            }
-            setIsUploading(false);
-            setUploadItems([]);
-        } finally {
-            abortControllerRef.current = null;
         }
     };
 
@@ -240,14 +518,20 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
 
     useImperativeHandle(ref, () => ({
         handleDroppedFiles: (files: FileList) => {
-            handleFileUpload(files, false);
+            void handleFileUpload(files, false);
         },
+        handleDroppedDataTransfer,
     }));
 
-    const activeUpload = uploadItems.find((u) => u.status === 'uploading') || uploadItems[uploadItems.length - 1];
+    const activeUploads = uploadItems.filter((u) => u.status === 'uploading');
+    const activeUpload = activeUploads[0] || uploadItems[uploadItems.length - 1];
     const doneCount = uploadItems.filter((u) => u.status === 'done').length;
 
-    const isTrashRoute = location.pathname.startsWith('/trash');
+    const visibleItems = [
+        ...activeUploads,
+        ...uploadItems.filter((u) => u.status === 'queued'),
+        ...uploadItems.filter((u) => u.status !== 'uploading' && u.status !== 'queued'),
+    ].slice(0, 4);
 
     return (
         <>
@@ -314,7 +598,11 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                         )}
                     </div>
 
-                    <span className={styles.shortcutHint}>Drop files anywhere · Ctrl+V to paste</span>
+                    {!isFavouritesRoute && (
+                        <span className={styles.shortcutHint}>
+                            Drop files or folders anywhere · {pasteShortcut} to paste
+                        </span>
+                    )}
                 </section>
             )}
 
@@ -325,7 +613,7 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                             <DataPulseLoader width={20} height={20} />
                             <span className={styles.uploadCount}>
                                 {uploadItems.length > 1
-                                    ? `Uploading ${Math.min(doneCount + 1, uploadItems.length)}/${uploadItems.length}`
+                                    ? `Uploading ${doneCount}/${uploadItems.length} done`
                                     : activeUpload?.isChunked
                                         ? 'Chunked upload'
                                         : 'Uploading...'}
@@ -344,7 +632,7 @@ const ManageFiles = forwardRef(({ onFileUploaded, currentPath }: ManageFilesProp
                     </div>
 
                     <div className={styles.uploadItemsList}>
-                        {uploadItems.slice(0, 4).map((item) => (
+                        {visibleItems.map((item) => (
                             <div key={item.id} className={styles.uploadItem}>
                                 <div className={styles.uploadItemTop}>
                                     <span className={styles.uploadItemName} title={item.name}>

@@ -1,15 +1,20 @@
 import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import styles from './StorageWidget.module.scss';
 import { fileService } from '../../services/fileService';
+import DuplicatesModal from '../duplicatesModal/DuplicatesModal';
 import type { StorageStats } from '../../types/file';
 
 interface StorageWidgetProps {
     refreshTrigger?: number;
+    onStorageChanged?: () => void;
 }
 
-export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
+export default function StorageWidget({ refreshTrigger, onStorageChanged }: StorageWidgetProps) {
     const [stats, setStats] = useState<StorageStats | null>(null);
     const [loading, setLoading] = useState(true);
+    const [duplicatesOpen, setDuplicatesOpen] = useState(false);
+    const navigate = useNavigate();
 
     useEffect(() => {
         loadStats();
@@ -59,51 +64,54 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
             : 'Local'
         : null;
 
-    const hasFooterMeta = stats.trash_size > 0 || stats.physical_total > 0;
-
     return (
-        <div className={styles.container}>
-            <div className={styles.header}>
-                <div className={styles.titleRow}>
-                    <h3>Storage</h3>
-                    {backendLabel && (
-                        <span className={styles.backendPill}>{backendLabel}</span>
-                    )}
+        <>
+            <div className={styles.container}>
+                <div className={styles.header}>
+                    <div className={styles.titleRow}>
+                        <h3>Storage</h3>
+                        {backendLabel && (
+                            <span className={styles.backendPill}>{backendLabel}</span>
+                        )}
+                    </div>
+                    <div className={styles.usageText}>
+                        <span>{formatSize(total)}</span> of <span>{formatSize(limit)}</span> used
+                    </div>
                 </div>
-                <div className={styles.usageText}>
-                    <span>{formatSize(total)}</span> of <span>{formatSize(limit)}</span> used
-                </div>
-            </div>
 
-            <div className={styles.barContainer}>
-                {activeSegments.map(segment => (
-                    <div
-                        key={segment.key}
-                        className={styles.segment}
-                        style={{
-                            width: `${Math.min(100, (segment.size / limit) * 100)}%`,
-                            backgroundColor: segment.color
-                        }}
-                    />
-                ))}
-            </div>
-
-            {activeSegments.length > 0 && (
-                <div className={styles.legend}>
+                <div className={styles.barContainer}>
                     {activeSegments.map(segment => (
-                        <div key={segment.key} className={styles.legendItem}>
-                            <div className={styles.dot} style={{ backgroundColor: segment.color }} />
-                            <span>{segment.label}</span>
-                            <span className={styles.size}>{formatSize(segment.size)}</span>
-                        </div>
+                        <div
+                            key={segment.key}
+                            className={styles.segment}
+                            style={{
+                                width: `${Math.min(100, (segment.size / limit) * 100)}%`,
+                                backgroundColor: segment.color
+                            }}
+                        />
                     ))}
                 </div>
-            )}
 
-            {hasFooterMeta && (
+                {activeSegments.length > 0 && (
+                    <div className={styles.legend}>
+                        {activeSegments.map(segment => (
+                            <div key={segment.key} className={styles.legendItem}>
+                                <div className={styles.dot} style={{ backgroundColor: segment.color }} />
+                                <span>{segment.label}</span>
+                                <span className={styles.size}>{formatSize(segment.size)}</span>
+                            </div>
+                        ))}
+                    </div>
+                )}
+
                 <div className={styles.footerMeta}>
                     {stats.trash_size > 0 && (
-                        <div className={styles.trashAlert}>
+                        <button
+                            type="button"
+                            className={styles.trashAlertBtn}
+                            onClick={() => navigate('/trash')}
+                            title="Open Deleted files to free space"
+                        >
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <polyline points="3 6 5 6 21 6"></polyline>
                                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
@@ -111,7 +119,7 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
                             <span>Trash</span>
                             <span className={styles.trashSize}>{formatSize(stats.trash_size)}</span>
                             <span className={styles.metaHint}>· Clean up to free space</span>
-                        </div>
+                        </button>
                     )}
 
                     {stats.physical_total > 0 && (
@@ -127,8 +135,29 @@ export default function StorageWidget({ refreshTrigger }: StorageWidgetProps) {
                             </span>
                         </div>
                     )}
+
+                    <button
+                        type="button"
+                        className={styles.duplicatesBtn}
+                        onClick={() => setDuplicatesOpen(true)}
+                    >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                        </svg>
+                        <span>Find duplicates</span>
+                    </button>
                 </div>
-            )}
-        </div>
+            </div>
+
+            <DuplicatesModal
+                isOpen={duplicatesOpen}
+                onClose={() => setDuplicatesOpen(false)}
+                onCleaned={() => {
+                    void loadStats();
+                    onStorageChanged?.();
+                }}
+            />
+        </>
     );
 }

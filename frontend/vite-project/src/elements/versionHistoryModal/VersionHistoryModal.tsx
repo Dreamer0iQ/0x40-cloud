@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata, FileVersion, FileVersionsResponse } from '../../types/file';
 import { useToast } from '../../contexts/toastContext';
+import { useConfirm } from '../../contexts/confirmContext';
 import styles from './versionHistoryModal.module.scss';
 
 interface VersionHistoryModalProps {
@@ -35,6 +36,7 @@ export default function VersionHistoryModal({
     const [error, setError] = useState<string | null>(null);
     const [busyVersionId, setBusyVersionId] = useState<string | null>(null);
     const { addToast } = useToast();
+    const confirm = useConfirm();
 
     const loadVersions = useCallback(async (fileId: string) => {
         try {
@@ -90,11 +92,12 @@ export default function VersionHistoryModal({
     };
 
     const handleRestore = async (version: FileVersion) => {
-        if (
-            !confirm(
-                `Restore v${version.version_number} of "${file.original_name}"? The current version will be preserved as a new snapshot.`
-            )
-        ) {
+        const confirmed = await confirm({
+            title: `Restore snapshot v${version.version_number}?`,
+            message: `Restore v${version.version_number} of "${file.original_name}"? The current version will be preserved as a new snapshot.`,
+            confirmLabel: 'Restore',
+        });
+        if (!confirmed) {
             return;
         }
         try {
@@ -115,11 +118,13 @@ export default function VersionHistoryModal({
     };
 
     const handleDelete = async (version: FileVersion) => {
-        if (
-            !confirm(
-                `Permanently delete snapshot v${version.version_number}? This action cannot be undone.`
-            )
-        ) {
+        const confirmed = await confirm({
+            title: `Delete snapshot v${version.version_number}?`,
+            message: `Permanently delete snapshot v${version.version_number} of "${file.original_name}"? This action cannot be undone.`,
+            confirmLabel: 'Delete',
+            danger: true,
+        });
+        if (!confirmed) {
             return;
         }
         try {

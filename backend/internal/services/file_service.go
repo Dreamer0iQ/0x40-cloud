@@ -82,6 +82,7 @@ type fileRepositoryStore interface {
 	DeleteAllByUserIDUnscoped(userID uint) error
 	FindImagesByUserID(userID uint, limit int) ([]models.File, error)
 	SearchByName(userID uint, query string, limit int) ([]models.File, error)
+	FindDuplicateFiles(userID uint) ([]models.File, error)
 	FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error)
 	SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error)
 	RenameFolderPaths(userID uint, oldPrefix, newPrefix, parentPath, oldFolderName, newFolderName string) error
@@ -1569,6 +1570,7 @@ func (s *FileService) SearchFiles(userID uint, query string, limit int) ([]model
 	if query == "" {
 		return []models.File{}, nil
 	}
+	limit = repositories.NormalizeSearchLimit(limit)
 	files, err := s.fileRepo.SearchByName(userID, query, limit)
 	if err != nil {
 		return nil, err

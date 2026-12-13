@@ -1,12 +1,11 @@
-import { useEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { authService } from '../../services/authService';
-import type { User } from '../../types/auth';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './storage.module.scss';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
-import ManageFiles from '../../elements/manageFiles/manageFiles';
+import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Breadcrumbs from '../../elements/breadcrumbs/breadcrumbs';
 import FileList from '../../elements/fileList/fileList';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
@@ -17,26 +16,27 @@ interface StorageProps {
 }
 
 export default function Storage({ onLogout }: StorageProps) {
-    const [user, setUser] = useState<User | null>(null);
-    console.log(user); // Fix unused variable
     const [loading, setLoading] = useState(true);
     const [refreshTrigger, setRefreshTrigger] = useState(0);
     const [searchParams, setSearchParams] = useSearchParams();
     const [isDragging, setIsDragging] = useState(false);
     const dragCounterRef = useRef(0);
-    const manageFilesRef = useRef<any>(null);
+    const manageFilesRef = useRef<ManageFilesHandle | null>(null);
 
     const currentPath = normalizePath(searchParams.get('path') || '/');
     const previewFileId = searchParams.get('preview');
 
-    // Clear preview param after reading (so refresh doesn't reopen)
-    useEffect(() => {
-        if (previewFileId) {
-            const newParams = new URLSearchParams(searchParams);
-            newParams.delete('preview');
-            setSearchParams(newParams, { replace: true });
-        }
-    }, [previewFileId]);
+    const handlePreviewConsumed = useCallback(() => {
+        setSearchParams(
+            (prev) => {
+                if (!prev.has('preview')) return prev;
+                const next = new URLSearchParams(prev);
+                next.delete('preview');
+                return next;
+            },
+            { replace: true }
+        );
+    }, [setSearchParams]);
 
     useEffect(() => {
         loadUser();
@@ -47,8 +47,7 @@ export default function Storage({ onLogout }: StorageProps) {
 
     const loadUser = async () => {
         try {
-            const userData = await authService.getMe();
-            setUser(userData);
+            await authService.getMe();
         } catch (error) {
             console.error('Failed to load user:', error);
             await authService.logout();
@@ -72,8 +71,7 @@ export default function Storage({ onLogout }: StorageProps) {
         e.preventDefault();
         e.stopPropagation();
 
-        // Ignore if internal drag (from FileList)
-        if (e.dataTransfer.types.includes('application/json')) {
+        if (loading || e.dataTransfer.types.includes('application/json')) {
             return;
         }
 
@@ -87,12 +85,13 @@ export default function Storage({ onLogout }: StorageProps) {
         e.preventDefault();
         e.stopPropagation();
 
-        if (e.dataTransfer.types.includes('application/json')) {
+        if (loading || e.dataTransfer.types.includes('application/json')) {
             return;
         }
 
         dragCounterRef.current--;
-        if (dragCounterRef.current === 0) {
+        if (dragCounterRef.current <= 0) {
+            dragCounterRef.current = 0;
             setIsDragging(false);
         }
     };
@@ -112,20 +111,16 @@ export default function Storage({ onLogout }: StorageProps) {
         setIsDragging(false);
         dragCounterRef.current = 0;
 
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            if (manageFilesRef.current?.handleDroppedFiles) {
-                manageFilesRef.current.handleDroppedFiles(e.dataTransfer.files);
-            }
+        if (loading || e.dataTransfer.types.includes('application/json')) {
+            return;
+        }
+
+        if (manageFilesRef.current?.handleDroppedDataTransfer) {
+            manageFilesRef.current.handleDroppedDataTransfer(e.dataTransfer);
+        } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+            manageFilesRef.current?.handleDroppedFiles?.(e.dataTransfer.files);
         }
     };
-
-    if (loading) {
-        return (
-            <div className={styles.container}>
-                <FullPageLoader />
-            </div>
-        );
-    }
 
     return (
         <div
@@ -143,20 +138,27 @@ export default function Storage({ onLogout }: StorageProps) {
                             <path d="M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                             <path d="M20 21H4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                         </svg>
-                        <span>Отпустите файлы для загрузки</span>
+                        <span>Drop files to upload</span>
                     </div>
                 </div>
             )}
             <ToolBar>
-                <SearchBar></SearchBar>
+                <SearchBar />
                 <div className={styles.container}>
-                    <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
+                    {loading ? (
+                        <FullPageLoader />
+                    ) : (
+                        <>
+                            <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
 
-                    <FileList
-                        refreshTrigger={refreshTrigger}
-                        currentPath={currentPath}
-                        previewFileId={previewFileId}
-                    />
+                            <FileList
+                                refreshTrigger={refreshTrigger}
+                                currentPath={currentPath}
+                                previewFileId={previewFileId}
+                                onPreviewConsumed={handlePreviewConsumed}
+                            />
+                        </>
+                    )}
                 </div>
                 <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} currentPath={currentPath} />
             </ToolBar>

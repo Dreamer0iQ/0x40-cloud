@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -78,6 +79,9 @@ type TokenService struct {
 	userRepo  TokenUserStore
 	patPepper []byte
 	nowFunc   func() time.Time
+
+	pepperMu        sync.RWMutex
+	fallbackPeppers [][]byte
 }
 
 func NewTokenService(
@@ -114,6 +118,54 @@ func NewTokenServiceWithStores(
 	}, nil
 }
 
+// SetPreviousMasterKey derives and registers the PAT HMAC pepper for ENCRYPTION_KEY_PREVIOUS
+// so existing Personal Access Tokens continue verifying after ENCRYPTION_KEY rotation.
+func (s *TokenService) SetPreviousMasterKey(prevMasterKey []byte) error {
+	if len(prevMasterKey) == 0 {
+		return nil
+	}
+	prevPepper, err := appcrypto.DeriveSubkey(prevMasterKey, appcrypto.PurposePATPepper)
+	if err != nil {
+		return fmt.Errorf("failed to derive previous PAT pepper: %w", err)
+	}
+	s.AddFallbackPeppers([][]byte{prevPepper})
+	clear(prevPepper)
+	return nil
+}
+
+// SetFallbackPeppers registers legacy 32-byte PAT HMAC verification peppers
+// (e.g. unwrapped from CryptoService across one or more master key rotations).
+func (s *TokenService) SetFallbackPeppers(peppers [][]byte) {
+	s.AddFallbackPeppers(peppers)
+}
+
+// AddFallbackPeppers merges additional 32-byte PAT HMAC verification peppers without duplicates.
+func (s *TokenService) AddFallbackPeppers(peppers [][]byte) {
+	if len(peppers) == 0 {
+		return
+	}
+	s.pepperMu.Lock()
+	defer s.pepperMu.Unlock()
+	for _, p := range peppers {
+		s.fallbackPeppers = appendUniqueKey(s.fallbackPeppers, s.patPepper, p)
+	}
+}
+
+func (s *TokenService) copyFallbackPeppers() [][]byte {
+	s.pepperMu.RLock()
+	defer s.pepperMu.RUnlock()
+	if len(s.fallbackPeppers) == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, len(s.fallbackPeppers))
+	for _, p := range s.fallbackPeppers {
+		cp := make([]byte, len(p))
+		copy(cp, p)
+		out = append(out, cp)
+	}
+	return out
+}
+
 func (s *TokenService) now() time.Time {
 	if s.nowFunc != nil {
 		return s.nowFunc()
@@ -121,11 +173,15 @@ func (s *TokenService) now() time.Time {
 	return time.Now()
 }
 
-// hashToken returns hex(HMAC-SHA256(patPepper, rawToken)).
-func (s *TokenService) hashToken(rawToken string) string {
-	mac := hmac.New(sha256.New, s.patPepper)
+func hashTokenWithPepper(pepper []byte, rawToken string) string {
+	mac := hmac.New(sha256.New, pepper)
 	mac.Write([]byte(rawToken))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// hashToken returns hex(HMAC-SHA256(patPepper, rawToken)).
+func (s *TokenService) hashToken(rawToken string) string {
+	return hashTokenWithPepper(s.patPepper, rawToken)
 }
 
 func validateAndNormalizeScopes(raw []string) ([]string, error) {
@@ -278,7 +334,32 @@ func (s *TokenService) validateTokenInternal(ctx context.Context, rawToken strin
 
 	tokenHash := s.hashToken(rawToken)
 	token, err := s.tokenRepo.FindByHash(tokenHash)
-	if err != nil || token == nil {
+	if err != nil {
+		return nil, nil, time.Time{}, ErrInvalidToken
+	}
+	if token == nil {
+		fallbacks := s.copyFallbackPeppers()
+		for _, fbPepper := range fallbacks {
+			fbHash := hashTokenWithPepper(fbPepper, rawToken)
+			clear(fbPepper)
+			fbToken, fbErr := s.tokenRepo.FindByHash(fbHash)
+			if fbErr != nil {
+				for _, rem := range fallbacks {
+					clear(rem)
+				}
+				return nil, nil, time.Time{}, ErrInvalidToken
+			}
+			if fbToken != nil {
+				token = fbToken
+				tokenHash = fbHash
+				for _, rem := range fallbacks {
+					clear(rem)
+				}
+				break
+			}
+		}
+	}
+	if token == nil {
 		return nil, nil, time.Time{}, ErrInvalidToken
 	}
 	if !hmac.Equal([]byte(token.TokenHash), []byte(tokenHash)) {

@@ -30,8 +30,9 @@ const (
 	cryptoInstanceVersion  = "2.3.0"
 	cryptoTLSPQCGroup      = "X25519MLKEM768"
 	cryptoAtRestCipher     = "AES-256-GCM (0X40V2)"
-	cryptoHybridKEMName    = "X25519 + ML-KEM-768"
-	statusFallbackTimeout  = 10 * time.Second
+	cryptoHybridKEMName   = "X25519 + ML-KEM-768"
+	statusFallbackTimeout = 10 * time.Second
+	legacyHMACPeppersAAD  = "0x40-legacy-hmac-peppers-v1"
 )
 
 var (
@@ -201,10 +202,12 @@ type CryptoService struct {
 	storageBackend storage.Backend
 	nowFunc        func() time.Time
 
-	mu               sync.Mutex
-	keyRing          *appcrypto.KeyRing
-	wrapKey          []byte
-	lastManifestSync *time.Time
+	mu                    sync.Mutex
+	keyRing               *appcrypto.KeyRing
+	wrapKey               []byte
+	fallbackPATPeppers    [][]byte
+	fallbackBackupPeppers [][]byte
+	lastManifestSync      *time.Time
 }
 
 func NewCryptoService(
@@ -262,6 +265,41 @@ func (s *CryptoService) KeyRing() *appcrypto.KeyRing {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.keyRing
+}
+
+// FallbackPATPeppers returns deep copies of all legacy PAT HMAC peppers preserved across
+// ENCRYPTION_KEY rotations (including any ENCRYPTION_KEY_PREVIOUS supplied at bootstrap).
+func (s *CryptoService) FallbackPATPeppers() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneKeySlice(s.fallbackPATPeppers)
+}
+
+// FallbackBackupPeppers returns deep copies of all legacy 2FA backup-code HMAC peppers
+// preserved across ENCRYPTION_KEY rotations.
+func (s *CryptoService) FallbackBackupPeppers() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneKeySlice(s.fallbackBackupPeppers)
+}
+
+func cloneKeySlice(keys [][]byte) [][]byte {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, len(keys))
+	for _, k := range keys {
+		cp := make([]byte, len(k))
+		copy(cp, k)
+		out = append(out, cp)
+	}
+	return out
+}
+
+func clearKeySlice(keys [][]byte) {
+	for i := range keys {
+		clear(keys[i])
+	}
 }
 
 // BootstrapKeyRing initializes the versioned KEK KeyRing from the encryption_keys table.
@@ -404,11 +442,20 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 		}
 	}
 
+	patFallbacks, backupFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
+	if err != nil {
+		return nil, false, fmt.Errorf("crypto service: sync legacy HMAC peppers: %w", err)
+	}
+
 	if len(s.wrapKey) > 0 {
 		clear(s.wrapKey)
 	}
 	s.wrapKey = make([]byte, len(wrapKey))
 	copy(s.wrapKey, wrapKey)
+	clearKeySlice(s.fallbackPATPeppers)
+	clearKeySlice(s.fallbackBackupPeppers)
+	s.fallbackPATPeppers = patFallbacks
+	s.fallbackBackupPeppers = backupFallbacks
 	s.keyRing = kr
 
 	return kr, rewrapped, nil
@@ -944,4 +991,159 @@ func clearKEKMap(m map[uint32][]byte) {
 		clear(k)
 		delete(m, id)
 	}
+}
+
+type legacyHMACPeppersPayload struct {
+	PATPeppers    []string `json:"pat_peppers,omitempty"`
+	BackupPeppers []string `json:"backup_peppers,omitempty"`
+}
+
+// syncLegacyHMACPeppers preserves previous ENCRYPTION_KEY HMAC peppers (for PATs and 2FA
+// backup codes) across O(1) master key rotations by storing them encrypted under wrapKey in
+// system_settings. This guarantees existing PATs and backup codes continue verifying even
+// after ENCRYPTION_KEY_PREVIOUS is removed from .env.
+func (s *CryptoService) syncLegacyHMACPeppers(
+	wrapKey, masterKey, previousMasterKey []byte,
+	rewrapped bool,
+) (patPeppers [][]byte, backupPeppers [][]byte, err error) {
+	curPAT, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposePATPepper)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(curPAT)
+
+	curBackup, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeBackupPepper)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(curBackup)
+
+	hasDistinctPrev := len(previousMasterKey) == 32 && !bytes.Equal(previousMasterKey, masterKey)
+
+	var (
+		storedExists  bool
+		needRewrap    bool
+		initialPATLen int
+		initialBakLen int
+	)
+
+	if s.settingsStore != nil {
+		setting, getErr := s.settingsStore.Get(models.SettingLegacyHMACPeppers)
+		if getErr != nil {
+			return nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
+		}
+		if setting != nil && strings.TrimSpace(setting.Value) != "" {
+			storedExists = true
+			var plain []byte
+			if rewrapped && hasDistinctPrev {
+				prevWrapKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
+				if deriveErr != nil {
+					return nil, nil, fmt.Errorf("derive previous wrap key: %w", deriveErr)
+				}
+				plain, err = appcrypto.DecryptBytes(prevWrapKey, legacyHMACPeppersAAD, setting.Value)
+				clear(prevWrapKey)
+				if err != nil {
+					// Support crash-safe retry if peppers were already re-wrapped under new wrapKey.
+					plain, err = appcrypto.DecryptBytes(wrapKey, legacyHMACPeppersAAD, setting.Value)
+				} else {
+					needRewrap = true
+				}
+			} else {
+				plain, err = appcrypto.DecryptBytes(wrapKey, legacyHMACPeppersAAD, setting.Value)
+				if err != nil && hasDistinctPrev {
+					prevWrapKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
+					if deriveErr == nil {
+						if retryPlain, retryErr := appcrypto.DecryptBytes(prevWrapKey, legacyHMACPeppersAAD, setting.Value); retryErr == nil {
+							plain = retryPlain
+							err = nil
+							needRewrap = true
+						}
+						clear(prevWrapKey)
+					}
+				}
+			}
+			if err != nil {
+				return nil, nil, fmt.Errorf("decrypt legacy HMAC peppers: %w", err)
+			}
+
+			var decoded legacyHMACPeppersPayload
+			unmarshalErr := json.Unmarshal(plain, &decoded)
+			clear(plain)
+			if unmarshalErr != nil {
+				return nil, nil, fmt.Errorf("decode legacy HMAC peppers: %w", unmarshalErr)
+			}
+
+			for _, b64 := range decoded.PATPeppers {
+				if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil && len(raw) == 32 {
+					patPeppers = appendUniqueKey(patPeppers, curPAT, raw)
+					clear(raw)
+				}
+			}
+			for _, b64 := range decoded.BackupPeppers {
+				if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil && len(raw) == 32 {
+					backupPeppers = appendUniqueKey(backupPeppers, curBackup, raw)
+					clear(raw)
+				}
+			}
+			initialPATLen = len(patPeppers)
+			initialBakLen = len(backupPeppers)
+		}
+	}
+
+	if hasDistinctPrev {
+		prevPAT, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposePATPepper)
+		if deriveErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			return nil, nil, deriveErr
+		}
+		patPeppers = appendUniqueKey(patPeppers, curPAT, prevPAT)
+		clear(prevPAT)
+
+		prevBackup, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeBackupPepper)
+		if deriveErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			return nil, nil, deriveErr
+		}
+		backupPeppers = appendUniqueKey(backupPeppers, curBackup, prevBackup)
+		clear(prevBackup)
+	}
+
+	shouldPersist := s.settingsStore != nil &&
+		(len(patPeppers) > 0 || len(backupPeppers) > 0) &&
+		(rewrapped || needRewrap || !storedExists || len(patPeppers) != initialPATLen || len(backupPeppers) != initialBakLen)
+
+	if shouldPersist {
+		payload := legacyHMACPeppersPayload{
+			PATPeppers:    make([]string, 0, len(patPeppers)),
+			BackupPeppers: make([]string, 0, len(backupPeppers)),
+		}
+		for _, p := range patPeppers {
+			payload.PATPeppers = append(payload.PATPeppers, base64.StdEncoding.EncodeToString(p))
+		}
+		for _, p := range backupPeppers {
+			payload.BackupPeppers = append(payload.BackupPeppers, base64.StdEncoding.EncodeToString(p))
+		}
+		rawJSON, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			return nil, nil, fmt.Errorf("marshal legacy HMAC peppers: %w", marshalErr)
+		}
+		encrypted, encErr := appcrypto.EncryptBytes(wrapKey, legacyHMACPeppersAAD, rawJSON)
+		clear(rawJSON)
+		if encErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			return nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
+		}
+		if setErr := s.settingsStore.Set(models.SettingLegacyHMACPeppers, encrypted); setErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			return nil, nil, fmt.Errorf("persist legacy HMAC peppers: %w", setErr)
+		}
+	}
+
+	return patPeppers, backupPeppers, nil
 }

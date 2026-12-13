@@ -18,6 +18,7 @@ import type {
     UserRole,
 } from '../../types/auth';
 import { useToast } from '../../contexts/toastContext';
+import { useConfirm } from '../../contexts/confirmContext';
 import styles from './admin.module.scss';
 
 type AdminTab = 'overview' | 'crypto';
@@ -37,6 +38,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 export default function Admin() {
     const navigate = useNavigate();
     const { addToast } = useToast();
+    const confirm = useConfirm();
 
     const [activeTab, setActiveTab] = useState<AdminTab>('overview');
     const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -273,9 +275,14 @@ export default function Admin() {
     };
 
     const handleDeleteUser = async (target: AdminUserInfo) => {
-        if (!confirm(`Permanently delete user "${target.username}" and all their files? This cannot be undone.`)) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Delete User',
+            message: `Permanently delete user "${target.username}" and all their files? This cannot be undone.`,
+            confirmLabel: 'Delete User',
+            danger: true,
+        });
+        if (!confirmed) return;
+
         try {
             setBusyUserId(target.id);
             await adminService.deleteUser(target.id);
@@ -291,13 +298,14 @@ export default function Admin() {
     };
 
     const handleRotateKEK = async () => {
-        if (
-            !confirm(
-                'Rotate the active File KEK now? New uploads will immediately use the new KEK epoch in O(1) time. Historical KEKs remain stored so existing files stay readable.'
-            )
-        ) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Rotate Active File KEK',
+            message:
+                'Rotate the active File KEK now? New uploads will immediately use the new KEK epoch in O(1) time. Historical KEKs remain stored so existing files stay readable.',
+            confirmLabel: 'Rotate KEK',
+        });
+        if (!confirmed) return;
+
         try {
             setRotatingKek(true);
             const res = await adminService.rotateKEK();
@@ -335,13 +343,15 @@ export default function Admin() {
     };
 
     const handleClearPQPublicKey = async () => {
-        if (
-            !confirm(
-                'Remove the configured PQ recovery public key? Future manifest syncs will be disabled until a new key is set.'
-            )
-        ) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Clear PQ Recovery Key',
+            message:
+                'Remove the configured PQ recovery public key? Future manifest syncs will be disabled until a new key is set.',
+            confirmLabel: 'Clear Key',
+            danger: true,
+        });
+        if (!confirmed) return;
+
         try {
             setSavingPqKey(true);
             const updated = await adminService.setPQRecoveryPublicKey('');
@@ -357,13 +367,15 @@ export default function Admin() {
     };
 
     const handleGeneratePQKeypair = async () => {
-        if (
-            cryptoStatus?.pq_recovery_configured &&
-            !confirm(
-                'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair and replace it? You should sync the manifest after saving the new recovery secret.'
-            )
-        ) {
-            return;
+        if (cryptoStatus?.pq_recovery_configured) {
+            const confirmed = await confirm({
+                title: 'Replace PQ Recovery Keypair',
+                message:
+                    'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair and replace it? You should sync the manifest after saving the new recovery secret.',
+                confirmLabel: 'Replace Keypair',
+                danger: true,
+            });
+            if (!confirmed) return;
         }
         try {
             setGeneratingPqKey(true);
@@ -397,13 +409,15 @@ export default function Admin() {
     };
 
     const handleRunJanitor = async (dryRun: boolean) => {
-        if (
-            !dryRun &&
-            !confirm(
-                'Run the Storage Janitor now? Expired trash items, orphaned encrypted blobs, and expired shares/tokens/sessions will be permanently purged.'
-            )
-        ) {
-            return;
+        if (!dryRun) {
+            const confirmed = await confirm({
+                title: 'Run Storage Janitor',
+                message:
+                    'Expired trash items, orphaned encrypted blobs, and expired shares, tokens, and sessions will be permanently purged.',
+                confirmLabel: 'Run Janitor',
+                danger: true,
+            });
+            if (!confirmed) return;
         }
         try {
             setRunningJanitor(dryRun ? 'dry' : 'live');
@@ -437,7 +451,16 @@ export default function Admin() {
     }, [users, userFilter]);
 
     if (loading) {
-        return <FullPageLoader />;
+        return (
+            <div className={styles.wrapper}>
+                <ToolBar>
+                    <SearchBar />
+                    <div className={styles.container}>
+                        <FullPageLoader />
+                    </div>
+                </ToolBar>
+            </div>
+        );
     }
 
     const storageBackendName = stats?.storage_backend?.toLowerCase() === 's3' ? 'S3 Storage' : 'Local Disk';
@@ -815,11 +838,13 @@ export default function Admin() {
                                         </div>
                                         <button
                                             type="button"
-                                            className={styles.primaryBtn}
+                                            className={styles.secondaryBtn}
+                                            style={{ borderColor: 'rgba(217, 155, 38, 0.4)' }}
                                             onClick={() => void handleRotateKEK()}
                                             disabled={rotatingKek}
                                         >
-                                            {rotatingKek ? 'Rotating...' : 'Rotate File KEK'}
+                                            <span className={`${styles.dot} ${styles.dotWarn}`} aria-hidden="true" />
+                                            <span>{rotatingKek ? 'Rotating...' : 'Rotate File KEK'}</span>
                                         </button>
                                     </div>
 

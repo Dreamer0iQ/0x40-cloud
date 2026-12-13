@@ -11,6 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-13
+
+Critical reliability & security fixes, full **Dropbox × Linear** File Explorer UX, Spotlight operator search, SHA-256 Duplicate Inspector, inline CoW Markdown/code editor, and 100% air-gapped self-hosted typography (`Inter` + `JetBrains Mono`).
+
+### Added
+- **Full Dropbox × Linear File Explorer (`frontend/`)**:
+  - Clickable sortable columns (`Name`, `Modified`, `Size`, folders always grouped first) and persisted **List / Grid View** toggle with 4-column Vercel × Dropbox cards.
+  - Header **Select All** (with indeterminate state), folder checkboxes, `Shift+Click` range selection, and centered floating batch bar (`Move`, `Copy`, `Download ZIP`, `Delete`).
+  - Right-click context menu & keyboard-accessible `⋯` menu (`Preview`, `Download`, `Inspect`, `Move to…`, `Copy to…`, `Version history`, `Share`, `Create Drop-Box`, `Rename`, `Star`, `Delete`).
+  - Full keyboard navigation (`↑`/`↓`, `Enter`, `Space`, `F2`, `i`, `Delete`/`Backspace`, `Cmd/Ctrl+A`, `Esc`) and right-hand **File Inspector** slide-over drawer (metadata, SHA-256 copy, E2EE PQ fingerprint & ready-to-run `0x40 decrypt --object-key ...` CLI command).
+  - Visual **Move / Copy Modal** (`POST /api/files/copy` with CoW object copy & quota enforcement) and **Inline Text / Markdown / Code Editor** (`PUT /api/files/:id/content`, saves automatic CoW version snapshot on edit, `Cmd/Ctrl+S`, `←`/`→` file stepping in Preview).
+  - Non-blocking **Undo Toast** for single & batch soft-deletes and a unified Vercel-style **`ConfirmDialog`** replacing all native `window.confirm()` / `alert()` popups.
+  - Recursive drag-and-drop folder uploads (`webkitGetAsEntry`) with a bounded 3-worker concurrent upload queue and OS-aware `⌘V`/`Ctrl+V` hints.
+- **Spotlight Operator Search & SHA-256 Duplicate Inspector**:
+  - Upgraded `/api/files/search` (`?q=...&limit=50`) with multi-word AND matching, folder results, and Spotlight operators (`type:pdf|image|video|audio|doc|archive|code`, `>10mb`/`<1gb`, `is:e2ee`, `is:starred`, `in:<folder>`), wired to debounced `AbortController` requests and quick filter chips in `⌘K`.
+  - New `GET /api/files/duplicates` endpoint and **Duplicate Files Modal** (accessible from Spotlight and sidebar Storage Widget) identifying exact SHA-256 duplicates, reclaimable bytes, and 1-click safe trashing of extras.
+- **100% Self-Hosted Typography & Privacy**:
+  - Bundled `@fontsource/inter` and `@fontsource/jetbrains-mono` directly into the SPA build, removing external Google Fonts CDN calls so air-gapped & LAN deployments stay fully private under strict first-party CSP.
+
+### Fixed
+- **Chunked Upload Rate Limit**: Moved chunk upload endpoints (`/api/files/uploads/*`) off the 100 req/min general API limiter onto a dedicated `2000 req/min` limiter so multi-gigabyte uploads never hit HTTP 429.
+- **WebDAV S3 GET Amplification (`O(1)` Streaming)**: Replaced per-`Read()` range re-opening in `internal/webdav` with a persistent decrypted stream reader (cutting a 500 MB WebDAV download from ~8,192 S3 `GetObject` calls down to 1 stream) and added `OC-Checksum` / `X-OC-Mtime` headers.
+- **Storage Stats Query & Composite Indexes**: Collapsed `GetStorageStats` from 7 sequential scans into a single SQL aggregate query and added composite PostgreSQL indexes on `(user_id, deleted_at, virtual_path)` and `(user_id, deleted_at, sha256)`.
+- **Security & Operational Hardening**:
+  - Rate-limited `POST /api/auth/2fa/disable` and consumed backup codes when used to disable 2FA.
+  - Preserved PAT and 2FA backup-code verification seamlessly across `ENCRYPTION_KEY` rotations via `ENCRYPTION_KEY_PREVIOUS` HMAC fallback.
+  - Extended `JanitorService` to sweep abandoned `/tmp/0x40-uploads` chunk directories older than 24h.
+  - Exposed `X-0x40-E2EE`, `X-0x40-PQ-Fingerprint`, and `X-0x40-Object-Key` headers in CORS and `object_key` on E2EE file JSON responses.
+  - Fixed Unicode/Cyrillic/CJK folder path validation (`isValidPath`), `/favourites` nested folder opening, `PUID`/`PGID` startup speed in `backend/entrypoint.sh` (removed boot-time recursive `chown -R`), and WCAG AA contrast for `--text-tertiary`.
+
+---
+
 ## [2.3.0] - 2026-12-13
 
 Resilience, honest Post-Quantum Cryptography (`X25519 + ML-KEM-768`), Argon2id password hardening, Copy-on-Write file versioning, instant O(1) key rotation, and zero vendor lock-in (`0x40 rescue` & `0x40-migrate`) — still with `+0` extra containers, `+0` extra npm dependencies, and `+0` extra sidebar icons.

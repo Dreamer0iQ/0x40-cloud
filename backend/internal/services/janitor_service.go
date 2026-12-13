@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,8 @@ import (
 
 const (
 	defaultOrphanGracePeriod = 24 * time.Hour
+	defaultStaleUploadAge    = 24 * time.Hour
+	defaultTempUploadDir     = "/tmp/0x40-uploads"
 	reservedSystemPrefix     = "_0x40/"
 )
 
@@ -60,12 +64,13 @@ type JanitorReport struct {
 	ExpiredSharesDeleted   int64     `json:"expired_shares_deleted"`
 	ExpiredTokensDeleted   int64     `json:"expired_tokens_deleted"`
 	ExpiredSessionsDeleted int64     `json:"expired_sessions_deleted"`
+	StaleUploadsDeleted    int       `json:"stale_uploads_deleted,omitempty"`
 	DurationMs             int64     `json:"duration_ms"`
 	RanAt                  time.Time `json:"ran_at"`
 }
 
 // JanitorService performs trash auto-purge, orphaned storage object garbage collection,
-// and expired session/token cleanup.
+// expired session/token cleanup, and stale abandoned upload session sweeping.
 type JanitorService struct {
 	storageBackend    storage.Backend
 	fileStore         JanitorFileStore
@@ -74,6 +79,7 @@ type JanitorService struct {
 	tokenStore        JanitorTokenStore
 	getRetentionDays  func() int
 	orphanGracePeriod time.Duration
+	tempUploadDir     string
 	nowFunc           func() time.Time
 
 	mu sync.Mutex
@@ -104,7 +110,7 @@ func NewJanitorService(
 	if tokenRepo != nil {
 		tStore = tokenRepo
 	}
-	return NewJanitorServiceWithStores(
+	svc := NewJanitorServiceWithStores(
 		storageBackend,
 		fStore,
 		vStore,
@@ -113,6 +119,8 @@ func NewJanitorService(
 		getRetentionDays,
 		orphanGracePeriod,
 	)
+	svc.tempUploadDir = defaultTempUploadDir
+	return svc
 }
 
 // NewJanitorServiceWithStores constructs a JanitorService backed by custom store interfaces.
@@ -138,6 +146,14 @@ func NewJanitorServiceWithStores(
 		orphanGracePeriod: orphanGracePeriod,
 		nowFunc:           time.Now,
 	}
+}
+
+// SetTempUploadDir configures the directory scanned for abandoned chunked upload sessions
+// older than 24 hours during live janitor runs.
+func (s *JanitorService) SetTempUploadDir(dir string) {
+	s.mu.Lock()
+	s.tempUploadDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
 }
 
 func (s *JanitorService) now() time.Time {
@@ -287,8 +303,102 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		}
 	}
 
+	// Step 4: Sweep stale abandoned chunked upload session directories older than 24h (live runs only).
+	if !dryRun && s.tempUploadDir != "" {
+		sweptCount, sweptBytes, err := s.sweepStaleUploadDirs(ctx, now)
+		if err != nil {
+			return nil, err
+		}
+		if sweptCount > 0 {
+			report.StaleUploadsDeleted = sweptCount
+			report.BytesReclaimed += sweptBytes
+			log.Printf("Janitor: swept %d stale abandoned upload session directories (%d bytes) under %s",
+				sweptCount, sweptBytes, s.tempUploadDir)
+		}
+	}
+
 	report.DurationMs = time.Since(startMono).Milliseconds()
 	return report, nil
+}
+
+func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time) (int, int64, error) {
+	entries, err := os.ReadDir(s.tempUploadDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		log.Printf("Warning: janitor could not scan temp upload dir %q: %v", s.tempUploadDir, err)
+		return 0, 0, nil
+	}
+
+	var (
+		sweptCount int
+		sweptBytes int64
+	)
+
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return sweptCount, sweptBytes, err
+		}
+		// Never follow symlinks or remove non-session directories such as the WebDAV staging folder.
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "webdav" || strings.HasPrefix(name, ".") {
+			continue
+		}
+
+		sessionPath := filepath.Join(s.tempUploadDir, name)
+		latestMod, totalBytes, ok := inspectUploadSessionDir(sessionPath)
+		if !ok || latestMod.IsZero() {
+			continue
+		}
+		if now.Sub(latestMod) < defaultStaleUploadAge {
+			continue
+		}
+
+		if err := os.RemoveAll(sessionPath); err != nil {
+			log.Printf("Warning: janitor failed to remove stale upload dir %q: %v", sessionPath, err)
+			continue
+		}
+		sweptCount++
+		sweptBytes += totalBytes
+	}
+
+	return sweptCount, sweptBytes, nil
+}
+
+// inspectUploadSessionDir returns the most recent modification time across dir and its
+// immediate/nested files along with total byte size, ensuring active uploads receiving
+// chunks are never evicted prematurely.
+func inspectUploadSessionDir(dir string) (latestMod time.Time, totalBytes int64, ok bool) {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return time.Time{}, 0, false
+	}
+	latestMod = info.ModTime().UTC()
+
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		fi, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		if mt := fi.ModTime().UTC(); mt.After(latestMod) {
+			latestMod = mt
+		}
+		if !d.IsDir() && fi.Size() > 0 {
+			totalBytes += fi.Size()
+		}
+		return nil
+	})
+	return latestMod, totalBytes, true
 }
 
 func (s *JanitorService) deleteObjectAndMeasure(ctx context.Context, key string) int64 {

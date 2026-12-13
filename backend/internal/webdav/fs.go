@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -45,6 +46,9 @@ type userFileSystem struct {
 	userID        uint
 	tempDir       string
 	rootModTime   time.Time
+
+	openedMu       sync.Mutex
+	lastOpenedFile *davFileInfo
 }
 
 var _ xwebdav.FileSystem = (*userFileSystem)(nil)
@@ -62,6 +66,18 @@ func newUserFileSystem(
 		tempDir:       tempDir,
 		rootModTime:   time.Now().UTC().Truncate(time.Second),
 	}
+}
+
+func (fs *userFileSystem) setOpenedFileInfo(info *davFileInfo) {
+	fs.openedMu.Lock()
+	fs.lastOpenedFile = info
+	fs.openedMu.Unlock()
+}
+
+func (fs *userFileSystem) openedFileInfo() *davFileInfo {
+	fs.openedMu.Lock()
+	defer fs.openedMu.Unlock()
+	return fs.lastOpenedFile
 }
 
 func (fs *userFileSystem) maxUploadSize() int64 {
@@ -390,5 +406,6 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 	if isDir {
 		return newDavDirFile(fs.files, fs.userID, clean, info, fs.rootModTime), nil
 	}
+	fs.setOpenedFileInfo(info)
 	return newDavReadFile(ctx, fs.files, file, info), nil
 }

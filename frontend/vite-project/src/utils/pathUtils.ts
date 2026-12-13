@@ -10,15 +10,24 @@ export const sanitizePath = (path: string): string => {
         .trim();
 };
 
+export const MAX_PATH_LENGTH = 1024;
+
 export const isValidPath = (path: string): boolean => {
     if (!path) return true;
-    
-    const validPattern = /^[a-zA-Z0-9а-яА-ЯёЁ\s\-_\/\.\(\),&'\+\[\]!@#№%]+$/;
-    
-    const hasPathTraversal = /\.\./.test(path);
-    const hasNullByte = /\0/.test(path);
-    
-    return validPattern.test(path) && !hasPathTraversal && !hasNullByte;
+    if (path.length > MAX_PATH_LENGTH) return false;
+
+    if (path.includes('..') || path.includes('\\')) {
+        return false;
+    }
+
+    for (let i = 0; i < path.length; i++) {
+        const code = path.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return false;
+        }
+    }
+
+    return true;
 };
 
 export const normalizePath = (path: string): string => {

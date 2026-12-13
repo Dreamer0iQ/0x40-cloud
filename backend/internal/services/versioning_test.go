@@ -451,9 +451,37 @@ func (r *memFileRepo) DeleteAllByUserIDUnscoped(userID uint) error {
 	return nil
 }
 
-func (r *memFileRepo) FindImagesByUserID(uint, int) ([]models.File, error)       { return nil, nil }
-func (r *memFileRepo) SearchByName(uint, string, int) ([]models.File, error)     { return nil, nil }
-func (r *memFileRepo) FindAllRecursively(uint, string) ([]models.File, error)    { return nil, nil }
+func (r *memFileRepo) FindImagesByUserID(uint, int) ([]models.File, error)   { return nil, nil }
+func (r *memFileRepo) SearchByName(uint, string, int) ([]models.File, error) { return nil, nil }
+func (r *memFileRepo) FindDuplicateFiles(userID uint) ([]models.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	counts := make(map[string]int)
+	for _, f := range r.files {
+		if f.UserID == userID && !f.DeletedAt.Valid && f.MimeType != "inode/directory" && f.SHA256 != "" {
+			counts[f.SHA256]++
+		}
+	}
+	var out []models.File
+	for _, f := range r.files {
+		if f.UserID == userID && !f.DeletedAt.Valid && f.MimeType != "inode/directory" && counts[f.SHA256] > 1 {
+			out = append(out, *f)
+		}
+	}
+	return out, nil
+}
+func (r *memFileRepo) FindAllRecursively(userID uint, prefix string) ([]models.File, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prefix = normalizeDirPath(prefix)
+	var out []models.File
+	for _, f := range r.files {
+		if f.UserID == userID && !f.DeletedAt.Valid && strings.HasPrefix(normalizeDirPath(f.VirtualPath), prefix) {
+			out = append(out, *f)
+		}
+	}
+	return out, nil
+}
 func (r *memFileRepo) SoftDeleteFolderRecursively(uint, string, string, string) (int64, error) {
 	return 0, nil
 }

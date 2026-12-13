@@ -14,6 +14,7 @@ import ProtectedRoute from './components/ProtectedRoute';
 import { authService } from './services/authService';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/toastContext';
+import { ConfirmProvider } from './contexts/confirmContext';
 
 function App() {
   const handleLogout = async () => {
@@ -24,7 +25,8 @@ function App() {
   return (
     <ThemeProvider>
       <ToastProvider>
-        <BrowserRouter>
+        <ConfirmProvider>
+          <BrowserRouter>
           <Routes>
             {/* Public routes */}
             <Route path="/login" element={<Login onAuthSuccess={() => {
@@ -89,7 +91,8 @@ function App() {
             {/* 404 fallback */}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
-        </BrowserRouter>
+          </BrowserRouter>
+        </ConfirmProvider>
       </ToastProvider>
     </ThemeProvider>
   );

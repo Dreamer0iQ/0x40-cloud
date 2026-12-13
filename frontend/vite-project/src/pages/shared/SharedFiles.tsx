@@ -12,6 +12,7 @@ import DropBoxModal from '../../elements/dropBoxModal/DropBoxModal';
 import styles from './sharedFiles.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useToast } from '../../contexts/toastContext';
+import { useConfirm } from '../../contexts/confirmContext';
 
 type SharedTab = 'shares' | 'dropboxes';
 
@@ -32,6 +33,7 @@ export default function SharedFiles() {
     const [qrTarget, setQrTarget] = useState<QrTarget | null>(null);
     const [dropBoxModalOpen, setDropBoxModalOpen] = useState(false);
     const { addToast } = useToast();
+    const confirm = useConfirm();
 
     useEffect(() => {
         loadAll();
@@ -73,7 +75,13 @@ export default function SharedFiles() {
     };
 
     const handleRevokeShare = async (token: string) => {
-        if (!confirm('Are you sure you want to revoke this share link? It will stop working immediately.')) return;
+        const confirmed = await confirm({
+            title: 'Revoke Share Link',
+            message: 'Are you sure you want to revoke this share link? It will stop working immediately.',
+            confirmLabel: 'Revoke Link',
+            danger: true,
+        });
+        if (!confirmed) return;
 
         try {
             await shareService.revokeShare(token);
@@ -102,9 +110,14 @@ export default function SharedFiles() {
     };
 
     const handleDeleteDropBox = async (db: DropBox) => {
-        if (!confirm(`Delete Drop-Box "${db.title}"? The upload link will stop working immediately (already uploaded files are kept).`)) {
-            return;
-        }
+        const confirmed = await confirm({
+            title: 'Delete Drop-Box',
+            message: `Delete Drop-Box "${db.title}"? The upload link will stop working immediately (already uploaded files are kept).`,
+            confirmLabel: 'Delete Drop-Box',
+            danger: true,
+        });
+        if (!confirmed) return;
+
         try {
             await dropboxService.deleteDropBox(db.token);
             setDropBoxes((prev) => prev.filter((item) => item.token !== db.token));

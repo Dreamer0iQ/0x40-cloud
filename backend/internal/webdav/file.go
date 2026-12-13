@@ -1,7 +1,6 @@
 package webdav
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -18,21 +18,15 @@ import (
 	xwebdav "golang.org/x/net/webdav"
 )
 
-const (
-	// davReadWindowSize is the default plaintext read-ahead window (4 x 64 KiB AES-GCM chunks).
-	davReadWindowSize = 256 * 1024
-	// davMaxReadWindowSize bounds single range reads in memory even if a caller passes a huge slice.
-	davMaxReadWindowSize = 1024 * 1024
-)
-
 type davFileInfo struct {
-	name     string
-	size     int64
-	mode     os.FileMode
-	modTime  time.Time
-	isDir    bool
-	mimeType string
-	sha256   string
+	name       string
+	size       int64
+	mode       os.FileMode
+	modTime    time.Time
+	hasModTime bool
+	isDir      bool
+	mimeType   string
+	sha256     string
 }
 
 var (
@@ -67,11 +61,14 @@ func fileInfoFromModel(file *models.File, isDir bool, cleanPath string, fallback
 	if modTime.IsZero() {
 		modTime = time.Now().UTC().Truncate(time.Second)
 	}
+	hasModTime := false
 	if file != nil {
 		if !file.UpdatedAt.IsZero() {
 			modTime = file.UpdatedAt
+			hasModTime = true
 		} else if !file.CreatedAt.IsZero() {
 			modTime = file.CreatedAt
+			hasModTime = true
 		}
 	}
 
@@ -84,22 +81,24 @@ func fileInfoFromModel(file *models.File, isDir bool, cleanPath string, fallback
 			name = file.OriginalName
 		}
 		return &davFileInfo{
-			name:    name,
-			size:    0,
-			mode:    0755 | os.ModeDir,
-			modTime: modTime,
-			isDir:   true,
+			name:       name,
+			size:       0,
+			mode:       0755 | os.ModeDir,
+			modTime:    modTime,
+			hasModTime: hasModTime,
+			isDir:      true,
 		}
 	}
 
 	return &davFileInfo{
-		name:     file.OriginalName,
-		size:     file.Size,
-		mode:     0644,
-		modTime:  modTime,
-		isDir:    false,
-		mimeType: file.MimeType,
-		sha256:   file.SHA256,
+		name:       file.OriginalName,
+		size:       file.Size,
+		mode:       0644,
+		modTime:    modTime,
+		hasModTime: hasModTime,
+		isDir:      false,
+		mimeType:   file.MimeType,
+		sha256:     file.SHA256,
 	}
 }
 
@@ -223,19 +222,44 @@ func (d *davDirFile) Readdir(count int) ([]os.FileInfo, error) {
 	return batch, nil
 }
 
-// davReadFile implements a seekable, O(1)-memory read-only webdav.File backed by
-// FileService.StreamFile range decryption so http.ServeContent handles HTTP 206 Range
-// requests without loading entire encrypted objects into RAM.
+// davStreamReader wraps an io.PipeReader backed by a cancellable StreamFile goroutine
+// so closing the reader promptly cancels any in-flight storage read and waits cleanly
+// for the producer goroutine to release its underlying reader.
+type davStreamReader struct {
+	pr     *io.PipeReader
+	cancel context.CancelFunc
+	done   chan struct{}
+	once   sync.Once
+}
+
+func (s *davStreamReader) Read(p []byte) (int, error) {
+	return s.pr.Read(p)
+}
+
+func (s *davStreamReader) Close() error {
+	var err error
+	s.once.Do(func() {
+		s.cancel()
+		err = s.pr.Close()
+		<-s.done
+	})
+	return err
+}
+
+// davReadFile implements a seekable, O(1)-memory read-only webdav.File backed by a
+// lazy persistent sequential io.ReadCloser opened on the first Read() (streaming from
+// current offset to EOF in a single storage GET). The stream is closed and reopened
+// ONLY when Seek() moves the offset away from the current stream position.
 type davReadFile struct {
 	ctx   context.Context
 	files FileBackend
 	file  *models.File
 	info  *davFileInfo
 
-	pos      int64
-	buf      []byte
-	bufStart int64
-	closed   bool
+	pos       int64
+	stream    io.ReadCloser
+	streamPos int64
+	closed    bool
 }
 
 var _ xwebdav.File = (*davReadFile)(nil)
@@ -249,10 +273,52 @@ func newDavReadFile(ctx context.Context, files FileBackend, file *models.File, i
 	}
 }
 
+func (r *davReadFile) openStream(startOffset int64) io.ReadCloser {
+	parentCtx := r.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	streamCtx, cancel := context.WithCancel(parentCtx)
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+
+	var byteRange *utils.ByteRange
+	if startOffset > 0 {
+		byteRange = &utils.ByteRange{Start: startOffset, End: r.file.Size - 1}
+	}
+
+	go func() {
+		defer close(done)
+		err := r.files.StreamFile(streamCtx, r.file, byteRange, pw)
+		if err != nil {
+			_ = pw.CloseWithError(mapServiceErr(err))
+			return
+		}
+		_ = pw.Close()
+	}()
+
+	return &davStreamReader{
+		pr:     pr,
+		cancel: cancel,
+		done:   done,
+	}
+}
+
+func (r *davReadFile) closeStream() error {
+	if r.stream == nil {
+		return nil
+	}
+	s := r.stream
+	r.stream = nil
+	return s.Close()
+}
+
 func (r *davReadFile) Close() error {
+	if r.closed {
+		return nil
+	}
 	r.closed = true
-	r.buf = nil
-	return nil
+	return r.closeStream()
 }
 
 func (r *davReadFile) Write([]byte) (int, error) {
@@ -288,6 +354,9 @@ func (r *davReadFile) Seek(offset int64, whence int) (int64, error) {
 	if next < 0 {
 		return 0, os.ErrInvalid
 	}
+	if r.stream != nil && next != r.streamPos {
+		_ = r.closeStream()
+	}
 	r.pos = next
 	return r.pos, nil
 }
@@ -303,37 +372,20 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 
-	bufEnd := r.bufStart + int64(len(r.buf))
-	if len(r.buf) == 0 || r.pos < r.bufStart || r.pos >= bufEnd {
-		window := int64(davReadWindowSize)
-		if int64(len(p)) > window {
-			window = int64(len(p))
-			if window > davMaxReadWindowSize {
-				window = davMaxReadWindowSize
-			}
-		}
-		end := r.pos + window - 1
-		if end >= r.file.Size {
-			end = r.file.Size - 1
-		}
-
-		expectedLen := end - r.pos + 1
-		var chunkBuf bytes.Buffer
-		chunkBuf.Grow(int(expectedLen))
-		if err := r.files.StreamFile(r.ctx, r.file, &utils.ByteRange{Start: r.pos, End: end}, &chunkBuf); err != nil {
-			return 0, mapServiceErr(err)
-		}
-		r.buf = chunkBuf.Bytes()
-		r.bufStart = r.pos
-		if len(r.buf) == 0 {
-			return 0, io.EOF
-		}
+	if r.stream == nil {
+		r.stream = r.openStream(r.pos)
+		r.streamPos = r.pos
 	}
 
-	offsetInBuf := r.pos - r.bufStart
-	n := copy(p, r.buf[offsetInBuf:])
-	r.pos += int64(n)
-	return n, nil
+	n, err := r.stream.Read(p)
+	if n > 0 {
+		r.pos += int64(n)
+		r.streamPos += int64(n)
+	}
+	if err != nil {
+		_ = r.closeStream()
+	}
+	return n, err
 }
 
 // davWriteFile buffers a WebDAV PUT/COPY payload to a 0600 temporary file while
