@@ -18,8 +18,17 @@
 .pageHeader {
     display: flex;
     align-items: center;
-    gap: 12px;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
     margin-bottom: 24px;
+}
+
+.titleRow {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    flex-wrap: wrap;
 }
 
 .title {
@@ -29,14 +38,72 @@
     color: var(--text-primary);
 }
 
-.countBadge {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-secondary);
+.tabSwitcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 10px;
     background: var(--bg-primary);
     border: 1px solid var(--border-secondary);
-    padding: 3px 10px;
+}
+
+.tabBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 14px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.2s, color 0.2s;
+
+    &:hover {
+        color: var(--text-primary);
+    }
+
+    &.tabActive {
+        background: var(--bg-tertiary);
+        color: var(--text-primary);
+
+        .tabCount {
+            background: rgba(0, 96, 255, 0.16);
+            color: var(--accent-primary);
+        }
+    }
+}
+
+.tabCount {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
     border-radius: 999px;
+    background: var(--bg-secondary);
+    color: var(--text-tertiary);
+}
+
+.newDropBoxBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 16px;
+    border-radius: 10px;
+    border: none;
+    background: var(--accent-primary);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.2s, transform 0.15s;
+
+    &:hover {
+        background: var(--accent-primary-hover);
+        transform: translateY(-1px);
+    }
 }
 
 .empty {
@@ -65,6 +132,25 @@
     span {
         font-size: 14px;
         color: var(--text-tertiary);
+        max-width: 460px;
+        line-height: 1.5;
+    }
+}
+
+.emptyActionBtn {
+    margin-top: 6px;
+    padding: 9px 18px;
+    border-radius: 10px;
+    border: none;
+    background: var(--accent-primary);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.2s;
+
+    &:hover {
+        background: var(--accent-primary-hover);
     }
 }
 
@@ -118,11 +204,100 @@
     }
 }
 
+.dropHeader {
+    display: grid;
+    grid-template-columns: 2.2fr 0.7fr 1.2fr 0.85fr 2fr;
+    padding: 14px 24px;
+    gap: 12px;
+    background-color: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-secondary);
+    font-weight: 600;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--text-tertiary);
+
+    @media (max-width: 960px) {
+        display: none;
+    }
+}
+
+.dropItem {
+    display: grid;
+    grid-template-columns: 2.2fr 0.7fr 1.2fr 0.85fr 2fr;
+    padding: 16px 24px;
+    align-items: center;
+    gap: 12px;
+    border-bottom: 1px solid var(--border-primary);
+    transition: background-color 0.2s;
+
+    &:last-child {
+        border-bottom: none;
+    }
+
+    &:hover {
+        background-color: var(--bg-hover);
+    }
+
+    @media (max-width: 960px) {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+        padding: 16px;
+    }
+}
+
 .nameCell {
     display: flex;
     align-items: center;
     gap: 10px;
     min-width: 0;
+}
+
+.dropTitleCell {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+}
+
+.dropTitleTop {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.dropSubMeta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+
+.pathBadge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    padding: 2px 7px;
+    border-radius: 5px;
+    max-width: 220px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.dropDesc {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
 }
 
 .itemName {
@@ -152,6 +327,38 @@
     color: #EAB308;
 }
 
+.burnBadge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(245, 158, 11, 0.15);
+    color: #F59E0B;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    flex-shrink: 0;
+}
+
+.statusBadge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+}
+
+.statusActive {
+    background: rgba(52, 199, 89, 0.14);
+    color: var(--accent-success);
+}
+
+.statusPaused {
+    background: rgba(245, 158, 11, 0.14);
+    color: #F59E0B;
+}
+
 .lockBadge {
     display: inline-flex;
     align-items: center;
@@ -168,6 +375,31 @@
     color: var(--text-secondary);
 }
 
+.quotaCell {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 120px;
+}
+
+.miniBar {
+    width: 100%;
+    max-width: 140px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    overflow: hidden;
+}
+
+.miniBarFill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent-primary);
+    transition: width 0.2s ease;
+}
+
 .expiredText {
     color: var(--accent-error);
 }
@@ -177,7 +409,7 @@
     gap: 8px;
     flex-wrap: wrap;
 
-    @media (max-width: 768px) {
+    @media (max-width: 960px) {
         width: 100%;
         margin-top: 6px;
 
@@ -189,7 +421,8 @@
 }
 
 .linkBtn,
-.qrBtn {
+.qrBtn,
+.pauseBtn {
     padding: 7px 12px;
     border-radius: 8px;
     border: 1px solid var(--border-secondary);
@@ -200,10 +433,15 @@
     transition: all 0.2s;
     color: var(--text-primary);
 
-    &:hover {
+    &:hover:not(:disabled) {
         background-color: var(--bg-tertiary);
         border-color: var(--accent-primary);
         color: var(--accent-primary);
+    }
+
+    &:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
     }
 }
 

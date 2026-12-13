@@ -31,6 +31,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [downloadLimit, setDownloadLimit] = useState<string>('');
     const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('never');
     const [allowPreview, setAllowPreview] = useState(true);
+    const [burnAfterRead, setBurnAfterRead] = useState(false);
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
@@ -48,17 +49,33 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             setDownloadLimit('');
             setExpiryPreset('never');
             setAllowPreview(true);
+            setBurnAfterRead(false);
             setCopied(false);
         }
     }, [isOpen, file?.id, folderPath]);
 
     if (!isOpen || (!file && !folderPath)) return null;
 
+    const handleToggleBurnAfterRead = (checked: boolean) => {
+        setBurnAfterRead(checked);
+        if (checked) {
+            setDownloadLimit('1');
+            setAllowPreview(false);
+        } else {
+            setDownloadLimit('');
+            setAllowPreview(true);
+        }
+    };
+
     const handleSubmit = async () => {
         setLoading(true);
         try {
             const parsedLimit = downloadLimit.trim() ? parseInt(downloadLimit, 10) : undefined;
-            const limit = parsedLimit && parsedLimit > 0 ? parsedLimit : undefined;
+            const limit = burnAfterRead
+                ? 1
+                : parsedLimit && parsedLimit > 0
+                    ? parsedLimit
+                    : undefined;
 
             const chosenExpiry = EXPIRY_OPTIONS.find((o) => o.key === expiryPreset);
             let expiresAt: string | undefined = undefined;
@@ -71,7 +88,8 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 ...(password.trim() ? { password: password.trim() } : {}),
                 ...(limit ? { limit } : {}),
                 ...(expiresAt ? { expires_at: expiresAt } : {}),
-                allow_preview: allowPreview,
+                allow_preview: burnAfterRead ? false : allowPreview,
+                burn_after_read: burnAfterRead,
             };
 
             const response = isFolder
@@ -115,6 +133,8 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             addToast('Failed to copy link', 'error');
         }
     };
+
+    const isBurnResult = !!(createdShare?.burn_after_read ?? burnAfterRead);
 
     return (
         <div className={styles.overlay} onClick={onClose}>
@@ -174,6 +194,20 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 </div>
                             </div>
 
+                            <label className={`${styles.toggleRow} ${burnAfterRead ? styles.burnRowActive : ''}`}>
+                                <div className={styles.toggleInfo}>
+                                    <span className={styles.toggleTitle}>Burn after read</span>
+                                    <span className={styles.toggleDesc}>Self-destructs after 1 download; disables online preview</span>
+                                </div>
+                                <input
+                                    type="checkbox"
+                                    checked={burnAfterRead}
+                                    onChange={(e) => handleToggleBurnAfterRead(e.target.checked)}
+                                    className={styles.toggleInput}
+                                />
+                                <span className={`${styles.toggleTrack} ${styles.burnTrack}`} />
+                            </label>
+
                             <div className={styles.field}>
                                 <label htmlFor="share-limit">Download Limit (optional)</label>
                                 <input
@@ -183,10 +217,11 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     placeholder="Unlimited"
                                     value={downloadLimit}
                                     onChange={(e) => setDownloadLimit(e.target.value)}
+                                    disabled={burnAfterRead}
                                 />
                             </div>
 
-                            <label className={styles.toggleRow}>
+                            <label className={`${styles.toggleRow} ${burnAfterRead ? styles.toggleDisabled : ''}`}>
                                 <div className={styles.toggleInfo}>
                                     <span className={styles.toggleTitle}>Allow Online Preview</span>
                                     <span className={styles.toggleDesc}>Visitors can view media and documents before downloading</span>
@@ -195,6 +230,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     type="checkbox"
                                     checked={allowPreview}
                                     onChange={(e) => setAllowPreview(e.target.checked)}
+                                    disabled={burnAfterRead}
                                     className={styles.toggleInput}
                                 />
                                 <span className={styles.toggleTrack} />
@@ -231,6 +267,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                         </div>
 
                         <div className={styles.metaPills}>
+                            {isBurnResult && (
+                                <span className={`${styles.pill} ${styles.burnPill}`}>Burn after read</span>
+                            )}
                             {(createdShare?.has_password || password.trim()) && (
                                 <span className={styles.pill}>Password protected</span>
                             )}
@@ -240,10 +279,12 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 </span>
                             )}
                             {createdShare?.limit && (
-                                <span className={styles.pill}>Max {createdShare.limit} downloads</span>
+                                <span className={styles.pill}>
+                                    Max {createdShare.limit} download{createdShare.limit === 1 ? '' : 's'}
+                                </span>
                             )}
                             <span className={styles.pill}>
-                                {allowPreview ? 'Preview on' : 'Download only'}
+                                {allowPreview && !isBurnResult ? 'Preview on' : 'Download only'}
                             </span>
                         </div>
 

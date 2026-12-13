@@ -12,21 +12,20 @@
 .toast {
     pointer-events: auto;
     min-width: 300px;
-    max-width: 400px;
-    background: rgba(18, 18, 18, 0.85);
+    max-width: 440px;
+    background: rgba(24, 24, 24, 0.92);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 12px;
-    padding: 16px;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+    padding: 14px 16px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
     display: flex;
     align-items: flex-start;
     gap: 12px;
     animation: slideIn 0.3s cubic-bezier(0.4, 0, 0.2, 1);
     transition: all 0.3s ease;
     color: white;
-    align-items: center;
 
     &.success {
         border-left: 4px solid #10B981;
@@ -70,6 +69,7 @@
 
 .content {
     flex: 1;
+    min-width: 0;
 
     .title {
         font-weight: 600;
@@ -80,8 +80,35 @@
 
     .message {
         font-size: 13px;
-        color: rgba(255, 255, 255, 0.7);
+        color: rgba(255, 255, 255, 0.82);
         line-height: 1.4;
+        word-break: break-word;
+    }
+}
+
+.actionBtn {
+    margin-top: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 96, 255, 0.45);
+    background: rgba(0, 96, 255, 0.22);
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.2s, border-color 0.2s, opacity 0.2s;
+
+    &:hover:not(:disabled) {
+        background: var(--accent-primary);
+        border-color: var(--accent-primary);
+    }
+
+    &:disabled {
+        opacity: 0.6;
+        cursor: wait;
     }
 }
 

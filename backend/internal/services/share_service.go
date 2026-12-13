@@ -59,6 +59,26 @@ func NewShareService(
 	}
 }
 
+func resolveShareOptions(reqLimit *int, reqAllowPreview *bool, burnAfterRead bool) (*int, bool, error) {
+	if burnAfterRead {
+		one := 1
+		return &one, false, nil
+	}
+	if reqLimit != nil && *reqLimit <= 0 {
+		return nil, false, fmt.Errorf("%w: download limit must be positive", ErrInvalidInput)
+	}
+	var limitCopy *int
+	if reqLimit != nil {
+		v := *reqLimit
+		limitCopy = &v
+	}
+	allowPreview := true
+	if reqAllowPreview != nil {
+		allowPreview = *reqAllowPreview
+	}
+	return limitCopy, allowPreview, nil
+}
+
 func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.CreateShareRequest) (*models.SharedFile, error) {
 	file, err := s.fileRepo.FindByID(fileID)
 	if err != nil {
@@ -74,26 +94,23 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 	// If an explicit folder marker UUID is passed, create a folder share seamlessly.
 	if file.MimeType == "inode/directory" {
 		return s.CreateFolderShare(userID, models.CreateFolderShareRequest{
-			Path:         joinDirPath(file.VirtualPath, file.OriginalName),
-			Password:     req.Password,
-			Limit:        req.Limit,
-			ExpiresAt:    req.ExpiresAt,
-			AllowPreview: req.AllowPreview,
+			Path:          joinDirPath(file.VirtualPath, file.OriginalName),
+			Password:      req.Password,
+			Limit:         req.Limit,
+			ExpiresAt:     req.ExpiresAt,
+			AllowPreview:  req.AllowPreview,
+			BurnAfterRead: req.BurnAfterRead,
 		})
 	}
 
-	if req.Limit != nil && *req.Limit <= 0 {
-		return nil, fmt.Errorf("%w: download limit must be positive", ErrInvalidInput)
+	limit, allowPreview, err := resolveShareOptions(req.Limit, req.AllowPreview, req.BurnAfterRead)
+	if err != nil {
+		return nil, err
 	}
 
 	passwordHash, err := hashOptionalPassword(req.Password)
 	if err != nil {
 		return nil, err
-	}
-
-	allowPreview := true
-	if req.AllowPreview != nil {
-		allowPreview = *req.AllowPreview
 	}
 
 	token, err := generateToken(32)
@@ -103,16 +120,17 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 
 	fileIDCopy := file.ID
 	share := &models.SharedFile{
-		Token:        token,
-		UserID:       userID,
-		ShareType:    models.ShareTypeFile,
-		FileID:       &fileIDCopy,
-		PasswordHash: passwordHash,
-		HasPassword:  passwordHash != "",
-		AllowPreview: allowPreview,
-		Limit:        req.Limit,
-		ExpiresAt:    req.ExpiresAt,
-		File:         file,
+		Token:         token,
+		UserID:        userID,
+		ShareType:     models.ShareTypeFile,
+		FileID:        &fileIDCopy,
+		PasswordHash:  passwordHash,
+		HasPassword:   passwordHash != "",
+		AllowPreview:  allowPreview,
+		BurnAfterRead: req.BurnAfterRead,
+		Limit:         limit,
+		ExpiresAt:     req.ExpiresAt,
+		File:          file,
 	}
 
 	if err := s.repo.Create(share); err != nil {
@@ -136,18 +154,14 @@ func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderSha
 		return nil, ErrFolderNotFound
 	}
 
-	if req.Limit != nil && *req.Limit <= 0 {
-		return nil, fmt.Errorf("%w: download limit must be positive", ErrInvalidInput)
+	limit, allowPreview, err := resolveShareOptions(req.Limit, req.AllowPreview, req.BurnAfterRead)
+	if err != nil {
+		return nil, err
 	}
 
 	passwordHash, err := hashOptionalPassword(req.Password)
 	if err != nil {
 		return nil, err
-	}
-
-	allowPreview := true
-	if req.AllowPreview != nil {
-		allowPreview = *req.AllowPreview
 	}
 
 	token, err := generateToken(32)
@@ -156,17 +170,18 @@ func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderSha
 	}
 
 	share := &models.SharedFile{
-		Token:        token,
-		UserID:       userID,
-		ShareType:    models.ShareTypeFolder,
-		FileID:       nil,
-		FolderPath:   folderPrefix,
-		FolderName:   folderName,
-		PasswordHash: passwordHash,
-		HasPassword:  passwordHash != "",
-		AllowPreview: allowPreview,
-		Limit:        req.Limit,
-		ExpiresAt:    req.ExpiresAt,
+		Token:         token,
+		UserID:        userID,
+		ShareType:     models.ShareTypeFolder,
+		FileID:        nil,
+		FolderPath:    folderPrefix,
+		FolderName:    folderName,
+		PasswordHash:  passwordHash,
+		HasPassword:   passwordHash != "",
+		AllowPreview:  allowPreview,
+		BurnAfterRead: req.BurnAfterRead,
+		Limit:         limit,
+		ExpiresAt:     req.ExpiresAt,
 	}
 
 	if err := s.repo.Create(share); err != nil {
@@ -233,15 +248,16 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 	locked := hasPassword && !unlocked
 
 	info := &models.PublicShareInfo{
-		Token:        share.Token,
-		ShareType:    share.ShareType,
-		HasPassword:  hasPassword,
-		Locked:       locked,
-		AllowPreview: share.AllowPreview,
-		Downloads:    share.Downloads,
-		Limit:        share.Limit,
-		ExpiresAt:    share.ExpiresAt,
-		CreatedAt:    share.CreatedAt,
+		Token:         share.Token,
+		ShareType:     share.ShareType,
+		HasPassword:   hasPassword,
+		Locked:        locked,
+		AllowPreview:  share.AllowPreview,
+		BurnAfterRead: share.BurnAfterRead,
+		Downloads:     share.Downloads,
+		Limit:         share.Limit,
+		ExpiresAt:     share.ExpiresAt,
+		CreatedAt:     share.CreatedAt,
 	}
 
 	if share.ShareType == models.ShareTypeFile {
@@ -331,7 +347,7 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 	if share.PasswordHash != "" && !unlocked {
 		return nil, ErrShareLocked
 	}
-	if !isDownload && !share.AllowPreview {
+	if !isDownload && (!share.AllowPreview || share.BurnAfterRead) {
 		return nil, ErrSharePreviewDisabled
 	}
 
@@ -401,6 +417,14 @@ func (s *ShareService) ConsumeDownloadSlot(token string) error {
 	return nil
 }
 
+// BurnIfRequired permanently deletes a Burn-After-Read share record once its download completes.
+func (s *ShareService) BurnIfRequired(token string) error {
+	if token == "" {
+		return nil
+	}
+	return s.repo.DeleteIfBurnAfterRead(token)
+}
+
 // StreamTarget writes the resolved target file (with optional byteRange) or folder ZIP to dst.
 func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarget, byteRange *utils.ByteRange, dst io.Writer) error {
 	if target == nil {
@@ -431,6 +455,11 @@ func (s *ShareService) StreamPublicShare(
 	if isDownload {
 		if err := s.ConsumeDownloadSlot(token); err != nil {
 			return err
+		}
+		if target.Share != nil && target.Share.BurnAfterRead {
+			defer func() {
+				_ = s.BurnIfRequired(token)
+			}()
 		}
 	}
 

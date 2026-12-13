@@ -368,3 +368,35 @@
         font-size: 14px;
     }
 }
+
+.burnBanner {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    color: #F59E0B;
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.4;
+    text-align: left;
+
+    svg {
+        flex-shrink: 0;
+    }
+}
+
+.burnedIcon {
+    background-color: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.28);
+    color: #F59E0B;
+}
+
+.burnBadge {
+    background: rgba(245, 158, 11, 0.14);
+    color: #F59E0B;
+}

@@ -68,3 +68,8 @@ func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error)
 	}
 	return res.RowsAffected == 1, nil
 }
+
+// DeleteIfBurnAfterRead permanently deletes a share record if it is configured as burn_after_read.
+func (r *SharedFileRepository) DeleteIfBurnAfterRead(token string) error {
+	return r.db.Where("token = ? AND burn_after_read = true", token).Delete(&models.SharedFile{}).Error
+}

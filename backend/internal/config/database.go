@@ -53,6 +53,7 @@ func runMigrations(db *gorm.DB) error {
 		&models.StarredFile{},
 		&models.StarredFolder{},
 		&models.SharedFile{},
+		&models.DropBox{},
 	); err != nil {
 		return err
 	}

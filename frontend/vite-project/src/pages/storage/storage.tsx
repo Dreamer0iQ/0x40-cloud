@@ -10,6 +10,7 @@ import ManageFiles from '../../elements/manageFiles/manageFiles';
 import Breadcrumbs from '../../elements/breadcrumbs/breadcrumbs';
 import FileList from '../../elements/fileList/fileList';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
+import { useClipboardUpload } from '../../hooks/useClipboardUpload';
 
 interface StorageProps {
     onLogout: () => void;
@@ -60,6 +61,12 @@ export default function Storage({ onLogout }: StorageProps) {
     const handleFileUploaded = () => {
         setRefreshTrigger(prev => prev + 1);
     };
+
+    useClipboardUpload({
+        currentPath,
+        onUploaded: handleFileUploaded,
+        enabled: !loading,
+    });
 
     const handleDragEnter = (e: React.DragEvent) => {
         e.preventDefault();

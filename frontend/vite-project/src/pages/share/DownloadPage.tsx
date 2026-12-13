@@ -21,8 +21,10 @@ export default function DownloadPage() {
     const [unlockError, setUnlockError] = useState<string | null>(null);
 
     const [modalPreviewFile, setModalPreviewFile] = useState<PublicFileMeta | null>(null);
+    const [burned, setBurned] = useState(false);
 
     useEffect(() => {
+        setBurned(false);
         if (token) {
             loadShare(token);
         }
@@ -84,11 +86,17 @@ export default function DownloadPage() {
                 ? `${share.name || 'folder'}.zip`
                 : share.file?.original_name || share.name;
         triggerDownload(url, filename);
+        if (share.burn_after_read) {
+            setBurned(true);
+        }
     };
 
     const handleDownloadFolderFile = (file: PublicFileMeta) => {
-        if (!token) return;
+        if (!token || !share) return;
         triggerDownload(shareService.getPublicDownloadUrl(token, file.id), file.original_name);
+        if (share.burn_after_read) {
+            setBurned(true);
+        }
     };
 
     if (loading) {
@@ -98,6 +106,7 @@ export default function DownloadPage() {
     const canInlinePreview =
         !!share &&
         !share.locked &&
+        !share.burn_after_read &&
         share.share_type === 'file' &&
         share.allow_preview &&
         !!share.file &&
@@ -105,6 +114,15 @@ export default function DownloadPage() {
 
     const folderFiles = share?.files || [];
     const folderTotalSize = folderFiles.reduce((sum, f) => sum + (f.size || 0), 0);
+
+    const burnWarningBanner = share?.burn_after_read ? (
+        <div className={styles.burnBanner} role="alert">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
+            </svg>
+            <span>Burn after read — link self-destructs permanently after download</span>
+        </div>
+    ) : null;
 
     return (
         <div className={styles.container}>
@@ -153,6 +171,21 @@ export default function DownloadPage() {
                             <p>Shared resource not found</p>
                         </div>
                     </div>
+                ) : burned ? (
+                    <div className={styles.card}>
+                        <div className={`${styles.iconWrapper} ${styles.burnedIcon}`}>
+                            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />
+                            </svg>
+                        </div>
+                        <div className={styles.fileInfo}>
+                            <span className={`${styles.badge} ${styles.burnBadge}`}>Self-Destructed</span>
+                            <h1>Downloaded — this link has now self-destructed</h1>
+                            <p>
+                                Your download of "{share.file?.original_name || share.name}" has started. This link has been permanently removed and can no longer be accessed.
+                            </p>
+                        </div>
+                    </div>
                 ) : share.locked ? (
                     <div className={styles.card}>
                         <div className={styles.iconWrapper}>
@@ -168,6 +201,8 @@ export default function DownloadPage() {
                             <h1>{share.name || 'Password Required'}</h1>
                             <p>Enter the password to access this shared link.</p>
                         </div>
+
+                        {burnWarningBanner}
 
                         {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
 
@@ -187,6 +222,7 @@ export default function DownloadPage() {
                     </div>
                 ) : share.share_type === 'folder' ? (
                     <div className={styles.wideCard}>
+                        {burnWarningBanner}
                         <div className={styles.wideHeader}>
                             <div className={styles.wideTitleGroup}>
                                 <div className={`${styles.smallIcon} ${styles.folderIcon}`}>
@@ -219,7 +255,9 @@ export default function DownloadPage() {
                             <div className={styles.folderFileList}>
                                 {folderFiles.map((f) => {
                                     const canPreviewItem =
-                                        share.allow_preview && detectPreviewKind(f.original_name, f.mime_type) !== 'none';
+                                        !share.burn_after_read &&
+                                        share.allow_preview &&
+                                        detectPreviewKind(f.original_name, f.mime_type) !== 'none';
                                     return (
                                         <div key={f.id} className={styles.folderFileRow}>
                                             <div className={styles.folderFileInfo}>
@@ -293,6 +331,8 @@ export default function DownloadPage() {
                     </div>
                 ) : (
                     <div className={styles.card}>
+                        {burnWarningBanner}
+
                         <div className={styles.iconWrapper}>
                             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path>
@@ -315,7 +355,7 @@ export default function DownloadPage() {
                                 <polyline points="7 10 12 15 17 10"></polyline>
                                 <line x1="12" y1="15" x2="12" y2="3"></line>
                             </svg>
-                            <span>Download</span>
+                            <span>{share.burn_after_read ? 'Download & Burn Link' : 'Download'}</span>
                         </button>
                     </div>
                 )}

@@ -116,6 +116,11 @@
             border-color: var(--accent-primary);
             box-shadow: 0 0 0 3px rgba(0, 96, 255, 0.15);
         }
+
+        &:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
     }
 }
 
@@ -185,6 +190,17 @@
     border-radius: 10px;
     cursor: pointer;
     position: relative;
+    transition: border-color 0.2s, opacity 0.2s, background-color 0.2s;
+}
+
+.burnRowActive {
+    border-color: rgba(245, 158, 11, 0.5);
+    background: rgba(245, 158, 11, 0.06);
+}
+
+.toggleDisabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .toggleInfo {
@@ -240,6 +256,11 @@
     &::after {
         transform: translateX(18px);
     }
+}
+
+.toggleInput:checked + .burnTrack {
+    background: #F59E0B;
+    border-color: #F59E0B;
 }
 
 .actions {
@@ -334,6 +355,12 @@
     border: 1px solid var(--border-secondary);
     padding: 4px 10px;
     border-radius: 999px;
+}
+
+.burnPill {
+    color: #F59E0B;
+    background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.35);
 }
 
 .linkGroup {

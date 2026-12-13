@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import styles from './toast.module.scss';
 import type { Toast } from '../../contexts/toastContext';
 
@@ -8,14 +8,27 @@ interface ToastItemProps {
 }
 
 const ToastItem = ({ toast, onRemove }: ToastItemProps) => {
+    const [actionBusy, setActionBusy] = useState(false);
+
     useEffect(() => {
-        if (toast.duration) {
+        if (toast.duration && !actionBusy) {
             const timer = setTimeout(() => {
                 onRemove(toast.id);
             }, toast.duration);
             return () => clearTimeout(timer);
         }
-    }, [toast, onRemove]);
+    }, [toast, onRemove, actionBusy]);
+
+    const handleActionClick = async () => {
+        if (!toast.action || actionBusy) return;
+        try {
+            setActionBusy(true);
+            await toast.action.onClick();
+        } finally {
+            setActionBusy(false);
+            onRemove(toast.id);
+        }
+    };
 
     const getIcon = () => {
         switch (toast.type) {
@@ -52,8 +65,18 @@ const ToastItem = ({ toast, onRemove }: ToastItemProps) => {
             <div className={styles.content}>
                 {toast.title && <div className={styles.title}>{toast.title}</div>}
                 <div className={styles.message}>{toast.message}</div>
+                {toast.action && (
+                    <button
+                        type="button"
+                        className={styles.actionBtn}
+                        onClick={handleActionClick}
+                        disabled={actionBusy}
+                    >
+                        {actionBusy ? 'Working...' : toast.action.label}
+                    </button>
+                )}
             </div>
-            <button className={styles.closeBtn} onClick={() => onRemove(toast.id)}>
+            <button type="button" className={styles.closeBtn} onClick={() => onRemove(toast.id)} aria-label="Dismiss notification">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
                 </svg>

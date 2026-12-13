@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
@@ -290,6 +291,27 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		return
 	}
 
+	if target.Share != nil && target.Share.BurnAfterRead {
+		// Clear any share unlock cookie before response headers are committed.
+		secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     shareAccessCookieName(token),
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			Expires:  time.Unix(0, 0),
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteLaxMode,
+		})
+		// Permanently delete the share record immediately after streaming finishes.
+		defer func() {
+			if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
+				log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
+			}
+		}()
+	}
+
 	if target.IsZip {
 		zipName := "folder.zip"
 		if target.FolderName != "" {
@@ -313,7 +335,11 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 
 	c.Header("Content-Type", mimeType)
 	c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
-	c.Header("Accept-Ranges", "bytes")
+	if target.Share != nil && target.Share.BurnAfterRead {
+		c.Header("Accept-Ranges", "none")
+	} else {
+		c.Header("Accept-Ranges", "bytes")
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
 
 	if hasRange && byteRange != nil {

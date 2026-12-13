@@ -435,6 +435,9 @@ func (h *FileHandler) GetImages(c *gin.Context) {
 			limit = parsedLimit
 		}
 	}
+	if limit > 500 {
+		limit = 500
+	}
 
 	files, err := h.fileService.GetImages(userID, limit)
 	if err != nil {
