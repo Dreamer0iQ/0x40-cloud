@@ -1,30 +1,30 @@
 <div align="center">
   <img src="frontend/logo/logo_0x40.png" width="320" alt="0x40 Cloud Logo" />
   <h1>0x40 Cloud v2</h1>
-  <p><strong>Self-hosted, encrypted personal cloud storage with local disk &amp; S3 backends, automatic HTTPS, 2FA, and interactive TUI management.</strong></p>
-</div>
+  <p><strong>Zero-Trust Personal Cloud &amp; S3 File Gateway — Dropbox + WeTransfer + rclone crypt with Linear-grade minimalism.</strong></p>
 
-<div align="center">
-
-[![Go](https://img.shields.io/badge/Go-1.24-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
-[![React](https://img.shields.io/badge/React-19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Caddy](https://img.shields.io/badge/Caddy-2.9_Auto_HTTPS-1F88C0?style=for-the-badge&logo=caddy&logoColor=white)](https://caddyserver.com/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
-
+  <p>
+    <a href="https://github.com/Dreamer0iQ/0x40-cloud/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Dreamer0iQ/0x40-cloud/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+    <a href="https://github.com/Dreamer0iQ/0x40-cloud/releases/latest"><img src="https://img.shields.io/github/v/release/Dreamer0iQ/0x40-cloud?style=flat-square&logo=github&label=Release" alt="Latest Release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22C55E?style=flat-square" alt="License: MIT" /></a>
+    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26" /></a>
+    <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-20232A?style=flat-square&logo=react&logoColor=61DAFB" alt="React 19" /></a>
+    <a href="https://github.com/Dreamer0iQ/0x40-cloud/pkgs/container/0x40-cloud%2Fbackend"><img src="https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Multi-Arch amd64 | arm64" /></a>
+    <a href="SECURITY.md#2-post-quantum-cryptography-posture"><img src="https://img.shields.io/badge/Post--Quantum-Ready-7C3AED?style=flat-square" alt="Post-Quantum Ready" /></a>
+  </p>
 </div>
 
 ---
 
 ## Highlights (v2)
 
-* **Envelope Encryption (AES-256-GCM)**: Every file is encrypted with a unique random 256-bit Data Encryption Key (DEK) wrapped by your Master Key (`ENCRYPTION_KEY`) in authenticated 64 KiB chunks with Additional Authenticated Data (AAD). Supports constant-memory streaming and authenticated HTTP `Range` (`206 Partial Content`) video/audio seeking.
-* **Local Disk & S3-Compatible Storage**: Store encrypted blobs on local disk or seamlessly connect **AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud Object Storage, Selectel**, or any custom S3-compatible provider. All files are encrypted *before* leaving your server.
-* **Resumable Chunked Uploads**: Upload multi-gigabyte files reliably with chunked upload sessions, status resume, and up to 5 GB default single-file limit (configurable).
-* **Automatic HTTPS out of the box**: Fronted by **Caddy 2.9** with automatic Let's Encrypt TLS certificates, HTTP/3, HSTS, security headers, and zero exposed database/Redis/backend host ports.
-* **Two-Factor Authentication & Session Control**: RFC 6238 TOTP 2FA with QR setup & one-time backup codes, plus live active session management and instant session revocation via PostgreSQL + Redis.
-* **Rich File Management & Sharing**: Folder hierarchy, recursive folder ZIP downloads, batch actions (move/delete/restore/download), image thumbnails, inline previews (images, video, audio, PDF, Markdown, DOCX, XLSX), trash & restore, starred items, and **file & folder public share links** with optional passwords, expiry, download limits, and preview controls.
-* **Admin Panel & Interactive Management TUI**: First registered user becomes Admin (manage users, per-user quotas, global limits, registration toggle). Includes the `0x40-cloud` terminal UI for status, storage presets, domain/HTTPS setup, secret rotation, and lifecycle control.
+* **Frozen `0X40V2` Envelope Encryption (`AES-256-GCM` + `HKDF-SHA256`)**: Every object gets a random 256-bit Data Encryption Key (DEK) wrapped by an HKDF-derived KEK inside an authenticated 128-byte header with full-header AAD, `kek_id` key-rotation metadata, and a TLV extension hook (`ext_header_len`) for future hybrid PQC wrapping. Streams in 64 KiB authenticated chunks with constant memory and `HTTP 206` Range seeking.
+* **Local Disk & Zero-Trust S3 Gateway**: Store encrypted blobs locally or connect **AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud Object Storage, Selectel**, or any S3-compatible bucket. Files are encrypted *before* leaving your server under opaque `users/<uid>/<uuid>.enc` keys.
+* **Resumable Chunked Uploads**: Reliably upload multi-gigabyte files with resumable chunk sessions and configurable upload limits (5 GiB default).
+* **Automatic HTTPS & Zero Exposed Internal Ports**: Fronted by **Caddy 2.9** with automatic Let's Encrypt / ZeroSSL TLS, HTTP/3, TLS 1.3 (`X25519MLKEM768`), HSTS, CSP, and zero exposed Postgres/Redis/Backend host ports.
+* **Hardened Auth, TOTP 2FA & Session Control**: RFC 6238 TOTP 2FA with replay protection and `HMAC-SHA256` one-time backup codes, login timing-oracle defense, atomic first-admin lock, `Sec-Fetch-Site` CSRF guard, and live PostgreSQL + Redis session revocation.
+* **Fast File Experience & Protected Sharing**: Folder hierarchy, recursive folder ZIP streaming, server-side encrypted image thumbnails, inline previews (images, HEIC, video, audio, PDF, Markdown, DOCX, XLSX), batch actions, trash/starred views, and **file & folder share links** with optional passwords, expiry, download limits, and preview toggles.
+* **Admin Panel & Interactive Management TUI**: Manage users, quotas, and registration lock from the web Admin UI or the interactive `0x40-cloud` terminal dashboard (`linux/amd64` & `linux/arm64`).
 
 ---
 
@@ -32,8 +32,59 @@
 
 <div align="center">
   <img src="frontend/logo/dashboard.png" alt="0x40 Cloud Dashboard" style="border-radius: 8px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);" />
-  <p><em>Modern, responsive file management dashboard</em></p>
+  <p><em>Minimalist, responsive file management dashboard</em></p>
 </div>
+
+---
+
+## How 0x40 Cloud v2 Compares
+
+| Feature | **0x40 Cloud v2** | Nextcloud | FileBrowser | Seafile |
+| --- | --- | --- | --- | --- |
+| **Core Focus** | Zero-trust personal cloud & S3 gateway | Full groupware suite (calendar, mail, apps) | Lightweight local filesystem browser | Sync-centric team file server |
+| **Typical Idle RAM** | **~80–150 MB** (Go + Caddy + PG/Redis) | 600 MB–2+ GB (PHP/Apache/DB) | ~20–40 MB (single binary) | 300–600 MB (C/Python/MySQL) |
+| **Zero-Trust Encryption at Rest** | **Default on** (`0X40V2` per-file AES-256-GCM + AAD) | Optional plugin (complex key recovery) | None built-in | Per-library opt-in |
+| **Native Encrypted S3 Gateway** | **Built-in** (AWS, R2, MinIO, B2, Yandex, Selectel) | External storage app (plaintext or SSE) | None | Pro edition only |
+| **Auto-HTTPS Out of the Box** | **Built-in** (Caddy 2.9, HTTP/3, TLS 1.3 PQ) | Manual reverse proxy | Manual reverse proxy | Manual reverse proxy |
+| **Range Streaming & Chunked Uploads** | **Built-in** (constant-memory encrypted `HTTP 206`) | Supported | Direct disk only | Block-based sync |
+| **TOTP 2FA, Sessions & Protected Shares** | **Built-in** (TOTP replay guard, password/limit shares) | Via apps | Basic user auth | Supported |
+| **Multi-Arch (`amd64` / `arm64`)** | **Native** (Docker + standalone TUI binaries) | Yes | Yes | Partial (arm64 community) |
+
+---
+
+## Architecture
+
+All internal services communicate exclusively over the isolated `0x40-network` Docker bridge; only **Caddy 2.9** binds host ports `80` and `443`.
+
+```mermaid
+flowchart LR
+    Client["Browser / Client"] -->|"HTTPS :443 / HTTP/3 (TLS 1.3 X25519MLKEM768)"| Caddy["Caddy 2.9 Reverse Proxy"]
+    Caddy -->|"/* (Static SPA)"| Frontend["Frontend SPA (React 19 / Unprivileged Nginx :8080)"]
+    Caddy -->|"/api/*, /health (Streaming)"| Backend["Go 1.26 API (:8080)"]
+    Backend -->|"Metadata (SCRAM-SHA-256)"| Postgres["PostgreSQL 16"]
+    Backend -->|"Sessions, Replay & Rate Limits"| Redis["Redis 7"]
+    Backend -->|"0X40V2 AES-256-GCM Ciphertext"| Storage["Encrypted Storage (Local Disk OR S3: AWS / R2 / MinIO / B2 / Yandex / Selectel)"]
+```
+
+* **[Backend](backend)**: Go 1.26 REST API with frozen `0X40V2` streaming envelope encryption, `HKDF-SHA256` key derivation, resumable uploads, authenticated HTTP Range streaming, TOTP 2FA, session revocation, protected shares, and admin APIs.
+* **[Frontend](frontend/vite-project)**: React 19 + TypeScript 5 + Vite 7 SPA served by non-root unprivileged Nginx on internal port `8080`.
+* **[Management TUI](management)**: Interactive Go terminal utility (`0x40-cloud`) built with Charmbracelet `huh`.
+* **[Caddyfile](Caddyfile)**: Caddy 2.9 gateway with automatic Let's Encrypt HTTPS, CSP & security headers, and unbuffered streaming (`flush_interval -1`).
+* **PostgreSQL 16 & Redis 7**: Internal-only metadata database (`scram-sha-256`) and password-authenticated session/rate-limit/replay cache.
+
+---
+
+## Post-Quantum Ready (Honest Posture)
+
+We do not use marketing buzzwords like "quantum-proof." Instead, 0x40 Cloud ships standardized protections available today and freezes a clean authenticated binary hook for tomorrow:
+
+| Layer | Mechanism | Status | Security Property |
+| --- | --- | --- | --- |
+| **In Transit** | `TLS 1.3 X25519MLKEM768` (Caddy 2.9 / Go 1.26 stdlib) | **Active in v2.0** | Protects live traffic against Harvest-Now-Decrypt-Later (HNDL) capture using hybrid classical + ML-KEM-768 key exchange. |
+| **At Rest (Symmetric)** | `AES-256-GCM` per-file DEKs + `HKDF-SHA256` | **Active in v2.0** | 256-bit symmetric keys retain an effective **128-bit post-quantum security margin** under Grover's algorithm. |
+| **At Rest (Hybrid KEK Hook)** | `0X40V2` authenticated TLV extension header (`ext_header_len`) | **Hook Frozen in v2.0 → Active in v2.3** | Reserves an authenticated TLV payload inside every object header for hybrid `X25519+ML-KEM-768` KEK wrapping without breaking existing v2 blobs. |
+
+Read the complete cryptographic specification and threat model in **[SECURITY.md](SECURITY.md)**.
 
 ---
 
@@ -45,11 +96,11 @@
 bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/refs/heads/main/install.sh)
 ```
 
-The installer will automatically:
-1. Check/install Docker and clone `0x40-cloud`.
-2. Generate cryptographically strong secrets (`ENCRYPTION_KEY` 256-bit 64-char hex, `JWT_SECRET` 48-byte base64, random `DB_PASSWORD` & `REDIS_PASSWORD`) and lock `.env` to `chmod 600`.
-3. Walk you through configuring your **Domain (automatic HTTPS)** or HTTP mode, and **Storage Backend (`local` vs `s3`)**.
-4. Harden `./backend/storage` (`1000:1000`, `chmod 700`) and install the global `0x40-cloud` management command.
+The installer automatically:
+1. Checks/installs Docker and clones `0x40-cloud`.
+2. Generates cryptographically strong secrets (`ENCRYPTION_KEY` 256-bit 64-char hex, `JWT_SECRET` 48-byte base64, random `DB_PASSWORD` & `REDIS_PASSWORD`) and locks `.env` to `chmod 600`.
+3. Walks you through **Domain (automatic HTTPS)** vs HTTP mode and **Storage Backend (`local` vs `s3`)**.
+4. Hardens `./backend/storage` (`1000:1000`, `chmod 700`) and installs the global `0x40-cloud` command.
 
 ### 2. Manual Docker Compose Setup
 
@@ -73,9 +124,11 @@ mkdir -p ./backend/storage
 sudo chown -R 1000:1000 ./backend/storage
 chmod 700 ./backend/storage
 
-# Start the production stack
+# Start the production stack (optionally set IMAGE_TAG=v2.0.0 in .env to pin a release)
 docker compose up -d
 ```
+
+> **Release channels**: `docker-compose.yml` defaults to `IMAGE_TAG=latest` (updated only on stable SemVer releases). Set `IMAGE_TAG=v2.0.0` to pin a specific version, or `IMAGE_TAG=edge` to track `main`.
 
 For local development (exposing PostgreSQL, Redis, and Backend on `127.0.0.1` only):
 
@@ -87,7 +140,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 
 ## S3-Compatible Storage Support
 
-0x40 Cloud v2 supports any S3-compatible object store by setting `STORAGE_BACKEND=s3` in `.env` (or selecting a preset in the `0x40-cloud` Management TUI):
+Set `STORAGE_BACKEND=s3` in `.env` (or choose a preset in `0x40-cloud`):
 
 | Provider | `S3_ENDPOINT` | `S3_REGION` | `S3_USE_PATH_STYLE` |
 | --- | --- | --- | --- |
@@ -99,57 +152,37 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 | **Selectel** | `https://s3.ru-1.storage.selcloud.ru` | `ru-1` | `false` |
 | **Custom S3** | Your S3 endpoint URL | Provider region | `true` or `false` |
 
-> **Zero-trust storage layer**: Objects are encrypted with per-file AES-256-GCM before upload and stored under opaque keys (`users/<uid>/<uuid>.enc`). Your S3 provider never receives plaintext files or original filenames.
-
----
-
-## Architecture
-
-All internal services run on an isolated Docker bridge network (`0x40-network`); only **Caddy** is exposed to the host on ports `80` and `443`.
-
-```text
-Internet / LAN
-      │
-      ▼  :80 / :443 (TLS 1.3 + HTTP/3)
-┌────────────────────────────────────────────────────────┐
-│  0x40-caddy  (Caddy 2.9 — Auto HTTPS & Security Headers)│
-└──────────────┬─────────────────────────┬───────────────┘
-               │ /api/*, /health         │ /*
-               ▼                         ▼
-    ┌────────────────────┐    ┌────────────────────────┐
-    │  0x40-backend      │    │  0x40-frontend         │
-    │  Go 1.24 API (:8080)│    │  React 19 SPA (:8080)  │
-    └──┬───────┬──────┬──┘    │  (unprivileged nginx)  │
-       │       │      │       └────────────────────────┘
-       ▼       ▼      ▼
-  PostgreSQL Redis  Storage
-  16 (SCRAM) 7 (PW) Local Disk OR S3 (AES-256-GCM)
-```
-
-* **[Backend](backend)**: Go 1.24 REST API with chunked AES-256-GCM envelope encryption, resumable uploads, HTTP Range streaming, TOTP 2FA, session revocation, public shares, and admin APIs.
-* **[Frontend](frontend/vite-project)**: React 19 + TypeScript + Vite SPA served by non-root unprivileged Nginx on internal port `8080`.
-* **[Management TUI](management)**: Interactive Go terminal interface (`0x40-cloud`) built with Charmbracelet `huh`.
-* **[Caddyfile](Caddyfile)**: Caddy 2.9 gateway with automatic Let's Encrypt HTTPS, strict security headers, and unbuffered streaming (`flush_interval -1`).
-* **PostgreSQL 16 & Redis 7**: Internal-only metadata store (SCRAM-SHA-256) and authenticated session/rate-limit cache.
+> **Zero-trust storage layer**: Objects are encrypted with per-file `0X40V2` AES-256-GCM before upload and stored under opaque keys (`users/<uid>/<uuid>.enc`). Your S3 provider never sees plaintext files or original filenames.
 
 ---
 
 ## Management TUI (`0x40-cloud`)
 
-Run `0x40-cloud` anywhere on the host after installation to open the interactive terminal dashboard:
+Run `0x40-cloud` anywhere on the host (or download standalone `linux/amd64` & `linux/arm64` binaries from [GitHub Releases](https://github.com/Dreamer0iQ/0x40-cloud/releases)):
 
-* **Status & Info** — Live health of all 5 containers (`caddy`, `backend`, `frontend`, `postgres`, `redis`), domain/URL, active storage backend & bucket, quotas, registration state, and secret validation checks.
-* **Configure Storage (Local / S3)** — Switch between Local Disk and pre-configured S3 presets (**AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud, Selectel, Custom**) with automatic restart.
-* **Configure Domain & HTTPS** — Switch between automatic Let's Encrypt HTTPS for your domain and IP/HTTP mode, automatically updating `ALLOWED_ORIGINS` and restarting Caddy + Backend.
-* **Toggle Registration** — Open or close public account creation in one click.
-* **Generate / Rotate Secrets** — Safely rotate `JWT_SECRET` only (invalidates active sessions without touching files) or rotate all secrets with explicit warnings.
-* **Edit Quotas** — Adjust default per-user storage limits and max single-file upload size.
-* **Start / Stop Cloud** — Pull images and start or stop the entire Docker Compose stack.
+* **Status & Info** — Live health of all 5 containers (`caddy`, `backend`, `frontend`, `postgres`, `redis`), domain/URL, active storage backend & bucket, quotas, registration state, and secret validation.
+* **Configure Storage (Local / S3)** — Switch between Local Disk and pre-configured S3 presets with automatic restart.
+* **Configure Domain & HTTPS** — Switch between automatic Let's Encrypt HTTPS and HTTP mode, updating `ALLOWED_ORIGINS` automatically.
+* **Toggle Registration** — Open or close public account creation in one step.
+* **Generate / Rotate Secrets** — Rotate `JWT_SECRET` safely without touching encrypted files, or rotate all secrets with explicit warnings.
+* **Edit Quotas & Lifecycle** — Adjust storage/upload quotas, pull images, and start or stop the stack.
 
 ---
 
-## Security
+## Roadmap
 
-0x40 Cloud v2 implements envelope encryption (per-file DEK + 64 KiB chunked AES-256-GCM + AAD), stateful session revocation, TOTP 2FA, rate limiting, automatic HTTPS, unprivileged containers, and zero exposed backend/DB host ports.
+| Release | Theme | Key Capabilities |
+| --- | --- | --- |
+| **`v2.0.0`** *(Current)* | Zero-Trust Core & S3 Gateway | Local + S3 storage, frozen `0X40V2` envelope encryption + `HKDF-SHA256`, chunked uploads, HTTP Range streaming, thumbnails, TOTP 2FA + replay guard, protected shares, Caddy 2.9 auto-HTTPS, multi-arch CI/release |
+| **`v2.1.0`** | File Experience & Productivity | Command Palette (`⌘K`), deep search/filters (type, size, folder, date), inline code/text editor, WebP/AVIF thumbnail pipeline, improved drag-and-drop & multi-select |
+| **`v2.2.0`** | Ops, Observability & Key Lifecycle | Prometheus `/metrics` + Grafana dashboard, non-destructive multi-KEK rotation CLI (`kek_id`), encrypted `local` ↔ `s3` / `s3` ↔ `s3` migration & backup tool, audit logs & OIDC/SSO foundation |
+| **`v2.3.0`** | Hybrid Post-Quantum & ZK Sharing | `0X40V2` TLV hybrid `X25519+ML-KEM-768` KEK wrapping, optional client-side WebCrypto zero-knowledge share links, lightweight WebDAV / S3 bridge |
 
-Read the complete security architecture, operational hardening checklist, and vulnerability disclosure policy in **[SECURITY.md](SECURITY.md)**.
+---
+
+## Security, Contributing & License
+
+* **Security & Vulnerability Disclosure**: See **[SECURITY.md](SECURITY.md)** (do not report security bugs in public issues).
+* **Contributing**: Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and our **[Code of Conduct](CODE_OF_CONDUCT.md)**.
+* **Changelog**: Track release history in **[CHANGELOG.md](CHANGELOG.md)**.
+* **License**: Released under the **[MIT License](LICENSE)** — Copyright © 2025–2026 Dreamer0iQ.

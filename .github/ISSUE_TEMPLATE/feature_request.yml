@@ -1,0 +1,46 @@
+name: Feature Request
+description: Propose a new capability or enhancement for 0x40 Cloud
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome focused, high-leverage improvements that fit 0x40 Cloud's goal of being a fast, zero-trust, low-footprint personal cloud & S3 file gateway.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What workflow or problem are you trying to solve?
+      placeholder: I'm trying to... and currently...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the design or user experience you envision.
+      placeholder: Add support for...
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional — any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: philosophy
+    attributes:
+      label: Lightweight "+0" Bloat Philosophy Check
+      description: Please confirm how this proposal aligns with 0x40 Cloud's core principles.
+      options:
+        - label: This feature aligns with 0x40 Cloud's lightweight `+0` bloat philosophy (minimal dependencies, low RAM/CPU footprint, zero-trust encryption preserved, clean UX).
+          required: true
+        - label: I checked existing issues and the roadmap in README.md / CHANGELOG.md to ensure this isn't already tracked.
+          required: true

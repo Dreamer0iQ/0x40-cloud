@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Release Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: |
+            backend/go.sum
+            management/go.sum
+
+      - name: Verify backend
+        working-directory: ./backend
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -trimpath -o /tmp/0x40-server ./cmd/server
+
+      - name: Verify management
+        working-directory: ./management
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -trimpath ./...
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/vite-project/package-lock.json
+
+      - name: Verify frontend
+        working-directory: ./frontend/vite-project
+        run: |
+          npm ci
+          npx tsc -b
+          npm run build
+
+      - name: Validate shell scripts & Docker Compose
+        env:
+          DB_PASSWORD: release_ci_dummy_db_password
+          REDIS_PASSWORD: release_ci_dummy_redis_password
+          JWT_SECRET: release_ci_dummy_jwt_secret_minimum_32_chars
+          ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        run: |
+          bash -n install.sh
+          sh -n backend/entrypoint.sh
+          docker compose config -q
+
+  docker-release:
+    name: Build & Push Multi-Arch Release (${{ matrix.component }})
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: backend
+            title: Backend
+            context: ./backend
+            dockerfile: ./backend/Dockerfile
+            description: 0x40 Cloud v2 Backend
+          - component: management
+            title: Management TUI
+            context: ./management
+            dockerfile: ./management/Dockerfile
+            description: 0x40 Cloud v2 Management TUI
+          - component: frontend
+            title: Frontend
+            context: ./frontend/vite-project
+            dockerfile: ./frontend/vite-project/Dockerfile
+            description: 0x40 Cloud v2 Frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare lowercase image prefix
+        run: |
+          echo "IMAGE_PREFIX=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (SemVer + conditional latest)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}
+          flavor: |
+            latest=auto
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=semver,pattern=v{{major}}
+          labels: |
+            org.opencontainers.image.title=0x40 Cloud ${{ matrix.title }}
+            org.opencontainers.image.description=${{ matrix.description }}
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push multi-arch release image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+  github-release:
+    name: Build Binaries & Publish GitHub Release
+    needs: [verify, docker-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: management/go.sum
+
+      - name: Cross-compile 0x40-cloud-management binaries
+        run: |
+          mkdir -p dist
+          (
+            cd management
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-cloud-management-linux-amd64 .
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-cloud-management-linux-arm64 .
+          )
+          (
+            cd dist
+            sha256sum 0x40-cloud-management-linux-amd64 0x40-cloud-management-linux-arm64 > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Detect prerelease tag
+        id: release_meta
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "0x40 Cloud ${{ github.ref_name }}"
+          generate_release_notes: true
+          prerelease: ${{ steps.release_meta.outputs.prerelease }}
+          files: |
+            dist/0x40-cloud-management-linux-amd64
+            dist/0x40-cloud-management-linux-arm64
+            dist/SHA256SUMS.txt

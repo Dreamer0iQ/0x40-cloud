@@ -42,7 +42,7 @@ services:
 
   # Backend API (internal network only, proxied by Caddy)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:latest
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-latest}
     build: ./backend
     container_name: 0x40-backend
     restart: unless-stopped
@@ -107,7 +107,7 @@ services:
 
   # Frontend SPA (internal network only, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:latest
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-latest}
     build: ./frontend/vite-project
     container_name: 0x40-frontend
     restart: unless-stopped
