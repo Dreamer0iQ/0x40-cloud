@@ -1,5 +1,5 @@
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js) from source
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS wasm-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS wasm-builder
 
 WORKDIR /src/backend
 
@@ -19,7 +19,7 @@ RUN mkdir -p /out \
        fi
 
 # Stage 2: Build Vite React SPA with source-built WASM artifacts (arch-independent static assets)
-FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS builder
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS builder
 
 WORKDIR /app
 
@@ -38,7 +38,7 @@ COPY --from=wasm-builder /out/wasm_exec.js ./public/wasm_exec.js
 RUN npm run build
 
 # Stage 3: Production stage (non-root)
-FROM nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
 
 # Copy built files
 COPY --from=builder /app/dist /usr/share/nginx/html
