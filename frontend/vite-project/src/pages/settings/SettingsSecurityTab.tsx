@@ -243,7 +243,7 @@ export default function SettingsSecurityTab({
 
                                 <div className={styles.setupCol}>
                                     <div className={styles.field}>
-                                        <label>Manual Setup Secret</label>
+                                        <span className={styles.fieldLabel}>Manual Setup Secret</span>
                                         <div className={styles.secretRow}>
                                             <code className={styles.secretCode}>{setupData.secret}</code>
                                             <button
@@ -369,7 +369,11 @@ export default function SettingsSecurityTab({
                         </div>
                     ) : (
                         <form className={styles.passkeyAddForm} onSubmit={handleRegisterPasskey}>
+                            <label htmlFor="passkey-name-input" className="srOnly">
+                                Passkey name
+                            </label>
                             <input
+                                id="passkey-name-input"
                                 type="text"
                                 maxLength={64}
                                 placeholder="Passkey label (e.g. MacBook Touch ID, YubiKey 5)"
@@ -467,9 +471,11 @@ export default function SettingsSecurityTab({
                     <div className={styles.specRow}>
                         <dt>
                             <span className={styles.specKey}>Transport TLS</span>
-                            <span className={styles.specHint}>Post-quantum key exchange</span>
+                            <span className={styles.specHint}>Transport key exchange</span>
                         </dt>
-                        <dd className={styles.specMono}>X25519MLKEM768</dd>
+                        <dd className={styles.specMono}>
+                            TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)
+                        </dd>
                     </div>
                     <div className={styles.specRow}>
                         <dt>

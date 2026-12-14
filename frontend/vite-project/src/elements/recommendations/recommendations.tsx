@@ -7,6 +7,7 @@ import FileContextMenu from '../fileContextMenu/fileContextMenu';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useConfirm } from '../../contexts/confirmContext';
 import { useToast } from '../../contexts/useToast';
+import { emitStorageChanged } from '../../utils/storageEvents';
 
 const FilePreview = lazy(() => import('../filePreview/filePreview'));
 const PQDecryptModal = lazy(() => import('../pqDecryptModal/PQDecryptModal'));
@@ -189,7 +190,31 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
 
         try {
             await fileService.deleteFile(targetId);
-            addToast('Moved to Trash', 'success');
+            emitStorageChanged();
+            addToast(
+                targetFile ? `Moved "${targetFile.original_name}" to Trash` : 'Moved to Trash',
+                'info',
+                {
+                    duration: 6000,
+                    action: {
+                        label: 'Undo',
+                        onClick: async () => {
+                            try {
+                                await fileService.restoreFile(targetId);
+                                emitStorageChanged();
+                                addToast(
+                                    targetFile ? `Restored "${targetFile.original_name}"` : 'Restored file',
+                                    'success'
+                                );
+                                await loadRecentFiles();
+                            } catch (restoreErr) {
+                                console.error('Failed to restore file:', restoreErr);
+                                addToast('Failed to restore file', 'error');
+                            }
+                        },
+                    },
+                }
+            );
             await loadRecentFiles();
         } catch (error) {
             console.error('Failed to delete file:', error);
@@ -226,7 +251,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         if (isE2ee) {
             return (
                 <div className={styles.iconWrapper}>
-                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                         <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                     </svg>
@@ -245,7 +270,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             case 'OPUS':
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M9 18V5l12-2v13" />
                             <circle cx="6" cy="18" r="3" />
                             <circle cx="18" cy="16" r="3" />
@@ -260,7 +285,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             case 'AVI':
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polygon points="5 3 19 12 5 21 5 3" />
                         </svg>
                         <span className={styles.fileExtension}>{ext}</span>
@@ -269,7 +294,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             default:
                 return (
                     <div className={styles.iconWrapper}>
-                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                             <polyline points="14 2 14 8 20 8" />
                             <line x1="8" y1="13" x2="16" y2="13" />
@@ -287,7 +312,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         return (
             <div className={styles.fileList}>
                 <div className={styles.empty}>
-                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                         <polyline points="14 2 14 8 20 8" />
                     </svg>
@@ -310,68 +335,94 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                 </div>
             ) : (
                 <div className={styles.filesList}>
-                    {files.map((file) => (
-                        <div
-                            key={file.id}
-                            className={styles.fileCard}
-                        >
+                    {files.map((file) => {
+                        const isRenaming = renamingFileId === file.id;
+                        const isMenuOpen = activeMenuFileId === file.id;
+
+                        return (
                             <div
-                                className={`${styles.fileIconContainer} ${activeMenuFileId === file.id ? styles.menuOpen : ''}`}
+                                key={file.id}
+                                className={styles.fileCard}
                             >
-                                <div onClick={() => handlePreview(file)} style={{ cursor: 'pointer' }}>
-                                    <FileThumbnail file={file} getFileIcon={(ext) => getFileIcon(ext, file.is_e2ee)} />
-                                </div>
                                 <button
                                     type="button"
-                                    className={styles.moreButton}
+                                    className={styles.cardTrigger}
+                                    onClick={() => {
+                                        if (isRenaming) return;
+                                        void handlePreview(file);
+                                    }}
+                                    aria-label={isRenaming ? `Preview ${file.original_name}` : undefined}
+                                >
+                                    <div className={styles.fileIconContainer}>
+                                        <FileThumbnail file={file} getFileIcon={(ext) => getFileIcon(ext, file.is_e2ee)} />
+                                    </div>
+                                    {!isRenaming && (
+                                        <div className={styles.fileInfo}>
+                                            <div className={styles.fileDetails}>
+                                                <div className={styles.fileName} title={file.original_name}>
+                                                    {file.original_name}
+                                                </div>
+                                                <div className={styles.fileMetaRow}>
+                                                    <span className={styles.fileSize}>{fileService.formatFileSize(file.size)}</span>
+                                                    <span className={styles.metaDot}>·</span>
+                                                    <span className={styles.fileTime}>{getTimeAgo(file.created_at)}</span>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                </button>
+
+                                {isRenaming && (
+                                    <div className={styles.fileInfo}>
+                                        <div className={styles.fileDetails}>
+                                            <input
+                                                type="text"
+                                                aria-label="Rename file"
+                                                className={styles.renameInput}
+                                                value={newFileName}
+                                                onChange={(e) => setNewFileName(e.target.value)}
+                                                onBlur={() => void handleRenameSubmit(file.id)}
+                                                onClick={(e) => e.stopPropagation()}
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Enter') void handleRenameSubmit(file.id);
+                                                    if (e.key === 'Escape') handleRenameCancel();
+                                                }}
+                                                autoFocus
+                                            />
+                                            <div className={styles.fileMetaRow}>
+                                                <span className={styles.fileSize}>{fileService.formatFileSize(file.size)}</span>
+                                                <span className={styles.metaDot}>·</span>
+                                                <span className={styles.fileTime}>{getTimeAgo(file.created_at)}</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+
+                                <button
+                                    type="button"
+                                    className={`${styles.moreButton} ${isMenuOpen ? styles.moreButtonOpen : ''}`}
                                     onClick={(e) => handleMenuOpen(e, file.id)}
                                     aria-label={`More options for ${file.original_name}`}
+                                    aria-haspopup="menu"
+                                    aria-expanded={isMenuOpen}
                                 >
-                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                                         <circle cx="12" cy="5" r="2" fill="currentColor" />
                                         <circle cx="12" cy="12" r="2" fill="currentColor" />
                                         <circle cx="12" cy="19" r="2" fill="currentColor" />
                                     </svg>
                                 </button>
-                            </div>
-                            <div className={styles.fileInfo} onClick={() => handlePreview(file)}>
-                                <div className={styles.fileDetails}>
-                                    {renamingFileId === file.id ? (
-                                        <input
-                                            type="text"
-                                            className={styles.renameInput}
-                                            value={newFileName}
-                                            onChange={(e) => setNewFileName(e.target.value)}
-                                            onBlur={() => handleRenameSubmit(file.id)}
-                                            onClick={(e) => e.stopPropagation()}
-                                            onKeyDown={(e) => {
-                                                if (e.key === 'Enter') handleRenameSubmit(file.id);
-                                                if (e.key === 'Escape') handleRenameCancel();
-                                            }}
-                                            autoFocus
-                                        />
-                                    ) : (
-                                        <div className={styles.fileName} title={file.original_name}>
-                                            {file.original_name}
-                                        </div>
-                                    )}
-                                    <div className={styles.fileMetaRow}>
-                                        <span className={styles.fileSize}>{fileService.formatFileSize(file.size)}</span>
-                                        <span className={styles.metaDot}>·</span>
-                                        <span className={styles.fileTime}>{getTimeAgo(file.created_at)}</span>
-                                    </div>
-                                </div>
-                            </div>
 
-                            <FileContextMenu
-                                isOpen={activeMenuFileId === file.id}
-                                onClose={handleMenuClose}
-                                onRename={handleRename}
-                                onDelete={handleDelete}
-                                onDownload={() => handleDownload(file)}
-                            />
-                        </div>
-                    ))}
+                                <FileContextMenu
+                                    isOpen={isMenuOpen}
+                                    onClose={handleMenuClose}
+                                    onRename={handleRename}
+                                    onDelete={handleDelete}
+                                    onDownload={() => handleDownload(file)}
+                                />
+                            </div>
+                        );
+                    })}
                 </div>
             )}
             <Suspense fallback={null}>

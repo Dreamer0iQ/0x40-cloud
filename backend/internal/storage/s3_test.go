@@ -6,14 +6,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 )
@@ -59,6 +64,7 @@ func TestS3Backend_SingleShotPutForSmallObjects(t *testing.T) {
 		mu       sync.Mutex
 		requests []string
 		bodies   = make(map[string][]byte)
+		metaHDR  = make(map[string]string)
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -66,6 +72,7 @@ func TestS3Backend_SingleShotPutForSmallObjects(t *testing.T) {
 		requests = append(requests, r.Method+" "+r.URL.RequestURI())
 		if r.Method == http.MethodPut {
 			bodies[r.URL.Path] = body
+			metaHDR[r.URL.Path] = r.Header.Get("X-Amz-Meta-Ox40-Sha256")
 		}
 		mu.Unlock()
 		w.Header().Set("ETag", `"deadbeef"`)
@@ -85,9 +92,11 @@ func TestS3Backend_SingleShotPutForSmallObjects(t *testing.T) {
 		t.Fatalf("NewS3Backend: %v", err)
 	}
 
-	// 1. Seekable small object (<= 5 MiB) -> single-shot PutObject (no ?uploads multipart).
+	// 1. Seekable small object (<= 5 MiB) -> single-shot PutObject (no ?uploads multipart) with ox40-sha256 metadata.
 	smallSeekable := bytes.Repeat([]byte("S"), 4096)
-	if err := b.Put(ctx, "users/1/seekable.enc", bytes.NewReader(smallSeekable), int64(len(smallSeekable))); err != nil {
+	seekSum := sha256.Sum256(smallSeekable)
+	seekHex := hex.EncodeToString(seekSum[:])
+	if err := b.Put(WithExpectedSHA256(ctx, seekHex), "users/1/seekable.enc", bytes.NewReader(smallSeekable), int64(len(smallSeekable))); err != nil {
 		t.Fatalf("Put(seekable): %v", err)
 	}
 
@@ -122,6 +131,9 @@ func TestS3Backend_SingleShotPutForSmallObjects(t *testing.T) {
 		if !strings.HasPrefix(req, "PUT ") || strings.Contains(req, "uploads") {
 			t.Fatalf("expected single-shot PutObject without multipart ?uploads, got %q", req)
 		}
+	}
+	if metaHDR["/mybucket/users/1/seekable.enc"] != seekHex {
+		t.Fatalf("expected X-Amz-Meta-Ox40-Sha256=%q on single-shot Put, got %q", seekHex, metaHDR["/mybucket/users/1/seekable.enc"])
 	}
 	if !bytes.Equal(bodies["/mybucket/users/1/seekable.enc"], smallSeekable) {
 		t.Fatalf("seekable body mismatch")
@@ -215,5 +227,479 @@ func TestS3Backend_GetRangeZeroLengthAndStatSHA256(t *testing.T) {
 	sz, hexDigest, ok, err = b.StatSHA256(ctx, "users/1/meta.enc")
 	if err != nil || !ok || sz != int64(len(payload)) || hexDigest != wantHex {
 		t.Fatalf("StatSHA256(meta) = (%d, %q, %v, %v), want (%d, %q, true, nil)", sz, hexDigest, ok, err, len(payload), wantHex)
+	}
+}
+
+type fakeS3Object struct {
+	data        []byte
+	metadata    map[string]string
+	isMultipart bool
+	partsCount  int
+	lastMod     time.Time
+}
+
+type fakeS3MultipartUpload struct {
+	key      string
+	metadata map[string]string
+	parts    map[int][]byte
+}
+
+type fakeS3WireServer struct {
+	mu            sync.Mutex
+	bucket        string
+	pageSize      int
+	objects       map[string]*fakeS3Object
+	uploads       map[string]*fakeS3MultipartUpload
+	nextUploadSeq int
+	getCalls      atomic.Int64
+	headCalls     atomic.Int64
+	multipartInit atomic.Int64
+	partUploads   atomic.Int64
+	listPages     atomic.Int64
+}
+
+func newFakeS3WireServer(t *testing.T, bucket string, pageSize int) (*fakeS3WireServer, *httptest.Server) {
+	t.Helper()
+	fs := &fakeS3WireServer{
+		bucket:   bucket,
+		pageSize: pageSize,
+		objects:  make(map[string]*fakeS3Object),
+		uploads:  make(map[string]*fakeS3MultipartUpload),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(fs.serveHTTP))
+	t.Cleanup(srv.Close)
+	return fs, srv
+}
+
+func extractS3Metadata(h http.Header) map[string]string {
+	meta := make(map[string]string)
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-meta-") && len(vals) > 0 {
+			meta[strings.TrimPrefix(lk, "x-amz-meta-")] = vals[0]
+		}
+	}
+	return meta
+}
+
+func (f *fakeS3WireServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	bucketPrefix := "/" + f.bucket
+	if !strings.HasPrefix(r.URL.Path, bucketPrefix) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	key := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, bucketPrefix), "/")
+	q := r.URL.Query()
+
+	// Bucket-level ListObjectsV2
+	if key == "" && r.Method == http.MethodGet && q.Get("list-type") == "2" {
+		f.handleListV2(w, r)
+		return
+	}
+	// Bucket-level HeadBucket
+	if key == "" && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// CreateMultipartUpload: POST /bucket/key?uploads
+	if r.Method == http.MethodPost && q.Has("uploads") {
+		f.multipartInit.Add(1)
+		f.mu.Lock()
+		f.nextUploadSeq++
+		uploadID := fmt.Sprintf("upload-%d", f.nextUploadSeq)
+		f.uploads[uploadID] = &fakeS3MultipartUpload{
+			key:      key,
+			metadata: extractS3Metadata(r.Header),
+			parts:    make(map[int][]byte),
+		}
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
+			`<Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId>`+
+			`</InitiateMultipartUploadResult>`, f.bucket, key, uploadID)
+		return
+	}
+
+	// UploadPart: PUT /bucket/key?partNumber=N&uploadId=...
+	if r.Method == http.MethodPut && q.Get("uploadId") != "" && q.Get("partNumber") != "" {
+		partNum, _ := strconv.Atoi(q.Get("partNumber"))
+		uploadID := q.Get("uploadId")
+		body, _ := io.ReadAll(r.Body)
+		f.partUploads.Add(1)
+
+		f.mu.Lock()
+		up, ok := f.uploads[uploadID]
+		if ok {
+			up.parts[partNum] = body
+		}
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", fmt.Sprintf(`"part-%d"`, partNum))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// CompleteMultipartUpload: POST /bucket/key?uploadId=...
+	if r.Method == http.MethodPost && q.Get("uploadId") != "" {
+		uploadID := q.Get("uploadId")
+		_, _ = io.ReadAll(r.Body)
+
+		f.mu.Lock()
+		up, ok := f.uploads[uploadID]
+		if ok {
+			partNums := make([]int, 0, len(up.parts))
+			for pn := range up.parts {
+				partNums = append(partNums, pn)
+			}
+			sort.Ints(partNums)
+			var assembled bytes.Buffer
+			for _, pn := range partNums {
+				assembled.Write(up.parts[pn])
+			}
+			f.objects[up.key] = &fakeS3Object{
+				data:        assembled.Bytes(),
+				metadata:    up.metadata,
+				isMultipart: true,
+				partsCount:  len(partNums),
+				lastMod:     time.Now().UTC(),
+			}
+			delete(f.uploads, uploadID)
+		}
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
+			`<Location>/%s/%s</Location><Bucket>%s</Bucket><Key>%s</Key><ETag>"mp-etag"</ETag>`+
+			`</CompleteMultipartUploadResult>`, f.bucket, key, f.bucket, key)
+		return
+	}
+
+	// Single-shot PutObject
+	if r.Method == http.MethodPut {
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.objects[key] = &fakeS3Object{
+			data:        body,
+			metadata:    extractS3Metadata(r.Header),
+			isMultipart: false,
+			lastMod:     time.Now().UTC(),
+		}
+		f.mu.Unlock()
+		w.Header().Set("ETag", `"single-etag"`)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// HeadObject
+	if r.Method == http.MethodHead {
+		f.headCalls.Add(1)
+		f.mu.Lock()
+		obj, ok := f.objects[key]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
+		w.Header().Set("ETag", `"etag"`)
+		for mk, mv := range obj.metadata {
+			w.Header().Set("x-amz-meta-"+mk, mv)
+		}
+		sum := sha256.Sum256(obj.data)
+		b64 := base64.StdEncoding.EncodeToString(sum[:])
+		if obj.isMultipart {
+			// Real S3 returns COMPOSITE checksum on multipart uploads (cannot be used as whole-object SHA-256),
+			// forcing StatSHA256 to rely on x-amz-meta-ox40-sha256!
+			w.Header().Set("x-amz-checksum-sha256", fmt.Sprintf("%s-%d", b64, obj.partsCount))
+			w.Header().Set("x-amz-checksum-type", "COMPOSITE")
+		} else {
+			w.Header().Set("x-amz-checksum-sha256", b64)
+			w.Header().Set("x-amz-checksum-type", "FULL_OBJECT")
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// GetObject (full + Range)
+	if r.Method == http.MethodGet {
+		f.getCalls.Add(1)
+		f.mu.Lock()
+		obj, ok := f.objects[key]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			start, _ := strconv.Atoi(parts[0])
+			end, _ := strconv.Atoi(parts[1])
+			if start < 0 || start >= len(obj.data) {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if end >= len(obj.data) {
+				end = len(obj.data) - 1
+			}
+			slice := obj.data[start : end+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(obj.data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(obj.data)
+		return
+	}
+
+	// DeleteObject
+	if r.Method == http.MethodDelete {
+		f.mu.Lock()
+		delete(f.objects, key)
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	w.WriteHeader(http.StatusMethodNotAllowed)
+}
+
+func (f *fakeS3WireServer) handleListV2(w http.ResponseWriter, r *http.Request) {
+	f.listPages.Add(1)
+	prefix := r.URL.Query().Get("prefix")
+	token := r.URL.Query().Get("continuation-token")
+
+	f.mu.Lock()
+	var keys []string
+	for k := range f.objects {
+		if prefix == "" || strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	startIdx := 0
+	if token != "" {
+		if idx, err := strconv.Atoi(token); err == nil && idx >= 0 {
+			startIdx = idx
+		}
+	}
+	pageSize := f.pageSize
+	if pageSize <= 0 {
+		pageSize = 1000
+	}
+	endIdx := startIdx + pageSize
+	isTruncated := false
+	nextToken := ""
+	if endIdx < len(keys) {
+		isTruncated = true
+		nextToken = strconv.Itoa(endIdx)
+	} else {
+		endIdx = len(keys)
+	}
+
+	type xmlContent struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		Size         int64  `xml:"Size"`
+	}
+	type xmlListResp struct {
+		XMLName               xml.Name     `xml:"http://s3.amazonaws.com/doc/2006-03-01/ ListBucketResult"`
+		Name                  string       `xml:"Name"`
+		Prefix                string       `xml:"Prefix"`
+		KeyCount              int          `xml:"KeyCount"`
+		MaxKeys               int          `xml:"MaxKeys"`
+		IsTruncated           bool         `xml:"IsTruncated"`
+		NextContinuationToken string       `xml:"NextContinuationToken,omitempty"`
+		Contents              []xmlContent `xml:"Contents"`
+	}
+	resp := xmlListResp{
+		Name:                  f.bucket,
+		Prefix:                prefix,
+		KeyCount:              endIdx - startIdx,
+		MaxKeys:               pageSize,
+		IsTruncated:           isTruncated,
+		NextContinuationToken: nextToken,
+	}
+	for _, k := range keys[startIdx:endIdx] {
+		obj := f.objects[k]
+		resp.Contents = append(resp.Contents, xmlContent{
+			Key:          k,
+			LastModified: obj.lastMod.Format(time.RFC3339),
+			Size:         int64(len(obj.data)),
+		})
+	}
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(resp)
+}
+
+func TestS3Backend_WireMultipartGetRangeListPaginationAndZeroEgressMigrate(t *testing.T) {
+	ctx := context.Background()
+	fakeS3, srv := newFakeS3WireServer(t, "wirebucket", 2) // pageSize=2 forces multi-page List pagination
+
+	b, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     srv.URL,
+		Bucket:       "wirebucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		Prefix:       "tenant1",
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+
+	// 1. > 5 MiB (9 MiB -> 2 multipart parts at 8 MiB part size) Put with WithExpectedSHA256.
+	bigSize := 9 << 20
+	bigData := make([]byte, bigSize)
+	for i := range bigData {
+		bigData[i] = byte((i * 31) % 251)
+	}
+	bigSum := sha256.Sum256(bigData)
+	bigHex := hex.EncodeToString(bigSum[:])
+
+	if err := b.Put(WithExpectedSHA256(ctx, bigHex), "users/1/large.enc", bytes.NewReader(bigData), int64(bigSize)); err != nil {
+		t.Fatalf("multipart Put(>5MiB): %v", err)
+	}
+	if fakeS3.multipartInit.Load() != 1 || fakeS3.partUploads.Load() < 2 {
+		t.Fatalf("expected multipart upload with >=2 parts, got init=%d parts=%d",
+			fakeS3.multipartInit.Load(), fakeS3.partUploads.Load())
+	}
+
+	// 2. StatSHA256 on > 5 MiB multipart object (whose S3 checksum header is COMPOSITE) MUST
+	//    succeed in O(1) via x-amz-meta-ox40-sha256 with ZERO GET requests!
+	sz, gotHex, ok, err := b.StatSHA256(ctx, "users/1/large.enc")
+	if err != nil || !ok || sz != int64(bigSize) || gotHex != bigHex {
+		t.Fatalf("StatSHA256(>5MiB multipart) = (%d, %q, %v, %v), want (%d, %q, true, nil)",
+			sz, gotHex, ok, err, bigSize, bigHex)
+	}
+	if fakeS3.getCalls.Load() != 0 {
+		t.Fatalf("StatSHA256 must not issue GET requests, got %d", fakeS3.getCalls.Load())
+	}
+
+	// 3. Get returns exact > 5 MiB reassembled object.
+	rc, getSize, err := b.Get(ctx, "users/1/large.enc")
+	if err != nil {
+		t.Fatalf("Get(>5MiB): %v", err)
+	}
+	gotData, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || getSize != int64(bigSize) || !bytes.Equal(gotData, bigData) {
+		t.Fatalf("Get(>5MiB) mismatch: size=%d len=%d err=%v", getSize, len(gotData), err)
+	}
+
+	// 4. Non-zero GetRange returns exact middle slice.
+	const rangeOffset = 1<<20 + 17
+	const rangeLen = 4096
+	rrc, err := b.GetRange(ctx, "users/1/large.enc", rangeOffset, rangeLen)
+	if err != nil {
+		t.Fatalf("GetRange: %v", err)
+	}
+	gotRange, err := io.ReadAll(rrc)
+	_ = rrc.Close()
+	if err != nil || !bytes.Equal(gotRange, bigData[rangeOffset:rangeOffset+rangeLen]) {
+		t.Fatalf("GetRange mismatch: len=%d err=%v", len(gotRange), err)
+	}
+
+	// 5. List pagination across multiple pages (5 objects with pageSize=2 -> 3 pages).
+	for _, k := range []string{"users/1/a.enc", "users/1/b.enc", "users/1/c.enc", "users/1/d.enc"} {
+		if err := b.Put(ctx, k, bytes.NewReader([]byte(k)), int64(len(k))); err != nil {
+			t.Fatalf("Put(%s): %v", k, err)
+		}
+	}
+	var listed []string
+	if err := b.List(ctx, "users/1/", func(obj ObjectInfo) error {
+		listed = append(listed, obj.Key)
+		return nil
+	}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	wantListed := []string{"users/1/a.enc", "users/1/b.enc", "users/1/c.enc", "users/1/d.enc", "users/1/large.enc"}
+	if len(listed) != len(wantListed) {
+		t.Fatalf("List returned %v, want %v", listed, wantListed)
+	}
+	for i := range wantListed {
+		if listed[i] != wantListed[i] {
+			t.Fatalf("List[%d]=%q, want %q", i, listed[i], wantListed[i])
+		}
+	}
+	if fakeS3.listPages.Load() < 3 {
+		t.Fatalf("expected multi-page List (>=3 pages for 5 items at pageSize=2), got %d", fakeS3.listPages.Load())
+	}
+
+	// 6. Local -> S3 Migrate on a > 5 MiB (6 MiB) object must attach ox40-sha256 metadata
+	//    and verify via O(1) HeadObject with ZERO S3 GET egress!
+	localSrc, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer localSrc.Close()
+
+	migData := make([]byte, 6<<20)
+	for i := range migData {
+		migData[i] = byte((i * 17) % 253)
+	}
+	if err := localSrc.Put(ctx, "users/9/migrated-6m.enc", bytes.NewReader(migData), int64(len(migData))); err != nil {
+		t.Fatalf("localSrc.Put: %v", err)
+	}
+
+	getsBefore := fakeS3.getCalls.Load()
+	report, err := Migrate(ctx, localSrc, b, MigrateOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatalf("Migrate(Local -> S3 >5MiB): %v", err)
+	}
+	if report.Copied != 1 || report.Failed != 0 || report.BytesCopied != int64(len(migData)) {
+		t.Fatalf("unexpected Migrate report: %+v", report)
+	}
+	if deltaGets := fakeS3.getCalls.Load() - getsBefore; deltaGets != 0 {
+		t.Fatalf("expected ZERO S3 GET requests during >5MiB Local->S3 migration, got %d (2x egress regression!)", deltaGets)
+	}
+}
+
+func TestS3Backend_ProbeSemaphoreRespectsContextCancellation(t *testing.T) {
+	ctx := context.Background()
+	b, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     "http://127.0.0.1:1",
+		Bucket:       "test-bucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	if cap(b.probeSem) != maxS3ProbeBuffers {
+		t.Fatalf("probeSem capacity = %d, want %d", cap(b.probeSem), maxS3ProbeBuffers)
+	}
+	// Saturate the probe semaphore and verify an unknown-size Put fails promptly when ctx cancels.
+	for i := 0; i < cap(b.probeSem); i++ {
+		b.probeSem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(b.probeSem); i++ {
+			<-b.probeSem
+		}
+	}()
+
+	waitCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	err = b.Put(waitCtx, "users/1/blocked.enc", io.NopCloser(bytes.NewReader([]byte("abc"))), -1)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when probeSem saturated, got %v", err)
 	}
 }

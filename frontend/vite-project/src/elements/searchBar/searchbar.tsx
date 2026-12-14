@@ -49,6 +49,9 @@ export default function SearchBar() {
     const containerRef = useRef<HTMLDivElement>(null)
     const inputRef = useRef<HTMLInputElement>(null)
     const accountMenuRef = useRef<HTMLDivElement>(null)
+    const accountTriggerRef = useRef<HTMLButtonElement>(null)
+    const accountDropdownRef = useRef<HTMLDivElement>(null)
+    const accountOpenFocusRef = useRef<'first' | 'last'>('first')
     const listboxId = useId()
     const navigate = useNavigate()
     const { theme, toggleTheme } = useTheme()
@@ -61,6 +64,13 @@ export default function SearchBar() {
         setIsExpanded(false)
         setActiveIndex(0)
         inputRef.current?.blur()
+    }, [])
+
+    const closeAccountMenu = useCallback((restoreFocus = false) => {
+        setAccountMenuOpen(false)
+        if (restoreFocus) {
+            accountTriggerRef.current?.focus()
+        }
     }, [])
 
     const quickActions = useMemo<QuickAction[]>(() => {
@@ -107,12 +117,18 @@ export default function SearchBar() {
         );
     }, [query, quickActions]);
 
-    const entries = useMemo<PaletteEntry[]>(() => {
+    const visibleResults = useMemo(
+        () => (loading ? [] : results),
+        [loading, results]
+    );
+
+    const activeEntries = useMemo<PaletteEntry[]>(() => {
+        if (loading) return [];
         const list: PaletteEntry[] = [];
-        results.forEach((file) => list.push({ kind: 'file', file }));
+        visibleResults.forEach((file) => list.push({ kind: 'file', file }));
         filteredActions.forEach((action) => list.push({ kind: 'action', action }));
         return list;
-    }, [results, filteredActions]);
+    }, [loading, visibleResults, filteredActions]);
 
     const queryTokensLower = useMemo(() => {
         return query
@@ -171,13 +187,74 @@ export default function SearchBar() {
                     inputRef.current?.focus();
                     inputRef.current?.select();
                 }, 40);
-            } else if (e.key === 'Escape' && accountMenuOpen) {
-                setAccountMenuOpen(false);
             }
         };
         window.addEventListener('keydown', handleGlobalKeyDown);
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [accountMenuOpen]);
+    }, []);
+
+    // WAI-ARIA role="menu" keyboard focus management for Account menu
+    useEffect(() => {
+        if (!accountMenuOpen) return;
+
+        const getMenuItems = () =>
+            Array.from(
+                accountDropdownRef.current?.querySelectorAll<HTMLButtonElement>(
+                    'button[role="menuitem"]:not(:disabled)'
+                ) ?? []
+            );
+
+        const initialItems = getMenuItems();
+        if (initialItems.length > 0) {
+            if (accountOpenFocusRef.current === 'last') {
+                initialItems[initialItems.length - 1]?.focus();
+            } else {
+                initialItems[0]?.focus();
+            }
+        }
+        accountOpenFocusRef.current = 'first';
+
+        const handleAccountMenuKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' || e.key === 'Tab') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeAccountMenu(true);
+                return;
+            }
+            if (
+                e.key === 'ArrowDown' ||
+                e.key === 'ArrowUp' ||
+                e.key === 'Home' ||
+                e.key === 'End'
+            ) {
+                e.preventDefault();
+                e.stopPropagation();
+                const items = getMenuItems();
+                if (items.length === 0) return;
+                if (e.key === 'Home') {
+                    items[0]?.focus();
+                    return;
+                }
+                if (e.key === 'End') {
+                    items[items.length - 1]?.focus();
+                    return;
+                }
+                const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                const nextIdx =
+                    e.key === 'ArrowDown'
+                        ? idx < 0 || idx >= items.length - 1
+                            ? 0
+                            : idx + 1
+                        : idx <= 0
+                            ? items.length - 1
+                            : idx - 1;
+                items[nextIdx]?.focus();
+            }
+        };
+
+        window.addEventListener('keydown', handleAccountMenuKeyDown);
+        return () => window.removeEventListener('keydown', handleAccountMenuKeyDown);
+    }, [accountMenuOpen, closeAccountMenu]);
 
     useEffect(() => {
         const trimmed = query.trim();
@@ -188,8 +265,8 @@ export default function SearchBar() {
         }
 
         const controller = new AbortController();
+        setLoading(true);
         const timeoutId = setTimeout(async () => {
-            setLoading(true)
             try {
                 const files = await fileService.searchFiles(trimmed, 25, controller.signal)
                 if (!controller.signal.aborted) {
@@ -217,10 +294,10 @@ export default function SearchBar() {
     }, [query])
 
     useEffect(() => {
-        if (activeIndex >= entries.length) {
+        if (activeIndex >= activeEntries.length) {
             setActiveIndex(0);
         }
-    }, [entries.length, activeIndex]);
+    }, [activeEntries.length, activeIndex]);
 
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
@@ -271,27 +348,37 @@ export default function SearchBar() {
         if (e.key === 'ArrowDown') {
             e.preventDefault();
             setShowDropdown(true);
-            if (entries.length > 0) {
-                setActiveIndex((prev) => (prev + 1) % entries.length);
+            if (!loading && activeEntries.length > 0) {
+                setActiveIndex((prev) => (prev + 1) % activeEntries.length);
             }
             return;
         }
         if (e.key === 'ArrowUp') {
             e.preventDefault();
             setShowDropdown(true);
-            if (entries.length > 0) {
-                setActiveIndex((prev) => (prev - 1 + entries.length) % entries.length);
+            if (!loading && activeEntries.length > 0) {
+                setActiveIndex((prev) => (prev - 1 + activeEntries.length) % activeEntries.length);
             }
             return;
         }
-        if (e.key === 'Enter' && showDropdown && entries.length > 0) {
+        if (e.key === 'Enter' && showDropdown && !loading && activeEntries.length > 0) {
             e.preventDefault();
-            const chosen = entries[activeIndex] || entries[0];
+            const chosen = activeEntries[activeIndex] || activeEntries[0];
             if (chosen.kind === 'file') {
                 handleResultClick(chosen.file);
             } else {
                 handleActionClick(chosen.action);
             }
+        }
+    }
+
+    const handleAccountTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+        if (accountMenuOpen) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            accountOpenFocusRef.current = e.key === 'ArrowUp' ? 'last' : 'first';
+            setShowDropdown(false);
+            setAccountMenuOpen(true);
         }
     }
 
@@ -326,19 +413,19 @@ export default function SearchBar() {
     }, [user]);
 
     const hasFoldersInResults = useMemo(
-        () => results.some((r) => r.mime_type === 'inode/directory'),
-        [results]
+        () => visibleResults.some((r) => r.mime_type === 'inode/directory'),
+        [visibleResults]
     );
     const hasRegularFilesInResults = useMemo(
-        () => results.some((r) => r.mime_type !== 'inode/directory'),
-        [results]
+        () => visibleResults.some((r) => r.mime_type !== 'inode/directory'),
+        [visibleResults]
     );
     const resultsSectionLabel =
         hasFoldersInResults && hasRegularFilesInResults
-            ? `Files & Folders (${results.length})`
+            ? `Files & Folders (${visibleResults.length})`
             : hasFoldersInResults
-                ? `Folders (${results.length})`
-                : `Files (${results.length})`;
+                ? `Folders (${visibleResults.length})`
+                : `Files (${visibleResults.length})`;
 
     const isPaletteOpen = showDropdown && isExpanded;
 
@@ -375,7 +462,7 @@ export default function SearchBar() {
                         aria-controls={isPaletteOpen ? listboxId : undefined}
                         aria-autocomplete="list"
                         aria-activedescendant={
-                            isPaletteOpen && entries[activeIndex]
+                            isPaletteOpen && !loading && activeEntries[activeIndex]
                                 ? `${listboxId}-opt-${activeIndex}`
                                 : undefined
                         }
@@ -435,7 +522,7 @@ export default function SearchBar() {
                                 </div>
                             )}
 
-                            {!loading && query.trim() && results.length === 0 && filteredActions.length === 0 && (
+                            {!loading && query.trim() && visibleResults.length === 0 && filteredActions.length === 0 && (
                                 <div className={styles.emptyState} role="status" aria-live="polite">
                                     No files or actions found for &ldquo;{query}&rdquo;
                                 </div>
@@ -446,12 +533,12 @@ export default function SearchBar() {
                                 role="listbox"
                                 aria-label="Search results and quick actions"
                             >
-                                {!loading && results.length > 0 && (
+                                {!loading && visibleResults.length > 0 && (
                                     <div role="group" aria-label={resultsSectionLabel}>
                                         <div className={styles.resultsHeader} aria-hidden="true">
                                             {resultsSectionLabel}
                                         </div>
-                                        {results.map((file, idx) => {
+                                        {visibleResults.map((file, idx) => {
                                             const isFolder = file.mime_type === 'inode/directory';
                                             return (
                                                 <div
@@ -500,13 +587,13 @@ export default function SearchBar() {
                                     </div>
                                 )}
 
-                                {filteredActions.length > 0 && (
+                                {!loading && filteredActions.length > 0 && (
                                     <div role="group" aria-label="Quick Actions">
                                         <div className={styles.resultsHeader} aria-hidden="true">
                                             Quick Actions
                                         </div>
                                         {filteredActions.map((action, aIdx) => {
-                                            const entryIdx = results.length + aIdx;
+                                            const entryIdx = visibleResults.length + aIdx;
                                             return (
                                                 <div
                                                     key={action.id}
@@ -534,12 +621,15 @@ export default function SearchBar() {
 
                 <div ref={accountMenuRef} className={styles.accountMenuWrap}>
                     <button
+                        ref={accountTriggerRef}
                         type="button"
                         className={`${styles.accountTrigger} ${accountMenuOpen ? styles.accountTriggerOpen : ''}`}
                         onClick={() => {
+                            accountOpenFocusRef.current = 'first';
                             setAccountMenuOpen((prev) => !prev);
                             setShowDropdown(false);
                         }}
+                        onKeyDown={handleAccountTriggerKeyDown}
                         aria-haspopup="menu"
                         aria-expanded={accountMenuOpen}
                     >
@@ -566,7 +656,12 @@ export default function SearchBar() {
                     </button>
 
                     {accountMenuOpen && (
-                        <div className={styles.accountDropdown} role="menu">
+                        <div
+                            ref={accountDropdownRef}
+                            className={styles.accountDropdown}
+                            role="menu"
+                            aria-label="Account menu"
+                        >
                             {user && (
                                 <>
                                     <div className={styles.accountHeader}>
@@ -580,13 +675,14 @@ export default function SearchBar() {
                             <button
                                 type="button"
                                 role="menuitem"
+                                tabIndex={-1}
                                 className={styles.menuItem}
                                 onClick={() => {
                                     setAccountMenuOpen(false);
                                     navigate('/settings');
                                 }}
                             >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <circle cx="12" cy="12" r="3" />
                                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
                                 </svg>
@@ -596,13 +692,14 @@ export default function SearchBar() {
                             <button
                                 type="button"
                                 role="menuitem"
+                                tabIndex={-1}
                                 className={styles.menuItem}
                                 onClick={() => {
                                     setAccountMenuOpen(false);
                                     setDuplicatesOpen(true);
                                 }}
                             >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
                                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                                 </svg>
@@ -613,13 +710,14 @@ export default function SearchBar() {
                                 <button
                                     type="button"
                                     role="menuitem"
+                                    tabIndex={-1}
                                     className={styles.menuItem}
                                     onClick={() => {
                                         setAccountMenuOpen(false);
                                         navigate('/admin');
                                     }}
                                 >
-                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                                     </svg>
                                     <span>Admin Console</span>
@@ -631,10 +729,11 @@ export default function SearchBar() {
                             <button
                                 type="button"
                                 role="menuitem"
+                                tabIndex={-1}
                                 className={`${styles.menuItem} ${styles.menuItemDanger}`}
                                 onClick={handleLogout}
                             >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
                                     <polyline points="16 17 21 12 16 7" />
                                     <line x1="21" y1="12" x2="9" y2="12" />

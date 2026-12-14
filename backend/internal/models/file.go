@@ -14,14 +14,14 @@ type File struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index;index:idx_files_user_deleted_path,priority:2" json:"-"`
 
-	UserID           uint   `gorm:"not null;index;index:idx_files_user_deleted_path,priority:1;index:idx_files_user_sha256,priority:1" json:"user_id"`
+	UserID           uint   `gorm:"not null;index:idx_files_user_deleted_path,priority:1;index:idx_files_user_sha256,priority:1" json:"user_id"`
 	Filename         string `gorm:"not null" json:"filename"`
 	OriginalName     string `gorm:"not null" json:"original_name"`
 	ObjectKey        string `gorm:"not null;index" json:"-"` // NEVER expose internal storage key for server-encrypted files
 	StorageBackend   string `gorm:"not null;default:'local';size:16" json:"storage_backend"`
-	VirtualPath      string `gorm:"default:'/';index;index:idx_files_user_deleted_path,priority:3" json:"virtual_path"`
+	VirtualPath      string `gorm:"default:'/';index:idx_files_user_deleted_path,priority:3" json:"virtual_path"`
 	FolderName       string `gorm:"default:''" json:"folder_name"`
-	SHA256           string `gorm:"not null;index;index:idx_files_user_sha256,priority:2;size:64" json:"sha256"`
+	SHA256           string `gorm:"not null;index:idx_files_user_sha256,priority:2;size:64" json:"sha256"`
 	MimeType         string `gorm:"index" json:"mime_type"`
 	Size             int64  `gorm:"not null" json:"size"`
 	EncryptedSize    int64  `gorm:"not null" json:"encrypted_size"`
@@ -30,7 +30,7 @@ type File struct {
 	IsE2EE           bool   `gorm:"column:is_e2ee;not null;default:false" json:"is_e2ee"`
 	PQKeyFingerprint string `gorm:"column:pq_key_fingerprint;size:32;default:''" json:"pq_key_fingerprint,omitempty"`
 
-	TakenAt      *time.Time `gorm:"index" json:"taken_at,omitempty"`
+	TakenAt      *time.Time `json:"taken_at,omitempty"`
 	CameraMake   string     `gorm:"size:128;default:''" json:"camera_make,omitempty"`
 	CameraModel  string     `gorm:"size:128;default:''" json:"camera_model,omitempty"`
 	MediaWidth   int        `gorm:"not null;default:0" json:"media_width,omitempty"`

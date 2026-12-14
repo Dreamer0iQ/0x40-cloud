@@ -52,6 +52,9 @@ func (s *FileService) MoveFile(fileID uuid.UUID, userID uint, newPath string) (*
 
 	file.VirtualPath = cleanPath
 	if err := s.fileRepo.Update(file); err != nil {
+		if isUniqueConstraintError(err) {
+			return nil, fmt.Errorf("%w: an active file or folder named %q already exists in %q", ErrFolderExists, file.OriginalName, cleanPath)
+		}
 		return nil, fmt.Errorf("failed to move file: %w", err)
 	}
 

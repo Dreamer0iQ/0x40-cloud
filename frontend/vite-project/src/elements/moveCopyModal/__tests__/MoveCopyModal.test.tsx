@@ -85,8 +85,20 @@ describe('MoveCopyModal keyboard tree navigation & accessibility', () => {
 
     // ArrowRight on collapsed Work expands it and loads Q4 child
     fireEvent.keyDown(workItem, { key: 'ArrowRight' });
-    const q4Item = await screen.findByRole('treeitem', { name: /Q4/i });
+    const q4Item = await screen.findByRole('treeitem', { name: 'Q4' });
     expect(workItem).toHaveAttribute('aria-expanded', 'true');
+
+    // Expanded child group MUST be owned by Work treeitem via aria-owns (WAI-ARIA 1.2 tree ownership)
+    const ownedGroupId = workItem.getAttribute('aria-owns');
+    expect(ownedGroupId).toBeTruthy();
+    const childGroup = document.getElementById(ownedGroupId!);
+    expect(childGroup).not.toBeNull();
+    expect(childGroup).toHaveAttribute('role', 'group');
+    expect(childGroup?.contains(q4Item)).toBe(true);
+    // aria-labelledby keeps Work's accessible name clean ("Work", not "Work Q4")
+    expect(workItem).toHaveAccessibleName('Work');
+
+    await expectNoAxeViolations(container, { allowOutsideLandmark: true });
 
     // Second ArrowRight on expanded Work moves focus to first child Q4
     fireEvent.keyDown(workItem, { key: 'ArrowRight' });
@@ -106,9 +118,15 @@ describe('MoveCopyModal keyboard tree navigation & accessibility', () => {
       expect(workItem).toHaveAttribute('aria-expanded', 'false');
     });
 
-    // Move back up to Archive, select it using Enter, and submit Move
+    // Move back up to Archive; expanding empty folder omits aria-expanded once confirmed leaf
     fireEvent.keyDown(workItem, { key: 'ArrowUp' });
     await waitFor(() => expect(archiveItem).toHaveFocus());
+    fireEvent.keyDown(archiveItem, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(archiveItem).not.toHaveAttribute('aria-expanded');
+    });
+
+    // Select Archive using Enter and submit Move
     fireEvent.keyDown(archiveItem, { key: 'Enter' });
     expect(archiveItem).toHaveAttribute('aria-selected', 'true');
 

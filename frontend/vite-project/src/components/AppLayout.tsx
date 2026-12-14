@@ -16,7 +16,7 @@ export default function AppLayout() {
       <ToolBar>
         <SearchBar />
         <main id="main-content" tabIndex={-1} style={{ flex: 1, minHeight: 0, width: '100%' }}>
-          <ErrorBoundary resetKey={location.pathname}>
+          <ErrorBoundary resetKey={`${location.pathname}${location.search}`}>
             <Suspense fallback={<FullPageLoader />}>
               <Outlet />
             </Suspense>

@@ -434,3 +434,43 @@ func TestLocalBackendList(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestLocalBackend_ShortWriteRejectionAndGetRangeCancellation(t *testing.T) {
+	ctx := context.Background()
+	b, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer b.Close()
+
+	// Short write against explicit positive size must fail and not create the object.
+	if err := b.Put(ctx, "users/1/short.enc", bytes.NewReader([]byte("abcd")), 10); err == nil {
+		t.Fatalf("expected Put with short stream to fail")
+	}
+	if _, err := b.Stat(ctx, "users/1/short.enc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected short-write object not to exist, got %v", err)
+	}
+
+	// Unknown-size stream (size < 0) succeeds normally.
+	payload := []byte("0123456789abcdef")
+	if err := b.Put(ctx, "users/1/unknown.enc", bytes.NewReader(payload), -1); err != nil {
+		t.Fatalf("Put(size=-1): %v", err)
+	}
+
+	// GetRange wraps the reader with ctxReader so mid-read cancellation aborts immediately.
+	readCtx, cancel := context.WithCancel(ctx)
+	rc, err := b.GetRange(readCtx, "users/1/unknown.enc", 0, int64(len(payload)))
+	if err != nil {
+		t.Fatalf("GetRange: %v", err)
+	}
+	defer rc.Close()
+
+	buf := make([]byte, 4)
+	if n, err := rc.Read(buf); err != nil || n != 4 {
+		t.Fatalf("first Read: n=%d err=%v", n, err)
+	}
+	cancel()
+	if _, err := rc.Read(buf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after ctx cancel, got %v", err)
+	}
+}

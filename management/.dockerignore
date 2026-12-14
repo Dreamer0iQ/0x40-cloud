@@ -7,14 +7,21 @@
 .env
 .env.*
 *.env
+**/.env
+**/.env.*
+**/*.env
 *.bak.*
+**/*.bak.*
 *.tmp.*
+**/*.tmp.*
 
 # Local prebuilt binaries, test files & docs
 management
 *.exe
 *_test.go
+**/*_test.go
 testdata/
+**/testdata/**
 docs/
 
 # Logs & editor/OS noise

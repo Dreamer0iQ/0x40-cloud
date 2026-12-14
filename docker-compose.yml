@@ -1,3 +1,5 @@
+name: 0x40-cloud
+
 services:
   # PostgreSQL 16 (strictly internal network only, SCRAM-SHA-256 auth)
   postgres:
@@ -74,7 +76,7 @@ services:
       - |
         umask 077
         esc_pw=$$(printf '%s' "$$REDISCLI_AUTH" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')
-        printf 'appendonly yes\nrequirepass "%s"\n' "$$esc_pw" > /tmp/redis.conf
+        printf 'appendonly yes\nmaxmemory 384mb\nmaxmemory-policy volatile-lru\nrequirepass "%s"\n' "$$esc_pw" > /tmp/redis.conf
         if [ "$$(id -u)" = "0" ]; then
           chown redis:redis /tmp/redis.conf
         fi
@@ -94,7 +96,7 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.8.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.9.0}
     container_name: 0x40-backend
     restart: unless-stopped
     stop_grace_period: 25s
@@ -210,7 +212,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.8.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.9.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true

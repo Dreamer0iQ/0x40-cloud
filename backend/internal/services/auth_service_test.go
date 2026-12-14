@@ -208,7 +208,7 @@ func TestDisable2FA_ConsumesBackupCodeAndRateLimits(t *testing.T) {
 	}
 
 	// Clearing attempts window allows disabling 2FA cleanly with backupCodes[1].
-	authSvc.clear2FAAttempts(context.Background(), "disable:1")
+	authSvc.clear2FAAttempts(context.Background(), twoFAUserScope(1))
 	if err := authSvc.Disable2FA(1, "StrongPass!123", backupCodes[1]); err != nil {
 		t.Fatalf("Disable2FA with valid backup code after lockout reset failed: %v", err)
 	}
@@ -1025,3 +1025,133 @@ func TestAuthChangePasswordWithOptions_PATRevocationAndMandatory2FA(t *testing.T
 	}
 }
 
+func TestAuthService_ChangePasswordLockoutAndUnifiedDisable2FA(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:auth_v29_lockout_parity?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "test-jwt-secret-v29-lockout-parity",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x63),
+		},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+
+	pwHash, err := appcrypto.HashPassword("StartPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	u1 := &models.User{
+		Username: "pwlock_user",
+		Email:    "pwlock_user@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	u2 := &models.User{
+		Username: "other_user",
+		Email:    "other_user@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(u1); err != nil {
+		t.Fatalf("create u1: %v", err)
+	}
+	if err := userRepo.Create(u2); err != nil {
+		t.Fatalf("create u2: %v", err)
+	}
+
+	_, tok1, err := authSvc.IssueSessionForUser(u1, "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(u1): %v", err)
+	}
+	c1, _ := authSvc.ValidateSessionToken(ctx, tok1)
+
+	_, tok2, err := authSvc.IssueSessionForUser(u2, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(u2): %v", err)
+	}
+	c2, _ := authSvc.ValidateSessionToken(ctx, tok2)
+
+	// 1. Even with 2FA disabled, 5 wrong CurrentPassword attempts on u1 trigger per-user lockout,
+	// without affecting u2!
+	for i := 0; i < 4; i++ {
+		if err := authSvc.ChangePassword(ctx, u1.ID, c1.SessionID, &models.ChangePasswordRequest{
+			CurrentPassword: "WrongPassword!",
+			NewPassword:     "NewPass!2026",
+		}); !errors.Is(err, ErrInvalidPassword) {
+			t.Fatalf("u1 wrong attempt %d: expected ErrInvalidPassword, got %v", i+1, err)
+		}
+	}
+	if err := authSvc.ChangePassword(ctx, u1.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "WrongPassword!",
+		NewPassword:     "NewPass!2026",
+	}); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("u1 5th wrong attempt: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+	if err := authSvc.ChangePassword(ctx, u1.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "StartPass!2026",
+		NewPassword:     "NewPass!2026",
+	}); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("u1 valid password while locked: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+
+	// u2 remains unaffected and can change password cleanly.
+	if err := authSvc.ChangePassword(ctx, u2.ID, c2.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "StartPass!2026",
+		NewPassword:     "OtherNewPass!2026",
+	}); err != nil {
+		t.Fatalf("u2 ChangePassword should not be affected by u1 lockout: %v", err)
+	}
+
+	// 2. Unified Disable2FA / ChangePassword 2FA lockout scope on u2:
+	secret, _, err := authSvc.Setup2FA(u2.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA(u2): %v", err)
+	}
+	initCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(u2.ID, initCode)
+	if err != nil || len(backupCodes) == 0 {
+		t.Fatalf("VerifyAndEnable2FA(u2): err=%v", err)
+	}
+
+	// 2 bad 2FA attempts via ChangePassword + 3 bad 2FA attempts via Disable2FA = 5 -> locked out on shared twoFAUserScope!
+	for i := 0; i < 2; i++ {
+		if err := authSvc.ChangePasswordWithOptions(ctx, u2.ID, c2.SessionID, &models.ChangePasswordRequest{
+			CurrentPassword: "OtherNewPass!2026",
+			NewPassword:     "FinalPass!2026",
+		}, ChangePasswordOptions{TOTPCode: "000000"}); !errors.Is(err, ErrInvalid2FACode) {
+			t.Fatalf("u2 ChangePassword bad 2FA #%d: expected ErrInvalid2FACode, got %v", i+1, err)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		if err := authSvc.Disable2FAWithContext(ctx, u2.ID, "OtherNewPass!2026", "000000"); !errors.Is(err, ErrInvalid2FACode) {
+			t.Fatalf("u2 Disable2FA bad 2FA #%d: expected ErrInvalid2FACode, got %v", i+1, err)
+		}
+	}
+	if err := authSvc.Disable2FAWithContext(ctx, u2.ID, "OtherNewPass!2026", "000000"); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("u2 5th combined 2FA failure via Disable2FA: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+	// Even ChangePassword with a valid backup code is now blocked by the shared twoFAUserScope!
+	if err := authSvc.ChangePasswordWithOptions(ctx, u2.ID, c2.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "OtherNewPass!2026",
+		NewPassword:     "FinalPass!2026",
+	}, ChangePasswordOptions{TOTPCode: backupCodes[0]}); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("u2 ChangePassword during unified 2FA lockout: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+}

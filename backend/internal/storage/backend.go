@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,36 @@ var (
 	ErrNotFound     = errors.New("storage: object not found")
 	ErrInvalidRange = errors.New("storage: invalid byte range")
 )
+
+type expectedSHA256ContextKey struct{}
+
+// WithExpectedSHA256 attaches a validated 64-char hex SHA-256 digest to ctx so backends
+// such as S3Backend can persist it in object metadata (x-amz-meta-ox40-sha256) on both
+// single-shot and > 5 MiB multipart Put operations, enabling O(1) HeadObject verification.
+func WithExpectedSHA256(ctx context.Context, hexSHA string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clean := strings.ToLower(strings.TrimSpace(hexSHA))
+	if len(clean) != 64 {
+		return ctx
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedSHA256ContextKey{}, clean)
+}
+
+func expectedSHA256FromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, ok := ctx.Value(expectedSHA256ContextKey{}).(string)
+	if !ok || len(v) != 64 {
+		return ""
+	}
+	return v
+}
 
 // ObjectInfo describes a stored object returned by Backend.List.
 type ObjectInfo struct {

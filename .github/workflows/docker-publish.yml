@@ -20,6 +20,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +67,57 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build local edge image for Trivy scan (linux/amd64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
+          tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-amd64
+          cache-from: type=gha,scope=edge-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}
+
+      - name: Trivy CVE scan (${{ matrix.component }} linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-amd64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+
+      - name: Build local edge image for Trivy scan (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/arm64
+          load: true
+          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
+          tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-arm64
+          cache-from: type=gha,scope=edge-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}
+
+      - name: Trivy CVE scan (${{ matrix.component }} linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-arm64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          skip-setup-trivy: true
+
       - name: Build and push multi-arch edge image
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
@@ -74,6 +126,7 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
+          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:edge
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:sha-${{ env.SHORT_SHA }}
@@ -84,3 +137,10 @@ jobs:
             org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
+
+      - name: Generate container image SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -240,6 +241,9 @@ func (s *FileService) AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstPare
 		src.OriginalName = cleanName
 		src.UpdatedAt = time.Now().UTC()
 		if err := repo.Update(src); err != nil {
+			if isUniqueConstraintError(err) {
+				return fmt.Errorf("%w: an active file or folder named %q already exists at %q", ErrFolderExists, cleanName, cleanPath)
+			}
 			return fmt.Errorf("failed to move/rename file: %w", err)
 		}
 		return nil
@@ -295,6 +299,9 @@ func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) 
 	}
 
 	if err := s.fileRepo.Create(fileModel); err != nil {
+		if isUniqueConstraintError(err) {
+			return nil, ErrFolderExists
+		}
 		return nil, fmt.Errorf("failed to create folder record: %w", err)
 	}
 
@@ -559,6 +566,9 @@ func (s *FileService) RestoreFile(fileID uuid.UUID, userID uint) error {
 	}
 
 	if err := s.fileRepo.Restore(fileID); err != nil {
+		if isUniqueConstraintError(err) {
+			return fmt.Errorf("%w: an active file or folder named %q already exists at %q", ErrFolderExists, file.OriginalName, file.VirtualPath)
+		}
 		return fmt.Errorf("failed to restore file: %w", err)
 	}
 	return nil
@@ -569,6 +579,29 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 	unlock := s.lockFileVersion(fileID)
 
 	repo := s.repoFor(ctx)
+	if atomicRepo, ok := repo.(atomicPermanentDeleter); ok {
+		deletedCount, keys, err := atomicRepo.DeletePermanentlyWithVersions(ctx, userID, []uuid.UUID{fileID})
+		unlock()
+		if err != nil {
+			return fmt.Errorf("failed to delete file permanently: %w", err)
+		}
+		if deletedCount == 0 {
+			existing, findErr := repo.FindByIDUnscoped(fileID)
+			if findErr != nil {
+				if errors.Is(findErr, gorm.ErrRecordNotFound) {
+					return ErrFileNotFound
+				}
+				return fmt.Errorf("failed to lookup file: %w", findErr)
+			}
+			if existing.UserID != userID {
+				return ErrAccessDenied
+			}
+			return ErrFileNotFound
+		}
+		s.deleteStorageKeys(ctx, keys)
+		return nil
+	}
+
 	file, err := repo.FindByIDUnscoped(fileID)
 	if err != nil {
 		unlock()
@@ -694,11 +727,35 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 	case "restore":
 		affected, err := repo.RestoreBatch(uniqueIDs, userID)
 		if err != nil {
+			if isUniqueConstraintError(err) {
+				return 0, fmt.Errorf("%w: one or more restored files conflict with an existing active path", ErrFolderExists)
+			}
 			return 0, fmt.Errorf("failed to batch restore files: %w", err)
 		}
 		return affected, nil
 
 	case "permanent_delete":
+		if atomicRepo, ok := repo.(atomicPermanentDeleter); ok {
+			sortedIDs := make([]uuid.UUID, len(uniqueIDs))
+			copy(sortedIDs, uniqueIDs)
+			sort.Slice(sortedIDs, func(i, j int) bool {
+				return sortedIDs[i].String() < sortedIDs[j].String()
+			})
+			unlocks := make([]func(), 0, len(sortedIDs))
+			for _, id := range sortedIDs {
+				unlocks = append(unlocks, s.lockFileVersion(id))
+			}
+			affected, keys, err := atomicRepo.DeletePermanentlyWithVersions(ctx, userID, sortedIDs)
+			for i := len(unlocks) - 1; i >= 0; i-- {
+				unlocks[i]()
+			}
+			if err != nil {
+				return 0, fmt.Errorf("failed to permanently delete files: %w", err)
+			}
+			s.deleteStorageKeys(ctx, keys)
+			return affected, nil
+		}
+
 		files, err := repo.FindByIDsUnscoped(uniqueIDs, userID)
 		if err != nil {
 			return 0, fmt.Errorf("failed to fetch files for permanent delete: %w", err)

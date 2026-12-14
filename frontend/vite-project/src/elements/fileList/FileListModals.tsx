@@ -35,6 +35,7 @@ export function InlineRenameInput({
     <div className={styles.renameInput} onClick={(e) => e.stopPropagation()}>
       <input
         type="text"
+        aria-label="New name"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
@@ -46,13 +47,25 @@ export function InlineRenameInput({
       />
       {showActionButtons && (
         <>
-          <button type="button" onClick={onSubmit} className={styles.saveBtn} title="Save">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+          <button
+            type="button"
+            onClick={onSubmit}
+            className={styles.saveBtn}
+            title="Save"
+            aria-label="Save name"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <polyline points="20 6 9 17 4 12" />
             </svg>
           </button>
-          <button type="button" onClick={onCancel} className={styles.cancelBtn} title="Cancel">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <button
+            type="button"
+            onClick={onCancel}
+            className={styles.cancelBtn}
+            title="Cancel"
+            aria-label="Cancel rename"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
               <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </button>
@@ -67,6 +80,7 @@ export interface FileListBatchBarProps {
   selectedCount: number;
   totalSelectableCount: number;
   allSelected: boolean;
+  canCopy?: boolean;
   batchLoading: boolean;
   onToggleSelectAll: () => void;
   onBatchDownload: () => void;
@@ -83,6 +97,7 @@ export function FileListBatchBar({
   selectedCount,
   totalSelectableCount,
   allSelected,
+  canCopy = true,
   batchLoading,
   onToggleSelectAll,
   onBatchDownload,
@@ -153,7 +168,8 @@ export function FileListBatchBar({
               type="button"
               className={styles.batchSecondaryBtn}
               onClick={onBatchCopy}
-              disabled={batchLoading}
+              disabled={batchLoading || !canCopy}
+              title={!canCopy ? 'End-to-end encrypted files cannot be copied' : undefined}
             >
               Copy
             </button>

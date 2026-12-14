@@ -383,6 +383,20 @@ export function FileListTableView({
   onDragLeaveFolder,
   onDropOnFolder,
 }: FileListTableViewProps) {
+  const firstRowKey =
+    sortedFolders.length > 0
+      ? getItemKey(sortedFolders[0])
+      : sortedFiles.length > 0
+        ? getItemKey(sortedFiles[0])
+        : null;
+
+  const hasValidFocusedKey =
+    focusedKey !== null &&
+    (sortedFolders.some((f) => getItemKey(f) === focusedKey) ||
+      sortedFiles.some((f) => getItemKey(f) === focusedKey));
+
+  const rovingFocusKey = hasValidFocusedKey ? focusedKey : firstRowKey;
+
   const renderSortArrow = (key: SortKey) =>
     sortKey === key ? (
       <span className={styles.sortArrow} aria-hidden="true">
@@ -471,6 +485,7 @@ export function FileListTableView({
         const selectable = hasValidId(folder);
         const isSelected = selectable && selectedIds.has(folder.id);
         const isFocused = focusedKey === folderKey;
+        const isRowFocusable = rovingFocusKey === folderKey;
         const isMenuOpen = contextMenu ? getItemKey(contextMenu.item) === folderKey : false;
         const isDragOver = dragOverFolderKey === folderKey;
 
@@ -479,7 +494,7 @@ export function FileListTableView({
             key={folderKey}
             data-item-key={folderKey}
             role="row"
-            tabIndex={0}
+            tabIndex={isRowFocusable ? 0 : -1}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''} ${isDragOver ? styles.dragOverRow : ''}`}
             onFocus={() => onFocusItem(folderKey)}
             onKeyDown={(e) => {
@@ -604,6 +619,7 @@ export function FileListTableView({
         const isRenaming = renamingKey === fileKey;
         const isSelected = selectedIds.has(file.id);
         const isFocused = focusedKey === fileKey;
+        const isRowFocusable = rovingFocusKey === fileKey;
         const isMenuOpen = contextMenu ? getItemKey(contextMenu.item) === fileKey : false;
 
         return (
@@ -611,7 +627,7 @@ export function FileListTableView({
             key={file.id}
             data-item-key={fileKey}
             role="row"
-            tabIndex={0}
+            tabIndex={isRowFocusable ? 0 : -1}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''}`}
             draggable={!isRenaming}
             onFocus={() => onFocusItem(fileKey)}

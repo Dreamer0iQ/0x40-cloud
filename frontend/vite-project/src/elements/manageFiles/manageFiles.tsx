@@ -162,11 +162,15 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     const abortControllerRef = useRef<AbortController | null>(null);
     const clearTimerRef = useRef<number | null>(null);
     const mountedRef = useRef(true);
+    const activeUploadRef = useRef(false);
+    const traversingDropRef = useRef(false);
 
     useEffect(() => {
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            activeUploadRef.current = false;
+            traversingDropRef.current = false;
             if (clearTimerRef.current !== null) {
                 window.clearTimeout(clearTimerRef.current);
                 clearTimerRef.current = null;
@@ -183,6 +187,16 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
 
     const location = useLocation();
     const { addToast } = useToast();
+
+    const isUploadInProgress = () =>
+        isUploading || activeUploadRef.current || traversingDropRef.current;
+
+    const notifyUploadInProgress = () => {
+        addToast(
+            'An upload is already in progress. Wait for it to finish before dropping more files.',
+            'warning'
+        );
+    };
 
     const isStorageRoute = location.pathname.startsWith('/storage');
     const isTrashRoute = location.pathname.startsWith('/trash');
@@ -236,6 +250,12 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     ) => {
         if (queue.length === 0 && emptyDirs.length === 0) return;
 
+        if (activeUploadRef.current) {
+            notifyUploadInProgress();
+            return;
+        }
+        activeUploadRef.current = true;
+
         if (clearTimerRef.current !== null) {
             window.clearTimeout(clearTimerRef.current);
             clearTimerRef.current = null;
@@ -267,6 +287,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 console.error('Folder creation error:', error);
                 addToast('Failed to create dropped folder', 'error');
             } finally {
+                activeUploadRef.current = false;
                 if (mountedRef.current) {
                     setIsUploading(false);
                 }
@@ -364,6 +385,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
             }
         };
 
+        let scheduledClear = false;
         try {
             const workerCount = Math.min(UPLOAD_CONCURRENCY, queue.length);
             await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
@@ -389,6 +411,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     emitStorageChanged();
                     onFileUploaded?.();
                 }
+                activeUploadRef.current = false;
                 if (mountedRef.current) {
                     setIsUploading(false);
                     setUploadItems([]);
@@ -406,6 +429,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     emitStorageChanged();
                     onFileUploaded?.();
                 }
+                activeUploadRef.current = false;
                 if (mountedRef.current) {
                     setIsUploading(false);
                     setUploadItems([]);
@@ -420,20 +444,34 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     'success'
                 );
 
+                scheduledClear = true;
                 clearTimerRef.current = window.setTimeout(() => {
                     clearTimerRef.current = null;
+                    activeUploadRef.current = false;
                     if (!mountedRef.current) return;
                     setUploadItems([]);
                     setIsUploading(false);
                 }, 900);
             }
         } finally {
-            abortControllerRef.current = null;
+            if (!scheduledClear) {
+                activeUploadRef.current = false;
+            }
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
         }
     };
 
     const handleFileUpload = async (files: FileList | null, isFolder: boolean = false) => {
         if (!files || files.length === 0) return;
+
+        if (isUploadInProgress()) {
+            notifyUploadInProgress();
+            if (fileInputRef.current) fileInputRef.current.value = '';
+            if (folderInputRef.current) folderInputRef.current.value = '';
+            return;
+        }
 
         const fileArray = Array.from(files);
 
@@ -457,6 +495,11 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     };
 
     const handleDroppedDataTransfer = (dataTransfer: DataTransfer) => {
+        if (isUploadInProgress()) {
+            notifyUploadInProgress();
+            return;
+        }
+
         const targetPath = currentPath || '/';
         const items = dataTransfer.items;
 
@@ -477,12 +520,19 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
         const fallbackFiles = Array.from(dataTransfer.files || []);
 
         if (entries.length > 0) {
+            traversingDropRef.current = true;
             void (async () => {
-                const { queued, emptyDirs } = await traverseEntries(entries, targetPath);
-                if (queued.length > 0 || emptyDirs.length > 0) {
-                    await uploadQueue(queued, emptyDirs);
-                } else if (fallbackFiles.length > 0) {
-                    await uploadQueue(buildQueuedUploads(fallbackFiles, false, undefined, targetPath));
+                try {
+                    const { queued, emptyDirs } = await traverseEntries(entries, targetPath);
+                    traversingDropRef.current = false;
+                    if (!mountedRef.current) return;
+                    if (queued.length > 0 || emptyDirs.length > 0) {
+                        await uploadQueue(queued, emptyDirs);
+                    } else if (fallbackFiles.length > 0) {
+                        await uploadQueue(buildQueuedUploads(fallbackFiles, false, undefined, targetPath));
+                    }
+                } finally {
+                    traversingDropRef.current = false;
                 }
             })();
             return;
@@ -498,6 +548,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
 
         if (isCreatingNewFolder) {
             try {
+                activeUploadRef.current = true;
                 setIsUploading(true);
                 await fileService.createFolder(currentPath || '/', folderName);
                 emitStorageChanged();
@@ -507,6 +558,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 console.error('Folder creation error:', error);
                 addToast('Failed to create folder', 'error');
             } finally {
+                activeUploadRef.current = false;
                 if (mountedRef.current) {
                     setIsUploading(false);
                     setIsCreatingNewFolder(false);
@@ -554,6 +606,10 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
 
     useImperativeHandle(ref, () => ({
         handleDroppedFiles: (files: FileList) => {
+            if (isUploadInProgress()) {
+                notifyUploadInProgress();
+                return;
+            }
             void handleFileUpload(files, false);
         },
         handleDroppedDataTransfer,

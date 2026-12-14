@@ -272,4 +272,98 @@ describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sa
 
     await expectNoAxeViolations(container);
   });
+
+  it('recovers cleanly from a single-page PdfViewer render error when navigating to Next page or changing zoom', async () => {
+    const user = userEvent.setup();
+    const pdfjs = await import('pdfjs-dist');
+
+    let page1RenderAttempts = 0;
+    const page2RenderSpy = vi.fn(() => ({
+      promise: Promise.resolve(),
+      cancel: mockPdfRenderCancel,
+    }));
+
+    vi.mocked(pdfjs.getDocument).mockReturnValueOnce({
+      promise: Promise.resolve({
+        numPages: 3,
+        getPage: vi.fn(async (num: number) => {
+          if (num === 1) {
+            return {
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 400 * scale,
+                height: 600 * scale,
+              }),
+              render: () => {
+                page1RenderAttempts += 1;
+                if (page1RenderAttempts === 1) {
+                  return {
+                    promise: Promise.reject(new Error('Corrupt font stream on page 1')),
+                    cancel: mockPdfRenderCancel,
+                  };
+                }
+                return {
+                  promise: Promise.resolve(),
+                  cancel: mockPdfRenderCancel,
+                };
+              },
+            };
+          }
+          return {
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: 400 * scale,
+              height: 600 * scale,
+            }),
+            render: page2RenderSpy,
+          };
+        }),
+      }),
+      destroy: mockPdfDestroy,
+    } as unknown as ReturnType<typeof pdfjs.getDocument>);
+
+    const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n%%EOF');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(pdfBytes.byteLength) }),
+      arrayBuffer: async () => pdfBytes.buffer,
+    } as Response);
+
+    const pdfFile = makeFile({
+      id: 'pdf-recover',
+      original_name: 'flaky.pdf',
+      mime_type: 'application/pdf',
+      size: pdfBytes.byteLength,
+    });
+
+    const { container } = render(
+      <main>
+        <FilePreview file={pdfFile} onClose={vi.fn()} />
+      </main>
+    );
+
+    // Page 1 fails to render -> error alert shows while <canvas> remains mounted in hidden wrapper
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Unable to render this PDF page/i);
+    const canvas = container.querySelector('canvas');
+    expect(canvas).not.toBeNull();
+    expect(canvas?.parentElement).toHaveAttribute('hidden');
+
+    // Navigating to Next page clears the error and renders page 2 onto the same mounted <canvas>
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(page2RenderSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByText('Page 2 / 3')).toBeInTheDocument();
+    expect(container.querySelector('canvas')).toBe(canvas);
+    expect(canvas?.parentElement).not.toHaveAttribute('hidden');
+
+    // Zoom change also re-renders cleanly on the mounted canvas
+    await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+    await waitFor(() => {
+      expect(page2RenderSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

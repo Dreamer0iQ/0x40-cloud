@@ -1498,4 +1498,57 @@ func TestDropBox_NonceSaturationFailClosedAndMasterKeyReceipts(t *testing.T) {
 	}
 }
 
+func TestDropBox_HKDFv2AndLegacyJWTv1ReceiptFallback(t *testing.T) {
+	ctx := context.Background()
+	masterKey := makeTestMasterKey(0xA7)
+	jwtSecret := "stable-jwt-secret-across-v27-to-v29-upgrade"
+
+	uploader := &mockDropBoxUploader{}
+	store := newMemDropBoxStore()
+
+	// Pre-v2.8 deployment: only JWT_SECRET configured (no SetReceiptMasterKey -> dropbox-receipt-v1).
+	legacySvc := NewDropBoxService(store, uploader, nil, jwtSecret)
+	box, err := legacySvc.CreateDropBox(31, models.CreateDropBoxRequest{
+		Title:      "Upgrade Compatibility Box",
+		FolderPath: "/UpgradeReceipts",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+	legacyReceipt, err := legacySvc.UploadToDropBox(ctx, box.Token, false, makeMultipartFileHeader(t, "legacy.pdf", []byte("legacy-v1-receipt")), "LegacySender")
+	if err != nil {
+		t.Fatalf("UploadToDropBox(legacy): %v", err)
+	}
+
+	// v2.9.0 deployment: SetReceiptMasterKey uses crypto.DeriveDropBoxReceiptKey (dropbox-receipt-v2)
+	// for signing, while keeping legacy JWT_SECRET-derived dropbox-receipt-v1 appended as a fallback candidate.
+	v29Svc := NewDropBoxService(store, uploader, nil, jwtSecret)
+	v29Svc.SetReceiptMasterKey(masterKey)
+
+	if !v29Svc.VerifyUploadReceipt(box.Token, legacyReceipt) {
+		t.Fatalf("expected pre-v2.8 dropbox-receipt-v1 receipt to continue verifying under v2.9.0")
+	}
+
+	// Newly issued receipts MUST be signed with HKDF dropbox-receipt-v2 derived from ENCRYPTION_KEY.
+	v2Receipt, err := v29Svc.UploadToDropBox(ctx, box.Token, false, makeMultipartFileHeader(t, "modern.pdf", []byte("modern-v2-receipt")), "ModernSender")
+	if err != nil {
+		t.Fatalf("UploadToDropBox(v29): %v", err)
+	}
+	if !v29Svc.VerifyUploadReceipt(box.Token, v2Receipt) {
+		t.Fatalf("expected newly issued v2 receipt to verify on issuing service")
+	}
+	if legacySvc.VerifyUploadReceipt(box.Token, v2Receipt) {
+		t.Fatalf("expected newly issued v2 receipt to be distinct from legacy v1 signature")
+	}
+
+	// New v2 receipt survives JWT_SECRET rotation, while legacy v1 receipt requires matching JWT_SECRET.
+	rotatedJWTSvc := NewDropBoxService(store, uploader, nil, "rotated-jwt-secret-different")
+	rotatedJWTSvc.SetReceiptMasterKey(masterKey)
+	if !rotatedJWTSvc.VerifyUploadReceipt(box.Token, v2Receipt) {
+		t.Fatalf("expected v2 receipt to survive JWT_SECRET rotation")
+	}
+	if rotatedJWTSvc.VerifyUploadReceipt(box.Token, legacyReceipt) {
+		t.Fatalf("expected legacy v1 receipt signed with old JWT_SECRET to fail after JWT_SECRET rotation")
+	}
+}
 

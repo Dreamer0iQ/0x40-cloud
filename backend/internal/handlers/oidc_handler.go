@@ -14,7 +14,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const oidcStateCookieName = "oidc_state"
+const (
+	oidcStateCookieName = "oidc_state"
+	oidcStateCookiePath = "/api/auth/oidc"
+)
 
 type OIDCHandler struct {
 	service              *services.OIDCService
@@ -127,13 +130,13 @@ func (h *OIDCHandler) setSessionAuthCookie(c *gin.Context, token string) {
 func (h *OIDCHandler) setOIDCStateCookie(c *gin.Context, signedState string) {
 	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(oidcStateCookieName, signedState, 600, "/", "", secure, true)
+	c.SetCookie(oidcStateCookieName, signedState, 600, oidcStateCookiePath, "", secure, true)
 }
 
 func (h *OIDCHandler) clearOIDCStateCookie(c *gin.Context) {
 	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(oidcStateCookieName, "", -1, "/", "", secure, true)
+	c.SetCookie(oidcStateCookieName, "", -1, oidcStateCookiePath, "", secure, true)
 }
 
 func writeOIDCError(c *gin.Context, err error) {

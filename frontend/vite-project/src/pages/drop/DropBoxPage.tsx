@@ -72,6 +72,7 @@ export default function DropBoxPage() {
     const { token } = useParams<{ token: string }>();
     const { theme, toggleTheme } = useTheme();
     const consentTitleId = useId();
+    const consentDescId = useId();
     const [brandName, setBrandName] = useState('0x40 Cloud');
     const [dropBox, setDropBox] = useState<PublicDropBoxInfo | null>(null);
     const [loading, setLoading] = useState(true);
@@ -88,6 +89,7 @@ export default function DropBoxPage() {
     const [pendingLargeConsent, setPendingLargeConsent] = useState<File[]>([]);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const consentCancelBtnRef = useRef<HTMLButtonElement>(null);
     const dragCounterRef = useRef(0);
     const pendingQueueRef = useRef<PendingQueueEntry[]>([]);
     const uploadingRef = useRef(false);
@@ -155,6 +157,30 @@ export default function DropBoxPage() {
             void loadDropBox(token);
         }
     }, [token]);
+
+    const isConsentOpen = pendingLargeConsent.length > 0;
+    useEffect(() => {
+        if (!isConsentOpen) return;
+        const previouslyFocused =
+            document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+        consentCancelBtnRef.current?.focus();
+
+        const handleConsentKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                setPendingLargeConsent([]);
+            }
+        };
+
+        window.addEventListener('keydown', handleConsentKeyDown);
+        return () => {
+            window.removeEventListener('keydown', handleConsentKeyDown);
+            if (previouslyFocused && previouslyFocused.isConnected) {
+                previouslyFocused.focus();
+            }
+        };
+    }, [isConsentOpen]);
 
     const handleDownloadReceipt = (receipt: DropBoxUploadReceipt) => {
         const text = buildDeliveryReceiptText(brandName, dropBox?.title || 'Drop-Box', receipt);
@@ -779,12 +805,13 @@ export default function DropBoxPage() {
                                 className={styles.consentGate}
                                 role="alertdialog"
                                 aria-labelledby={consentTitleId}
+                                aria-describedby={consentDescId}
                             >
                                 <div className={styles.consentHeader}>
                                     <strong id={consentTitleId}>
                                         File exceeds the 100 MiB browser E2EE limit
                                     </strong>
-                                    <p>
+                                    <p id={consentDescId}>
                                         {pendingLargeConsent.length === 1
                                             ? `"${pendingLargeConsent[0].name}" (${fileService.formatFileSize(pendingLargeConsent[0].size)})`
                                             : `${pendingLargeConsent.length} selected files`}{' '}
@@ -793,6 +820,7 @@ export default function DropBoxPage() {
                                 </div>
                                 <div className={styles.consentActions}>
                                     <button
+                                        ref={consentCancelBtnRef}
                                         type="button"
                                         className={styles.consentCancelBtn}
                                         onClick={handleCancelLargeFallback}

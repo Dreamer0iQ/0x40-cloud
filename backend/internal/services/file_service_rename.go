@@ -31,6 +31,9 @@ func (s *FileService) RenameFile(fileID uuid.UUID, userID uint, newName string) 
 
 	file.OriginalName = cleanName
 	if err := s.fileRepo.Update(file); err != nil {
+		if isUniqueConstraintError(err) {
+			return nil, fmt.Errorf("%w: an active file or folder named %q already exists", ErrFolderExists, cleanName)
+		}
 		return nil, fmt.Errorf("failed to rename file: %w", err)
 	}
 

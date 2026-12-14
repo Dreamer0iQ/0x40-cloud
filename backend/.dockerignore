@@ -16,7 +16,9 @@ coverage.out
 
 # Test files
 *_test.go
+**/*_test.go
 testdata/
+**/testdata/**
 
 # IDE
 .vscode/
@@ -39,8 +41,13 @@ data/
 .env
 .env.*
 *.env
+**/.env
+**/.env.*
+**/*.env
 *.bak.*
+**/*.bak.*
 *.tmp.*
+**/*.tmp.*
 
 # Documentation
 docs/

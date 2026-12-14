@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -27,20 +29,31 @@ const (
 	// ManifestObjectKey is the reserved storage key for the post-quantum sealed disaster-recovery manifest.
 	ManifestObjectKey = "_0x40/manifest.enc"
 
-	manifestFormatVersion     = "0x40-manifest-v1"
-	manifestPrefix            = "_0x40/"
-	cryptoInstanceVersion     = "2.8.0"
-	cryptoTLSPQCGroup         = "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)"
-	cryptoAtRestCipher        = "AES-256-GCM (0X40V2)"
-	cryptoHybridKEMName       = "X25519 + ML-KEM-768"
-	statusFallbackTimeout     = 10 * time.Second
-	legacyHMACPeppersAAD      = "0x40-legacy-hmac-peppers-v1"
-	kekRotationAdvisoryLockID = int64(40400003)
+	manifestFormatVersion           = "0x40-manifest-v1"
+	manifestPrefix                  = "_0x40/"
+	cryptoInstanceVersion           = "2.9.0"
+	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)"
+	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
+	cryptoHybridKEMName             = "X25519 + ML-KEM-768"
+	statusFallbackTimeout           = 10 * time.Second
+	legacyHMACPeppersAAD            = "0x40-legacy-hmac-peppers-v1"
+	kekRotationAdvisoryLockID       = int64(40400003)
+	defaultKEKActiveRefreshInterval = 30 * time.Second
+	manifestSyncLeaseKey            = "crypto:manifest:sync:lock"
+	manifestSyncLeaseTTL            = 5 * time.Minute
 )
 
 var (
 	ErrPQRecoveryNotConfigured = errors.New("post-quantum recovery public key is not configured")
 	ErrKeyRingNotInitialized   = errors.New("encryption keyring is not initialized")
+	ErrManifestSyncInProgress  = errors.New("recovery manifest sync is already in progress on another replica")
+
+	manifestSyncLeaseReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 )
 
 // EncryptionKeyStore defines persistence operations for wrapped KEKs.
@@ -210,6 +223,8 @@ type CryptoService struct {
 
 	mu                     sync.Mutex
 	db                     *gorm.DB
+	redisClient            *redis.Client
+	activeRefreshInterval  time.Duration
 	keyRing                *appcrypto.KeyRing
 	wrapKey                []byte
 	fallbackPATPeppers     [][]byte
@@ -219,13 +234,40 @@ type CryptoService struct {
 	lastManifestSync       *time.Time
 }
 
-// SetDB attaches the underlying *gorm.DB so RotateActiveKEK executes inside a DB
-// transaction guarded by pg_advisory_xact_lock(40400003) on PostgreSQL to prevent
-// primary-key collisions across concurrent replicas.
+// SetDB attaches the underlying *gorm.DB so BootstrapKeyRing and RotateActiveKEK
+// execute inside a DB transaction guarded by pg_advisory_xact_lock(40400003) on
+// PostgreSQL to prevent primary-key collisions or duplicate re-wraps across replicas.
 func (s *CryptoService) SetDB(db *gorm.DB) {
 	s.mu.Lock()
 	s.db = db
 	s.mu.Unlock()
+}
+
+// SetRedisClient attaches an optional Redis client used to coordinate distributed
+// SyncManifest leases across replicas so concurrent 6h tickers do not overwrite
+// _0x40/manifest.enc simultaneously.
+func (s *CryptoService) SetRedisClient(client *redis.Client) {
+	s.mu.Lock()
+	s.redisClient = client
+	s.mu.Unlock()
+}
+
+// SetActiveRefreshInterval configures the periodic refresh interval used by the
+// live KeyRing's Active()/Snapshot() refresh callback (defaults to 30s).
+func (s *CryptoService) SetActiveRefreshInterval(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.activeRefreshInterval = interval
+	kr := s.keyRing
+	s.mu.Unlock()
+	if kr != nil {
+		kr.SetActiveRefreshFunc(func() error {
+			return s.reloadKeyRingFromStore(context.Background(), kr)
+		}, interval)
+		kr.MarkActiveRefreshed()
+	}
 }
 
 // SetAuditRecorder attaches an optional AuditRecorder for cryptographic lifecycle events.
@@ -342,15 +384,18 @@ func clearKeySlice(keys [][]byte) {
 }
 
 // BootstrapKeyRing initializes the versioned KEK KeyRing from the encryption_keys table.
-// On fresh v2.3.0 boot (or upgrade from v2.0-v2.2), it seeds KEKID 0 from the deterministic
+// On fresh v2.3.0+ boot (or upgrade from v2.0-v2.2), it seeds KEKID 0 from the deterministic
 // HKDF(masterKey, "file-kek") subkey. When previousMasterKey is supplied and the stored KEKs
 // are wrapped under it, BootstrapKeyRing performs O(1) master key rotation by re-wrapping all
 // KEK rows and re-encrypting all users' TOTP secrets without touching any stored file blobs.
+// When a *gorm.DB is attached via SetDB, bootstrap executes inside a DB transaction guarded by
+// pg_advisory_xact_lock(40400003) on PostgreSQL so concurrent multi-replica startup never hits
+// PK collisions on KEKID 0 or runs duplicate ENCRYPTION_KEY_PREVIOUS re-wraps.
 func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previousMasterKey []byte) (*appcrypto.KeyRing, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	if s.keyStore == nil {
+	if s.keyStore == nil && s.db == nil {
 		return nil, false, errors.New("crypto service: encryption key store is nil")
 	}
 	if len(masterKey) != 32 {
@@ -369,133 +414,76 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 	}
 	defer clear(wrapKey)
 
-	rows, err := s.keyStore.FindAll()
-	if err != nil {
-		return nil, false, fmt.Errorf("crypto service: load encryption keys: %w", err)
-	}
-
-	hasDistinctPrev := len(previousMasterKey) == 32 && !bytes.Equal(previousMasterKey, masterKey)
-
 	var (
-		kr        *appcrypto.KeyRing
-		rewrapped bool
+		kr                  *appcrypto.KeyRing
+		rewrapped           bool
+		patFallbacks        [][]byte
+		backupFallbacks     [][]byte
+		auditChainFallbacks [][]byte
+		receiptFallbacks    [][]byte
 	)
 
-	if len(rows) == 0 {
-		// Case A: fresh v2.3.0 boot or first upgrade from v2.0-v2.2.
-		legacySourceMaster := masterKey
-		if hasDistinctPrev {
-			legacySourceMaster = previousMasterKey
-		}
-
-		legacyFileKEK, err := appcrypto.DeriveSubkey(legacySourceMaster, appcrypto.PurposeFileKEK)
-		if err != nil {
-			return nil, false, fmt.Errorf("crypto service: derive legacy file KEK: %w", err)
-		}
-		defer clear(legacyFileKEK)
-
-		wrapped, err := appcrypto.WrapKEK(wrapKey, 0, legacyFileKEK)
-		if err != nil {
-			return nil, false, fmt.Errorf("crypto service: wrap initial KEK 0: %w", err)
-		}
-
-		if hasDistinctPrev {
-			if err := s.reencryptUserTOTPSecrets(previousMasterKey, masterKey); err != nil {
-				return nil, false, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
+	if s.db != nil {
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", kekRotationAdvisoryLockID).Error; err != nil {
+					return fmt.Errorf("crypto service: acquire KEK bootstrap advisory lock: %w", err)
+				}
 			}
-			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
-				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+
+			txKeyStore := s.keyStore
+			if txKeyStore == nil {
+				txKeyStore = repositories.NewEncryptionKeyRepository(tx)
+			} else if _, isRepo := txKeyStore.(*repositories.EncryptionKeyRepository); isRepo {
+				txKeyStore = repositories.NewEncryptionKeyRepository(tx)
 			}
-			rewrapped = true
-		}
 
-		now := s.now().UTC()
-		initialRow := &models.EncryptionKey{
-			KEKID:      0,
-			WrappedKEK: wrapped,
-			IsActive:   true,
-			CreatedAt:  now,
-		}
-		if err := s.keyStore.Create(initialRow); err != nil {
-			return nil, false, fmt.Errorf("crypto service: persist initial KEK 0: %w", err)
-		}
+			txSettingsStore := s.settingsStore
+			if _, isRepo := txSettingsStore.(*repositories.SettingsRepository); isRepo {
+				txSettingsStore = repositories.NewSettingsRepository(tx)
+			}
 
-		kr, err = appcrypto.NewKeyRing(0, legacyFileKEK)
-		if err != nil {
-			return nil, false, fmt.Errorf("crypto service: initialize keyring: %w", err)
+			txDataStore := s.dataStore
+			if repoDS, isRepo := txDataStore.(*repoManifestDataStore); isRepo && repoDS != nil {
+				cloned := &repoManifestDataStore{}
+				if repoDS.userRepo != nil {
+					cloned.userRepo = repositories.NewUserRepository(tx)
+				}
+				if repoDS.fileRepo != nil {
+					cloned.fileRepo = repositories.NewFileRepository(tx)
+				}
+				if repoDS.versionRepo != nil {
+					cloned.versionRepo = repositories.NewFileVersionRepository(tx)
+				}
+				txDataStore = cloned
+			}
+
+			var txErr error
+			kr, rewrapped, patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, txErr = s.bootstrapKeyRingCore(
+				txKeyStore,
+				txSettingsStore,
+				txDataStore,
+				wrapKey,
+				masterKey,
+				previousMasterKey,
+			)
+			return txErr
+		}); err != nil {
+			return nil, false, err
 		}
 	} else {
-		// Case B: existing versioned KEK rows.
-		unwrapped, unwrapErr := unwrapAllKEKs(wrapKey, rows)
-		defer func() {
-			clearKEKMap(unwrapped)
-		}()
-
-		if unwrapErr != nil {
-			clearKEKMap(unwrapped)
-			if !hasDistinctPrev {
-				return nil, false, fmt.Errorf("crypto service: unwrap encryption keys with current ENCRYPTION_KEY: %w", unwrapErr)
-			}
-
-			prevWrapKey, err := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
-			if err != nil {
-				return nil, false, fmt.Errorf("crypto service: derive previous KEK wrap key: %w", err)
-			}
-			defer clear(prevWrapKey)
-
-			unwrapped, err = unwrapAllKEKs(prevWrapKey, rows)
-			if err != nil {
-				return nil, false, fmt.Errorf("crypto service: unwrap encryption keys with ENCRYPTION_KEY_PREVIOUS: %w", err)
-			}
-
-			updates := make(map[uint32]string, len(rows))
-			for _, row := range rows {
-				reWrapped, err := appcrypto.WrapKEK(wrapKey, row.KEKID, unwrapped[row.KEKID])
-				if err != nil {
-					return nil, false, fmt.Errorf("crypto service: re-wrap KEK %d: %w", row.KEKID, err)
-				}
-				updates[row.KEKID] = reWrapped
-			}
-
-			// Re-encrypt user TOTP secrets and notification secrets before committing KEK re-wrap
-			// so a partial failure remains cleanly retryable on the next startup.
-			if err := s.reencryptUserTOTPSecrets(previousMasterKey, masterKey); err != nil {
-				return nil, false, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
-			}
-			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
-				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
-			}
-
-			if err := s.keyStore.UpdateWrappedBulk(updates); err != nil {
-				return nil, false, fmt.Errorf("crypto service: persist re-wrapped KEKs: %w", err)
-			}
-			rewrapped = true
-		} else if hasDistinctPrev {
-			// Ensure any notification secrets still encrypted under previousMasterKey (or legacy plaintext)
-			// are migrated even if KEKs were already re-wrapped.
-			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
-				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
-			}
+		var coreErr error
+		kr, rewrapped, patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, coreErr = s.bootstrapKeyRingCore(
+			s.keyStore,
+			s.settingsStore,
+			s.dataStore,
+			wrapKey,
+			masterKey,
+			previousMasterKey,
+		)
+		if coreErr != nil {
+			return nil, false, coreErr
 		}
-
-		activeID := selectActiveKEKID(rows)
-		kr, err = appcrypto.NewKeyRing(activeID, unwrapped[activeID])
-		if err != nil {
-			return nil, false, fmt.Errorf("crypto service: initialize keyring with active KEK %d: %w", activeID, err)
-		}
-		for _, row := range rows {
-			if row.KEKID == activeID {
-				continue
-			}
-			if err := kr.Add(row.KEKID, unwrapped[row.KEKID], false); err != nil {
-				return nil, false, fmt.Errorf("crypto service: add KEK %d to keyring: %w", row.KEKID, err)
-			}
-		}
-	}
-
-	patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
-	if err != nil {
-		return nil, false, fmt.Errorf("crypto service: sync legacy HMAC peppers: %w", err)
 	}
 
 	if len(s.wrapKey) > 0 {
@@ -513,20 +501,181 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 	s.fallbackReceiptKeys = receiptFallbacks
 	s.keyRing = kr
 
-	// Wire on-demand KeyRing reload so multi-replica deployments transparently load KEKs
-	// created by another replica on first read without restarting.
+	refreshInterval := s.activeRefreshInterval
+	if refreshInterval <= 0 {
+		refreshInterval = defaultKEKActiveRefreshInterval
+	}
+
+	// Wire on-demand KeyRing reload (on unknown KEKID miss) and periodic active KEK refresh
+	// so multi-replica deployments transparently pick up KEKs rotated on peer replicas.
 	kr.SetReloadFunc(func(_ uint32) error {
-		return s.reloadKeyRingFromStore(kr)
+		return s.reloadKeyRingFromStore(context.Background(), kr)
 	})
+	kr.SetActiveRefreshFunc(func() error {
+		return s.reloadKeyRingFromStore(context.Background(), kr)
+	}, refreshInterval)
+	kr.MarkActiveRefreshed()
 
 	return kr, rewrapped, nil
+}
+
+func (s *CryptoService) bootstrapKeyRingCore(
+	keyStore EncryptionKeyStore,
+	settingsStore CryptoSettingsStore,
+	dataStore ManifestDataStore,
+	wrapKey, masterKey, previousMasterKey []byte,
+) (
+	kr *appcrypto.KeyRing,
+	rewrapped bool,
+	patFallbacks [][]byte,
+	backupFallbacks [][]byte,
+	auditChainFallbacks [][]byte,
+	receiptFallbacks [][]byte,
+	err error,
+) {
+	rows, err := keyStore.FindAll()
+	if err != nil {
+		return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: load encryption keys: %w", err)
+	}
+
+	hasDistinctPrev := len(previousMasterKey) == 32 && !bytes.Equal(previousMasterKey, masterKey)
+
+	if len(rows) == 0 {
+		// Case A: fresh v2.3.0 boot or first upgrade from v2.0-v2.2.
+		legacySourceMaster := masterKey
+		if hasDistinctPrev {
+			legacySourceMaster = previousMasterKey
+		}
+
+		legacyFileKEK, err := appcrypto.DeriveSubkey(legacySourceMaster, appcrypto.PurposeFileKEK)
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: derive legacy file KEK: %w", err)
+		}
+		defer clear(legacyFileKEK)
+
+		wrapped, err := appcrypto.WrapKEK(wrapKey, 0, legacyFileKEK)
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: wrap initial KEK 0: %w", err)
+		}
+
+		if hasDistinctPrev {
+			if err := s.reencryptUserTOTPSecretsWithStore(dataStore, previousMasterKey, masterKey); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
+			}
+			if err := s.reencryptNotificationSecretsWithStore(settingsStore, previousMasterKey, masterKey); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+			}
+			rewrapped = true
+		}
+
+		now := s.now().UTC()
+		initialRow := &models.EncryptionKey{
+			KEKID:      0,
+			WrappedKEK: wrapped,
+			IsActive:   true,
+			CreatedAt:  now,
+		}
+		if err := keyStore.Create(initialRow); err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: persist initial KEK 0: %w", err)
+		}
+
+		kr, err = appcrypto.NewKeyRing(0, legacyFileKEK)
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: initialize keyring: %w", err)
+		}
+	} else {
+		// Case B: existing versioned KEK rows.
+		unwrapped, unwrapErr := unwrapAllKEKs(wrapKey, rows)
+		defer func() {
+			clearKEKMap(unwrapped)
+		}()
+
+		if unwrapErr != nil {
+			clearKEKMap(unwrapped)
+			if !hasDistinctPrev {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: unwrap encryption keys with current ENCRYPTION_KEY: %w", unwrapErr)
+			}
+
+			prevWrapKey, err := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
+			if err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: derive previous KEK wrap key: %w", err)
+			}
+			defer clear(prevWrapKey)
+
+			unwrapped, err = unwrapAllKEKs(prevWrapKey, rows)
+			if err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: unwrap encryption keys with ENCRYPTION_KEY_PREVIOUS: %w", err)
+			}
+
+			updates := make(map[uint32]string, len(rows))
+			for _, row := range rows {
+				reWrapped, err := appcrypto.WrapKEK(wrapKey, row.KEKID, unwrapped[row.KEKID])
+				if err != nil {
+					return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-wrap KEK %d: %w", row.KEKID, err)
+				}
+				updates[row.KEKID] = reWrapped
+			}
+
+			// Re-encrypt user TOTP secrets and notification secrets before committing KEK re-wrap
+			// so a partial failure remains cleanly retryable on the next startup.
+			if err := s.reencryptUserTOTPSecretsWithStore(dataStore, previousMasterKey, masterKey); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
+			}
+			if err := s.reencryptNotificationSecretsWithStore(settingsStore, previousMasterKey, masterKey); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+			}
+
+			if err := keyStore.UpdateWrappedBulk(updates); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: persist re-wrapped KEKs: %w", err)
+			}
+			rewrapped = true
+		} else if hasDistinctPrev {
+			// Ensure any notification secrets still encrypted under previousMasterKey (or legacy plaintext)
+			// are migrated even if KEKs were already re-wrapped.
+			if err := s.reencryptNotificationSecretsWithStore(settingsStore, previousMasterKey, masterKey); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+			}
+		}
+
+		activeID := selectActiveKEKID(rows)
+		kr, err = appcrypto.NewKeyRing(activeID, unwrapped[activeID])
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: initialize keyring with active KEK %d: %w", activeID, err)
+		}
+		for _, row := range rows {
+			if row.KEKID == activeID {
+				continue
+			}
+			if err := kr.Add(row.KEKID, unwrapped[row.KEKID], false); err != nil {
+				return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: add KEK %d to keyring: %w", row.KEKID, err)
+			}
+		}
+	}
+
+	patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, err = s.syncLegacyHMACPeppersWithStore(
+		settingsStore,
+		wrapKey,
+		masterKey,
+		previousMasterKey,
+		rewrapped,
+	)
+	if err != nil {
+		return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: sync legacy HMAC peppers: %w", err)
+	}
+
+	return kr, rewrapped, patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, nil
 }
 
 // reloadKeyRingFromStore reloads encryption_keys from the backing store, unwraps any
 // KEK versions missing from targetRing using the stored master wrap key, and updates
 // targetRing in-place (activating the latest active KEKID if rotated by another replica).
-func (s *CryptoService) reloadKeyRingFromStore(targetRing *appcrypto.KeyRing) error {
-	if s == nil || targetRing == nil || s.keyStore == nil {
+func (s *CryptoService) reloadKeyRingFromStore(ctx context.Context, targetRing *appcrypto.KeyRing) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if s == nil || targetRing == nil || (s.keyStore == nil && s.db == nil) {
 		return ErrKeyRingNotInitialized
 	}
 
@@ -537,20 +686,33 @@ func (s *CryptoService) reloadKeyRingFromStore(targetRing *appcrypto.KeyRing) er
 	}
 	wrapKeyCopy := make([]byte, len(s.wrapKey))
 	copy(wrapKeyCopy, s.wrapKey)
+	db := s.db
 	s.mu.Unlock()
 	defer clear(wrapKeyCopy)
 
-	rows, err := s.keyStore.FindAll()
+	var (
+		rows []models.EncryptionKey
+		err  error
+	)
+	if db != nil && (s.keyStore == nil || isEncryptionKeyRepo(s.keyStore)) {
+		qDB := db
+		if ctx != nil {
+			qDB = db.WithContext(ctx)
+		}
+		err = qDB.Order("kek_id ASC").Find(&rows).Error
+	} else {
+		rows, err = s.keyStore.FindAll()
+	}
 	if err != nil {
 		return fmt.Errorf("crypto service: reload encryption keys: %w", err)
 	}
 	if len(rows) == 0 {
+		targetRing.MarkActiveRefreshed()
 		return nil
 	}
 
 	activeID := selectActiveKEKID(rows)
-	curActiveID, curActiveKey := targetRing.Active()
-	clear(curActiveKey)
+	curActiveID := targetRing.ActiveID()
 
 	existingSet := make(map[uint32]struct{})
 	for _, id := range targetRing.IDs() {
@@ -577,7 +739,13 @@ func (s *CryptoService) reloadKeyRingFromStore(targetRing *appcrypto.KeyRing) er
 			curActiveID = activeID
 		}
 	}
+	targetRing.MarkActiveRefreshed()
 	return nil
+}
+
+func isEncryptionKeyRepo(store EncryptionKeyStore) bool {
+	_, ok := store.(*repositories.EncryptionKeyRepository)
+	return ok
 }
 
 func computeNextKEKID(rows []models.EncryptionKey, ringIDs []uint32) (uint32, error) {
@@ -858,6 +1026,26 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		return nil, err
 	}
 
+	s.mu.Lock()
+	rdb := s.redisClient
+	s.mu.Unlock()
+	if rdb != nil {
+		leaseToken := uuid.NewString()
+		acquired, leaseErr := rdb.SetNX(ctx, manifestSyncLeaseKey, leaseToken, manifestSyncLeaseTTL).Result()
+		if leaseErr != nil {
+			log.Printf("Warning: distributed manifest sync lease unavailable, proceeding with local lock: %v", leaseErr)
+		} else {
+			if !acquired {
+				return nil, ErrManifestSyncInProgress
+			}
+			defer func() {
+				relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = manifestSyncLeaseReleaseScript.Run(relCtx, rdb, []string{manifestSyncLeaseKey}, leaseToken).Err()
+			}()
+		}
+	}
+
 	setting, err := s.settingsStore.Get(models.SettingPQRecoveryPublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("crypto service: read PQ recovery public key setting: %w", err)
@@ -874,6 +1062,12 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	kr := s.KeyRing()
 	if kr == nil {
 		return nil, ErrKeyRingNotInitialized
+	}
+
+	// Reload KEKs from the backing store BEFORE snapshotting so _0x40/manifest.enc
+	// never omits a KEK rotated on another replica (P0-1).
+	if err := s.reloadKeyRingFromStore(ctx, kr); err != nil {
+		return nil, err
 	}
 
 	kekSnap := kr.Snapshot()
@@ -1071,6 +1265,12 @@ func (s *CryptoService) GetCryptoStatus(ctx context.Context) (*CryptoStatusRespo
 	kekInfos := make([]models.EncryptionKeyInfo, 0)
 	var activeKEKID uint32
 
+	if kr != nil && (s.keyStore != nil || s.db != nil) {
+		if err := s.reloadKeyRingFromStore(ctx, kr); err != nil {
+			return nil, err
+		}
+	}
+
 	if s.keyStore != nil {
 		rows, err := s.keyStore.FindAll()
 		if err != nil {
@@ -1152,12 +1352,12 @@ func (s *CryptoService) GetCryptoStatus(ctx context.Context) (*CryptoStatusRespo
 	}, nil
 }
 
-// reencryptUserTOTPSecrets migrates all non-empty user TOTP secrets from
+// reencryptUserTOTPSecretsWithStore migrates all non-empty user TOTP secrets from
 // HKDF(previousMasterKey, "totp-secret") to HKDF(newMasterKey, "totp-secret")
 // using the exact AAD format ("totp:<user.ID>") used by AuthService.
 // Already-migrated entries decryptable under newMasterKey are skipped for crash-safe retries.
-func (s *CryptoService) reencryptUserTOTPSecrets(previousMasterKey, newMasterKey []byte) error {
-	if s.dataStore == nil {
+func (s *CryptoService) reencryptUserTOTPSecretsWithStore(dataStore ManifestDataStore, previousMasterKey, newMasterKey []byte) error {
+	if dataStore == nil {
 		return nil
 	}
 
@@ -1173,7 +1373,7 @@ func (s *CryptoService) reencryptUserTOTPSecrets(previousMasterKey, newMasterKey
 	}
 	defer clear(newTOTPKey)
 
-	users, err := s.dataStore.FindAllUsers()
+	users, err := dataStore.FindAllUsers()
 	if err != nil {
 		return fmt.Errorf("load users: %w", err)
 	}
@@ -1202,7 +1402,7 @@ func (s *CryptoService) reencryptUserTOTPSecrets(previousMasterKey, newMasterKey
 		}
 
 		u.TOTPSecret = reencrypted
-		if err := s.dataStore.UpdateUser(u); err != nil {
+		if err := dataStore.UpdateUser(u); err != nil {
 			return fmt.Errorf("persist re-encrypted TOTP secret for user %d: %w", u.ID, err)
 		}
 	}
@@ -1210,12 +1410,12 @@ func (s *CryptoService) reencryptUserTOTPSecrets(previousMasterKey, newMasterKey
 	return nil
 }
 
-// reencryptNotificationSecrets migrates encrypted (and legacy plaintext) notification secrets
+// reencryptNotificationSecretsWithStore migrates encrypted (and legacy plaintext) notification secrets
 // in system_settings from HKDF(previousMasterKey, "settings-secret-v1") to
 // HKDF(newMasterKey, "settings-secret-v1") using AAD "setting:<key>".
 // Already-migrated entries decryptable under newMasterKey are skipped for crash-safe retries.
-func (s *CryptoService) reencryptNotificationSecrets(previousMasterKey, newMasterKey []byte) error {
-	if s.settingsStore == nil {
+func (s *CryptoService) reencryptNotificationSecretsWithStore(settingsStore CryptoSettingsStore, previousMasterKey, newMasterKey []byte) error {
+	if settingsStore == nil {
 		return nil
 	}
 
@@ -1237,7 +1437,7 @@ func (s *CryptoService) reencryptNotificationSecrets(previousMasterKey, newMaste
 	}
 
 	for _, settingKey := range secretKeys {
-		row, err := s.settingsStore.Get(settingKey)
+		row, err := settingsStore.Get(settingKey)
 		if err != nil {
 			return fmt.Errorf("load setting %s: %w", settingKey, err)
 		}
@@ -1270,7 +1470,7 @@ func (s *CryptoService) reencryptNotificationSecrets(previousMasterKey, newMaste
 		if encErr != nil {
 			return fmt.Errorf("encrypt setting %s: %w", settingKey, encErr)
 		}
-		if err := s.settingsStore.Set(settingKey, encryptedSettingPrefix+reencrypted); err != nil {
+		if err := settingsStore.Set(settingKey, encryptedSettingPrefix+reencrypted); err != nil {
 			return fmt.Errorf("persist re-encrypted setting %s: %w", settingKey, err)
 		}
 	}
@@ -1328,12 +1528,13 @@ type legacyHMACPeppersPayload struct {
 	ReceiptKeys    []string `json:"receipt_keys,omitempty"`
 }
 
-// syncLegacyHMACPeppers preserves previous ENCRYPTION_KEY HMAC peppers (for PATs, 2FA
+// syncLegacyHMACPeppersWithStore preserves previous ENCRYPTION_KEY HMAC peppers (for PATs, 2FA
 // backup codes, audit-chain-v1, and dropbox-receipt-v2) across O(1) master key rotations by storing
 // them encrypted under wrapKey in system_settings. This guarantees existing PATs, backup codes,
 // Drop-Box receipts, and historical audit chain entries continue verifying even after
 // ENCRYPTION_KEY_PREVIOUS is removed from .env.
-func (s *CryptoService) syncLegacyHMACPeppers(
+func (s *CryptoService) syncLegacyHMACPeppersWithStore(
+	settingsStore CryptoSettingsStore,
 	wrapKey, masterKey, previousMasterKey []byte,
 	rewrapped bool,
 ) (patPeppers [][]byte, backupPeppers [][]byte, auditChainKeys [][]byte, receiptKeys [][]byte, err error) {
@@ -1355,7 +1556,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 	}
 	defer clear(curAuditChain)
 
-	curReceiptKey, err := appcrypto.DeriveSubkey(masterKey, dropBoxReceiptV2Purpose)
+	curReceiptKey, err := appcrypto.DeriveDropBoxReceiptKey(masterKey)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -1372,8 +1573,8 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		initialReceiptLen int
 	)
 
-	if s.settingsStore != nil {
-		setting, getErr := s.settingsStore.Get(models.SettingLegacyHMACPeppers)
+	if settingsStore != nil {
+		setting, getErr := settingsStore.Get(models.SettingLegacyHMACPeppers)
 		if getErr != nil {
 			return nil, nil, nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
 		}
@@ -1483,7 +1684,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		auditChainKeys = appendUniqueKey(auditChainKeys, curAuditChain, prevAuditChain)
 		clear(prevAuditChain)
 
-		prevReceiptKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, dropBoxReceiptV2Purpose)
+		prevReceiptKey, deriveErr := appcrypto.DeriveDropBoxReceiptKey(previousMasterKey)
 		if deriveErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
@@ -1495,7 +1696,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		clear(prevReceiptKey)
 	}
 
-	shouldPersist := s.settingsStore != nil &&
+	shouldPersist := settingsStore != nil &&
 		(len(patPeppers) > 0 || len(backupPeppers) > 0 || len(auditChainKeys) > 0 || len(receiptKeys) > 0) &&
 		(rewrapped || needRewrap || !storedExists ||
 			len(patPeppers) != initialPATLen ||
@@ -1539,7 +1740,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			clearKeySlice(receiptKeys)
 			return nil, nil, nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
 		}
-		if setErr := s.settingsStore.Set(models.SettingLegacyHMACPeppers, encrypted); setErr != nil {
+		if setErr := settingsStore.Set(models.SettingLegacyHMACPeppers, encrypted); setErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)

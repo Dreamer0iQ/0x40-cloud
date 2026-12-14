@@ -192,9 +192,13 @@ sh -c '
 
 ### Additional Automated CI Gates (`.github/workflows/ci.yml`)
 In addition to the local commands above, GitHub Actions CI runs:
-- **PostgreSQL 16 + Redis 7 integration tests** validating database migrations, audit chain verification, and Redis-backed caching/rate limiting against real service containers.
-- **Hardened container smoke tests** verifying read-only root filesystems, dropped capabilities, non-root privilege drop, and `/health` + `/readyz` readiness probes.
-- **Trivy container image CVE scan** checking built container images for high/critical OS and binary vulnerabilities.
+- **Live PostgreSQL 16 + live Redis 7 integration tests (`TEST_POSTGRES_DSN`, `TEST_REDIS_ADDR`)**: validates real database migrations, `REPEATABLE READ` audit chain verification, and live Redis-backed rate limiting, lockouts, burn-lease coordination, and caching against service containers.
+- **2-second Go fuzz smoke checks**: runs `-fuzztime=2s` fuzz smoke passes over `backend/internal/crypto` stream-header and bounded-Zstd parsers (`FuzzDecryptStreamHeader`, `FuzzDecryptZstdBounded`) to catch panics or parser regressions on every PR.
+- **Hardened container smoke tests**:
+  - **`aio` & `backend`**: Phase-1 `root` → `su-exec` privilege-drop smoke tests verifying read-only root filesystems, minimal capabilities, non-root execution, `TMPDIR` routing into upload scratch space, and `/health` + `/readyz` readiness probes.
+  - **`frontend`**: live HTTP smoke test against unprivileged Nginx verifying SPA serving, CSP/security headers, and `immutable` caching on content-hashed `.mjs` worker/module bundles.
+  - **`management`**: atomic `0600` `.env` write verification under dropped capabilities and Docker-out-of-Docker (DooD) Compose verification.
+- **Trivy container image CVE scans**: checks built `aio`, `backend`, `frontend`, and `management` images for fixable `HIGH` and `CRITICAL` OS and library vulnerabilities.
 
 ---
 
@@ -204,7 +208,7 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, and `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`) succeed locally.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), fuzz smoke checks (`-fuzztime=2s`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, and `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`) succeed locally.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
 - [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, or `CHANGELOG.md` as appropriate.

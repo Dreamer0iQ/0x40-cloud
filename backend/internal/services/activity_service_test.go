@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -10,6 +12,8 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -103,5 +107,62 @@ func TestActivityService_InMemoryFallback(t *testing.T) {
 	statsAfter, _ := svc.GetActivityStats(ctx, user.ID)
 	if statsAfter["views"] != 0 || statsAfter["downloads"] != 0 {
 		t.Fatalf("expected 0 entries after CleanOldActivity, got %+v", statsAfter)
+	}
+}
+
+func TestActivityService_CloseRespectsContextDeadline(t *testing.T) {
+	// Blackhole TCP listener accepts connections and never replies so a Redis pipeline call stalls.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	connsCh := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			connsCh <- c
+		}
+	}()
+	defer func() {
+		for {
+			select {
+			case c := <-connsCh:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	}()
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        ln.Addr().String(),
+		DialTimeout: time.Second,
+		ReadTimeout: 10 * time.Second,
+		MaxRetries:  0,
+	})
+	defer rdb.Close()
+
+	svc := NewActivityService(rdb, nil)
+	svc.RecordActivityAsync(1, uuid.New(), ActivityDownload)
+
+	// Give the worker a moment to enter the stalled Redis pipeline call.
+	time.Sleep(25 * time.Millisecond)
+
+	start := time.Now()
+	closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	closeErr := svc.Close(closeCtx)
+	elapsed := time.Since(start)
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("ActivityService.Close(50ms) = %v, want context.DeadlineExceeded", closeErr)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("ActivityService.Close blocked past ctx deadline: elapsed=%v", elapsed)
 	}
 }

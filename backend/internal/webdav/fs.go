@@ -48,11 +48,16 @@ type versioningStatusBackend interface {
 	IsVersioningEnabled() bool
 }
 
+type reservedQuotaBackend interface {
+	GetReservedQuota(userID uint) int64
+}
+
 var (
 	_ FileBackend                  = (*services.FileService)(nil)
 	_ contextFindByFullPathBackend = (*services.FileService)(nil)
 	_ contextGetFilesByPathBackend = (*services.FileService)(nil)
 	_ versioningStatusBackend      = (*services.FileService)(nil)
+	_ reservedQuotaBackend         = (*services.FileService)(nil)
 )
 
 // userFileSystem adapts a single authenticated user's encrypted 0x40 Cloud namespace
@@ -365,6 +370,11 @@ func (fs *userFileSystem) effectiveUploadLimits(ctx context.Context, overwritten
 				}
 				if stats != nil {
 					used := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
+					if rb, ok := fs.files.(reservedQuotaBackend); ok {
+						if reserved := rb.GetReservedQuota(fs.userID); reserved > 0 {
+							used += reserved
+						}
+					}
 					if overwrittenFile != nil && (!fs.isVersioningEnabled() || overwrittenFile.IsE2EE || overwrittenFile.ObjectKey == "") {
 						reclaimed := overwrittenFile.Size
 						if overwrittenFile.EncryptedSize > reclaimed {

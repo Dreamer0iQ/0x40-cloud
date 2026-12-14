@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { adminService } from '../../services/adminService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
@@ -39,6 +39,24 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
     const [runningJanitor, setRunningJanitor] = useState<'dry' | 'live' | null>(null);
     const [janitorReport, setJanitorReport] = useState<JanitorReport | null>(null);
 
+    const recoveryUrlsRef = useRef<Set<string>>(new Set());
+    const recoveryTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+    useEffect(() => {
+        const urls = recoveryUrlsRef.current;
+        const timers = recoveryTimersRef.current;
+        return () => {
+            for (const timer of timers) {
+                clearTimeout(timer);
+            }
+            timers.clear();
+            for (const url of urls) {
+                window.URL.revokeObjectURL(url);
+            }
+            urls.clear();
+        };
+    }, []);
+
     const loadCryptoStatus = useCallback(async () => {
         try {
             setCryptoLoading(true);
@@ -61,6 +79,7 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
     const downloadRecoveryKit = (privateKey: string) => {
         const blob = new Blob([`${privateKey}\n`], { type: 'text/plain;charset=utf-8' });
         const url = window.URL.createObjectURL(blob);
+        recoveryUrlsRef.current.add(url);
         const link = document.createElement('a');
         link.href = url;
         link.setAttribute('download', 'recovery-kit.txt');
@@ -68,7 +87,12 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
         document.body.appendChild(link);
         link.click();
         link.remove();
-        setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+        const timer = setTimeout(() => {
+            recoveryTimersRef.current.delete(timer);
+            recoveryUrlsRef.current.delete(url);
+            window.URL.revokeObjectURL(url);
+        }, 5000);
+        recoveryTimersRef.current.add(timer);
         addToast('Downloaded recovery-kit.txt', 'success');
     };
 

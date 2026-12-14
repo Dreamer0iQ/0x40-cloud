@@ -41,6 +41,7 @@ cli/0x40
 **/*_test.go
 testdata/
 **/testdata/
+**/testdata/**
 
 # Documentation & media assets not needed for image builds
 docs/

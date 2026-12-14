@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, useRef, useMemo, useCallback } from 'react';
+import { lazy, Suspense, useEffect, useId, useState, useRef, useMemo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata, MediaTimelineFilter } from '../../types/file';
 import styles from './images.module.scss';
@@ -8,6 +8,7 @@ import { useToast } from '../../contexts/useToast';
 import { useAuth } from '../../contexts/useAuth';
 import { useClipboardUpload } from '../../hooks/useClipboardUpload';
 import { isVideoMedia } from '../../utils/mediaUtils';
+import { emitStorageChanged } from '../../utils/storageEvents';
 
 const PhotoLightbox = lazy(() => import('../../elements/photoLightbox/PhotoLightbox'));
 const ShareModal = lazy(() => import('../../elements/shareModal/ShareModal'));
@@ -217,6 +218,38 @@ export default function Images() {
     const sentinelRef = useRef<HTMLDivElement | null>(null);
     const loadingMoreRef = useRef(false);
     const requestEpochRef = useRef(0);
+    const filterTabsId = useId();
+    const filterTabRefs = useRef<Record<MediaTimelineFilter, HTMLButtonElement | null>>({
+        all: null,
+        image: null,
+        video: null,
+    });
+
+    const handleFilterTabKeyDown = (
+        e: ReactKeyboardEvent<HTMLButtonElement>,
+        current: MediaTimelineFilter
+    ) => {
+        const idx = FILTER_OPTIONS.findIndex((o) => o.key === current);
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % FILTER_OPTIONS.length;
+        } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + FILTER_OPTIONS.length) % FILTER_OPTIONS.length;
+        } else if (e.key === 'Home') {
+            nextIdx = 0;
+        } else if (e.key === 'End') {
+            nextIdx = FILTER_OPTIONS.length - 1;
+        }
+        if (nextIdx >= 0) {
+            e.preventDefault();
+            const nextKey = FILTER_OPTIONS[nextIdx].key;
+            if (filter !== nextKey) {
+                setLightboxIndex(null);
+                setFilter(nextKey);
+            }
+            filterTabRefs.current[nextKey]?.focus();
+        }
+    };
 
     const { addToast } = useToast();
     const pasteShortcut = isMacPlatform() ? '⌘V' : 'Ctrl+V';
@@ -344,6 +377,7 @@ export default function Images() {
         async (photo: FileMetadata) => {
             try {
                 await fileService.deleteFile(photo.id);
+                emitStorageChanged();
                 setItems((prev) => {
                     const idx = prev.findIndex((p) => p.id === photo.id);
                     const next = prev.filter((p) => p.id !== photo.id);
@@ -369,6 +403,7 @@ export default function Images() {
                         onClick: async () => {
                             try {
                                 await fileService.restoreFile(photo.id);
+                                emitStorageChanged();
                                 addToast(`Restored "${photo.original_name}"`, 'success');
                                 setRefreshTrigger((v) => v + 1);
                             } catch {
@@ -462,6 +497,7 @@ export default function Images() {
         setBatchBusy(true);
         try {
             await fileService.batchAction('delete', ids);
+            emitStorageChanged();
             const idSet = new Set(ids);
             setItems((prev) => prev.filter((item) => !idSet.has(item.id)));
             setSelectedIds(new Set());
@@ -478,6 +514,7 @@ export default function Images() {
                         onClick: async () => {
                             try {
                                 await fileService.batchAction('restore', ids);
+                                emitStorageChanged();
                                 addToast(`Restored ${ids.length} item${ids.length === 1 ? '' : 's'}`, 'success');
                                 setRefreshTrigger((v) => v + 1);
                             } catch {
@@ -605,91 +642,107 @@ export default function Images() {
                     </div>
 
                     <div className={styles.segmentedControl} role="tablist" aria-label="Media type filter">
-                        {FILTER_OPTIONS.map((opt) => (
-                            <button
-                                key={opt.key}
-                                type="button"
-                                role="tab"
-                                aria-selected={filter === opt.key}
-                                className={`${styles.segmentBtn} ${filter === opt.key ? styles.segmentActive : ''}`}
-                                onClick={() => {
-                                    if (filter !== opt.key) {
-                                        setLightboxIndex(null);
-                                        setFilter(opt.key);
-                                    }
-                                }}
-                            >
-                                {opt.label}
-                            </button>
-                        ))}
+                        {FILTER_OPTIONS.map((opt) => {
+                            const isActive = filter === opt.key;
+                            return (
+                                <button
+                                    key={opt.key}
+                                    ref={(el) => {
+                                        filterTabRefs.current[opt.key] = el;
+                                    }}
+                                    id={`${filterTabsId}-tab-${opt.key}`}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={isActive}
+                                    aria-controls={`${filterTabsId}-panel-${opt.key}`}
+                                    tabIndex={isActive ? 0 : -1}
+                                    className={`${styles.segmentBtn} ${isActive ? styles.segmentActive : ''}`}
+                                    onClick={() => {
+                                        if (filter !== opt.key) {
+                                            setLightboxIndex(null);
+                                            setFilter(opt.key);
+                                        }
+                                    }}
+                                    onKeyDown={(e) => handleFilterTabKeyDown(e, opt.key)}
+                                >
+                                    {opt.label}
+                                </button>
+                            );
+                        })}
                     </div>
                 </div>
 
-                {mediaLoading ? (
-                    <div className={styles.loaderWrap}>
-                        <DataPulseLoader width={56} height={56} />
-                    </div>
-                ) : items.length === 0 ? (
-                    <div className={styles.emptyState}>
-                        <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                            <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                            <circle cx="8.5" cy="8.5" r="1.5" />
-                            <polyline points="21 15 16 10 5 21" />
-                        </svg>
-                        <p>
-                            {filter === 'video'
-                                ? 'No videos yet'
-                                : filter === 'image'
-                                  ? 'No photos yet'
-                                  : 'No photos or videos yet'}
-                        </p>
-                        <span>
-                            Upload images or videos, drag &amp; drop here, or press {pasteShortcut} to paste a screenshot.
-                        </span>
-                    </div>
-                ) : (
-                    <>
-                        <div className={styles.timeline}>
-                            {monthGroups.map((group) => (
-                                <section key={group.key} className={styles.monthSection}>
-                                    <div className={styles.monthHeader}>
-                                        <h2>{group.label}</h2>
-                                        <span className={styles.monthCount}>{group.items.length}</span>
-                                    </div>
-                                    <div className={styles.photoGrid}>
-                                        {group.items.map(({ file, globalIndex }) => (
-                                            <PhotoTile
-                                                key={file.id}
-                                                file={file}
-                                                selected={selectedIds.has(file.id)}
-                                                selectionMode={selectedIds.size > 0}
-                                                onOpen={() => setLightboxIndex(globalIndex)}
-                                                onToggleSelect={() => handleToggleSelect(file.id)}
-                                                onToggleStar={(e) => {
-                                                    e.stopPropagation();
-                                                    void handleToggleStar(file);
-                                                }}
-                                            />
-                                        ))}
-                                    </div>
-                                </section>
-                            ))}
+                <div
+                    id={`${filterTabsId}-panel-${filter}`}
+                    role="tabpanel"
+                    aria-labelledby={`${filterTabsId}-tab-${filter}`}
+                >
+                    {mediaLoading ? (
+                        <div className={styles.loaderWrap}>
+                            <DataPulseLoader width={56} height={56} />
                         </div>
-
-                        {hasMore && (
-                            <div ref={sentinelRef} className={styles.loadMoreWrap}>
-                                <button
-                                    type="button"
-                                    className={styles.loadMoreBtn}
-                                    onClick={() => void loadMoreTimeline()}
-                                    disabled={loadingMore}
-                                >
-                                    {loadingMore ? 'Loading more…' : 'Load more'}
-                                </button>
+                    ) : items.length === 0 ? (
+                        <div className={styles.emptyState}>
+                            <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <polyline points="21 15 16 10 5 21" />
+                            </svg>
+                            <p>
+                                {filter === 'video'
+                                    ? 'No videos yet'
+                                    : filter === 'image'
+                                      ? 'No photos yet'
+                                      : 'No photos or videos yet'}
+                            </p>
+                            <span>
+                                Upload images or videos, drag &amp; drop here, or press {pasteShortcut} to paste a screenshot.
+                            </span>
+                        </div>
+                    ) : (
+                        <>
+                            <div className={styles.timeline}>
+                                {monthGroups.map((group) => (
+                                    <section key={group.key} className={styles.monthSection}>
+                                        <div className={styles.monthHeader}>
+                                            <h2>{group.label}</h2>
+                                            <span className={styles.monthCount}>{group.items.length}</span>
+                                        </div>
+                                        <div className={styles.photoGrid}>
+                                            {group.items.map(({ file, globalIndex }) => (
+                                                <PhotoTile
+                                                    key={file.id}
+                                                    file={file}
+                                                    selected={selectedIds.has(file.id)}
+                                                    selectionMode={selectedIds.size > 0}
+                                                    onOpen={() => setLightboxIndex(globalIndex)}
+                                                    onToggleSelect={() => handleToggleSelect(file.id)}
+                                                    onToggleStar={(e) => {
+                                                        e.stopPropagation();
+                                                        void handleToggleStar(file);
+                                                    }}
+                                                />
+                                            ))}
+                                        </div>
+                                    </section>
+                                ))}
                             </div>
-                        )}
-                    </>
-                )}
+
+                            {hasMore && (
+                                <div ref={sentinelRef} className={styles.loadMoreWrap}>
+                                    <button
+                                        type="button"
+                                        className={styles.loadMoreBtn}
+                                        onClick={() => void loadMoreTimeline()}
+                                        disabled={loadingMore}
+                                    >
+                                        {loadingMore ? 'Loading more…' : 'Load more'}
+                                    </button>
+                                </div>
+                            )}
+                        </>
+                    )}
+                </div>
             </div>
             <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />
 

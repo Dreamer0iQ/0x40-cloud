@@ -1,6 +1,6 @@
 # 0x40 Cloud Documentation
 
-Operational runbooks, architecture policies, and CLI reference for **0x40 Cloud** (`v2.8.0`).
+Operational runbooks, architecture policies, and CLI reference for **0x40 Cloud** (`v2.9.0`).
 
 ---
 
@@ -8,8 +8,8 @@ Operational runbooks, architecture policies, and CLI reference for **0x40 Cloud*
 
 | Runbook | Topics Covered |
 | --- | --- |
-| [Backup & Restore](backup-and-restore.md) | Secret separation, online SQLite WAL (`.backup` + `0600`) and PostgreSQL (`pg_dump -Fc`) backups, local/S3 ciphertext backup, AIO & multi-container restores, and post-restore verification |
-| [External Reverse Proxy](reverse-proxy.md) | Running Single-Container AIO behind external **Caddy**, **Nginx**, or **Traefik v3** with unbuffered streaming, long upload/WebDAV timeouts, accurate forwarded headers, and `/metrics` lockdown |
+| [Backup & Restore](backup-and-restore.md) | Secret separation, online SQLite WAL (`.backup` via `su-exec` `PUID:PGID` + `0600` + in-container `integrity_check`) and PostgreSQL (`pg_dump -Fc`) backups, local/S3 ciphertext backup, AIO & multi-container restores, and post-restore verification |
+| [External Reverse Proxy](reverse-proxy.md) | Running Single-Container AIO behind external **Caddy**, **Nginx**, or **Traefik v3** with unbuffered streaming, long upload/WebDAV timeouts, accurate forwarded headers, and `/metrics` + `/metrics/*` lockdown |
 | [SSO (OIDC), ForwardAuth & Passkeys](sso-oidc-passkeys.md) | OIDC Discovery + PKCE (`S256`) + JWKS (`RS256/384/512`, `ES256/384/512`) for **Pocket ID**, **Authentik**, **Authelia**, and **Keycloak**; fail-closed `/32` ForwardAuth; FIDO2/WebAuthn Passkeys (`UV=1`) |
 | [Disaster Recovery, Key Rotation & Storage Migration](disaster-recovery.md) | Offline Post-Quantum recovery (`0x40 keygen` → `_0x40/manifest.enc` → `0x40 rescue --s3`), zero-downtime O(1) `ENCRYPTION_KEY` rotation (Multi-Container & AIO), File KEK epoch rotation, and `0x40-migrate` `Local ↔ S3` ciphertext migration |
 

@@ -27,6 +27,7 @@ var (
 	ErrAccessDenied      = errors.New("access denied")
 	ErrFileTooLarge      = errors.New("file exceeds maximum upload size")
 	ErrQuotaExceeded     = errors.New("storage quota exceeded")
+	ErrQuotaBusy         = errors.New("storage quota lock busy; please retry")
 	ErrFolderExists      = errors.New("folder already exists")
 	ErrFolderNotFound    = errors.New("folder not found")
 	ErrInvalidInput      = errors.New("invalid input")
@@ -116,6 +117,10 @@ type atomicFileVersionDeleter interface {
 
 type atomicUserDataDeleter interface {
 	DeleteAllUserDataAndAccountUnscoped(userID uint) ([]string, error)
+}
+
+type atomicPermanentDeleter interface {
+	DeletePermanentlyWithVersions(ctx context.Context, userID uint, fileIDs []uuid.UUID) (int64, []string, error)
 }
 
 type contextAwareFileRepo interface {
@@ -215,6 +220,7 @@ var (
 	_ fileVersionStore         = (*repositories.FileVersionRepository)(nil)
 	_ atomicFileVersionDeleter = (*repositories.FileVersionRepository)(nil)
 	_ atomicUserDataDeleter    = (*repositories.FileRepository)(nil)
+	_ atomicPermanentDeleter   = (*repositories.FileRepository)(nil)
 	_ contextAwareFileRepo     = (*repositories.FileRepository)(nil)
 	_ contextAwareVersionRepo  = (*repositories.FileVersionRepository)(nil)
 	_ pointLookupFileRepo      = (*repositories.FileRepository)(nil)
@@ -239,6 +245,8 @@ type FileService struct {
 	thumbnailService    *ThumbnailService
 	redisClient         *redis.Client
 	quotaReservationTTL time.Duration
+	quotaLockWait       time.Duration
+	baseCtx             context.Context
 
 	fileLocksMu sync.Mutex
 	fileLocks   map[uuid.UUID]*fileLockEntry
@@ -312,6 +320,45 @@ func (s *FileService) SetRedisClient(client *redis.Client) {
 	s.mu.Unlock()
 }
 
+// SetBaseContext configures the cancellable parent context inherited by asynchronous
+// background tasks (such as async thumbnail generation) during graceful shutdown.
+func (s *FileService) SetBaseContext(ctx context.Context) {
+	s.mu.Lock()
+	s.baseCtx = ctx
+	s.mu.Unlock()
+}
+
+func (s *FileService) baseContext() context.Context {
+	s.mu.RLock()
+	ctx := s.baseCtx
+	s.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// SetQuotaLockWait overrides the maximum duration lockUserQuota waits to acquire
+// the distributed Redis quota lock before failing closed with ErrQuotaBusy.
+func (s *FileService) SetQuotaLockWait(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.quotaLockWait = wait
+	s.mu.Unlock()
+}
+
+func (s *FileService) getQuotaLockWait() time.Duration {
+	s.mu.RLock()
+	wait := s.quotaLockWait
+	s.mu.RUnlock()
+	if wait > 0 {
+		return wait
+	}
+	return defaultQuotaLockWait
+}
+
 func (s *FileService) getRedisClient() *redis.Client {
 	s.mu.RLock()
 	rc := s.redisClient
@@ -331,8 +378,9 @@ func (s *FileService) getQuotaReservationTTL() time.Duration {
 
 // lockUserQuota acquires a per-user mutex (plus a distributed Redis mutex when
 // Redis is configured) serializing quota checks and in-flight byte reservations
-// across concurrent uploads, copies, deduplication, and edits (SEC-12, P1-6).
-func (s *FileService) lockUserQuota(userID uint) func() {
+// across concurrent uploads, copies, deduplication, and edits (SEC-12, P1-2, P1-6).
+// Fails closed with ErrQuotaBusy if distributed lock acquisition times out.
+func (s *FileService) lockUserQuota(userID uint) (func(), error) {
 	s.quotaLocksMu.Lock()
 	if s.quotaLocks == nil {
 		s.quotaLocks = make(map[uint]*fileLockEntry)
@@ -346,17 +394,26 @@ func (s *FileService) lockUserQuota(userID uint) func() {
 	s.quotaLocksMu.Unlock()
 
 	entry.mu.Lock()
+	releaseLocal := func() {
+		entry.mu.Unlock()
+		s.quotaLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.quotaLocks[userID] == entry {
+			delete(s.quotaLocks, userID)
+		}
+		s.quotaLocksMu.Unlock()
+	}
 
 	var (
-		rc           = s.getRedisClient()
-		lockKey      string
-		lockToken    string
-		redisLocked  bool
+		rc          = s.getRedisClient()
+		lockKey     string
+		lockToken   string
+		redisLocked bool
 	)
 	if rc != nil {
 		lockKey = quotaLockKey(userID)
 		lockToken = uuid.NewString()
-		deadline := time.Now().Add(defaultQuotaLockWait)
+		deadline := time.Now().Add(s.getQuotaLockWait())
 		for {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			acquired, err := rc.SetNX(ctx, lockKey, lockToken, defaultQuotaLockTTL).Result()
@@ -370,7 +427,8 @@ func (s *FileService) lockUserQuota(userID uint) func() {
 				break
 			}
 			if time.Now().After(deadline) {
-				break
+				releaseLocal()
+				return nil, ErrQuotaBusy
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -382,14 +440,8 @@ func (s *FileService) lockUserQuota(userID uint) func() {
 			_, _ = quotaLockReleaseScript.Run(ctx, rc, []string{lockKey}, lockToken).Result()
 			cancel()
 		}
-		entry.mu.Unlock()
-		s.quotaLocksMu.Lock()
-		entry.refs--
-		if entry.refs == 0 && s.quotaLocks[userID] == entry {
-			delete(s.quotaLocks, userID)
-		}
-		s.quotaLocksMu.Unlock()
-	}
+		releaseLocal()
+	}, nil
 }
 
 func (s *FileService) getLocalReservedQuota(userID uint) int64 {
@@ -399,6 +451,13 @@ func (s *FileService) getLocalReservedQuota(userID uint) int64 {
 		return 0
 	}
 	return s.quotaReserved[userID]
+}
+
+// GetReservedQuota returns the total in-flight quota bytes currently reserved for userID
+// across local and distributed (Redis) uploads so gateways such as WebDAV account for
+// concurrent in-flight uploads before spilling data to temporary disk.
+func (s *FileService) GetReservedQuota(userID uint) int64 {
+	return s.getReservedQuota(userID)
 }
 
 func (s *FileService) getReservedQuota(userID uint) int64 {
@@ -465,9 +524,7 @@ func (s *FileService) trackQuotaReservation(userID uint, bytes int64) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			u := s.lockUserQuota(userID)
 			s.addReservedQuota(userID, -bytes)
-			u()
 		})
 	}
 }
@@ -542,7 +599,10 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 		}
 	}
 
-	unlock := s.lockUserQuota(userID)
+	unlock, lockErr := s.lockUserQuota(userID)
+	if lockErr != nil {
+		return func() {}, lockErr
+	}
 	defer unlock()
 
 	limit, err := s.getUserStorageLimitStrict(userID)
@@ -582,7 +642,10 @@ func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pen
 	}
 	billedSize := estimatedBilledEncryptedSize(size)
 
-	unlock := s.lockUserQuota(userID)
+	unlock, lockErr := s.lockUserQuota(userID)
+	if lockErr != nil {
+		return func() {}, lockErr
+	}
 	defer unlock()
 
 	limit, err := s.getUserStorageLimitStrict(userID)
@@ -620,7 +683,10 @@ func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendi
 	}
 	billedSize := estimatedBilledEncryptedSize(size)
 
-	unlock := s.lockUserQuota(userID)
+	unlock, lockErr := s.lockUserQuota(userID)
+	if lockErr != nil {
+		return lockErr
+	}
 	defer unlock()
 
 	limit, err := s.getUserStorageLimitStrict(userID)
@@ -896,15 +962,21 @@ func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
 	if s.thumbnailService == nil || file == nil || file.IsE2EE || !s.thumbnailService.IsSupportedImageMime(file.MimeType) || file.Size <= 0 {
 		return
 	}
+	parentCtx := s.baseContext()
+	if parentCtx.Err() != nil {
+		return
+	}
 	fileCopy := *file
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		bgCtx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
 		defer cancel()
 		thumbKey, err := s.thumbnailService.GenerateForFile(bgCtx, &fileCopy)
 		if err != nil {
-			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
+			}
 			return
 		}
 		if _, err := s.persistThumbnailIfCurrent(bgCtx, fileCopy.ID, fileCopy.ObjectKey, thumbKey); err != nil {

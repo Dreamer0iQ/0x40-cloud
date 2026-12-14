@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	passkeyRegCookieName   = "passkey_reg_ceremony"
-	passkeyLoginCookieName = "passkey_login_ceremony"
-	passkeyMaxBodyBytes    = 1 << 20 // 1 MiB safety cap on WebAuthn JSON payloads
+	passkeyRegCookieName      = "passkey_reg_ceremony"
+	passkeyLoginCookieName    = "passkey_login_ceremony"
+	passkeyCeremonyCookiePath = "/api/auth/passkeys"
+	passkeyMaxBodyBytes       = 1 << 20 // 1 MiB safety cap on WebAuthn JSON payloads
 )
 
 type PasskeyHandler struct {
@@ -92,13 +93,13 @@ func requestScheme(c *gin.Context) string {
 func (h *PasskeyHandler) setCeremonyCookie(c *gin.Context, name, value string) {
 	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(name, value, 300, "/", "", secure, true)
+	c.SetCookie(name, value, 300, passkeyCeremonyCookiePath, "", secure, true)
 }
 
 func (h *PasskeyHandler) clearCeremonyCookie(c *gin.Context, name string) {
 	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(name, "", -1, "/", "", secure, true)
+	c.SetCookie(name, "", -1, passkeyCeremonyCookiePath, "", secure, true)
 }
 
 func (h *PasskeyHandler) setSessionAuthCookie(c *gin.Context, token string) {

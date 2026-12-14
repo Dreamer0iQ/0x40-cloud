@@ -69,6 +69,7 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     vi.mocked(authService.getSessions).mockResolvedValue([]);
     vi.mocked(authService.listPasskeys).mockResolvedValue([]);
     vi.mocked(authService.disable2FA).mockResolvedValue({ enabled: false });
+    vi.mocked(authService.listTokens).mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -194,7 +195,7 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     await expectNoAxeViolations(container);
   });
 
-  it('passes axe-core directly on SettingsSecurityTab when 2FA is off', async () => {
+  it('renders honest reverse-proxy TLS 1.3 X25519MLKEM768 text and passes axe on SettingsSecurityTab when 2FA is off', async () => {
     const disabledUser = makeUser({ totp_enabled: false });
     const { container } = render(
       <main>
@@ -208,6 +209,66 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     );
 
     expect(await screen.findByRole('button', { name: 'Enable 2FA' })).toBeInTheDocument();
+    expect(
+      screen.getByText('TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)')
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Post-quantum key exchange — X25519MLKEM768/i)
+    ).not.toBeInTheDocument();
+    await expectNoAxeViolations(container);
+  });
+
+  it('implements complete WAI-ARIA tablist/tab/tabpanel keyboard navigation in SettingsTokensTab with zero axe violations', async () => {
+    const { default: SettingsTokensTab } = await import('../SettingsTokensTab');
+
+    const { container } = render(
+      <main>
+        <SettingsTokensTab
+          user={makeUser()}
+          onCopy={vi.fn().mockResolvedValue(undefined)}
+          formatRelativeTime={() => 'Just now'}
+        />
+      </main>
+    );
+
+    const macTab = await screen.findByRole('tab', { name: 'macOS Finder' });
+    const winTab = screen.getByRole('tab', { name: 'Windows' });
+    const cliTab = screen.getByRole('tab', { name: '0x40 CLI' });
+
+    expect(macTab).toHaveAttribute('aria-selected', 'true');
+    expect(macTab).toHaveAttribute('tabindex', '0');
+    expect(winTab).toHaveAttribute('tabindex', '-1');
+
+    const panelId = macTab.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = screen.getByRole('tabpanel');
+    expect(panel).toHaveAttribute('id', panelId!);
+    expect(panel).toHaveAttribute('aria-labelledby', macTab.id);
+
+    // ArrowRight moves selection & focus to Windows tab and updates tabpanel linkage
+    macTab.focus();
+    fireEvent.keyDown(macTab, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(winTab).toHaveFocus();
+      expect(winTab).toHaveAttribute('aria-selected', 'true');
+      expect(winTab).toHaveAttribute('tabindex', '0');
+      expect(macTab).toHaveAttribute('tabindex', '-1');
+    });
+
+    // End jumps to last tab (0x40 CLI)
+    fireEvent.keyDown(winTab, { key: 'End' });
+    await waitFor(() => {
+      expect(cliTab).toHaveFocus();
+      expect(cliTab).toHaveAttribute('aria-selected', 'true');
+    });
+
+    // Home jumps back to macOS Finder
+    fireEvent.keyDown(cliTab, { key: 'Home' });
+    await waitFor(() => {
+      expect(macTab).toHaveFocus();
+      expect(macTab).toHaveAttribute('aria-selected', 'true');
+    });
+
     await expectNoAxeViolations(container);
   });
 });

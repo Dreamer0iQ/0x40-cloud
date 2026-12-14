@@ -321,3 +321,204 @@ func TestUploadService_ConcurrentInitNotBlockedByDeduplication(t *testing.T) {
 		t.Fatalf("expected deduplication to succeed after release, got resp=%+v err=%v", d.resp, d.err)
 	}
 }
+
+type blockingPutTestBackend struct {
+	storage.Backend
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (b *blockingPutTestBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	select {
+	case b.enteredCh <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.releaseCh:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func TestUploadService_InMemoryHeartbeatLockLossAbortsCompletion(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	user := &models.User{Username: "hbloss", Email: "hbloss@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+	blk := &blockingPutTestBackend{
+		Backend:   local,
+		enteredCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+
+	quota := &mockVersionQuotaProvider{userLimit: 10 << 20, maxUploadSize: 10 << 20}
+	fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, blk, makeTestMasterKey(0x62), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetCompletionLockTTL(90 * time.Millisecond)
+
+	payload := bytes.Repeat([]byte("M"), 256)
+	initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename:  "inmem-loss.bin",
+		Size:      int64(len(payload)),
+		ChunkSize: int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("UploadChunk: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, cErr := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID)
+		errCh <- cErr
+	}()
+
+	select {
+	case <-blk.enteredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Put")
+	}
+
+	// Simulate lock theft in memStore.
+	uploadSvc.memStore.mu.Lock()
+	uploadSvc.memStore.locks[initRes.UploadID] = memUploadLock{
+		token:     "stolen-inmem-token",
+		expiresAt: time.Now().Add(time.Minute),
+	}
+	uploadSvc.memStore.mu.Unlock()
+
+	select {
+	case cErr := <-errCh:
+		if !errors.Is(cErr, ErrUploadLockLost) {
+			t.Fatalf("CompleteUpload after lock loss = %v, want ErrUploadLockLost", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(blk.releaseCh)
+		t.Fatalf("CompleteUpload did not cancel promptly on lock loss")
+	}
+
+	// Session MUST still exist (cleanupSession was NOT called!) and foreign lock MUST remain intact.
+	if _, err := uploadSvc.GetUploadStatus(ctx, user.ID, initRes.UploadID); err != nil {
+		t.Fatalf("expected upload session preserved after ErrUploadLockLost, got %v", err)
+	}
+	if !uploadSvc.memStore.isLockedWithToken(initRes.UploadID, "stolen-inmem-token") {
+		t.Fatalf("expected stolen token lock to remain untouched")
+	}
+}
+
+func TestUploadService_CrossPathNoQuotaDoubleCounting(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	user := &models.User{Username: "nodupq", Email: "nodupq@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+	blk := &blockingPutTestBackend{
+		Backend:   local,
+		enteredCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+
+	// Tight quota: 1200 bytes. Upload 1 is 700B -> 844B billed.
+	// While Upload 1 is completing, Upload 2 (200B -> 344B billed; total 1188B <= 1200B)
+	// MUST succeed (proving zero double-counting of Upload 1's 844B!), while Upload 3
+	// (400B -> 544B billed; total 1388B > 1200B) MUST fail with ErrQuotaExceeded!
+	quota := &mockVersionQuotaProvider{userLimit: 1200, maxUploadSize: 10 << 20}
+	fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, blk, makeTestMasterKey(0x63), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+
+	payload1 := bytes.Repeat([]byte("Q"), 700)
+	init1, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename:  "first.bin",
+		Size:      int64(len(payload1)),
+		ChunkSize: int64(len(payload1)),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload #1: %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, init1.UploadID, 0, bytes.NewReader(payload1)); err != nil {
+		t.Fatalf("UploadChunk #1: %v", err)
+	}
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, cErr := uploadSvc.CompleteUpload(ctx, user.ID, init1.UploadID)
+		done1 <- cErr
+	}()
+
+	select {
+	case <-blk.enteredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for CompleteUpload #1 to enter Put")
+	}
+
+	// Upload #2 (200B -> 344B billed; 844 + 344 = 1188 <= 1200) succeeds with zero double-counting!
+	if _, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename: "fits.bin",
+		Size:     200,
+	}); err != nil {
+		close(blk.releaseCh)
+		t.Fatalf("expected second InitUpload (200B) to succeed without double-counting, got %v", err)
+	}
+
+	// Upload #3 (100B -> 244B billed; 844 + 344 + 244 = 1432 > 1200) must fail with ErrQuotaExceeded!
+	if _, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename: "overflow.bin",
+		Size:     100,
+	}); !errors.Is(err, ErrQuotaExceeded) {
+		close(blk.releaseCh)
+		t.Fatalf("expected third InitUpload (100B) to exceed quota, got %v", err)
+	}
+
+	close(blk.releaseCh)
+	if err := <-done1; err != nil {
+		t.Fatalf("CompleteUpload #1 failed: %v", err)
+	}
+}

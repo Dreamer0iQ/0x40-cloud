@@ -176,9 +176,10 @@ export default function VersionHistoryModal({
                         type="button"
                         className={styles.closeButton}
                         onClick={onClose}
+                        disabled={busyVersionId !== null}
                         aria-label="Close"
                     >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -290,7 +291,12 @@ export default function VersionHistoryModal({
                 </div>
 
                 <div className={styles.footer}>
-                    <button type="button" className={styles.doneBtn} onClick={onClose}>
+                    <button
+                        type="button"
+                        className={styles.doneBtn}
+                        onClick={onClose}
+                        disabled={busyVersionId !== null}
+                    >
                         Close
                     </button>
                 </div>

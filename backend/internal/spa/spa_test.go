@@ -21,7 +21,6 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 		"index.html":          {Data: []byte("<!doctype html><html><body>0x40 SPA</body></html>")},
 		"0x40-crypto.wasm":    {Data: []byte("\x00asm\x01\x00\x00\x00")},
 		"wasm_exec.js":        {Data: []byte("// wasm_exec")},
-		"wasm-worker.js":      {Data: []byte("// wasm-worker")},
 		"theme-init.js":       {Data: []byte("// theme-init")},
 		"assets/app-12345.js": {Data: []byte("console.log('0x40');")},
 		".gitkeep":            {Data: []byte("secret")},
@@ -60,8 +59,8 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 		t.Fatalf("WASM Cache-Control = %q, want public, max-age=0, must-revalidate", cc)
 	}
 
-	// 2b. Unhashed root JS helpers (wasm-worker.js, wasm_exec.js, theme-init.js) must revalidate.
-	for _, script := range []string{"/wasm-worker.js", "/wasm_exec.js", "/theme-init.js"} {
+	// 2b. Unhashed root JS helpers (wasm_exec.js, theme-init.js) must revalidate.
+	for _, script := range []string{"/wasm_exec.js", "/theme-init.js"} {
 		wJS := httptest.NewRecorder()
 		r.ServeHTTP(wJS, httptest.NewRequest(http.MethodGet, script, nil))
 		if wJS.Code != http.StatusOK {

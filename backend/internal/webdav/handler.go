@@ -432,6 +432,7 @@ type Handler struct {
 	files         FileBackend
 	authFn        AuthFunc
 	quotaProvider services.QuotaProvider
+	redisClient   *redis.Client
 	limiter       authRateLimiter
 	userLimiter   userRequestLimiter
 	tempDir       string
@@ -443,7 +444,8 @@ type Handler struct {
 
 // NewHandler creates a WebDAV gateway handler backed by FileService, Basic Auth callback,
 // quota limits, Redis (or in-memory fallback) auth failure rate limiting, per-user request
-// rate limiting, and a temp staging directory for uploads.
+// rate limiting, distributed Redis WebDAV lock system (when redisClient != nil), and a
+// temp staging directory for uploads.
 func NewHandler(
 	fileService *services.FileService,
 	authFn AuthFunc,
@@ -462,6 +464,7 @@ func NewHandler(
 		limiter,
 		tempDir,
 	)
+	h.redisClient = redisClient
 	h.userLimiter = newDAVUserRateLimiter(redisClient, davUserRateLimitMax, davUserRateLimitWindow)
 	return h
 }
@@ -664,6 +667,10 @@ func (w *davPutErrorResponseWriter) WriteHeader(statusCode int) {
 			case errors.Is(writeErr, services.ErrQuotaExceeded):
 				w.overrideStatus = http.StatusInsufficientStorage
 				statusCode = http.StatusInsufficientStorage
+			case errors.Is(writeErr, services.ErrQuotaBusy):
+				w.Header().Set("Retry-After", "1")
+				w.overrideStatus = http.StatusServiceUnavailable
+				statusCode = http.StatusServiceUnavailable
 			}
 		}
 	}
@@ -767,6 +774,9 @@ func (h *Handler) handleAuthFailure(w http.ResponseWriter, r *http.Request, clie
 }
 
 func (h *Handler) lockSystemForUser(userID uint) xwebdav.LockSystem {
+	if h.redisClient != nil {
+		return NewRedisLockSystemForUser(h.redisClient, userID)
+	}
 	h.locksMu.Lock()
 	defer h.locksMu.Unlock()
 	if ls, ok := h.locks[userID]; ok {

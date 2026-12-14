@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { authService } from '../../services/authService';
 import type {
     CreateTokenResponse,
@@ -12,6 +12,13 @@ import { useConfirm } from '../../contexts/confirmContext';
 import styles from './settings.module.scss';
 
 type QuickStartTab = 'macos' | 'windows' | 'rclone' | 'cli';
+
+const QUICK_START_TABS: readonly { key: QuickStartTab; label: string }[] = [
+    { key: 'macos', label: 'macOS Finder' },
+    { key: 'windows', label: 'Windows' },
+    { key: 'rclone', label: 'Linux / rclone' },
+    { key: 'cli', label: '0x40 CLI' },
+];
 
 const TOKEN_SCOPES: { scope: TokenScope; description: string }[] = [
     { scope: 'files:read', description: 'List and download files' },
@@ -64,6 +71,14 @@ export default function SettingsTokensTab({
 }: SettingsTokensTabProps) {
     const { addToast } = useToast();
     const confirm = useConfirm();
+    const quickStartTabsId = useId();
+    const scopesLabelId = useId();
+    const quickStartTabRefs = useRef<Record<QuickStartTab, HTMLButtonElement | null>>({
+        macos: null,
+        windows: null,
+        rclone: null,
+        cli: null,
+    });
 
     const [tokens, setTokens] = useState<PersonalAccessToken[]>([]);
     const [tokensLoading, setTokensLoading] = useState(false);
@@ -107,6 +122,29 @@ export default function SettingsTokensTab({
     const isPresetActive = (presetScopes: TokenScope[]) =>
         selectedScopes.length === presetScopes.length &&
         presetScopes.every((scope) => selectedScopes.includes(scope));
+
+    const handleQuickStartTabKeyDown = (
+        e: KeyboardEvent<HTMLButtonElement>,
+        current: QuickStartTab
+    ) => {
+        const idx = QUICK_START_TABS.findIndex((t) => t.key === current);
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % QUICK_START_TABS.length;
+        } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + QUICK_START_TABS.length) % QUICK_START_TABS.length;
+        } else if (e.key === 'Home') {
+            nextIdx = 0;
+        } else if (e.key === 'End') {
+            nextIdx = QUICK_START_TABS.length - 1;
+        }
+        if (nextIdx >= 0) {
+            e.preventDefault();
+            const nextKey = QUICK_START_TABS[nextIdx].key;
+            setQuickStartTab(nextKey);
+            quickStartTabRefs.current[nextKey]?.focus();
+        }
+    };
 
     const handleCreateToken = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -187,7 +225,7 @@ export default function SettingsTokensTab({
                 <div className={styles.cardBody}>
                     <div className={styles.twoCol}>
                         <div className={styles.field}>
-                            <label>WebDAV URL</label>
+                            <span className={styles.fieldLabel}>WebDAV URL</span>
                             <div className={styles.secretRow}>
                                 <code className={styles.secretCode}>{webdavUrl}</code>
                                 <button
@@ -201,12 +239,12 @@ export default function SettingsTokensTab({
                         </div>
 
                         <div className={styles.field}>
-                            <label>
+                            <span className={styles.fieldLabel}>
                                 Username
                                 {user.username && user.username !== user.email
                                     ? ` (or ${user.username})`
                                     : ''}
-                            </label>
+                            </span>
                             <div className={styles.secretRow}>
                                 <code className={styles.secretCode}>{user.email}</code>
                                 <button
@@ -230,46 +268,37 @@ export default function SettingsTokensTab({
                     <div className={styles.quickStartHeader}>
                         <h3 className={styles.subTitle}>Quick Start</h3>
                         <div className={styles.segmentedControl} role="tablist" aria-label="Quick start client">
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={quickStartTab === 'macos'}
-                                className={`${styles.segmentBtn} ${quickStartTab === 'macos' ? styles.segmentActive : ''}`}
-                                onClick={() => setQuickStartTab('macos')}
-                            >
-                                macOS Finder
-                            </button>
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={quickStartTab === 'windows'}
-                                className={`${styles.segmentBtn} ${quickStartTab === 'windows' ? styles.segmentActive : ''}`}
-                                onClick={() => setQuickStartTab('windows')}
-                            >
-                                Windows
-                            </button>
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={quickStartTab === 'rclone'}
-                                className={`${styles.segmentBtn} ${quickStartTab === 'rclone' ? styles.segmentActive : ''}`}
-                                onClick={() => setQuickStartTab('rclone')}
-                            >
-                                Linux / rclone
-                            </button>
-                            <button
-                                type="button"
-                                role="tab"
-                                aria-selected={quickStartTab === 'cli'}
-                                className={`${styles.segmentBtn} ${quickStartTab === 'cli' ? styles.segmentActive : ''}`}
-                                onClick={() => setQuickStartTab('cli')}
-                            >
-                                0x40 CLI
-                            </button>
+                            {QUICK_START_TABS.map((tab) => {
+                                const isActive = quickStartTab === tab.key;
+                                return (
+                                    <button
+                                        key={tab.key}
+                                        ref={(el) => {
+                                            quickStartTabRefs.current[tab.key] = el;
+                                        }}
+                                        id={`${quickStartTabsId}-tab-${tab.key}`}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={isActive}
+                                        aria-controls={`${quickStartTabsId}-panel-${tab.key}`}
+                                        tabIndex={isActive ? 0 : -1}
+                                        className={`${styles.segmentBtn} ${isActive ? styles.segmentActive : ''}`}
+                                        onClick={() => setQuickStartTab(tab.key)}
+                                        onKeyDown={(e) => handleQuickStartTabKeyDown(e, tab.key)}
+                                    >
+                                        {tab.label}
+                                    </button>
+                                );
+                            })}
                         </div>
                     </div>
 
-                    <div className={styles.snippetBox}>
+                    <div
+                        id={`${quickStartTabsId}-panel-${quickStartTab}`}
+                        role="tabpanel"
+                        aria-labelledby={`${quickStartTabsId}-tab-${quickStartTab}`}
+                        className={styles.snippetBox}
+                    >
                         {quickStartTab === 'macos' && (
                             <div className={styles.snippetItem}>
                                 <span className={styles.snippetLabel}>
@@ -448,7 +477,9 @@ export default function SettingsTokensTab({
 
                         <div className={styles.field}>
                             <div className={styles.quickStartHeader}>
-                                <label>Scopes</label>
+                                <span id={scopesLabelId} className={styles.fieldLabel}>
+                                    Scopes
+                                </span>
                                 <div
                                     className={styles.segmentedControl}
                                     role="group"
@@ -470,15 +501,22 @@ export default function SettingsTokensTab({
                                     })}
                                 </div>
                             </div>
-                            <div className={styles.scopesGrid}>
+                            <div
+                                className={styles.scopesGrid}
+                                role="group"
+                                aria-labelledby={scopesLabelId}
+                            >
                                 {TOKEN_SCOPES.map(({ scope, description }) => {
                                     const checked = selectedScopes.includes(scope);
+                                    const scopeId = `pat-scope-${scope.replace(':', '-')}`;
                                     return (
                                         <label
                                             key={scope}
+                                            htmlFor={scopeId}
                                             className={`${styles.scopeTile} ${checked ? styles.scopeTileActive : ''}`}
                                         >
                                             <input
+                                                id={scopeId}
                                                 type="checkbox"
                                                 checked={checked}
                                                 onChange={() => toggleScope(scope)}

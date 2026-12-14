@@ -386,6 +386,7 @@ export default function DownloadPage() {
     const [zkPreview, setZkPreview] = useState<ZKDecryptedPreview | null>(null);
     const zkBlobUrlRef = useRef<string | null>(null);
     const mountedRef = useRef(true);
+    const loadAbortRef = useRef<AbortController | null>(null);
     const zkAbortRef = useRef<AbortController | null>(null);
     const downloadAbortRef = useRef<AbortController | null>(null);
     const tempUrlsRef = useRef<Set<string>>(new Set());
@@ -420,6 +421,8 @@ export default function DownloadPage() {
         const tempTimers = tempTimersRef.current;
         return () => {
             mountedRef.current = false;
+            loadAbortRef.current?.abort();
+            loadAbortRef.current = null;
             zkAbortRef.current?.abort();
             zkAbortRef.current = null;
             downloadAbortRef.current?.abort();
@@ -440,6 +443,8 @@ export default function DownloadPage() {
     }, []);
 
     useEffect(() => {
+        loadAbortRef.current?.abort();
+        loadAbortRef.current = null;
         zkAbortRef.current?.abort();
         zkAbortRef.current = null;
         downloadAbortRef.current?.abort();
@@ -461,11 +466,15 @@ export default function DownloadPage() {
     }, [token]);
 
     const loadShare = async (shareToken: string) => {
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
+
         try {
             setLoading(true);
             setError(null);
-            const data = await shareService.getPublicShare(shareToken);
-            if (!mountedRef.current) return;
+            const data = await shareService.getPublicShare(shareToken, controller.signal);
+            if (!mountedRef.current || controller.signal.aborted) return;
             setShare(data);
 
             // Default shared folders to Gallery view when >= 50% of files are images and preview is allowed.
@@ -477,14 +486,19 @@ export default function DownloadPage() {
                 setFolderViewMode('list');
             }
         } catch (err: unknown) {
-            if (!mountedRef.current) return;
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(err)) {
+                return;
+            }
             console.error('Failed to load shared item:', err);
             const msg =
                 (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                 'Failed to load shared link. It may have expired or been revoked.';
             setError(msg);
         } finally {
-            if (mountedRef.current) {
+            if (loadAbortRef.current === controller) {
+                loadAbortRef.current = null;
+            }
+            if (mountedRef.current && !controller.signal.aborted) {
                 setLoading(false);
             }
         }
@@ -557,7 +571,7 @@ export default function DownloadPage() {
         setDownloadError(null);
         try {
             const resp = await fetch(url, {
-                credentials: 'same-origin',
+                credentials: 'include',
                 signal: controller.signal,
             });
             if (!resp.ok) {

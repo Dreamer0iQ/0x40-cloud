@@ -222,7 +222,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
     const isBusy = loading || altAuthLoading !== null;
 
     return (
-        <div className={styles.container}>
+        <main className={styles.container}>
             <div className={styles.leftSide}>
                 <div className={styles.leftContent}>
                     <h1 className={styles.logo}>0x40 cloud</h1>
@@ -238,9 +238,9 @@ export default function Login({ onAuthSuccess }: LoginProps) {
 
             <div className={styles.rightSide}>
                 <div className={styles.loginForm}>
-                    <h3 className={styles.loginTitle}>
+                    <h2 className={styles.loginTitle}>
                         {challengeToken ? 'Two-Factor Auth' : isRegister ? 'Register' : 'Login'}
-                    </h3>
+                    </h2>
 
                     {challengeToken && (
                         <p className={styles.twoFaSubtitle}>
@@ -316,9 +316,10 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                             type="button"
                                             className={styles.togglePassword}
                                             onClick={() => setShowPassword(!showPassword)}
-                                            aria-label="Toggle password visibility"
+                                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                            aria-pressed={showPassword}
                                         >
-                                            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                                            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                                                 <path d="M10 4C5 4 1.73 7.11 1 10c.73 2.89 4 6 9 6s8.27-3.11 9-6c-.73-2.89-4-6-9-6zm0 10c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm0-6.5c-1.38 0-2.5 1.12-2.5 2.5s1.12 2.5 2.5 2.5 2.5-1.12 2.5-2.5-1.12-2.5-2.5-2.5z" fill="currentColor" />
                                             </svg>
                                         </button>
@@ -342,9 +343,10 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                                 type="button"
                                                 className={styles.togglePassword}
                                                 onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                                                aria-label="Toggle password visibility"
+                                                aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                                                aria-pressed={showConfirmPassword}
                                             >
-                                                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                                                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
                                                     <path d="M10 4C5 4 1.73 7.11 1 10c.73 2.89 4 6 9 6s8.27-3.11 9-6c-.73-2.89-4-6-9-6zm0 10c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm0-6.5c-1.38 0-2.5 1.12-2.5 2.5s1.12 2.5 2.5 2.5 2.5-1.12 2.5-2.5-1.12-2.5-2.5-2.5z" fill="currentColor" />
                                                 </svg>
                                             </button>
@@ -362,7 +364,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                             ) : (
                                 <>
                                     {challengeToken ? 'Verify & Sign In' : isRegister ? 'Sign up' : 'Login'}
-                                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                                         <path d="M6 3L11 8L6 13" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                                     </svg>
                                 </>
@@ -481,6 +483,6 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                     ) : null}
                 </div>
             </div>
-        </div>
+        </main>
     );
 }

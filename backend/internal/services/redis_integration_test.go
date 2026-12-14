@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	dav "github.com/Dreamer0iQ/0x40-cloud/backend/internal/webdav"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -33,8 +35,31 @@ import (
 	"gorm.io/gorm"
 )
 
-func newTestMiniRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
+// newTestRedis connects to a real Redis 7 instance when TEST_REDIS_ADDR is set (e.g. in CI),
+// flushing the DB before and after each test for isolation, and falls back to miniredis locally.
+func newTestRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 	t.Helper()
+	if addr := strings.TrimSpace(os.Getenv("TEST_REDIS_ADDR")); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			_ = rdb.Close()
+			t.Fatalf("connect TEST_REDIS_ADDR (%s): %v", addr, err)
+		}
+		if err := rdb.FlushDB(ctx).Err(); err != nil {
+			_ = rdb.Close()
+			t.Fatalf("FlushDB TEST_REDIS_ADDR (%s): %v", addr, err)
+		}
+		t.Cleanup(func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = rdb.FlushDB(cleanCtx).Err()
+			cleanCancel()
+			_ = rdb.Close()
+		})
+		return nil, rdb
+	}
+
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -100,11 +125,13 @@ func (b *blockingPutBackend) Put(ctx context.Context, key string, r io.Reader, s
 }
 
 func TestRedisIntegration_RateLimitLuaScript(t *testing.T) {
+	ctx := context.Background()
 	gin.SetMode(gin.TestMode)
-	mr, rdb := newTestMiniRedis(t)
+	mr, rdb := newTestRedis(t)
 
+	const window = 400 * time.Millisecond
 	router := gin.New()
-	router.GET("/ping", middleware.RateLimitMiddleware(rdb, "rl_integ", 3, 2*time.Second), func(c *gin.Context) {
+	router.GET("/ping", middleware.RateLimitMiddleware(rdb, "rl_integ", 3, window), func(c *gin.Context) {
 		c.String(http.StatusOK, "pong")
 	})
 
@@ -131,15 +158,23 @@ func TestRedisIntegration_RateLimitLuaScript(t *testing.T) {
 	}
 
 	// Verify key has a bounded TTL in Redis and recovers cleanly after window expiration.
-	keys := mr.Keys()
+	keys, err := rdb.Keys(ctx, "*").Result()
+	if err != nil {
+		t.Fatalf("rdb.Keys: %v", err)
+	}
 	if len(keys) != 1 {
 		t.Fatalf("expected 1 rate-limit key in Redis, got %v", keys)
 	}
-	if ttl := mr.TTL(keys[0]); ttl <= 0 || ttl > 2*time.Second {
-		t.Fatalf("unexpected rate-limit key TTL=%v", ttl)
+	ttl, err := rdb.PTTL(ctx, keys[0]).Result()
+	if err != nil || ttl <= 0 || ttl > window+50*time.Millisecond {
+		t.Fatalf("unexpected rate-limit key PTTL=%v err=%v", ttl, err)
 	}
 
-	mr.FastForward(3 * time.Second)
+	if mr != nil {
+		mr.FastForward(window + 100*time.Millisecond)
+	} else {
+		time.Sleep(window + 100*time.Millisecond)
+	}
 	req5 := httptest.NewRequest(http.MethodGet, "/ping", nil)
 	req5.RemoteAddr = "198.51.100.10:12345"
 	rec5 := httptest.NewRecorder()
@@ -151,7 +186,7 @@ func TestRedisIntegration_RateLimitLuaScript(t *testing.T) {
 
 func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *testing.T) {
 	ctx := context.Background()
-	mr, rdb := newTestMiniRedis(t)
+	_, rdb := newTestRedis(t)
 	db, user := newTestSQLiteDB(t)
 
 	local, err := storage.NewLocalBackend(t.TempDir())
@@ -214,7 +249,7 @@ func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *te
 		t.Fatalf("NewUploadService: %v", err)
 	}
 	// Short completion lock TTL so the real heartbeat goroutine fires multiple Lua renewals during Put.
-	uploadSvc.SetCompletionLockTTL(120 * time.Millisecond)
+	uploadSvc.SetCompletionLockTTL(150 * time.Millisecond)
 
 	payload := bytes.Repeat([]byte("U"), 512)
 	initResp, err := uploadSvc.InitUpload(ctx, user.ID, services.InitUploadRequest{
@@ -229,7 +264,10 @@ func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *te
 	}
 
 	// Verify pending hash in Redis records estimated encrypted size (> plaintext 512 bytes).
-	pendingStr := mr.HGet(fmt.Sprintf("upload:user_sessions:%d", user.ID), initResp.UploadID)
+	pendingStr, err := rdb.HGet(ctx, fmt.Sprintf("upload:user_sessions:%d", user.ID), initResp.UploadID).Result()
+	if err != nil {
+		t.Fatalf("HGet user_sessions: %v", err)
+	}
 	pendingBytes, err := strconv.ParseInt(pendingStr, 10, 64)
 	if err != nil || pendingBytes <= int64(len(payload)) {
 		t.Fatalf("expected billed encrypted size > %d in Redis user_sessions hash, got %q (err=%v)", len(payload), pendingStr, err)
@@ -242,19 +280,19 @@ func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *te
 	// Simulate another replica holding the completion lock with a foreign fencing token.
 	lockKey := "upload:lock:" + initResp.UploadID
 	const foreignToken = "other-replica-fencing-token"
-	if err := mr.Set(lockKey, foreignToken); err != nil {
-		t.Fatalf("mr.Set foreign lock: %v", err)
+	if err := rdb.Set(ctx, lockKey, foreignToken, time.Minute).Err(); err != nil {
+		t.Fatalf("Set foreign lock: %v", err)
 	}
 	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initResp.UploadID); !errors.Is(err, services.ErrUploadInProgress) {
 		t.Fatalf("CompleteUpload while foreign lock held = %v, want ErrUploadInProgress", err)
 	}
 	// Foreign fencing token MUST NOT be deleted or modified!
-	if got, err := mr.Get(lockKey); err != nil || got != foreignToken {
+	if got, err := rdb.Get(ctx, lockKey).Result(); err != nil || got != foreignToken {
 		t.Fatalf("foreign fencing token was clobbered: got=%q err=%v", got, err)
 	}
-	mr.Del(lockKey)
+	_ = rdb.Del(ctx, lockKey).Err()
 
-	// Enable blocking storage Put so CompleteUpload stays in-flight past 2x lockTTL (240ms > 120ms),
+	// Enable blocking storage Put so CompleteUpload stays in-flight past 2x lockTTL (300ms > 150ms),
 	// verifying that the heartbeat goroutine invokes uploadLockRenewScript to keep the lock alive!
 	blk.mu.Lock()
 	blk.block = true
@@ -276,52 +314,27 @@ func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *te
 		t.Fatalf("timed out waiting for CompleteUpload to reach storage Put")
 	}
 
-	initialToken, err := mr.Get(lockKey)
+	initialToken, err := rdb.Get(ctx, lockKey).Result()
 	if err != nil || initialToken == "" {
 		t.Fatalf("expected active completion lock token in Redis, got=%q err=%v", initialToken, err)
 	}
 
-	// Advance miniredis virtual clock by 90ms (leaving ~30ms of the 120ms lease), then wait
-	// > hbInterval (40ms) for the real heartbeat goroutine to run uploadLockRenewScript.
-	mr.FastForward(90 * time.Millisecond)
-	deadline := time.Now().Add(2 * time.Second)
-	renewed := false
-	for time.Now().Before(deadline) {
-		if ttl := mr.TTL(lockKey); ttl >= 80*time.Millisecond {
-			renewed = true
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !renewed {
-		t.Fatalf("expected heartbeat goroutine to renew %s TTL via uploadLockRenewScript, got ttl=%v", lockKey, mr.TTL(lockKey))
+	// Verify cross-path handoff: while CompleteUpload is in flight, this session's pending hash
+	// entry is 0 (handed off to FileService reservation) so it is NOT double-counted!
+	inFlightPending, err := rdb.HGet(ctx, fmt.Sprintf("upload:user_sessions:%d", user.ID), initResp.UploadID).Result()
+	if err != nil || inFlightPending != "0" {
+		t.Fatalf("expected pending bytes handed off to 0 while CompleteUpload in flight, got %q (err=%v)", inFlightPending, err)
 	}
 
-	// Advance another 90ms (total 180ms > initial 120ms TTL): lock MUST still exist and block peers!
-	mr.FastForward(90 * time.Millisecond)
-	if !mr.Exists(lockKey) {
-		t.Fatalf("completion lock expired despite heartbeat renewal")
+	// Wait past 2x initial 150ms TTL using real wall-clock sleep (works on both real Redis 7 & miniredis):
+	// heartbeat (every 50ms) MUST keep the lock alive and block peers!
+	time.Sleep(320 * time.Millisecond)
+	if exists, err := rdb.Exists(ctx, lockKey).Result(); err != nil || exists == 0 {
+		t.Fatalf("completion lock expired despite heartbeat renewal (exists=%d err=%v)", exists, err)
 	}
 	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initResp.UploadID); !errors.Is(err, services.ErrUploadInProgress) {
 		t.Fatalf("concurrent CompleteUpload during renewed lock = %v, want ErrUploadInProgress", err)
 	}
-
-	// Verify Lua fencing-token safety on renewal: if another replica owns the lock key with a
-	// shorter TTL, the heartbeat goroutine MUST NOT extend the foreign token's TTL.
-	const stolenToken = "fenced-other-replica"
-	if err := mr.Set(lockKey, stolenToken); err != nil {
-		t.Fatalf("mr.Set stolen lock: %v", err)
-	}
-	mr.SetTTL(lockKey, 25*time.Millisecond)
-	time.Sleep(90 * time.Millisecond) // > 2 heartbeat intervals (40ms each)
-	if ttl := mr.TTL(lockKey); ttl > 25*time.Millisecond {
-		t.Fatalf("uploadLockRenewScript renewed foreign fencing token! ttl=%v", ttl)
-	}
-	// Restore original token so CompleteUpload finishes with normal fenced release.
-	if err := mr.Set(lockKey, initialToken); err != nil {
-		t.Fatalf("mr.Set restore token: %v", err)
-	}
-	mr.SetTTL(lockKey, 120*time.Millisecond)
 
 	// Unblock storage Put and verify clean completion + Lua fencing-token lock release.
 	close(blk.releaseCh)
@@ -329,17 +342,401 @@ func TestRedisIntegration_UploadLockAcquireRenewReleaseAndDistributedQuota(t *te
 	if res.err != nil || res.file == nil {
 		t.Fatalf("CompleteUpload failed: file=%v err=%v", res.file, res.err)
 	}
-	if mr.Exists(lockKey) {
+	if exists, _ := rdb.Exists(ctx, lockKey).Result(); exists != 0 {
 		t.Fatalf("expected completion lock %s to be released after CompleteUpload", lockKey)
 	}
-	if mr.Exists("upload:session:" + initResp.UploadID) {
+	if exists, _ := rdb.Exists(ctx, "upload:session:"+initResp.UploadID).Result(); exists != 0 {
 		t.Fatalf("expected upload session to be cleaned up after CompleteUpload")
+	}
+}
+
+func TestRedisIntegration_HeartbeatLockLossAbortsCompletionBeforeCleanup(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, user := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+	blk := &blockingPutBackend{
+		Backend:   local,
+		block:     true,
+		enteredCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 10 << 20, MaxUploadSize: 10 << 20},
+	})
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, blk, bytes.Repeat([]byte{0x3B}, 32), settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	fileSvc.SetRedisClient(rdb)
+
+	uploadSvc, err := services.NewUploadService(rdb, fileSvc, settingsSvc, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetCompletionLockTTL(120 * time.Millisecond)
+
+	payload := bytes.Repeat([]byte("L"), 512)
+	initResp, err := uploadSvc.InitUpload(ctx, user.ID, services.InitUploadRequest{
+		Filename:    "lock-loss.bin",
+		Size:        int64(len(payload)),
+		MimeType:    "application/octet-stream",
+		VirtualPath: "/",
+		ChunkSize:   int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initResp.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("UploadChunk(0): %v", err)
+	}
+
+	resCh := make(chan error, 1)
+	go func() {
+		_, cErr := uploadSvc.CompleteUpload(ctx, user.ID, initResp.UploadID)
+		resCh <- cErr
+	}()
+
+	select {
+	case <-blk.enteredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for CompleteUpload to enter storage Put")
+	}
+
+	// Simulate another replica stealing the completion lock key with a different fencing token.
+	lockKey := "upload:lock:" + initResp.UploadID
+	const stolenToken = "fenced-other-replica"
+	if err := rdb.Set(ctx, lockKey, stolenToken, 5*time.Second).Err(); err != nil {
+		t.Fatalf("Set stolen lock: %v", err)
+	}
+
+	// Heartbeat (every 40ms) MUST detect renewed == 0, immediately cancel workCtx (unblocking Put),
+	// and abort CompleteUpload with ErrUploadLockLost WITHOUT calling cleanupSession or clobbering the stolen lock!
+	select {
+	case cErr := <-resCh:
+		if !errors.Is(cErr, services.ErrUploadLockLost) {
+			t.Fatalf("CompleteUpload after lock steal = %v, want ErrUploadLockLost", cErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(blk.releaseCh)
+		t.Fatalf("CompleteUpload did not abort promptly on lock loss")
+	}
+
+	if got, err := rdb.Get(ctx, lockKey).Result(); err != nil || got != stolenToken {
+		t.Fatalf("foreign fencing token was modified/deleted on lock loss: got=%q err=%v", got, err)
+	}
+	if exists, _ := rdb.Exists(ctx, "upload:session:"+initResp.UploadID).Result(); exists == 0 {
+		t.Fatalf("upload session must NOT be cleaned up after ErrUploadLockLost")
+	}
+}
+
+func TestRedisIntegration_FailClosedQuotaAndUploadInitLocks(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, user := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	fileRepo := repositories.NewFileRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 10 << 20, MaxUploadSize: 10 << 20},
+	})
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, local, bytes.Repeat([]byte{0x3C}, 32), settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	fileSvc.SetRedisClient(rdb)
+	fileSvc.SetQuotaLockWait(60 * time.Millisecond)
+
+	// 1. Hold distributed quota lock from another replica -> FileService MUST fail closed with ErrQuotaBusy.
+	quotaLockKey := fmt.Sprintf("quota:lock:%d", user.ID)
+	if err := rdb.Set(ctx, quotaLockKey, "other-pod", 5*time.Second).Err(); err != nil {
+		t.Fatalf("Set quota lock: %v", err)
+	}
+	if _, err := fileSvc.ReserveUploadQuotaWithPending(user.ID, 128, 0); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("ReserveUploadQuotaWithPending while lock held = %v, want ErrQuotaBusy", err)
+	}
+	if err := fileSvc.CheckUploadQuotaWithPending(user.ID, 128, 0); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("CheckUploadQuotaWithPending while lock held = %v, want ErrQuotaBusy", err)
+	}
+	// Peer's lock must remain intact.
+	if got, _ := rdb.Get(ctx, quotaLockKey).Result(); got != "other-pod" {
+		t.Fatalf("foreign quota lock clobbered: got %q", got)
+	}
+	_ = rdb.Del(ctx, quotaLockKey).Err()
+
+	// 2. Hold distributed upload init lock from another replica -> UploadService.InitUpload MUST fail closed with ErrQuotaBusy.
+	uploadSvc, err := services.NewUploadService(rdb, fileSvc, settingsSvc, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetInitLockWait(60 * time.Millisecond)
+
+	initLockKey := fmt.Sprintf("upload:init_lock:%d", user.ID)
+	if err := rdb.Set(ctx, initLockKey, "other-pod", 5*time.Second).Err(); err != nil {
+		t.Fatalf("Set init lock: %v", err)
+	}
+	if _, err := uploadSvc.InitUpload(ctx, user.ID, services.InitUploadRequest{
+		Filename: "busy.bin",
+		Size:     128,
+	}); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("InitUpload while init lock held = %v, want ErrQuotaBusy", err)
+	}
+	if got, _ := rdb.Get(ctx, initLockKey).Result(); got != "other-pod" {
+		t.Fatalf("foreign init lock clobbered: got %q", got)
+	}
+	_ = rdb.Del(ctx, initLockKey).Err()
+}
+
+func TestRedisIntegration_JanitorDistributedLease(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, _ := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	fileRepo := repositories.NewFileRepository(db)
+	versionRepo := repositories.NewFileVersionRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
+
+	janitorA := services.NewJanitorService(local, fileRepo, versionRepo, sessionRepo, tokenRepo, func() int { return 30 }, 24*time.Hour)
+	janitorA.SetRedisClient(rdb)
+	janitorA.SetLeaseTTL(5 * time.Second)
+	janitorA.SetTempUploadDir(t.TempDir())
+
+	// Simulate another pod holding janitor:run:lease.
+	if err := rdb.Set(ctx, "janitor:run:lease", "peer-janitor-token", 10*time.Second).Err(); err != nil {
+		t.Fatalf("Set janitor lease: %v", err)
+	}
+
+	// Live run MUST return ErrJanitorAlreadyRunning and leave peer lease untouched.
+	if _, err := janitorA.Run(ctx, false); !errors.Is(err, services.ErrJanitorAlreadyRunning) {
+		t.Fatalf("JanitorService.Run(live) while lease held = %v, want ErrJanitorAlreadyRunning", err)
+	}
+	if got, _ := rdb.Get(ctx, "janitor:run:lease").Result(); got != "peer-janitor-token" {
+		t.Fatalf("peer janitor lease clobbered: got %q", got)
+	}
+
+	// Dry-run does not mutate state and still succeeds even while another lease is held.
+	if rep, err := janitorA.Run(ctx, true); err != nil || !rep.DryRun {
+		t.Fatalf("JanitorService.Run(dryRun) = (%+v, %v), want dryRun report", rep, err)
+	}
+
+	// Release peer lease: live run now acquires lease, executes cleanly, and releases lease via Lua fencing script.
+	_ = rdb.Del(ctx, "janitor:run:lease").Err()
+	if _, err := janitorA.Run(ctx, false); err != nil {
+		t.Fatalf("JanitorService.Run(live) after lease free: %v", err)
+	}
+	if exists, _ := rdb.Exists(ctx, "janitor:run:lease").Result(); exists != 0 {
+		t.Fatalf("expected janitor:run:lease to be released after Run completes")
+	}
+}
+
+func TestRedisIntegration_WebDAVRedisLockSystemMultiReplica(t *testing.T) {
+	_, rdb := newTestRedis(t)
+	db, user := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	fileRepo := repositories.NewFileRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 10 << 20, MaxUploadSize: 10 << 20},
+	})
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, local, bytes.Repeat([]byte{0x3D}, 32), settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	fileSvc.SetRedisClient(rdb)
+
+	authFn := func(_ context.Context, username, password string) (uint, bool, error) {
+		if username == "davuser" && password == "davpass" {
+			return user.ID, true, nil
+		}
+		return 0, false, services.ErrAccessDenied
+	}
+
+	// Two separate WebDAV Handler instances sharing Redis simulate 2 replicas behind a load balancer.
+	podA := dav.NewHandler(fileSvc, authFn, settingsSvc, rdb, t.TempDir())
+	podB := dav.NewHandler(fileSvc, authFn, settingsSvc, rdb, t.TempDir())
+
+	lockBody := `<?xml version="1.0" encoding="utf-8" ?>` +
+		`<D:lockinfo xmlns:D='DAV:'><D:lockscope><D:exclusive/></D:lockscope>` +
+		`<D:locktype><D:write/></D:locktype><D:owner><D:href>podA-client</D:href></D:owner></D:lockinfo>`
+
+	// 1. LOCK /dav/shared.txt on Pod A.
+	lockReq := httptest.NewRequest("LOCK", "/dav/shared.txt", strings.NewReader(lockBody))
+	lockReq.SetBasicAuth("davuser", "davpass")
+	lockReq.Header.Set("Depth", "0")
+	lockReq.Header.Set("Timeout", "Second-600")
+	lockRec := httptest.NewRecorder()
+	podA.ServeHTTP(lockRec, lockReq)
+	if lockRec.Code != http.StatusOK && lockRec.Code != http.StatusCreated {
+		t.Fatalf("LOCK on Pod A: status=%d body=%s", lockRec.Code, lockRec.Body.String())
+	}
+	lockToken := strings.TrimSpace(lockRec.Header().Get("Lock-Token"))
+	if lockToken == "" {
+		t.Fatalf("expected Lock-Token header on LOCK response")
+	}
+
+	// 2. Lockless PUT to /dav/shared.txt on Pod B MUST fail with 423 Locked!
+	blockedPut := httptest.NewRequest(http.MethodPut, "/dav/shared.txt", strings.NewReader("blocked-write"))
+	blockedPut.SetBasicAuth("davuser", "davpass")
+	blockedRec := httptest.NewRecorder()
+	podB.ServeHTTP(blockedRec, blockedPut)
+	if blockedRec.Code != http.StatusLocked {
+		t.Fatalf("lockless PUT on Pod B: status=%d, want 423 Locked (body=%s)", blockedRec.Code, blockedRec.Body.String())
+	}
+
+	// 3. PUT with valid If: (<token>) header on Pod B MUST succeed!
+	authedPut := httptest.NewRequest(http.MethodPut, "/dav/shared.txt", strings.NewReader("multi-replica-dav-ok"))
+	authedPut.SetBasicAuth("davuser", "davpass")
+	authedPut.Header.Set("If", "("+lockToken+")")
+	authedRec := httptest.NewRecorder()
+	podB.ServeHTTP(authedRec, authedPut)
+	if authedRec.Code != http.StatusCreated && authedRec.Code != http.StatusNoContent {
+		t.Fatalf("LOCK-authorized PUT on Pod B: status=%d body=%s", authedRec.Code, authedRec.Body.String())
+	}
+
+	// 4. UNLOCK on Pod B releases the distributed Redis lock!
+	unlockReq := httptest.NewRequest("UNLOCK", "/dav/shared.txt", nil)
+	unlockReq.SetBasicAuth("davuser", "davpass")
+	unlockReq.Header.Set("Lock-Token", lockToken)
+	unlockRec := httptest.NewRecorder()
+	podB.ServeHTTP(unlockRec, unlockReq)
+	if unlockRec.Code != http.StatusNoContent {
+		t.Fatalf("UNLOCK on Pod B: status=%d, want 204 (body=%s)", unlockRec.Code, unlockRec.Body.String())
+	}
+
+	// 5. Subsequent lockless PUT on Pod A now succeeds!
+	afterPut := httptest.NewRequest(http.MethodPut, "/dav/shared.txt", strings.NewReader("unlocked-update"))
+	afterPut.SetBasicAuth("davuser", "davpass")
+	afterRec := httptest.NewRecorder()
+	podA.ServeHTTP(afterRec, afterPut)
+	if afterRec.Code != http.StatusCreated && afterRec.Code != http.StatusNoContent {
+		t.Fatalf("post-UNLOCK PUT on Pod A: status=%d body=%s", afterRec.Code, afterRec.Body.String())
+	}
+}
+
+func TestRedisIntegration_SharedChunkStorageMultiReplicaUpload(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, user := newTestSQLiteDB(t)
+
+	sharedStorage, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(shared): %v", err)
+	}
+	defer sharedStorage.Close()
+
+	fileRepo := repositories.NewFileRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 50 << 20, MaxUploadSize: 50 << 20},
+	})
+	kek := bytes.Repeat([]byte{0x3E}, 32)
+
+	fileSvcA, err := services.NewFileService(fileRepo, nil, nil, sharedStorage, kek, settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService A: %v", err)
+	}
+	fileSvcA.SetRedisClient(rdb)
+
+	fileSvcB, err := services.NewFileService(fileRepo, nil, nil, sharedStorage, kek, settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService B: %v", err)
+	}
+	fileSvcB.SetRedisClient(rdb)
+
+	// Distinct local temp dirs simulate 2 pods without shared local disk, sharing only Redis + S3/object storage.
+	uploadPodA, err := services.NewUploadService(rdb, fileSvcA, settingsSvc, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService Pod A: %v", err)
+	}
+	uploadPodA.SetChunkStorage(sharedStorage)
+
+	uploadPodB, err := services.NewUploadService(rdb, fileSvcB, settingsSvc, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService Pod B: %v", err)
+	}
+	uploadPodB.SetChunkStorage(sharedStorage)
+
+	chunk0 := bytes.Repeat([]byte("X"), int(services.MinUploadChunkSize))
+	chunk1 := bytes.Repeat([]byte("Y"), 128*1024)
+	fullPayload := append(append([]byte{}, chunk0...), chunk1...)
+
+	// Pod A handles InitUpload + Chunk 0.
+	initResp, err := uploadPodA.InitUpload(ctx, user.ID, services.InitUploadRequest{
+		Filename:    "multi-pod.bin",
+		Size:        int64(len(fullPayload)),
+		MimeType:    "application/octet-stream",
+		VirtualPath: "/",
+		ChunkSize:   services.MinUploadChunkSize,
+	})
+	if err != nil {
+		t.Fatalf("Pod A InitUpload: %v", err)
+	}
+	if _, err := uploadPodA.UploadChunk(ctx, user.ID, initResp.UploadID, 0, bytes.NewReader(chunk0)); err != nil {
+		t.Fatalf("Pod A UploadChunk(0): %v", err)
+	}
+
+	// Pod B handles Chunk 1 + CompleteUpload!
+	if _, err := uploadPodB.UploadChunk(ctx, user.ID, initResp.UploadID, 1, bytes.NewReader(chunk1)); err != nil {
+		t.Fatalf("Pod B UploadChunk(1): %v", err)
+	}
+	fileModel, err := uploadPodB.CompleteUpload(ctx, user.ID, initResp.UploadID)
+	if err != nil {
+		t.Fatalf("Pod B CompleteUpload: %v", err)
+	}
+
+	var got bytes.Buffer
+	if err := fileSvcA.StreamFile(ctx, fileModel, nil, &got); err != nil {
+		t.Fatalf("StreamFile: %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), fullPayload) {
+		t.Fatalf("decrypted multi-replica payload mismatch: got %d bytes, want %d", got.Len(), len(fullPayload))
+	}
+
+	// Shared staged chunks under _0x40/upload-chunks/<uploadID>/ MUST be cleaned up!
+	var remaining []string
+	_ = sharedStorage.List(ctx, "_0x40/upload-chunks/"+initResp.UploadID+"/", func(obj storage.ObjectInfo) error {
+		remaining = append(remaining, obj.Key)
+		return nil
+	})
+	if len(remaining) != 0 {
+		t.Fatalf("expected shared staged chunks cleaned up, remaining: %v", remaining)
 	}
 }
 
 func TestRedisIntegration_UnlockLockoutLuaScript(t *testing.T) {
 	ctx := context.Background()
-	mr, rdb := newTestMiniRedis(t)
+	mr, rdb := newTestRedis(t)
 	db, user := newTestSQLiteDB(t)
 
 	local, err := storage.NewLocalBackend(t.TempDir())
@@ -401,11 +798,11 @@ func TestRedisIntegration_UnlockLockoutLuaScript(t *testing.T) {
 	}
 
 	lockoutKey := "share:unlock:fail:" + share.Token
-	if got, err := mr.Get(lockoutKey); err != nil || got != "20" {
+	if got, err := rdb.Get(ctx, lockoutKey).Result(); err != nil || got != "20" {
 		t.Fatalf("expected Redis lockout counter=20, got=%q err=%v", got, err)
 	}
-	if ttl := mr.TTL(lockoutKey); ttl <= 0 {
-		t.Fatalf("expected positive lockout TTL in Redis, got %v", ttl)
+	if ttl, err := rdb.PTTL(ctx, lockoutKey).Result(); err != nil || ttl <= 0 {
+		t.Fatalf("expected positive lockout TTL in Redis, got %v (err=%v)", ttl, err)
 	}
 
 	// Even the CORRECT password must be rejected immediately while locked out!
@@ -413,12 +810,17 @@ func TestRedisIntegration_UnlockLockoutLuaScript(t *testing.T) {
 		t.Fatalf("correct password during lockout: err=%v, want ErrShareTooManyAttempts", err)
 	}
 
-	// After 15-minute window elapses, valid password succeeds and clears counter cleanly.
-	mr.FastForward(16 * time.Minute)
+	// After lockout window expires, valid password succeeds and clears counter cleanly.
+	if mr != nil {
+		mr.FastForward(16 * time.Minute)
+	} else {
+		_ = rdb.PExpire(ctx, lockoutKey, 50*time.Millisecond).Err()
+		time.Sleep(80 * time.Millisecond)
+	}
 	if err := shareSvc.VerifySharePasswordContext(ctx, share.Token, "Correct-Share-Pass!"); err != nil {
 		t.Fatalf("correct password after lockout expiry: %v", err)
 	}
-	if mr.Exists(lockoutKey) {
+	if exists, _ := rdb.Exists(ctx, lockoutKey).Result(); exists != 0 {
 		t.Fatalf("expected lockout key cleared after successful unlock")
 	}
 }
@@ -452,7 +854,7 @@ func makeMultipartHeader(t *testing.T, filename string, content []byte) *multipa
 
 func TestRedisIntegration_DropBoxPreEncryptNonceGetDel(t *testing.T) {
 	ctx := context.Background()
-	mr, rdb := newTestMiniRedis(t)
+	_, rdb := newTestRedis(t)
 	db, user := newTestSQLiteDB(t)
 
 	local, err := storage.NewLocalBackend(t.TempDir())
@@ -497,18 +899,13 @@ func TestRedisIntegration_DropBoxPreEncryptNonceGetDel(t *testing.T) {
 	}
 
 	// Verify nonce key was persisted in Redis with a positive TTL.
-	var nonceKey string
-	for _, k := range mr.Keys() {
-		if strings.HasPrefix(k, "dropbox:preenc_nonce:") {
-			nonceKey = k
-			break
-		}
+	keys, err := rdb.Keys(ctx, "dropbox:preenc_nonce:*").Result()
+	if err != nil || len(keys) == 0 {
+		t.Fatalf("expected dropbox:preenc_nonce:* key in Redis, got keys=%v err=%v", keys, err)
 	}
-	if nonceKey == "" {
-		t.Fatalf("expected dropbox:preenc_nonce:* key in Redis, got keys=%v", mr.Keys())
-	}
-	if ttl := mr.TTL(nonceKey); ttl <= 0 {
-		t.Fatalf("expected positive TTL on %s, got %v", nonceKey, ttl)
+	nonceKey := keys[0]
+	if ttl, err := rdb.PTTL(ctx, nonceKey).Result(); err != nil || ttl <= 0 {
+		t.Fatalf("expected positive TTL on %s, got %v (err=%v)", nonceKey, ttl, err)
 	}
 
 	// Build a valid PQ-encrypted 0X40V2 ciphertext bound to initResp.ObjectKey.
@@ -526,7 +923,7 @@ func TestRedisIntegration_DropBoxPreEncryptNonceGetDel(t *testing.T) {
 	if err != nil || receipt == nil {
 		t.Fatalf("UploadPreEncryptedToDropBox(first): receipt=%v err=%v", receipt, err)
 	}
-	if mr.Exists(nonceKey) {
+	if exists, _ := rdb.Exists(ctx, nonceKey).Result(); exists != 0 {
 		t.Fatalf("expected Redis GETDEL to atomically remove nonce key %s", nonceKey)
 	}
 
@@ -539,7 +936,7 @@ func TestRedisIntegration_DropBoxPreEncryptNonceGetDel(t *testing.T) {
 
 func TestRedisIntegration_ActivityPipelineAndAsyncFlush(t *testing.T) {
 	ctx := context.Background()
-	mr, rdb := newTestMiniRedis(t)
+	_, rdb := newTestRedis(t)
 	db, user := newTestSQLiteDB(t)
 
 	fileRepo := repositories.NewFileRepository(db)
@@ -587,8 +984,8 @@ func TestRedisIntegration_ActivityPipelineAndAsyncFlush(t *testing.T) {
 	if card != 20 {
 		t.Fatalf("ZCard(%s) = %d, want 20 (capped by Pipeline ZRemRangeByRank)", key, card)
 	}
-	if ttl := mr.TTL(key); ttl <= 0 {
-		t.Fatalf("expected positive ActivityTTL on %s, got %v", key, ttl)
+	if ttl, err := rdb.PTTL(ctx, key).Result(); err != nil || ttl <= 0 {
+		t.Fatalf("expected positive ActivityTTL on %s, got %v (err=%v)", key, ttl, err)
 	}
 
 	recent, err := actSvc.GetRecentActivity(ctx, user.ID, services.ActivityDownload, 10)

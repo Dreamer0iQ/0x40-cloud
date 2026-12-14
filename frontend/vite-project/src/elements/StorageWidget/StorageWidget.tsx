@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import styles from './StorageWidget.module.scss';
 import { fileService } from '../../services/fileService';
@@ -6,6 +6,8 @@ import { onStorageChanged } from '../../utils/storageEvents';
 import type { StorageStats } from '../../types/file';
 
 const DuplicatesModal = lazy(() => import('../duplicatesModal/DuplicatesModal'));
+
+const STORAGE_EVENT_DEDUPE_MS = 150;
 
 interface StorageWidgetProps {
     refreshTrigger?: number;
@@ -18,23 +20,71 @@ export default function StorageWidget({ refreshTrigger, onStorageChanged: onStor
     const [duplicatesOpen, setDuplicatesOpen] = useState(false);
     const navigate = useNavigate();
 
-    const loadStats = useCallback(async () => {
-        try {
-            const data = await fileService.getStorageStats();
-            setStats(data);
-        } catch (error) {
-            console.error('Failed to load storage stats:', error);
-        } finally {
-            setLoading(false);
+    const mountedRef = useRef(true);
+    const hasLoadedOnceRef = useRef(false);
+    const inFlightRef = useRef<Promise<void> | null>(null);
+    const inFlightIdRef = useRef(0);
+    const lastStorageEventAtRef = useRef(0);
+    const lastRefreshTriggerAtRef = useRef(0);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const loadStats = useCallback(() => {
+        if (inFlightRef.current) {
+            return inFlightRef.current;
         }
+        const reqId = ++inFlightIdRef.current;
+        const req = (async () => {
+            try {
+                const data = await fileService.getStorageStats();
+                if (mountedRef.current) {
+                    setStats(data);
+                }
+            } catch (error) {
+                console.error('Failed to load storage stats:', error);
+            } finally {
+                if (inFlightIdRef.current === reqId) {
+                    inFlightRef.current = null;
+                }
+                if (mountedRef.current) {
+                    setLoading(false);
+                }
+            }
+        })();
+        inFlightRef.current = req;
+        return req;
     }, []);
 
     useEffect(() => {
+        if (!hasLoadedOnceRef.current) {
+            hasLoadedOnceRef.current = true;
+            void loadStats();
+            return;
+        }
+        if (
+            inFlightRef.current ||
+            Date.now() - lastStorageEventAtRef.current < STORAGE_EVENT_DEDUPE_MS
+        ) {
+            return;
+        }
+        lastRefreshTriggerAtRef.current = Date.now();
         void loadStats();
     }, [refreshTrigger, loadStats]);
 
     useEffect(() => {
         return onStorageChanged(() => {
+            if (
+                inFlightRef.current ||
+                Date.now() - lastRefreshTriggerAtRef.current < STORAGE_EVENT_DEDUPE_MS
+            ) {
+                return;
+            }
+            lastStorageEventAtRef.current = Date.now();
             void loadStats();
         });
     }, [loadStats]);
@@ -164,7 +214,6 @@ export default function StorageWidget({ refreshTrigger, onStorageChanged: onStor
                         isOpen={true}
                         onClose={() => setDuplicatesOpen(false)}
                         onCleaned={() => {
-                            void loadStats();
                             onStorageChangedProp?.();
                         }}
                     />

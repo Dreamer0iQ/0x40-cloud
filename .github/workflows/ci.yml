@@ -38,6 +38,7 @@ jobs:
           go vet ./...
           go test -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
+          go test -run=^$ -fuzz=FuzzDecryptStreamHeader -fuzztime=2s ./internal/crypto
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
@@ -103,13 +104,14 @@ jobs:
           check-latest: false
           cache-dependency-path: backend/go.sum
 
-      - name: Run PostgreSQL 16 + Redis 7 repository integration tests
+      - name: Run PostgreSQL 16 + Redis 7 integration tests
         working-directory: ./backend
         env:
           TEST_POSTGRES_DSN: postgres://postgres:ci_postgres_password@127.0.0.1:5432/0x40_cloud_test?sslmode=disable
           TEST_REDIS_ADDR: 127.0.0.1:6379
         run: |
           go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
+          go test -v -count=1 -race ./internal/services -run TestRedisIntegration
 
   cli-and-management:
     name: CLI & Management TUI (Go)
@@ -214,6 +216,56 @@ jobs:
             nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e \
             nginx -t
 
+      - name: Resolve pinned third-party Compose images
+        id: compose_images
+        run: |
+          set -euo pipefail
+          POSTGRES_IMG="$(ruby -ryaml -e 'puts YAML.load_file("docker-compose.yml").dig("services", "postgres", "image")')"
+          REDIS_IMG="$(ruby -ryaml -e 'puts YAML.load_file("docker-compose.yml").dig("services", "redis", "image")')"
+          CADDY_IMG="$(ruby -ryaml -e 'puts YAML.load_file("docker-compose.yml").dig("services", "caddy", "image")')"
+          test -n "$POSTGRES_IMG" && test -n "$REDIS_IMG" && test -n "$CADDY_IMG"
+          echo "postgres=${POSTGRES_IMG}" >> "$GITHUB_OUTPUT"
+          echo "redis=${REDIS_IMG}" >> "$GITHUB_OUTPUT"
+          echo "caddy=${CADDY_IMG}" >> "$GITHUB_OUTPUT"
+
+      - name: Trivy CVE audit (Compose postgres)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.compose_images.outputs.postgres }}
+          format: table
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+
+      - name: Trivy CVE audit (Compose redis)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.compose_images.outputs.redis }}
+          format: table
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          skip-setup-trivy: true
+
+      - name: Trivy CVE audit (Compose caddy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.compose_images.outputs.caddy }}
+          format: table
+          exit-code: "0"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          skip-setup-trivy: true
+
   containers:
     name: Container Build, Hardened Smoke & Trivy (${{ matrix.component }})
     runs-on: ubuntu-latest
@@ -264,7 +316,7 @@ jobs:
           scanners: vuln
           severity: CRITICAL,HIGH
 
-      - name: Hardened smoke test (aio)
+      - name: Hardened Phase-1 su-exec smoke test (aio)
         if: matrix.component == 'aio'
         run: |
           set -euo pipefail
@@ -277,18 +329,25 @@ jobs:
               docker logs "$cname" || true
             fi
             docker rm -f "$cname" >/dev/null 2>&1 || true
+            docker run --rm --entrypoint chown -v "${data_dir}:/data" 0x40-cloud-ci/aio:ci -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
             rm -rf "$data_dir"
           }
           trap cleanup EXIT
 
+          # Launch as root with exact docker-compose.aio.yml hardening profile and verify Phase-1 su-exec drop to 1000:1000.
           docker run -d --name "$cname" \
-            --user "$(id -u):$(id -g)" \
             --read-only \
             --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=DAC_OVERRIDE \
             --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
             -p 127.0.0.1:18080:8080 \
             -v "${data_dir}:/data" \
+            -e PUID=1000 \
+            -e PGID=1000 \
             -e TZ=UTC \
             0x40-cloud-ci/aio:ci
 
@@ -305,18 +364,29 @@ jobs:
             exit 1
           fi
 
-          curl -fsS http://127.0.0.1:18080/health
-          echo ""
-          curl -fsS http://127.0.0.1:18080/readyz
-          echo ""
+          health_json="$(curl -fsS http://127.0.0.1:18080/health)"
+          echo "$health_json"
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.9.0"' >/dev/null
 
-          docker exec "$cname" sh -c '
+          readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
+          echo "$readyz_json"
+          printf '%s' "$readyz_json" | jq -e '.status == "ready"' >/dev/null
+
+          docker exec --user 1000:1000 "$cname" sh -c '
             set -e
+            uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
+            gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
+            echo "AIO PID 1 uid:gid=${uid}:${gid}"
+            [ "$uid" = "1000" ]
+            [ "$gid" = "1000" ]
             tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/data/tmp"
             test -d /data/tmp
+            meta="$(stat -c "%u:%g %a" /data/.0x40-secrets.env)"
+            echo "AIO secrets meta=${meta}"
+            [ "$meta" = "1000:1000 600" ]
           '
 
-      - name: Hardened smoke test (management)
+      - name: Hardened DooD smoke test (management)
         if: matrix.component == 'management'
         run: |
           set -euo pipefail
@@ -332,9 +402,12 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
+            -e OX40_WORKDIR="${workdir}" \
+            -v "${workdir}:${workdir}" \
+            -w "${workdir}" \
             0x40-cloud-ci/management:ci --version)"
           echo "$ver_out"
-          echo "$ver_out" | grep -Fq "0x40-cloud-management"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.9.0"
 
           # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
           docker run --rm \
@@ -346,8 +419,10 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
-            -v "${workdir}:/app/workdir" \
-            0x40-cloud-ci/management:ci --test-env-write /app/workdir/.env
+            -e OX40_WORKDIR="${workdir}" \
+            -v "${workdir}:${workdir}" \
+            -w "${workdir}" \
+            0x40-cloud-ci/management:ci --test-env-write "${workdir}/.env"
 
           meta1="$(stat -c '%u:%g %a' "${workdir}/.env")"
           echo "Pass 1 .env owner/mode: ${meta1}"
@@ -364,16 +439,71 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
-            -v "${workdir}:/app/workdir" \
-            0x40-cloud-ci/management:ci --test-env-write /app/workdir/.env
+            -e OX40_WORKDIR="${workdir}" \
+            -v "${workdir}:${workdir}" \
+            -w "${workdir}" \
+            0x40-cloud-ci/management:ci --test-env-write "${workdir}/.env"
 
           meta2="$(stat -c '%u:%g %a' "${workdir}/.env")"
           echo "Pass 2 .env owner/mode: ${meta2}"
           [ "$meta2" = "1000:1000 600" ]
 
-      - name: Hardened smoke test (frontend)
+          # Verify DooD 1:1 workdir mount resolves ./Caddyfile and ./backend/storage to host paths (never /app/workdir).
+          rm -f "${workdir}/.env"
+          cp docker-compose.yml Caddyfile "${workdir}/"
+          cat > "${workdir}/.env" <<'ENVEOF'
+          DB_PASSWORD=ci_smoke_db_password_123456
+          REDIS_PASSWORD=ci_smoke_redis_password_123456
+          JWT_SECRET=ci_smoke_jwt_secret_minimum_32_characters_long
+          ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+          ENVEOF
+          chmod 600 "${workdir}/.env"
+
+          docker run --rm \
+            --entrypoint docker \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e OX40_WORKDIR="${workdir}" \
+            -v "${workdir}:${workdir}" \
+            -w "${workdir}" \
+            0x40-cloud-ci/management:ci \
+            compose -p 0x40-cloud --project-directory "${workdir}" config -q
+
+          resolved_cfg="$(docker run --rm \
+            --entrypoint docker \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e OX40_WORKDIR="${workdir}" \
+            -v "${workdir}:${workdir}" \
+            -w "${workdir}" \
+            0x40-cloud-ci/management:ci \
+            compose -p 0x40-cloud --project-directory "${workdir}" config)"
+          printf '%s\n' "$resolved_cfg" | grep -Fq "source: ${workdir}/Caddyfile"
+          printf '%s\n' "$resolved_cfg" | grep -Fq "source: ${workdir}/backend/storage"
+          ! printf '%s\n' "$resolved_cfg" | grep -Fq "/app/workdir"
+
+      - name: Hardened HTTP + .mjs cache smoke test (frontend)
         if: matrix.component == 'frontend'
         run: |
+          set -euo pipefail
+          cname="ci-frontend-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
@@ -383,19 +513,124 @@ jobs:
             --tmpfs /var/run:rw,noexec,nosuid,nodev,size=4m \
             0x40-cloud-ci/frontend:ci nginx -t
 
-      - name: Hardened smoke test (backend)
-        if: matrix.component == 'backend'
-        run: |
-          docker run --rm \
-            --entrypoint /bin/sh \
-            --user 1000:1000 \
+          docker run -d --name "$cname" \
             --read-only \
             --cap-drop=ALL \
             --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m \
+            --tmpfs /var/run:rw,noexec,nosuid,nodev,size=4m \
+            -p 127.0.0.1:18082:8080 \
+            0x40-cloud-ci/frontend:ci
+
+          ready=0
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18082/ >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Frontend container failed GET / check" >&2
+            exit 1
+          fi
+
+          root_hdrs="$(curl -fsSI http://127.0.0.1:18082/)"
+          echo "$root_hdrs"
+          printf '%s\n' "$root_hdrs" | head -n1 | grep -Eq ' 200 '
+
+          mjs_file="$(docker exec "$cname" sh -c 'ls /usr/share/nginx/html/assets/pdf.worker.min-*.mjs | head -n1')"
+          test -n "$mjs_file"
+          mjs_url="/assets/$(basename "$mjs_file")"
+          echo "Testing immutable cache headers for ${mjs_url}..."
+          mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082${mjs_url}")"
+          echo "$mjs_hdrs"
+          printf '%s\n' "$mjs_hdrs" | head -n1 | grep -Eq ' 200 '
+          cc_lines="$(printf '%s\n' "$mjs_hdrs" | grep -i '^cache-control:')"
+          printf '%s\n' "$cc_lines" | grep -qi 'public'
+          printf '%s\n' "$cc_lines" | grep -qi 'max-age=31536000'
+          printf '%s\n' "$cc_lines" | grep -qi 'immutable'
+          ! printf '%s\n' "$cc_lines" | grep -qi 'no-cache'
+
+      - name: Hardened Phase-1 su-exec smoke test (backend)
+        if: matrix.component == 'backend'
+        run: |
+          set -euo pipefail
+          storage_dir="$(mktemp -d)"
+          upload_dir="$(mktemp -d)"
+          chmod 700 "$storage_dir" "$upload_dir"
+          cname="ci-backend-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            docker run --rm --entrypoint chown -v "${storage_dir}:/app/storage" -v "${upload_dir}:/tmp/0x40-uploads" 0x40-cloud-ci/backend:ci -R "$(id -u):$(id -g)" /app/storage /tmp/0x40-uploads >/dev/null 2>&1 || true
+            rm -rf "$storage_dir" "$upload_dir"
+          }
+          trap cleanup EXIT
+
+          # Launch backend WITHOUT overriding --entrypoint under exact docker-compose.yml hardening profile.
+          docker run -d --name "$cname" \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
-            0x40-cloud-ci/backend:ci -c '
-              set -e
-              test -x /app/server
-              test -x /app/entrypoint.sh
-              test "$TMPDIR" = "/tmp/0x40-uploads"
-            '
+            -p 127.0.0.1:18081:8080 \
+            -v "${storage_dir}:/app/storage" \
+            -v "${upload_dir}:/tmp/0x40-uploads" \
+            -e PUID=1000 \
+            -e PGID=1000 \
+            -e ENV=production \
+            -e PORT=8080 \
+            -e DB_DRIVER=sqlite \
+            -e DB_SQLITE_PATH=/app/storage/ci-smoke.db \
+            -e CACHE_DRIVER=memory \
+            -e REDIS_HOST= \
+            -e STORAGE_BACKEND=local \
+            -e STORAGE_PATH=/app/storage \
+            -e TEMP_UPLOAD_DIR=/tmp/0x40-uploads \
+            -e JWT_SECRET=ci_smoke_jwt_secret_high_entropy_0123456789abcdef \
+            -e ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            -e ALLOWED_ORIGINS=http://127.0.0.1:18081 \
+            0x40-cloud-ci/backend:ci
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Backend container failed /health check" >&2
+            exit 1
+          fi
+
+          health_json="$(curl -fsS http://127.0.0.1:18081/health)"
+          echo "$health_json"
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.9.0"' >/dev/null
+
+          readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
+          echo "$readyz_json"
+          printf '%s' "$readyz_json" | jq -e '.status == "ready"' >/dev/null
+
+          docker exec --user 1000:1000 "$cname" sh -c '
+            set -e
+            uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
+            gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
+            echo "Backend PID 1 uid:gid=${uid}:${gid}"
+            [ "$uid" = "1000" ]
+            [ "$gid" = "1000" ]
+            tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/tmp/0x40-uploads"
+            test -d /tmp/0x40-uploads
+            [ "$(stat -c "%u:%g" /app/storage)" = "1000:1000" ]
+            [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
+          '

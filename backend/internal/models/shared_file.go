@@ -29,7 +29,7 @@ type SharedFile struct {
 	SenderNote    string     `gorm:"size:500;default:''" json:"sender_note,omitempty"`
 	Downloads     int        `gorm:"not null;default:0" json:"downloads"`
 	Limit         *int       `json:"limit"`      // nil means unlimited
-	ExpiresAt     *time.Time `json:"expires_at"` // nil means never expires
+	ExpiresAt     *time.Time `gorm:"index" json:"expires_at"` // nil means never expires
 
 	IsZK        bool   `gorm:"column:is_zk;not null;default:false" json:"is_zk"`
 	ZKObjectKey string `gorm:"column:zk_object_key;size:512;default:'';uniqueIndex:idx_shared_files_zk_object_key,where:zk_object_key != ''" json:"zk_object_key,omitempty"`

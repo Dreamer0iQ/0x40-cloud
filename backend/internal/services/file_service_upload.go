@@ -16,6 +16,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/exif"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
@@ -337,6 +338,56 @@ func (s *FileService) storeFromReaderWithOptions(
 	applyEXIFToFile(fileModel, exifMeta)
 
 	if err := repo.Create(fileModel); err != nil {
+		if isUniqueConstraintError(err) {
+			if opts.CreateVersionOnOverwrite {
+				existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
+				if findErr == nil && existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
+					if versionRepo != nil && maxVersions > 0 {
+						return s.applyVersionedOverwrite(
+							ctx,
+							versionRepo,
+							existing,
+							objectKey,
+							encRes.sha256,
+							mimeType,
+							size,
+							encRes.encSize,
+							encRes.compressed,
+							exifMeta,
+							maxVersions,
+							true,
+						)
+					}
+					if repErr := s.replaceActiveFilesAndCreate(ctx, repo, userID, []models.File{*existing}, fileModel); repErr != nil {
+						s.headerCache.Delete(objectKey)
+						_ = s.storageBackend.Delete(context.Background(), objectKey)
+						return nil, fmt.Errorf("failed to replace existing file metadata: %w", repErr)
+					}
+					s.triggerThumbnailGeneration(ctx, fileModel)
+					return fileModel, nil
+				}
+				if pl, ok := repo.(pointLookupFileRepo); ok {
+					if matches, mErr := pl.FindActiveByDirAndName(ctx, userID, cleanPath, cleanName); mErr == nil {
+						for _, m := range matches {
+							if m.MimeType == "inode/directory" {
+								s.headerCache.Delete(objectKey)
+								_ = s.storageBackend.Delete(context.Background(), objectKey)
+								return nil, fmt.Errorf("%w: folder %q already exists at %q", ErrFolderExists, cleanName, cleanPath)
+							}
+						}
+					}
+				}
+			}
+			// Non-overwriting uploads (Drop-Box, Copy, or collision with an offline E2EE file)
+			// must never overwrite the existing record; disambiguate filename cleanly.
+			if retryErr := s.createWithCollisionSafeName(repo, fileModel); retryErr != nil {
+				s.headerCache.Delete(objectKey)
+				_ = s.storageBackend.Delete(context.Background(), objectKey)
+				return nil, fmt.Errorf("failed to save file metadata: %w", retryErr)
+			}
+			s.triggerThumbnailGeneration(ctx, fileModel)
+			return fileModel, nil
+		}
 		s.headerCache.Delete(objectKey)
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save file metadata: %w", err)
@@ -473,7 +524,15 @@ func (s *FileService) StorePQFromReader(
 		PQKeyFingerprint: recipientPub.Fingerprint(),
 	}
 
-	if err := s.repoFor(ctx).Create(fileModel); err != nil {
+	repo := s.repoFor(ctx)
+	if err := repo.Create(fileModel); err != nil {
+		if isUniqueConstraintError(err) {
+			if retryErr := s.createWithCollisionSafeName(repo, fileModel); retryErr == nil {
+				return fileModel, nil
+			} else {
+				err = retryErr
+			}
+		}
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save post-quantum file metadata: %w", err)
 	}
@@ -683,14 +742,34 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 	applyEXIFToFile(fileModel, exifMeta)
 
-	if err := repo.Create(fileModel); err != nil {
+	if err := s.replaceActiveFilesAndCreate(ctx, repo, userID, existingFiles, fileModel); err != nil {
+		if isUniqueConstraintError(err) {
+			if existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName); findErr == nil && existing != nil {
+				if versionRepo != nil && maxVersions > 0 && !existing.IsE2EE && existing.ObjectKey != "" {
+					return s.applyVersionedOverwrite(
+						ctx,
+						versionRepo,
+						existing,
+						objectKey,
+						encRes.sha256,
+						mimeType,
+						size,
+						encRes.encSize,
+						encRes.compressed,
+						exifMeta,
+						maxVersions,
+						false,
+					)
+				}
+				if repErr := s.replaceActiveFilesAndCreate(ctx, repo, userID, []models.File{*existing}, fileModel); repErr == nil {
+					s.triggerAsyncThumbnailGeneration(fileModel)
+					return fileModel, nil
+				}
+			}
+		}
 		s.headerCache.Delete(objectKey)
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save file metadata: %w", err)
-	}
-
-	if len(existingFiles) > 0 {
-		s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
 	}
 
 	s.triggerAsyncThumbnailGeneration(fileModel)
@@ -698,9 +777,110 @@ func (s *FileService) ReplaceOrUploadStream(
 	return fileModel, nil
 }
 
+func collisionSafeCandidate(originalName string, attempt int) string {
+	ext := filepath.Ext(originalName)
+	stem := strings.TrimSuffix(originalName, ext)
+	if stem == "" {
+		stem = originalName
+		ext = ""
+	}
+	if attempt == 1 {
+		return fmt.Sprintf("%s (copy)%s", stem, ext)
+	}
+	if attempt <= 16 {
+		return fmt.Sprintf("%s (copy %d)%s", stem, attempt, ext)
+	}
+	return fmt.Sprintf("%s (%s)%s", stem, uuid.NewString()[:8], ext)
+}
+
+func (s *FileService) createWithCollisionSafeName(repo fileRepositoryStore, fileModel *models.File) error {
+	baseName := fileModel.OriginalName
+	var lastErr error
+	for attempt := 1; attempt <= 20; attempt++ {
+		fileModel.OriginalName = collisionSafeCandidate(baseName, attempt)
+		err := repo.Create(fileModel)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !isUniqueConstraintError(err) {
+			return err
+		}
+	}
+	return lastErr
+}
+
+// replaceActiveFilesAndCreate atomically deletes existingFiles (along with their
+// versions/shares/stars) and inserts fileModel inside a single DB transaction when
+// backed by GORM so the partial UNIQUE index idx_files_user_vpath_name_active is
+// satisfied without a conflict window, removing physical keys only after commit.
+func (s *FileService) replaceActiveFilesAndCreate(
+	ctx context.Context,
+	repo fileRepositoryStore,
+	userID uint,
+	existingFiles []models.File,
+	fileModel *models.File,
+) error {
+	if len(existingFiles) == 0 {
+		return repo.Create(fileModel)
+	}
+	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
+		db := prov.DB()
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
+		ids := make([]uuid.UUID, 0, len(existingFiles))
+		for _, f := range existingFiles {
+			ids = append(ids, f.ID)
+		}
+		var replacedKeys []string
+		err := db.Transaction(func(tx *gorm.DB) error {
+			txRepo := repositories.NewFileRepository(tx)
+			_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, ids)
+			if delErr != nil {
+				return delErr
+			}
+			replacedKeys = keys
+			return txRepo.Create(fileModel)
+		})
+		if err != nil {
+			return err
+		}
+		if len(replacedKeys) > 0 {
+			s.deleteStorageKeys(context.Background(), replacedKeys)
+		}
+		return nil
+	}
+
+	if err := repo.Create(fileModel); err != nil {
+		return err
+	}
+	s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
+	return nil
+}
+
 func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files []models.File) {
-	versionRepo := s.versionRepoFor(ctx)
+	if len(files) == 0 {
+		return
+	}
 	repo := s.repoFor(ctx)
+	if atomicRepo, ok := repo.(atomicPermanentDeleter); ok {
+		byUser := make(map[uint][]uuid.UUID)
+		for _, f := range files {
+			byUser[f.UserID] = append(byUser[f.UserID], f.ID)
+		}
+		for uid, ids := range byUser {
+			_, keys, err := atomicRepo.DeletePermanentlyWithVersions(ctx, uid, ids)
+			if err != nil {
+				log.Printf("Warning: failed to atomically remove replaced file records for user %d: %v", uid, err)
+				continue
+			}
+			s.deleteStorageKeys(ctx, keys)
+		}
+		return
+	}
+
+	versionRepo := s.versionRepoFor(ctx)
 	replaced := make([]models.File, 0, len(files))
 	var replacedVersions []models.FileVersion
 	for _, oldFile := range files {

@@ -162,34 +162,42 @@ func RunMigrations(db *gorm.DB) error {
 }
 
 // ensureDatabaseIndexes idempotently creates partial and expression indexes that GORM tags
-// cannot represent portably (PostgreSQL COLLATE "C" prefix scans, O(1) active point lookups,
-// media timeline cursor ordering, and partial thumbnail-key lookups) and prunes redundant
-// single-column indexes that are strictly covered by composite/expression indexes.
+// cannot represent portably (PostgreSQL COLLATE "C" prefix scans, unique active-path
+// enforcement, case-insensitive user email lookup, media timeline cursor ordering, and
+// partial thumbnail-key lookups) and prunes legacy redundant single-column indexes.
 func ensureDatabaseIndexes(db *gorm.DB) error {
 	if db == nil || db.Dialector == nil {
 		return nil
 	}
 
+	dialect := db.Dialector.Name()
+	if err := upgradeLegacyNonUniqueActivePathIndex(db, dialect); err != nil {
+		return err
+	}
+
 	var stmts []string
-	switch db.Dialector.Name() {
+	switch dialect {
 	case "postgres":
 		stmts = []string{
 			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_c ON files (user_id, virtual_path COLLATE "C") WHERE deleted_at IS NULL`,
-			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
+			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
 		}
 	case "sqlite":
 		stmts = []string{
-			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
+			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
 		}
 	}
 
-	// Prune redundant single-column indexes whose queries are covered by composite/expression indexes.
+	// Prune legacy redundant single-column indexes left behind by pre-v2.9.0 deployments
+	// (model tags no longer declare them, so AutoMigrate will never recreate them).
 	redundantDrops := []string{
 		`DROP INDEX IF EXISTS idx_files_user_id`,
 		`DROP INDEX IF EXISTS idx_files_virtual_path`,
@@ -204,6 +212,47 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 	for _, stmt := range stmts {
 		if err := db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("exec %q: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+// upgradeLegacyNonUniqueActivePathIndex drops an existing non-unique
+// idx_files_user_vpath_name_active index from pre-v2.9.0 deployments so
+// CREATE UNIQUE INDEX IF NOT EXISTS can replace it without touching already-unique indexes.
+func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) error {
+	switch dialect {
+	case "postgres":
+		var row struct {
+			Found    bool `gorm:"column:found"`
+			IsUnique bool `gorm:"column:is_unique"`
+		}
+		if err := db.Raw(`
+			SELECT true AS found, ix.indisunique AS is_unique
+			FROM pg_index ix
+			JOIN pg_class i ON i.oid = ix.indexrelid
+			JOIN pg_namespace n ON n.oid = i.relnamespace
+			WHERE n.nspname = current_schema() AND i.relname = 'idx_files_user_vpath_name_active'
+			LIMIT 1
+		`).Scan(&row).Error; err != nil {
+			return fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+		}
+		if row.Found && !row.IsUnique {
+			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
+				return fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+			}
+		}
+	case "sqlite":
+		var row struct {
+			SQL string `gorm:"column:sql"`
+		}
+		if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_user_vpath_name_active' LIMIT 1`).Scan(&row).Error; err != nil {
+			return fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+		}
+		if row.SQL != "" && !strings.Contains(strings.ToUpper(row.SQL), "UNIQUE") {
+			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
+				return fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+			}
 		}
 	}
 	return nil

@@ -5,16 +5,20 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -319,64 +323,187 @@ func (w *failingMidStreamWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestShareService_BurnAfterReadIgnoresRangeAndMidStreamFailurePreservesShare(t *testing.T) {
+func TestShareService_BurnAfterReadFirstByteBurnAndLeaseHardening(t *testing.T) {
 	ctx := context.Background()
 	db, faulty, _, shareSvc, user := setupTestShareEnv(t, "share-burn-p0-secret")
+	shareSvc.SetDB(db)
 	shareRepo := repositories.NewSharedFileRepository(db)
 
-	zkPlain := bytes.Repeat([]byte("zero-knowledge-burn-after-read-payload-"), 64) // ~2.5 KiB
-	zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
-	zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
-	if err != nil {
-		t.Fatalf("EncryptZKBytes: %v", err)
-	}
-	zkFH := makeMultipartFileHeader(t, "burn-zk.bin", zkCT)
-	zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, zkFH, "burn-zk.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
-		BurnAfterRead: true,
-	})
-	if err != nil {
-		t.Fatalf("CreateZKShare(burn): %v", err)
+	createBurnZK := func(name string) (*models.SharedFile, []byte) {
+		t.Helper()
+		zkPlain := bytes.Repeat([]byte("zero-knowledge-burn-after-read-payload-"), 64) // ~2.5 KiB
+		zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+		zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+		if err != nil {
+			t.Fatalf("EncryptZKBytes: %v", err)
+		}
+		zkFH := makeMultipartFileHeader(t, name, zkCT)
+		sh, err := shareSvc.CreateZKShare(ctx, user.ID, zkFH, name, "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateZKShare(burn): %v", err)
+		}
+		return sh, zkCT
 	}
 
-	// 1. Mid-stream write failure MUST NOT burn the share, consume its download slot,
-	// or delete the ZK ciphertext blob so the user can retry cleanly.
+	// 1. P1-1: Mid-stream client write error AFTER >0 bytes MUST STILL burn the share,
+	// delete the ZK ciphertext blob, and consume the download slot (closing the disconnect bypass).
+	zkShare1, _ := createBurnZK("burn-zk-midstream.bin")
+	notifier := &captureNotifier{}
+	shareSvc.SetNotifier(notifier)
+
 	failW := &failingMidStreamWriter{limit: 32}
-	err = shareSvc.StreamPublicShare(ctx, zkShare.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, failW)
+	err := shareSvc.StreamPublicShare(ctx, zkShare1.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, failW)
 	if err == nil {
 		t.Fatalf("expected StreamPublicShare to return mid-stream writer error")
 	}
-	stillThere, err := shareRepo.GetByToken(zkShare.Token)
-	if err != nil || stillThere == nil || stillThere.Downloads != 0 {
-		t.Fatalf("mid-stream write failure damaged burn-after-read share: share=%+v err=%v", stillThere, err)
+	if failW.written != 32 {
+		t.Fatalf("expected 32 bytes written before disconnect, got %d", failW.written)
 	}
-	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
-		t.Fatalf("mid-stream write failure deleted ZK ciphertext blob: %v", statErr)
+	if _, err := shareRepo.GetByToken(zkShare1.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("mid-stream disconnect after 32 bytes MUST burn share, got err=%v", err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare1.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+		t.Fatalf("mid-stream disconnect after 32 bytes MUST delete ZK blob, got err=%v", statErr)
+	}
+	alerts := notifier.list()
+	if len(alerts) != 2 || alerts[0].event != "share.download" || alerts[1].event != "share.burned" {
+		t.Fatalf("expected [share.download, share.burned] on mid-stream burn, got %+v", alerts)
 	}
 
-	// 2. Concurrent burn-after-read download lease rejects overlapping callers and releases cleanly.
-	release, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare.Token)
+	// 2. Passing a partial ByteRange on a Burn-After-Read share MUST be completely ignored
+	// (full body streamed), and concurrent burn lease rejects overlapping callers.
+	zkShare2, zkCT2 := createBurnZK("burn-zk-full.bin")
+	release, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare2.Token)
 	if err != nil {
 		t.Fatalf("AcquireBurnDownloadLease(#1): %v", err)
 	}
-	if _, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare.Token); !errors.Is(err, ErrShareBurnInProgress) {
+	if _, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare2.Token); !errors.Is(err, ErrShareBurnInProgress) {
 		t.Fatalf("expected ErrShareBurnInProgress while lease held, got %v", err)
 	}
 	release()
 
-	// 3. Passing a partial ByteRange on a Burn-After-Read share MUST be completely ignored
-	// (full body streamed), and only AFTER full write succeeds is the share burned & ZK blob deleted!
 	var out bytes.Buffer
-	if err := shareSvc.StreamPublicShare(ctx, zkShare.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, &out); err != nil {
-		t.Fatalf("StreamPublicShare(retry with partial range): %v", err)
+	if err := shareSvc.StreamPublicShare(ctx, zkShare2.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, &out); err != nil {
+		t.Fatalf("StreamPublicShare(partial range ignored): %v", err)
 	}
-	if !bytes.Equal(out.Bytes(), zkCT) {
-		t.Fatalf("expected full %d-byte ZK ciphertext despite partial byteRange, got %d bytes", len(zkCT), out.Len())
+	if !bytes.Equal(out.Bytes(), zkCT2) {
+		t.Fatalf("expected full %d-byte ZK ciphertext despite partial byteRange, got %d bytes", len(zkCT2), out.Len())
 	}
-	if _, err := shareRepo.GetByToken(zkShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
-		t.Fatalf("expected burn-after-read share to be burned after successful full-body stream, got err=%v", err)
+	if _, err := shareRepo.GetByToken(zkShare2.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected burn-after-read share to be burned after full-body stream, got err=%v", err)
 	}
-	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+	if _, statErr := faulty.Stat(ctx, zkShare2.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
 		t.Fatalf("expected ZK ciphertext blob to be deleted after successful burn, got %v", statErr)
 	}
 }
+
+func TestShareService_BurnLeaseRedisFailClosedHeartbeatAndSingleWinner(t *testing.T) {
+	ctx := context.Background()
+	db, _, fileSvc, shareSvc, user := setupTestShareEnv(t, "share-burn-redis-secret")
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	shareSvc.SetDB(db)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	shareSvc.SetRedisClient(rdb)
+	shareSvc.SetBurnDownloadLeaseTTL(120 * time.Millisecond)
+
+	// 1. Background lease-TTL heartbeat renews the Redis lease via Lua fencing-token check
+	// and never extends a foreign token.
+	const tok = "burn-heartbeat-token"
+	release, err := shareSvc.AcquireBurnDownloadLease(ctx, tok)
+	if err != nil {
+		t.Fatalf("AcquireBurnDownloadLease: %v", err)
+	}
+
+	leaseKey := burnDownloadLeasePrefix + tok
+	origToken, err := mr.Get(leaseKey)
+	if err != nil || origToken == "" {
+		t.Fatalf("expected active burn lease key in Redis, got=%q err=%v", origToken, err)
+	}
+
+	// Fast-forward 90ms (leaving ~30ms of 120ms TTL) and confirm heartbeat renews TTL back near 120ms.
+	mr.FastForward(90 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	renewed := false
+	for time.Now().Before(deadline) {
+		if ttl := mr.TTL(leaseKey); ttl >= 80*time.Millisecond {
+			renewed = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !renewed {
+		t.Fatalf("expected burn lease heartbeat to renew %s TTL, got ttl=%v", leaseKey, mr.TTL(leaseKey))
+	}
+
+	// Foreign fencing token protection: heartbeat must NOT renew a stolen token's TTL.
+	if err := mr.Set(leaseKey, "foreign-burn-replica"); err != nil {
+		t.Fatalf("mr.Set foreign: %v", err)
+	}
+	mr.SetTTL(leaseKey, 25*time.Millisecond)
+	time.Sleep(90 * time.Millisecond)
+	if ttl := mr.TTL(leaseKey); ttl > 25*time.Millisecond {
+		t.Fatalf("burnDownloadLeaseRenewScript extended foreign fencing token! ttl=%v", ttl)
+	}
+	// Restore original token and verify release() stops heartbeat and removes key cleanly.
+	if err := mr.Set(leaseKey, origToken); err != nil {
+		t.Fatalf("mr.Set restore: %v", err)
+	}
+	mr.SetTTL(leaseKey, 120*time.Millisecond)
+	release()
+	if mr.Exists(leaseKey) {
+		t.Fatalf("expected release() to delete Redis lease key %s", leaseKey)
+	}
+
+	// 2. Redis outage MUST fail closed with ErrShareBurnUnavailable (never degrade to local-only lock!).
+	mr.Close()
+	if _, err := shareSvc.AcquireBurnDownloadLease(ctx, "tok-redis-down"); !errors.Is(err, ErrShareBurnUnavailable) {
+		t.Fatalf("AcquireBurnDownloadLease during Redis outage: got %v, want ErrShareBurnUnavailable", err)
+	}
+
+	// 3. Atomic single-winner BurnIfRequired: 8 concurrent callers fire share.burned strictly ONCE!
+	fh := makeMultipartFileHeader(t, "single-winner.txt", []byte("one-winner-only"))
+	uploaded, err := fileSvc.UploadFile(ctx, user.ID, fh)
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare(burn): %v", err)
+	}
+
+	notifier := &captureNotifier{}
+	shareSvc.SetNotifier(notifier)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = shareSvc.BurnIfRequired(burnShare.Token)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	burnedCount := 0
+	for _, a := range notifier.list() {
+		if a.event == "share.burned" {
+			burnedCount++
+		}
+	}
+	if burnedCount != 1 {
+		t.Fatalf("expected strictly 1 share.burned notification across 8 concurrent BurnIfRequired calls, got %d", burnedCount)
+	}
+}
+
 

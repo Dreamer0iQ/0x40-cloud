@@ -119,7 +119,7 @@ func RegisterRoutesWithFS(r *gin.Engine, spaFS fs.FS) {
 				cacheControl = "public, max-age=31536000, immutable"
 			case clean == "index.html":
 				cacheControl = "no-cache"
-			case clean == "0x40-crypto.wasm" || clean == "wasm_exec.js" || clean == "wasm-worker.js" || clean == "theme-init.js":
+			case clean == "0x40-crypto.wasm" || clean == "wasm_exec.js" || clean == "theme-init.js":
 				cacheControl = "public, max-age=0, must-revalidate"
 			}
 			if serveStaticFile(c, spaFS, clean, cacheControl) {

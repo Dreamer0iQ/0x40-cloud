@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -483,11 +484,22 @@ func (w *davWriteFile) recordErr(err error) {
 	}
 }
 
+func estimatedBilledEncryptedSize(plaintextSize int64) int64 {
+	if plaintextSize < 0 {
+		return 0
+	}
+	encSize := crypto.EncryptedSize(plaintextSize, crypto.DefaultChunkSize)
+	if encSize > plaintextSize {
+		return encSize
+	}
+	return plaintextSize
+}
+
 func (w *davWriteFile) checkLimits(newSize int64) error {
 	if w.hasMaxFileSize && newSize > w.maxFileSize {
 		return services.ErrFileTooLarge
 	}
-	if w.hasMaxQuota && newSize > w.maxQuotaBytes {
+	if w.hasMaxQuota && estimatedBilledEncryptedSize(newSize) > w.maxQuotaBytes {
 		return services.ErrQuotaExceeded
 	}
 	return nil

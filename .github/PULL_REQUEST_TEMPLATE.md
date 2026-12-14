@@ -28,5 +28,5 @@ Closes #
 - [ ] **Management TUI (`management/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, `go build ./...`
 - [ ] **Frontend (`frontend/vite-project/`)**: `npm audit --audit-level=moderate`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, `npm run build`
 - [ ] **Scripts & Compose**: `bash -n install.sh`, `sh -n backend/entrypoint.sh`, `sh -n backend/entrypoint-aio.sh`, `shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh`, and `docker compose config -q` across production, dev, and AIO Compose files
-- [ ] **CI Gates**: Verified PostgreSQL 16 + Redis 7 integration tests, hardened container smoke tests, and Trivy image CVE scan pass on the PR
+- [ ] **CI Gates**: Verified live PostgreSQL 16 + live Redis 7 (`TEST_REDIS_ADDR`) integration tests, 2s fuzz smoke check, Phase-1 `root` → `su-exec` privilege-drop smoke tests (`aio` & `backend`), frontend HTTP + `.mjs` immutable cache smoke test, management DooD Compose verification, and Trivy image CVE scans pass on the PR
 - [ ] Documentation / `.env.example` / `CHANGELOG.md` updated where applicable
