@@ -326,3 +326,172 @@ func TestKeyRingOnDemandReloadAndNegativeCooldown(t *testing.T) {
 		t.Fatalf("expected 1 more reload after cooldown expiry, got %d", got)
 	}
 }
+
+func TestKeyRingPeriodicActiveRefreshAndSnapshot(t *testing.T) {
+	k0, err := GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK(0): %v", err)
+	}
+	k1, err := GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK(1): %v", err)
+	}
+	k2, err := GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK(2): %v", err)
+	}
+
+	ringB, err := NewKeyRing(0, k0)
+	if err != nil {
+		t.Fatalf("NewKeyRing(B): %v", err)
+	}
+
+	// Simulate shared DB store that Replica A rotates asynchronously.
+	var (
+		storeMu     sync.Mutex
+		remoteKeys  = map[uint32][]byte{0: k0}
+		remoteActID = uint32(0)
+		refreshOps  atomic.Int32
+		gateCh      chan struct{}
+		enteredCh   = make(chan struct{}, 1)
+	)
+
+	ringB.SetActiveRefreshFunc(func() error {
+		refreshOps.Add(1)
+		// Calling Active() / ActiveID() re-entrantly inside callback must NEVER deadlock!
+		_ = ringB.ActiveID()
+		_, _ = ringB.Active()
+
+		storeMu.Lock()
+		ch := gateCh
+		storeMu.Unlock()
+		if ch != nil {
+			select {
+			case enteredCh <- struct{}{}:
+			default:
+			}
+			<-ch
+		}
+
+		storeMu.Lock()
+		actID := remoteActID
+		copyKeys := make(map[uint32][]byte, len(remoteKeys))
+		for id, k := range remoteKeys {
+			copyKeys[id] = append([]byte(nil), k...)
+		}
+		storeMu.Unlock()
+
+		for id, k := range copyKeys {
+			if err := ringB.Add(id, k, id == actID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, 40*time.Millisecond)
+
+	// 1. Replica A rotates to KEK 1 -> Replica B's Active() refreshes and picks up KEK 1!
+	storeMu.Lock()
+	remoteKeys[1] = k1
+	remoteActID = 1
+	storeMu.Unlock()
+
+	if id, key := ringB.Active(); id != 1 || !bytes.Equal(key, k1) {
+		t.Fatalf("Active() = id %d, want 1 after peer rotation", id)
+	}
+	if got := refreshOps.Load(); got != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", got)
+	}
+
+	// 2. Repeated Active() and Snapshot() calls within the 40ms cooldown do NOT re-query the store.
+	storeMu.Lock()
+	remoteKeys[2] = k2
+	remoteActID = 2
+	storeMu.Unlock()
+
+	for range 10 {
+		if id, _ := ringB.Active(); id != 1 {
+			t.Fatalf("expected cooldown-cached active KEK 1, got %d", id)
+		}
+		if snap := ringB.Snapshot(); len(snap) != 2 {
+			t.Fatalf("expected cooldown-cached snapshot of 2 KEKs, got %d", len(snap))
+		}
+	}
+	if got := refreshOps.Load(); got != 1 {
+		t.Fatalf("expected 0 extra refreshes during cooldown, got %d total", got)
+	}
+
+	// 3. After cooldown elapses, concurrent Active()/Snapshot() calls trigger strictly ONE
+	// non-blocking single-flight refresh while peers immediately read the live ring.
+	time.Sleep(55 * time.Millisecond)
+	gate := make(chan struct{})
+	storeMu.Lock()
+	gateCh = gate
+	storeMu.Unlock()
+
+	doneFirst := make(chan map[uint32][]byte, 1)
+	go func() {
+		doneFirst <- ringB.Snapshot()
+	}()
+	<-enteredCh
+
+	// Concurrent callers must NOT block while refresh is in-flight!
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, k := ringB.Active()
+			if len(k) != 32 || (id != 1 && id != 2) {
+				t.Errorf("concurrent Active() returned unexpected id=%d len=%d", id, len(k))
+			}
+		}()
+	}
+	wg.Wait()
+
+	close(gate)
+	snap := <-doneFirst
+	if len(snap) != 3 || !bytes.Equal(snap[2], k2) {
+		t.Fatalf("Snapshot() after cooldown missing KEK 2: len=%d", len(snap))
+	}
+	if id, key := ringB.Active(); id != 2 || !bytes.Equal(key, k2) {
+		t.Fatalf("Active() after refresh = id %d, want 2", id)
+	}
+	if got := refreshOps.Load(); got != 2 {
+		t.Fatalf("expected strictly 1 single-flight refresh (total 2), got %d", got)
+	}
+}
+
+func TestDeriveDropBoxReceiptKey(t *testing.T) {
+	masterKey := mustRandomBytes(t, 32)
+	receiptKey, err := DeriveDropBoxReceiptKey(masterKey)
+	if err != nil {
+		t.Fatalf("DeriveDropBoxReceiptKey: %v", err)
+	}
+	if len(receiptKey) != 32 {
+		t.Fatalf("expected 32-byte receipt key, got %d", len(receiptKey))
+	}
+	viaSubkey, err := DeriveSubkey(masterKey, PurposeDropBoxReceipt)
+	if err != nil {
+		t.Fatalf("DeriveSubkey(PurposeDropBoxReceipt): %v", err)
+	}
+	if !bytes.Equal(receiptKey, viaSubkey) {
+		t.Fatalf("DeriveDropBoxReceiptKey does not match DeriveSubkey(masterKey, PurposeDropBoxReceipt)")
+	}
+	for _, otherPurpose := range []string{
+		PurposeFileKEK, PurposeTOTPSecret, PurposeBackupPepper,
+		PurposePATPepper, PurposeKEKWrap, PurposeAuditChain,
+		PurposeSettingsSecret, PurposeOIDCState, PurposePasskeyDummyID,
+	} {
+		other, err := DeriveSubkey(masterKey, otherPurpose)
+		if err != nil {
+			t.Fatalf("DeriveSubkey(%s): %v", otherPurpose, err)
+		}
+		if bytes.Equal(receiptKey, other) {
+			t.Fatalf("PurposeDropBoxReceipt collided with %s", otherPurpose)
+		}
+	}
+	if _, err := DeriveDropBoxReceiptKey(make([]byte, 16)); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for 16-byte master key, got %v", err)
+	}
+}
+

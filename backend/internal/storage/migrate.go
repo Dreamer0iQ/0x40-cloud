@@ -216,6 +216,16 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 			return
 		}
 
+		var preSHA string
+		_, dstSupportsChecksum := dst.(ChecksumProvider)
+		if dstSupportsChecksum {
+			if srcCP, ok := src.(ChecksumProvider); ok {
+				if sz, sha, hasSHA, statErr := srcCP.StatSHA256(ctx, obj.Key); statErr == nil && hasSHA && sha != "" && sz == obj.Size {
+					preSHA = sha
+				}
+			}
+		}
+
 		rc, srcSize, getErr := src.Get(ctx, obj.Key)
 		if getErr != nil {
 			failed.Add(1)
@@ -224,9 +234,43 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 			return
 		}
 
+		if dstSupportsChecksum && preSHA == "" {
+			if rs, ok := rc.(io.ReadSeeker); ok {
+				preHasher := sha256.New()
+				preN, preErr := io.Copy(preHasher, &ctxReader{ctx: ctx, r: rc})
+				if preErr != nil {
+					_ = rc.Close()
+					failed.Add(1)
+					recordErr(fmt.Errorf("pre-hash source %q: %w", obj.Key, preErr))
+					emitProgress(obj.Key, "failed", srcSize)
+					return
+				}
+				if preN != srcSize {
+					_ = rc.Close()
+					failed.Add(1)
+					recordErr(fmt.Errorf("pre-hash source %q: read %d bytes, expected %d", obj.Key, preN, srcSize))
+					emitProgress(obj.Key, "failed", srcSize)
+					return
+				}
+				if _, seekErr := rs.Seek(0, io.SeekStart); seekErr != nil {
+					_ = rc.Close()
+					failed.Add(1)
+					recordErr(fmt.Errorf("rewind source %q: %w", obj.Key, seekErr))
+					emitProgress(obj.Key, "failed", srcSize)
+					return
+				}
+				preSHA = hex.EncodeToString(preHasher.Sum(nil))
+			}
+		}
+
+		putCtx := ctx
+		if preSHA != "" {
+			putCtx = WithExpectedSHA256(ctx, preSHA)
+		}
+
 		srcHasher := sha256.New()
 		cr := &countingReader{r: io.TeeReader(rc, srcHasher)}
-		putErr := dst.Put(ctx, obj.Key, cr, srcSize)
+		putErr := dst.Put(putCtx, obj.Key, cr, srcSize)
 		closeErr := rc.Close()
 
 		if putErr != nil {
@@ -249,6 +293,12 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 		}
 
 		srcDigest := hex.EncodeToString(srcHasher.Sum(nil))
+		if preSHA != "" && srcDigest != preSHA {
+			failed.Add(1)
+			recordErr(fmt.Errorf("verify stream %q: source modified during migration (pre-hash %s, stream %s)", obj.Key, preSHA, srcDigest))
+			emitProgress(obj.Key, "failed", srcSize)
+			return
+		}
 		dstDigest, verifiedSize, verifyErr := resolveBackendObjectSHA256(ctx, dst, obj.Key)
 		if verifyErr != nil {
 			failed.Add(1)

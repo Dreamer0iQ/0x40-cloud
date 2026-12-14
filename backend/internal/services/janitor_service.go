@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -23,6 +25,28 @@ const (
 	defaultTempUploadDir     = "/tmp/0x40-uploads"
 	reservedSystemPrefix     = "_0x40/"
 	defaultJanitorBatchSize  = 500
+	defaultJanitorLeaseTTL   = 15 * time.Minute
+	janitorLeaseKey          = "janitor:run:lease"
+)
+
+var (
+	// ErrJanitorAlreadyRunning is returned when another replica already holds the
+	// distributed Redis lease for a live JanitorService.Run cycle.
+	ErrJanitorAlreadyRunning = errors.New("janitor: another run is already in progress")
+
+	janitorLeaseReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+	janitorLeaseRenewScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`)
 )
 
 // JanitorFileStore defines file repository operations required by JanitorService.
@@ -122,6 +146,8 @@ type JanitorService struct {
 	tokenStore        JanitorTokenStore
 	shareStore        JanitorShareStore
 	auditRecorder     AuditRecorder
+	redisClient       *redis.Client
+	leaseTTL          time.Duration
 	getRetentionDays  func() int
 	orphanGracePeriod time.Duration
 	tempUploadDir     string
@@ -188,6 +214,7 @@ func NewJanitorServiceWithStores(
 		versionStore:      versionStore,
 		sessionStore:      sessionStore,
 		tokenStore:        tokenStore,
+		leaseTTL:          defaultJanitorLeaseTTL,
 		getRetentionDays:  getRetentionDays,
 		orphanGracePeriod: orphanGracePeriod,
 		nowFunc:           time.Now,
@@ -196,10 +223,28 @@ func NewJanitorServiceWithStores(
 }
 
 // SetTempUploadDir configures the directory scanned for abandoned chunked upload sessions
-// older than 24 hours during live janitor runs.
+// and orphaned multipart spill files during janitor runs.
 func (s *JanitorService) SetTempUploadDir(dir string) {
 	s.mu.Lock()
 	s.tempUploadDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
+}
+
+// SetRedisClient attaches an optional Redis client so live JanitorService.Run cycles
+// acquire a distributed lease preventing overlapping runs across multiple replicas.
+func (s *JanitorService) SetRedisClient(client *redis.Client) {
+	s.mu.Lock()
+	s.redisClient = client
+	s.mu.Unlock()
+}
+
+// SetLeaseTTL overrides the distributed janitor Redis lease duration (used for tuning/testing).
+func (s *JanitorService) SetLeaseTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.leaseTTL = ttl
 	s.mu.Unlock()
 }
 
@@ -216,6 +261,28 @@ func (s *JanitorService) SetAuditRecorder(recorder AuditRecorder) {
 	s.mu.Lock()
 	s.auditRecorder = recorder
 	s.mu.Unlock()
+}
+
+// SweepOrphanedMultipartSpills removes regular (non-symlink) Go net/http multipart-*
+// temporary spill files in tempUploadDir whose age is >= maxAge (or all of them when
+// maxAge <= 0, intended for crash-recovery cleanup at server startup).
+func (s *JanitorService) SweepOrphanedMultipartSpills(maxAge time.Duration) (int, int64) {
+	s.mu.Lock()
+	dir := s.tempUploadDir
+	now := s.now().UTC()
+	s.mu.Unlock()
+	if dir == "" {
+		return 0, 0
+	}
+	count, bytes, _ := sweepMultipartSpills(context.Background(), dir, now, maxAge)
+	return count, bytes
+}
+
+func (s *JanitorService) effectiveLeaseTTL() time.Duration {
+	if s.leaseTTL > 0 {
+		return s.leaseTTL
+	}
+	return defaultJanitorLeaseTTL
 }
 
 func (s *JanitorService) now() time.Time {
@@ -403,6 +470,56 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if s.redisClient != nil && !dryRun {
+		leaseToken := uuid.NewString()
+		leaseTTL := s.effectiveLeaseTTL()
+		acquired, err := s.redisClient.SetNX(ctx, janitorLeaseKey, leaseToken, leaseTTL).Result()
+		if err != nil {
+			return nil, fmt.Errorf("janitor: acquire distributed lease: %w", err)
+		}
+		if !acquired {
+			return nil, ErrJanitorAlreadyRunning
+		}
+
+		hbCtx, hbCancel := context.WithCancel(context.Background())
+		hbDone := make(chan struct{})
+		hbInterval := leaseTTL / 3
+		if hbInterval < 10*time.Millisecond {
+			hbInterval = 10 * time.Millisecond
+		}
+		ttlMs := leaseTTL.Milliseconds()
+		if ttlMs < 1 {
+			ttlMs = 1
+		}
+		ttlMsArg := strconv.FormatInt(ttlMs, 10)
+		rc := s.redisClient
+		go func() {
+			defer close(hbDone)
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
+					_, renewErr := janitorLeaseRenewScript.Run(rCtx, rc, []string{janitorLeaseKey}, leaseToken, ttlMsArg).Result()
+					rCancel()
+					if renewErr != nil && hbCtx.Err() == nil {
+						log.Printf("Warning: failed to renew janitor distributed lease: %v", renewErr)
+					}
+				}
+			}
+		}()
+		defer func() {
+			hbCancel()
+			<-hbDone
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = janitorLeaseReleaseScript.Run(relCtx, rc, []string{janitorLeaseKey}, leaseToken).Result()
+			relCancel()
+		}()
+	}
 
 	startMono := time.Now()
 	now := s.now().UTC()
@@ -716,11 +833,21 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 		if err := ctx.Err(); err != nil {
 			return sweptCount, sweptBytes, err
 		}
-		// Never follow symlinks or remove non-session directories such as the WebDAV staging folder.
-		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+		// Never follow symlinks.
+		if entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := entry.Name()
+		if !entry.IsDir() {
+			// Sweep orphaned Go net/http multipart-* spill files older than defaultStaleUploadAge.
+			if strings.HasPrefix(name, "multipart-") {
+				if sz, removed := removeMultipartSpillIfEligible(filepath.Join(s.tempUploadDir, name), now, defaultStaleUploadAge); removed {
+					sweptCount++
+					sweptBytes += sz
+				}
+			}
+			continue
+		}
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
@@ -752,6 +879,59 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 	}
 
 	return sweptCount, sweptBytes, nil
+}
+
+func sweepMultipartSpills(ctx context.Context, dir string, now time.Time, maxAge time.Duration) (int, int64, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		log.Printf("Warning: janitor could not scan multipart spill dir %q: %v", dir, err)
+		return 0, 0, nil
+	}
+
+	var (
+		sweptCount int
+		sweptBytes int64
+	)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return sweptCount, sweptBytes, err
+		}
+		if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
+			continue
+		}
+		if !strings.HasPrefix(entry.Name(), "multipart-") {
+			continue
+		}
+		if sz, removed := removeMultipartSpillIfEligible(filepath.Join(dir, entry.Name()), now, maxAge); removed {
+			sweptCount++
+			sweptBytes += sz
+		}
+	}
+	return sweptCount, sweptBytes, nil
+}
+
+func removeMultipartSpillIfEligible(filePath string, now time.Time, maxAge time.Duration) (int64, bool) {
+	fi, statErr := os.Lstat(filePath)
+	if statErr != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return 0, false
+	}
+	if maxAge > 0 && now.Sub(fi.ModTime().UTC()) < maxAge {
+		return 0, false
+	}
+	size := fi.Size()
+	if err := os.Remove(filePath); err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("Warning: janitor failed to remove orphaned multipart spill file %q: %v", filePath, err)
+		}
+		return 0, false
+	}
+	if size < 0 {
+		size = 0
+	}
+	return size, true
 }
 
 // sweepStaleWebDAVFiles removes stale `dav-upload-*` temporary staging files older than 24h

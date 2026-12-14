@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { fileService } from '../../services/fileService';
 import { getPathParts, normalizePath } from '../../utils/pathUtils';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
@@ -66,6 +66,7 @@ export function MoveCopyModal({
   const modalRef = useRef<HTMLDivElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
+  const treeId = useId();
 
   const loadFolderChildren = useCallback(async (path: string, generation: number) => {
     const normalized = normalizePath(path);
@@ -233,6 +234,7 @@ export function MoveCopyModal({
 
     const isExpanded = expandedPaths.has(node.path);
     const loadedChildren = childrenMap[node.path];
+    const hasLoadedEmpty = loadedChildren !== undefined && loadedChildren.length === 0;
 
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
@@ -265,6 +267,7 @@ export function MoveCopyModal({
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       e.stopPropagation();
+      if (hasLoadedEmpty) return;
       if (!isExpanded) {
         toggleExpand(node.path);
       } else if (loadedChildren && loadedChildren.length > 0) {
@@ -276,7 +279,7 @@ export function MoveCopyModal({
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       e.stopPropagation();
-      if (isExpanded) {
+      if (isExpanded && !hasLoadedEmpty) {
         toggleExpand(node.path);
       } else if (parentPath !== null) {
         focusTreePath(parentPath);
@@ -322,6 +325,7 @@ export function MoveCopyModal({
     node: FolderNode,
     depth: number,
     parentPath: string | null,
+    nodeIdSuffix: string,
     isRoot = false
   ) => {
     const isExpanded = expandedPaths.has(node.path);
@@ -331,13 +335,20 @@ export function MoveCopyModal({
     const isFocusable = activeFocusPath === node.path;
     const loadedChildren = childrenMap[node.path];
     const hasLoadedEmpty = loadedChildren !== undefined && loadedChildren.length === 0;
+    const hasVisibleChildren = Boolean(isExpanded && loadedChildren && loadedChildren.length > 0);
+    const labelId = `${treeId}-label-${nodeIdSuffix}`;
+    const currentId = `${treeId}-current-${nodeIdSuffix}`;
+    const groupId = `${treeId}-group-${nodeIdSuffix}`;
+
     return (
-      <Fragment key={node.path}>
+      <div key={node.path} role="none">
         <div
           role="treeitem"
           data-tree-path={node.path}
           tabIndex={isFocusable ? 0 : -1}
-          aria-expanded={isExpanded}
+          aria-labelledby={isCurrent ? `${labelId} ${currentId}` : labelId}
+          aria-expanded={hasLoadedEmpty ? undefined : isExpanded}
+          aria-owns={hasVisibleChildren ? groupId : undefined}
           aria-selected={isSelected}
           aria-level={depth + 1}
           className={styles.treeItem}
@@ -351,18 +362,26 @@ export function MoveCopyModal({
           <div
             className={`${styles.treeNodeRow} ${isSelected ? styles.selected : ''}`}
             style={{ paddingLeft: `${12 + depth * 18}px` }}
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               setSelectedPath(node.path);
               focusTreePath(node.path);
             }}
-            onDoubleClick={() => toggleExpand(node.path)}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              if (!hasLoadedEmpty) {
+                toggleExpand(node.path);
+              }
+            }}
           >
             <span
               className={styles.expandBtn}
               aria-hidden="true"
               onClick={(e) => {
                 e.stopPropagation();
-                toggleExpand(node.path);
+                if (!hasLoadedEmpty) {
+                  toggleExpand(node.path);
+                }
               }}
             >
               {isLoading ? (
@@ -377,7 +396,7 @@ export function MoveCopyModal({
                   strokeWidth="2.2"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  className={`${styles.chevron} ${isExpanded ? styles.expanded : ''} ${hasLoadedEmpty ? styles.chevronDim : ''}`}
+                  className={`${styles.chevron} ${isExpanded && !hasLoadedEmpty ? styles.expanded : ''} ${hasLoadedEmpty ? styles.chevronDim : ''}`}
                 >
                   <polyline points="9 18 15 12 9 6" />
                 </svg>
@@ -386,12 +405,23 @@ export function MoveCopyModal({
 
             <SolidFolderIcon />
 
-            <span className={styles.nodeLabel} title={node.path}>
+            <span id={labelId} className={styles.nodeLabel} title={node.path}>
               {node.name}
-              {isRoot && <span className={styles.rootHint}>(/)</span>}
+              {isRoot && (
+                <>
+                  {' '}
+                  <span className={styles.rootHint}>(/)</span>
+                </>
+              )}
             </span>
-
-            {isCurrent && <span className={styles.currentPill}>Current</span>}
+            {isCurrent && (
+              <>
+                {' '}
+                <span id={currentId} className={styles.currentPill}>
+                  Current
+                </span>
+              </>
+            )}
 
             {isSelected && (
               <span className={styles.selectedCheck} aria-hidden="true">
@@ -403,12 +433,14 @@ export function MoveCopyModal({
           </div>
         </div>
 
-        {isExpanded && loadedChildren && loadedChildren.length > 0 && (
-          <div role="group">
-            {loadedChildren.map((child) => renderNode(child, depth + 1, node.path, false))}
+        {hasVisibleChildren && loadedChildren && (
+          <div id={groupId} role="group">
+            {loadedChildren.map((child, idx) =>
+              renderNode(child, depth + 1, node.path, `${nodeIdSuffix}-${idx}`, false)
+            )}
           </div>
         )}
-      </Fragment>
+      </div>
     );
   };
 
@@ -476,7 +508,7 @@ export function MoveCopyModal({
           role="tree"
           aria-label="Destination folder tree"
         >
-          {renderNode(ROOT_NODE, 0, null, true)}
+          {renderNode(ROOT_NODE, 0, null, '0', true)}
         </div>
 
         {failedEntries.length > 0 && (

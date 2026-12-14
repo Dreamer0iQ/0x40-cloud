@@ -591,10 +591,10 @@ export default function FileList({
   );
 
   const openContextMenuAt = useCallback(
-    (item: FileMetadata, x: number, y: number) => {
+    (item: FileMetadata, x: number, y: number, triggerEl?: HTMLElement | null) => {
       const key = getItemKey(item);
       setFocusedKey(key);
-      setContextMenu({ item, x, y });
+      setContextMenu({ item, x, y, triggerEl });
     },
     [getItemKey]
   );
@@ -607,13 +607,13 @@ export default function FileList({
     if (renamingKey === getItemKey(item)) return;
     e.preventDefault();
     e.stopPropagation();
-    openContextMenuAt(item, e.clientX, e.clientY);
+    openContextMenuAt(item, e.clientX, e.clientY, e.currentTarget as HTMLElement);
   };
 
   const handleMoreButtonClick = (e: ReactMouseEvent<HTMLButtonElement>, item: FileMetadata) => {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
-    openContextMenuAt(item, rect.right - 210, rect.bottom + 6);
+    openContextMenuAt(item, rect.right - 210, rect.bottom + 6, e.currentTarget);
   };
 
   const handleMoveCopyConfirm = async (targetPath: string) => {
@@ -800,6 +800,12 @@ export default function FileList({
       void handleDropOnFolder(e, targetFolder),
   };
 
+  const selectedItems = allItems.filter((item) => hasValidId(item) && selectedIds.has(item.id));
+  const copyableSelectedIds = selectedItems
+    .filter((item) => !item.is_e2ee)
+    .map((item) => item.id);
+  const canBatchCopy = copyableSelectedIds.length > 0;
+
   return (
     <div
       ref={containerRef}
@@ -870,11 +876,16 @@ export default function FileList({
         selectedCount={selectedIds.size}
         totalSelectableCount={selectableIdList.length}
         allSelected={allSelected}
+        canCopy={canBatchCopy}
         batchLoading={batchLoading}
         onToggleSelectAll={selectAllItems}
         onBatchDownload={() => void handleBatchDownload()}
         onBatchMove={() => setMoveCopyState({ mode: 'move', ids: Array.from(selectedIds) })}
-        onBatchCopy={() => setMoveCopyState({ mode: 'copy', ids: Array.from(selectedIds) })}
+        onBatchCopy={() => {
+          if (copyableSelectedIds.length > 0) {
+            setMoveCopyState({ mode: 'copy', ids: copyableSelectedIds });
+          }
+        }}
         onBatchDelete={() => void handleBatchAction('delete')}
         onBatchRestore={() => void handleBatchAction('restore')}
         onBatchPermanentDelete={() => void handleBatchAction('permanent_delete')}

@@ -114,6 +114,9 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
       await screen.findByRole('heading', { name: /Downloaded — this link has now self-destructed/i })
     ).toBeInTheDocument();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ credentials: 'include' })
+    );
   });
 
   it('renders decrypted Zero-Knowledge PDF shares with lazy PdfViewer (zero sandboxed iframe) and passes axe', async () => {
@@ -201,6 +204,24 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
 
     const { unmount } = renderDownloadRoute('burn-abort');
     await user.click(await screen.findByRole('button', { name: /Download & Burn Link/i }));
+
+    await waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('aborts in-flight public share metadata load on unmount', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(shareService, 'getPublicShare').mockImplementation((_token, signal) => {
+      capturedSignal = signal;
+      return new Promise(() => {});
+    });
+
+    const { unmount } = renderDownloadRoute('slow-share');
 
     await waitFor(() => {
       expect(capturedSignal).toBeDefined();

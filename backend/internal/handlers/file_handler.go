@@ -78,6 +78,9 @@ func writeFileServiceError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrFileTooLarge),
 		errors.Is(err, services.ErrQuotaExceeded):
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrQuotaBusy):
+		c.Header("Retry-After", "1")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 	default:
 		// SEC-68: Log internal error server-side and never leak raw details to clients.
 		log.Printf("Internal file service error (%s %s): %v", c.Request.Method, c.FullPath(), err)

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.8.0"
+DEFAULT_IMAGE_TAG="v2.9.0"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
@@ -441,6 +441,7 @@ INSTALL_DIR="0x40-cloud"
 REPO_URL="https://github.com/Dreamer0iQ/0x40-cloud.git"
 
 print_header "Setting up Repository"
+FRESH_CLONE=0
 if [ -f "./docker-compose.yml" ] && [ -d "./management" ] && [ -f "./Caddyfile" ]; then
     print_info "Running inside existing 0x40-cloud directory."
 else
@@ -451,21 +452,34 @@ else
     if [ -d "$INSTALL_DIR" ]; then
         print_info "Directory $INSTALL_DIR already exists. Updating..."
         cd "$INSTALL_DIR" || exit 1
-        git fetch --tags origin || print_warn "git fetch failed; continuing with local copy."
-        if git rev-parse -q --verify "refs/tags/${DEFAULT_IMAGE_TAG}" >/dev/null 2>&1; then
-            git checkout -q "tags/${DEFAULT_IMAGE_TAG}" || print_warn "Could not checkout ${DEFAULT_IMAGE_TAG}; continuing with local copy."
-            print_success "Checked out release tag ${DEFAULT_IMAGE_TAG}."
+        if git fetch --tags origin; then
+            if git rev-parse -q --verify "refs/tags/${DEFAULT_IMAGE_TAG}" >/dev/null 2>&1; then
+                if git checkout -q "tags/${DEFAULT_IMAGE_TAG}"; then
+                    print_success "Checked out release tag ${DEFAULT_IMAGE_TAG}."
+                else
+                    print_warn "Could not checkout ${DEFAULT_IMAGE_TAG}; continuing with local copy."
+                fi
+            else
+                if git pull; then
+                    print_success "Updated successfully."
+                else
+                    print_warn "git pull failed; continuing with local copy."
+                fi
+            fi
         else
-            git pull || print_warn "git pull failed; continuing with local copy."
-            print_success "Updated successfully."
+            print_warn "git fetch failed; continuing with local copy."
         fi
     else
         print_info "Cloning repository..."
         git clone "$REPO_URL" "$INSTALL_DIR"
+        FRESH_CLONE=1
         cd "$INSTALL_DIR" || exit 1
         if git rev-parse -q --verify "refs/tags/${DEFAULT_IMAGE_TAG}" >/dev/null 2>&1; then
-            git checkout -q "tags/${DEFAULT_IMAGE_TAG}"
-            print_success "Cloned repository and checked out release tag ${DEFAULT_IMAGE_TAG}."
+            if git checkout -q "tags/${DEFAULT_IMAGE_TAG}"; then
+                print_success "Cloned repository and checked out release tag ${DEFAULT_IMAGE_TAG}."
+            else
+                print_warn "Could not checkout ${DEFAULT_IMAGE_TAG}; using default branch."
+            fi
         else
             print_warn "Release tag ${DEFAULT_IMAGE_TAG} not found yet; using default branch."
             print_success "Cloned successfully."
@@ -476,6 +490,11 @@ fi
 # Auto-detect non-root operator UID/GID (fallback to 1000 if plain root)
 HOST_OP_UID="$(detect_operator_uid)"
 HOST_OP_GID="$(detect_operator_gid)"
+
+# When run under sudo/root on a fresh clone, transfer ownership to the non-root operator
+if [ "$FRESH_CLONE" -eq 1 ] && [ "$(id -u)" -eq 0 ] && [ "$HOST_OP_UID" != "0" ]; then
+    chown -Rh "${HOST_OP_UID}:${HOST_OP_GID}" . 2>/dev/null || print_warn "Could not transfer ownership of cloned directory to ${HOST_OP_UID}:${HOST_OP_GID}."
+fi
 
 # 3. Interactive Configuration & .env Creation
 print_header "Configuration"
@@ -628,7 +647,8 @@ if [ ! -f ".env" ]; then
         print_success "Using local encrypted disk storage."
     fi
 
-    # Create .env atomically via mktemp under umask 077 (chmod 600) + mv
+    # Create .env atomically via mktemp under umask 077 (chmod 600) + chown + mv
+    ENV_FILE=".env"
     (
         umask 077
         tmp_env="$(mktemp ./.env.tmp.XXXXXX)"
@@ -661,7 +681,10 @@ if [ ! -f ".env" ]; then
         write_env_kv "$tmp_env" "MAX_VERSIONS_PER_FILE" "10"
         write_env_kv "$tmp_env" "DISABLE_REGISTRATION" "true"
         chmod 600 "$tmp_env"
-        mv -f "$tmp_env" .env
+        if [ "$(id -u)" -eq 0 ] && [ "$HOST_OP_UID" != "0" ]; then
+            chown "${HOST_OP_UID}:${HOST_OP_GID}" "$tmp_env"
+        fi
+        mv -f "$tmp_env" "$ENV_FILE"
         trap - EXIT
     )
     ENV_CREATED=1
@@ -674,11 +697,15 @@ if [ ! -f ".env" ]; then
     print_info "  DB_PASSWORD:    [generated 32-char secret]"
     print_info "  REDIS_PASSWORD: [generated 32-char secret]"
 else
+    ENV_FILE=".env"
     print_info ".env file already exists. Enforcing chmod 600..."
-    chmod 600 .env 2>/dev/null || run_privileged chmod 600 .env
+    chmod 600 "$ENV_FILE" 2>/dev/null || run_privileged chmod 600 "$ENV_FILE"
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$HOST_OP_UID" != "0" ] && [ "$(stat -c '%u' "$ENV_FILE" 2>/dev/null || echo '')" = "0" ]; then
+        chown "${HOST_OP_UID}:${HOST_OP_GID}" "$ENV_FILE"
+    fi
 
     # Read DOMAIN for summary output
-    EXISTING_DOMAIN="$(read_env_val .env DOMAIN)"
+    EXISTING_DOMAIN="$(read_env_val "$ENV_FILE" DOMAIN)"
     if [ -n "$EXISTING_DOMAIN" ]; then
         if [ "$EXISTING_DOMAIN" = ":80" ] || is_valid_domain "$EXISTING_DOMAIN"; then
             DOMAIN_CONFIGURED="$EXISTING_DOMAIN"
@@ -689,27 +716,27 @@ else
     fi
 
     # Security checks on existing .env
-    EXISTING_JWT="$(read_env_val .env JWT_SECRET)"
+    EXISTING_JWT="$(read_env_val "$ENV_FILE" JWT_SECRET)"
     if [ "${#EXISTING_JWT}" -lt 32 ] || [[ "${EXISTING_JWT,,}" == *change-this* ]] || [[ "${EXISTING_JWT,,}" == *must_change* ]] || [ "${EXISTING_JWT,,}" = "your-secret-key" ]; then
         print_error "SECURITY WARNING: Weak or missing JWT_SECRET detected!"
         print_warn "Run '0x40-cloud' -> 'Generate / Rotate Secrets' to fix this."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    EXISTING_ENC="$(read_env_val .env ENCRYPTION_KEY)"
+    EXISTING_ENC="$(read_env_val "$ENV_FILE" ENCRYPTION_KEY)"
     if ! is_valid_encryption_key "$EXISTING_ENC"; then
         print_error "SECURITY WARNING: Weak, missing, or non-256-bit ENCRYPTION_KEY detected!"
         print_warn "v2 requires a 64-char hex (32 raw bytes) or 32-byte base64 key (openssl rand -hex 32)."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    EXISTING_DB_PASS="$(read_env_val .env DB_PASSWORD)"
+    EXISTING_DB_PASS="$(read_env_val "$ENV_FILE" DB_PASSWORD)"
     if [ -z "$EXISTING_DB_PASS" ] || [ "$EXISTING_DB_PASS" = "postgres" ]; then
         print_warn "SECURITY WARNING: Default or empty DB_PASSWORD detected in .env."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    EXISTING_REDIS_PASS="$(read_env_val .env REDIS_PASSWORD)"
+    EXISTING_REDIS_PASS="$(read_env_val "$ENV_FILE" REDIS_PASSWORD)"
     if [ -z "$EXISTING_REDIS_PASS" ]; then
         print_warn "SECURITY WARNING: REDIS_PASSWORD is missing in .env (required in v2)."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
@@ -729,16 +756,24 @@ STORAGE_PUID="$(normalize_id "PUID" "${ENV_PUID:-$HOST_OP_UID}")"
 STORAGE_PGID="$(normalize_id "PGID" "${ENV_PGID:-$HOST_OP_GID}")"
 
 mkdir -p "$STORAGE_DIR"
+STORAGE_CHOWN_OK=1
 CURRENT_OWNER="$(stat -c '%u:%g' "$STORAGE_DIR" 2>/dev/null || echo '')"
 if [ "$CURRENT_OWNER" != "${STORAGE_PUID}:${STORAGE_PGID}" ]; then
-    run_privileged chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || true
+    if ! run_privileged chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null && \
+       ! chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null; then
+        STORAGE_CHOWN_OK=0
+    fi
 fi
 if [ "$(id -u)" = "$STORAGE_PUID" ]; then
     chmod 700 "$STORAGE_DIR" 2>/dev/null || run_privileged chmod 700 "$STORAGE_DIR"
 else
     run_privileged chmod 700 "$STORAGE_DIR"
 fi
-print_success "Storage directory ready (owner ${STORAGE_PUID}:${STORAGE_PGID}, mode 700)."
+if [ "$STORAGE_CHOWN_OK" -eq 1 ]; then
+    print_success "Storage directory ready (owner ${STORAGE_PUID}:${STORAGE_PGID}, mode 700)."
+else
+    print_warn "Could not set ownership of ${STORAGE_DIR} to ${STORAGE_PUID}:${STORAGE_PGID}; please verify permissions manually."
+fi
 
 # 5. Prepare Management TUI Image
 print_header "Preparing Management Interface"
@@ -802,6 +837,13 @@ fi
 ESCAPED_INSTALL_PATH="$(printf '%q' "${INSTALL_PATH}")"
 ESCAPED_DEFAULT_TAG="$(printf '%q' "${INSTALL_IMAGE_TAG}")"
 run_privileged mkdir -p /usr/local/bin
+WRAPPER_TMP="$(run_privileged mktemp /usr/local/bin/.0x40-cloud.tmp.XXXXXX)"
+cleanup_wrapper_tmp() {
+    if [ -n "${WRAPPER_TMP:-}" ]; then
+        run_privileged rm -f "$WRAPPER_TMP" 2>/dev/null || true
+    fi
+}
+trap cleanup_wrapper_tmp EXIT
 {
     printf '#!/bin/bash\n'
     printf 'set -euo pipefail\n'
@@ -841,6 +883,13 @@ elif [ -t 0 ]; then
     TTY_FLAGS=(-i)
 fi
 
+PROXY_FLAGS=()
+for _pvar in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+    if [ -n "${!_pvar:-}" ]; then
+        PROXY_FLAGS+=(-e "${_pvar}=${!_pvar}")
+    fi
+done
+
 exec "${DOCKER_CMD[@]}" run ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} --rm \
     --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE \
     --security-opt=no-new-privileges \
@@ -849,12 +898,18 @@ exec "${DOCKER_CMD[@]}" run ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} --rm \
     -e HOST_UID="${SUDO_UID:-$(id -u)}" \
     -e HOST_GID="${SUDO_GID:-$(id -g)}" \
     -e SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-}" \
+    -e OX40_WORKDIR="${INSTALL_PATH}" \
+    ${PROXY_FLAGS[@]+"${PROXY_FLAGS[@]}"} \
     -v /var/run/docker.sock:/var/run/docker.sock \
-    -v "${INSTALL_PATH}:/app/workdir" \
+    -v "${INSTALL_PATH}:${INSTALL_PATH}" \
+    -w "${INSTALL_PATH}" \
     "$IMAGE" "$@"
 EOF
-} | run_privileged tee /usr/local/bin/0x40-cloud > /dev/null
-run_privileged chmod 0755 /usr/local/bin/0x40-cloud
+} | run_privileged tee "$WRAPPER_TMP" > /dev/null
+run_privileged chmod 0755 "$WRAPPER_TMP"
+run_privileged mv -f "$WRAPPER_TMP" /usr/local/bin/0x40-cloud
+WRAPPER_TMP=""
+trap - EXIT
 print_success "Command '0x40-cloud' installed!"
 
 # 7. Launch Management TUI (if interactive TTY is present)
@@ -862,6 +917,12 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
     print_header "Launch"
     print_info "Starting Management Interface..."
     printf '%bUse arrow keys to navigate. Select '\''Start / Stop Cloud'\'' to launch all services.%b\n\n' "${CYAN}" "${NC}"
+    TUI_PROXY_ARGS=()
+    for _pvar in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+        if [ -n "${!_pvar:-}" ]; then
+            TUI_PROXY_ARGS+=(-e "${_pvar}=${!_pvar}")
+        fi
+    done
     TUI_RUN_ARGS=(
         run -it --rm
         --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE
@@ -871,8 +932,11 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
         -e "HOST_UID=${HOST_OP_UID}"
         -e "HOST_GID=${HOST_OP_GID}"
         -e "SKIP_IP_LOOKUP=${SKIP_IP_LOOKUP}"
+        -e "OX40_WORKDIR=${INSTALL_PATH}"
+        ${TUI_PROXY_ARGS[@]+"${TUI_PROXY_ARGS[@]}"}
         -v /var/run/docker.sock:/var/run/docker.sock
-        -v "${INSTALL_PATH}:/app/workdir"
+        -v "${INSTALL_PATH}:${INSTALL_PATH}"
+        -w "${INSTALL_PATH}"
         "$FINAL_IMAGE"
     )
     if [ -t 0 ]; then

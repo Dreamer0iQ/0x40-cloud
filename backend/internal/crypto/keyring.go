@@ -7,12 +7,14 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	kekWrapAADPrefix      = "0x40-kek-v1:"
-	defaultReloadCooldown = 2 * time.Second
+	kekWrapAADPrefix             = "0x40-kek-v1:"
+	defaultReloadCooldown        = 2 * time.Second
+	defaultActiveRefreshInterval = 30 * time.Second
 )
 
 // KeyRing manages multiple versioned 32-byte KEKs indexed by KEKID together with
@@ -26,6 +28,13 @@ type KeyRing struct {
 	reloadFn         func(kekID uint32) error
 	reloadCooldown   time.Duration
 	lastMissReloadAt time.Time
+
+	activeRefreshEnabled  atomic.Bool
+	activeRefreshMu       sync.Mutex
+	activeRefreshFn       func() error
+	activeRefreshInterval time.Duration
+	lastActiveRefreshAt   time.Time
+	activeRefreshing      bool
 }
 
 // NewKeyRing creates a new KeyRing initialized with activeID and a deep copy of activeKey.
@@ -40,7 +49,8 @@ func NewKeyRing(activeID uint32, activeKey []byte) (*KeyRing, error) {
 		keys: map[uint32][]byte{
 			activeID: copied,
 		},
-		reloadCooldown: defaultReloadCooldown,
+		reloadCooldown:        defaultReloadCooldown,
+		activeRefreshInterval: defaultActiveRefreshInterval,
 	}, nil
 }
 
@@ -61,11 +71,87 @@ func (kr *KeyRing) SetReloadFunc(fn func(kekID uint32) error) {
 	kr.reloadMu.Unlock()
 }
 
+// SetActiveRefreshFunc registers an optional periodic refresh callback invoked by Active()
+// and Snapshot() when at least interval has elapsed since the previous refresh (default 30s).
+// Refreshes are non-reentrant and single-flight: while one goroutine refreshes from the store,
+// concurrent readers immediately use the current in-memory ring without blocking or stampeding.
+func (kr *KeyRing) SetActiveRefreshFunc(fn func() error, interval time.Duration) {
+	if kr == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = defaultActiveRefreshInterval
+	}
+	kr.activeRefreshMu.Lock()
+	kr.activeRefreshFn = fn
+	kr.activeRefreshInterval = interval
+	kr.lastActiveRefreshAt = time.Time{}
+	kr.activeRefreshEnabled.Store(fn != nil)
+	kr.activeRefreshMu.Unlock()
+}
+
+// MarkActiveRefreshed resets the periodic refresh cooldown window to now (e.g., immediately
+// after bootstrap or an explicit full keyring reload from the database).
+func (kr *KeyRing) MarkActiveRefreshed() {
+	if kr == nil {
+		return
+	}
+	kr.activeRefreshMu.Lock()
+	kr.lastActiveRefreshAt = time.Now()
+	kr.activeRefreshMu.Unlock()
+}
+
+func (kr *KeyRing) maybeRefreshActive() {
+	if kr == nil || !kr.activeRefreshEnabled.Load() {
+		return
+	}
+
+	kr.activeRefreshMu.Lock()
+	fn := kr.activeRefreshFn
+	if fn == nil || kr.activeRefreshing {
+		kr.activeRefreshMu.Unlock()
+		return
+	}
+	interval := kr.activeRefreshInterval
+	if interval <= 0 {
+		interval = defaultActiveRefreshInterval
+	}
+	if !kr.lastActiveRefreshAt.IsZero() && time.Since(kr.lastActiveRefreshAt) < interval {
+		kr.activeRefreshMu.Unlock()
+		return
+	}
+	kr.activeRefreshing = true
+	kr.activeRefreshMu.Unlock()
+
+	defer func() {
+		kr.activeRefreshMu.Lock()
+		kr.lastActiveRefreshAt = time.Now()
+		kr.activeRefreshing = false
+		kr.activeRefreshMu.Unlock()
+	}()
+
+	_ = fn()
+}
+
+// ActiveID returns the currently active KEKID in memory without triggering a store refresh.
+func (kr *KeyRing) ActiveID() uint32 {
+	if kr == nil {
+		return 0
+	}
+	kr.mu.RLock()
+	defer kr.mu.RUnlock()
+	return kr.activeID
+}
+
 // Active returns the currently active KEKID and a fresh copy of its 32-byte key.
+// When SetActiveRefreshFunc is configured and the refresh cooldown has elapsed, Active
+// performs a single-flight refresh before reading the active KEK.
 func (kr *KeyRing) Active() (kekID uint32, key []byte) {
 	if kr == nil {
 		return 0, nil
 	}
+	kr.maybeRefreshActive()
+
 	kr.mu.RLock()
 	defer kr.mu.RUnlock()
 
@@ -176,10 +262,14 @@ func (kr *KeyRing) IDs() []uint32 {
 }
 
 // Snapshot returns deep copies of all KEKs in the ring (e.g., for encrypted manifest export).
+// When SetActiveRefreshFunc is configured and the refresh cooldown has elapsed, Snapshot
+// performs a single-flight refresh before copying the key map.
 func (kr *KeyRing) Snapshot() map[uint32][]byte {
 	if kr == nil {
 		return nil
 	}
+	kr.maybeRefreshActive()
+
 	kr.mu.RLock()
 	defer kr.mu.RUnlock()
 

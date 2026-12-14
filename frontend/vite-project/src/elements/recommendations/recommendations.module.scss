@@ -45,12 +45,34 @@
   min-width: 0;
   transition: border-color 0.14s ease;
 
-  &:hover {
+  &:hover,
+  &:focus-within {
     border-color: var(--border-hover);
 
     .moreButton {
       opacity: 1;
     }
+  }
+}
+
+.cardTrigger {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  border-radius: 7px;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: -2px;
   }
 }
 
@@ -62,12 +84,6 @@
   &:hover {
     .thumbnailImage {
       transform: scale(1.025);
-    }
-  }
-
-  &.menuOpen {
-    .moreButton {
-      opacity: 1;
     }
   }
 }
@@ -121,7 +137,8 @@
     background: rgba(10, 10, 10, 0.92);
   }
 
-  &:focus {
+  &:focus,
+  &.moreButtonOpen {
     opacity: 1;
   }
 
@@ -151,7 +168,6 @@
   align-items: center;
   padding: 11px 13px;
   border-top: 1px solid var(--border-primary);
-  cursor: pointer;
   min-width: 0;
 }
 

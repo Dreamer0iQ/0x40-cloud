@@ -20,16 +20,28 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
+type failingReadCloser struct {
+	io.Closer
+	err error
+}
+
+func (f *failingReadCloser) Read([]byte) (int, error) {
+	return 0, f.err
+}
+
 type handlerFaultyStorage struct {
 	storage.Backend
-	failGet atomic.Pointer[error]
+	failGet  atomic.Pointer[error]
+	failRead atomic.Pointer[error]
 }
 
 func (f *handlerFaultyStorage) setGetErr(err error) {
@@ -40,18 +52,40 @@ func (f *handlerFaultyStorage) setGetErr(err error) {
 	f.failGet.Store(&err)
 }
 
+func (f *handlerFaultyStorage) setReadErr(err error) {
+	if err == nil {
+		f.failRead.Store(nil)
+		return
+	}
+	f.failRead.Store(&err)
+}
+
 func (f *handlerFaultyStorage) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
 	if errPtr := f.failGet.Load(); errPtr != nil {
 		return nil, 0, *errPtr
 	}
-	return f.Backend.Get(ctx, key)
+	rc, size, err := f.Backend.Get(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	if readErrPtr := f.failRead.Load(); readErrPtr != nil {
+		return &failingReadCloser{Closer: rc, err: *readErrPtr}, size, nil
+	}
+	return rc, size, nil
 }
 
 func (f *handlerFaultyStorage) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	if errPtr := f.failGet.Load(); errPtr != nil {
 		return nil, *errPtr
 	}
-	return f.Backend.GetRange(ctx, key, offset, length)
+	rc, err := f.Backend.GetRange(ctx, key, offset, length)
+	if err != nil {
+		return nil, err
+	}
+	if readErrPtr := f.failRead.Load(); readErrPtr != nil {
+		return &failingReadCloser{Closer: rc, err: *readErrPtr}, nil
+	}
+	return rc, nil
 }
 
 func makeHandlerUploadFileHeader(t *testing.T, filename string, data []byte) *multipart.FileHeader {
@@ -112,6 +146,7 @@ func setupShareHandlerTest(t *testing.T) (*gin.Engine, *gorm.DB, *handlerFaultyS
 		t.Fatalf("NewFileService: %v", err)
 	}
 	shareSvc := services.NewShareService(shareRepo, fileRepo, fileSvc, "share-handler-jwt-secret")
+	shareSvc.SetDB(db)
 	handler := NewShareHandler(shareSvc, "false")
 
 	r := gin.New()
@@ -269,32 +304,32 @@ func (w *failingHTTPResponseWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func TestShareHandler_BurnAfterReadZKRangeIgnoredAndMidStreamFailurePreservesBlob(t *testing.T) {
+func TestShareHandler_BurnAfterReadFirstByteBurnAndUpstreamFailurePreservation(t *testing.T) {
 	ctx := context.Background()
 	router, db, faulty, _, shareSvc, user := setupShareHandlerTest(t)
 	shareRepo := repositories.NewSharedFileRepository(db)
 
-	zkPlain := bytes.Repeat([]byte("zk-burn-after-read-handler-secret-"), 64) // ~2.2 KiB
-	zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
-	zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+	// (a) Mid-stream client disconnect AFTER >= 1 authenticated payload byte has been written
+	// MUST STILL burn the share and delete the ZK ciphertext blob (closing the P1-1 interception bypass),
+	// while still ignoring Range headers (200 OK + Accept-Ranges: none).
+	zkPlain1 := bytes.Repeat([]byte("zk-burn-first-byte-disconnect-secret-"), 64) // ~2.3 KiB
+	zkObjKey1 := "users/1/zk/" + uuid.New().String() + ".enc"
+	zkCT1, _, _, err := crypto.EncryptZKBytes(zkObjKey1, zkPlain1)
 	if err != nil {
-		t.Fatalf("EncryptZKBytes: %v", err)
+		t.Fatalf("EncryptZKBytes(#1): %v", err)
 	}
-	zkFH := makeHandlerUploadFileHeader(t, "secret-zk.bin", zkCT)
-	zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, zkFH, "secret-zk.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+	zkShare1, err := shareSvc.CreateZKShare(ctx, user.ID, makeHandlerUploadFileHeader(t, "secret-zk-1.bin", zkCT1), "secret-zk-1.bin", "application/octet-stream", int64(len(zkPlain1)), zkObjKey1, models.CreateShareRequest{
 		BurnAfterRead: true,
 	})
 	if err != nil {
-		t.Fatalf("CreateZKShare(burn): %v", err)
+		t.Fatalf("CreateZKShare(#1): %v", err)
 	}
 
-	// (b) Simulated mid-stream write failure on a Burn-After-Read ZK share MUST NOT burn
-	// the share or delete the ZK ciphertext blob so the user can retry!
 	failRec := &failingHTTPResponseWriter{
 		ResponseRecorder: httptest.NewRecorder(),
 		maxBytes:         32,
 	}
-	reqFail := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil)
+	reqFail := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare1.Token+"/download", nil)
 	reqFail.Header.Set("Range", "bytes=0-63")
 	router.ServeHTTP(failRec, reqFail)
 
@@ -304,49 +339,128 @@ func TestShareHandler_BurnAfterReadZKRangeIgnoredAndMidStreamFailurePreservesBlo
 	if got := failRec.Header().Get("Accept-Ranges"); got != "none" {
 		t.Fatalf("expected Accept-Ranges: none on Burn-After-Read share, got %q", got)
 	}
-
-	// Share and ZK ciphertext blob MUST still be intact with Downloads == 0!
-	persisted, err := shareRepo.GetByToken(zkShare.Token)
-	if err != nil || persisted == nil || persisted.Downloads != 0 {
-		t.Fatalf("mid-stream write error damaged burn-after-read ZK share: share=%+v err=%v", persisted, err)
+	if failRec.Header().Get("Content-Range") != "" {
+		t.Fatalf("expected empty Content-Range on Burn-After-Read share, got %q", failRec.Header().Get("Content-Range"))
 	}
-	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
-		t.Fatalf("mid-stream write error deleted ZK ciphertext blob: %v", statErr)
+	if _, err := shareRepo.GetByToken(zkShare1.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected Burn-After-Read ZK share to be BURNED after mid-stream client disconnect (>0 bytes written), got %v", err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare1.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+		t.Fatalf("expected burned ZK ciphertext blob to be DELETED after mid-stream client disconnect, got %v", statErr)
+	}
+	recGone1 := httptest.NewRecorder()
+	router.ServeHTTP(recGone1, httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare1.Token+"/download", nil))
+	if recGone1.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after mid-stream burn-after-read disconnect, got %d", recGone1.Code)
 	}
 
-	// (a) Retry with Range: bytes=0-63 on the Burn-After-Read ZK share MUST ignore Range,
-	// return 200 OK with the FULL body and Accept-Ranges: none, and THEN burn cleanly!
+	// (b) Password-protected Burn-After-Read ZK share: upstream storage failure BEFORE any byte
+	// is written (both preflight Get error AND post-preflight chunk-0 Read error) MUST preserve
+	// the share, preserve the ZK blob, keep Downloads == 0, return 500 JSON, and NOT clear the unlock cookie!
+	zkPlain2 := bytes.Repeat([]byte("zk-burn-upstream-pre-byte-failure-"), 64)
+	zkObjKey2 := "users/1/zk/" + uuid.New().String() + ".enc"
+	zkCT2, _, _, err := crypto.EncryptZKBytes(zkObjKey2, zkPlain2)
+	if err != nil {
+		t.Fatalf("EncryptZKBytes(#2): %v", err)
+	}
+	zkShare2, err := shareSvc.CreateZKShare(ctx, user.ID, makeHandlerUploadFileHeader(t, "secret-zk-2.bin", zkCT2), "secret-zk-2.bin", "application/octet-stream", int64(len(zkPlain2)), zkObjKey2, models.CreateShareRequest{
+		BurnAfterRead: true,
+		Password:      "BurnPass!2026",
+	})
+	if err != nil {
+		t.Fatalf("CreateZKShare(#2): %v", err)
+	}
+
+	unlockReq := httptest.NewRequest(http.MethodPost, "/api/public/share/"+zkShare2.Token+"/unlock", bytes.NewBufferString(`{"password":"BurnPass!2026"}`))
+	unlockReq.Header.Set("Content-Type", "application/json")
+	unlockRec := httptest.NewRecorder()
+	router.ServeHTTP(unlockRec, unlockReq)
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("UnlockShare: expected 200, got %d body=%s", unlockRec.Code, unlockRec.Body.String())
+	}
+	var unlockCookie *http.Cookie
+	for _, ck := range unlockRec.Result().Cookies() {
+		if ck.Name == shareAccessCookieName(zkShare2.Token) {
+			unlockCookie = ck
+		}
+	}
+	if unlockCookie == nil {
+		t.Fatalf("expected %s cookie from UnlockShare", shareAccessCookieName(zkShare2.Token))
+	}
+
+	// (b1) Upstream preflight Get() error before streaming starts.
+	faulty.setGetErr(errors.New("s3 503 preflight error"))
+	reqUpGet := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare2.Token+"/download", nil)
+	reqUpGet.AddCookie(unlockCookie)
+	recUpGet := httptest.NewRecorder()
+	router.ServeHTTP(recUpGet, reqUpGet)
+	faulty.setGetErr(nil)
+
+	if recUpGet.Code != http.StatusInternalServerError {
+		t.Fatalf("upstream Get error: expected 500, got %d body=%s", recUpGet.Code, recUpGet.Body.String())
+	}
+	if len(recUpGet.Result().Cookies()) != 0 {
+		t.Fatalf("upstream Get error must NOT clear unlock cookie, got Set-Cookie=%v", recUpGet.Result().Cookies())
+	}
+	if persisted, err := shareRepo.GetByToken(zkShare2.Token); err != nil || persisted == nil || persisted.Downloads != 0 {
+		t.Fatalf("upstream Get error damaged share: share=%+v err=%v", persisted, err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare2.ZKObjectKey); statErr != nil {
+		t.Fatalf("upstream Get error deleted ZK blob: %v", statErr)
+	}
+
+	// (b2) Upstream Read() failure during StreamTo BEFORE any byte is written to client.
+	faulty.setReadErr(errors.New("simulated upstream chunk-0 read/AEAD failure"))
+	reqUpRead := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare2.Token+"/download", nil)
+	reqUpRead.AddCookie(unlockCookie)
+	recUpRead := httptest.NewRecorder()
+	router.ServeHTTP(recUpRead, reqUpRead)
+	faulty.setReadErr(nil)
+
+	if recUpRead.Code != http.StatusInternalServerError {
+		t.Fatalf("upstream chunk-0 Read error: expected clean 500 JSON, got %d body=%s", recUpRead.Code, recUpRead.Body.String())
+	}
+	if len(recUpRead.Result().Cookies()) != 0 {
+		t.Fatalf("upstream chunk-0 Read error must NOT clear unlock cookie, got Set-Cookie=%v", recUpRead.Result().Cookies())
+	}
+	if persisted, err := shareRepo.GetByToken(zkShare2.Token); err != nil || persisted == nil || persisted.Downloads != 0 {
+		t.Fatalf("upstream chunk-0 Read error damaged share: share=%+v err=%v", persisted, err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare2.ZKObjectKey); statErr != nil {
+		t.Fatalf("upstream chunk-0 Read error deleted ZK blob: %v", statErr)
+	}
+
+	// (b3) Once storage recovers, the SAME unlock cookie still works, Range is ignored,
+	// full ciphertext streams, the unlock cookie is cleared, and the share + ZK blob burn!
 	recOK := httptest.NewRecorder()
-	reqRange := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil)
-	reqRange.Header.Set("Range", "bytes=0-63")
-	router.ServeHTTP(recOK, reqRange)
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare2.Token+"/download", nil)
+	reqOK.AddCookie(unlockCookie)
+	reqOK.Header.Set("Range", "bytes=0-63")
+	router.ServeHTTP(recOK, reqOK)
 
 	if recOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK on Burn-After-Read ZK download with Range header, got %d", recOK.Code)
+		t.Fatalf("recovered download: expected 200 OK, got %d body=%s", recOK.Code, recOK.Body.String())
 	}
 	if got := recOK.Header().Get("Accept-Ranges"); got != "none" {
 		t.Fatalf("expected Accept-Ranges: none, got %q", got)
 	}
-	if recOK.Header().Get("Content-Range") != "" {
-		t.Fatalf("expected empty Content-Range on Burn-After-Read share, got %q", recOK.Header().Get("Content-Range"))
+	if !bytes.Equal(recOK.Body.Bytes(), zkCT2) {
+		t.Fatalf("expected full %d-byte ZK ciphertext body, got %d bytes", len(zkCT2), recOK.Body.Len())
 	}
-	if !bytes.Equal(recOK.Body.Bytes(), zkCT) {
-		t.Fatalf("expected full %d-byte ZK ciphertext body, got %d bytes", len(zkCT), recOK.Body.Len())
+	var clearedCookie *http.Cookie
+	for _, ck := range recOK.Result().Cookies() {
+		if ck.Name == shareAccessCookieName(zkShare2.Token) {
+			clearedCookie = ck
+		}
 	}
-
-	// Share MUST now be burned and ZK ciphertext blob MUST be deleted!
-	if _, err := shareRepo.GetByToken(zkShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
-		t.Fatalf("expected Burn-After-Read ZK share to be deleted after successful full download, got %v", err)
+	if clearedCookie == nil || clearedCookie.MaxAge >= 0 || clearedCookie.Path != shareAccessCookiePath(zkShare2.Token) {
+		t.Fatalf("expected burn download to clear unlock cookie scoped to %q, got %+v", shareAccessCookiePath(zkShare2.Token), clearedCookie)
 	}
-	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+	if _, err := shareRepo.GetByToken(zkShare2.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected Burn-After-Read ZK share to be deleted after full download, got %v", err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare2.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
 		t.Fatalf("expected burned ZK ciphertext blob to be deleted, got %v", statErr)
-	}
-
-	// Subsequent download returns 404 Not Found.
-	recGone := httptest.NewRecorder()
-	router.ServeHTTP(recGone, httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil))
-	if recGone.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 after burn-after-read ZK share completed, got %d", recGone.Code)
 	}
 }
 
@@ -606,3 +720,223 @@ func TestOIDCHandler_FallbackRedirectAnchoredToAllowedOrigins(t *testing.T) {
 	}
 }
 
+func TestShareHandler_BurnLeaseRedisOutageReturns503(t *testing.T) {
+	ctx := context.Background()
+	router, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+	shareRepo := repositories.NewSharedFileRepository(db)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	shareSvc.SetRedisClient(rdb)
+
+	uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "burn503.txt", []byte("redis-fail-closed-burn")))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare(burn): %v", err)
+	}
+
+	// Simulate Redis outage: Burn-After-Read download lease MUST fail closed with HTTP 503!
+	mr.Close()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/share/"+burnShare.Token+"/download", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 Service Unavailable on Redis burn-lease outage, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	persisted, err := shareRepo.GetByToken(burnShare.Token)
+	if err != nil || persisted == nil || persisted.Downloads != 0 {
+		t.Fatalf("Redis outage 503 must preserve share intact, got share=%+v err=%v", persisted, err)
+	}
+}
+
+func TestShareHandler_CompressedShareIgnoresOutOfBoundsRange(t *testing.T) {
+	ctx := context.Background()
+	router, _, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+
+	// Upload a compressible text file so FileService stores it with Zstd compression (IsCompressed == true).
+	payload := bytes.Repeat([]byte("0x40-cloud-compressible-text-payload-for-range-test-0123456789\n"), 512)
+	uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "compressible.txt", payload))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	if !uploaded.IsCompressed {
+		t.Fatalf("expected uploaded compressible.txt to have IsCompressed=true")
+	}
+
+	allowPrev := true
+	share, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+		AllowPreview: &allowPrev,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare: %v", err)
+	}
+
+	// Out-of-bounds Range on BOTH preview and download MUST ignore Range and return 200 OK full body (NOT 416!).
+	for _, endpoint := range []string{"preview", "download"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/public/share/"+share.Token+"/"+endpoint, nil)
+		req.Header.Set("Range", "bytes=9999999-10000000")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s on compressed share with out-of-bounds Range: expected 200 OK (not 416), got %d body=%s", endpoint, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Accept-Ranges"); got != "none" {
+			t.Fatalf("%s on compressed share: expected Accept-Ranges: none, got %q", endpoint, got)
+		}
+		if got := rec.Header().Get("Content-Range"); got != "" {
+			t.Fatalf("%s on compressed share: expected empty Content-Range, got %q", endpoint, got)
+		}
+		if !bytes.Equal(rec.Body.Bytes(), payload) {
+			t.Fatalf("%s on compressed share: payload mismatch got %d bytes want %d bytes", endpoint, rec.Body.Len(), len(payload))
+		}
+	}
+}
+
+func TestHandlers_OIDCAndPasskeyScopedCookiePaths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 1. OIDC state cookie MUST be scoped to Path: "/api/auth/oidc" on both set and clear.
+	var discSrv *httptest.Server
+	discSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 discSrv.URL,
+			"authorization_endpoint": discSrv.URL + "/authorize",
+			"token_endpoint":         discSrv.URL + "/token",
+			"jwks_uri":               discSrv.URL + "/jwks",
+		})
+	}))
+	defer discSrv.Close()
+
+	oidcSvc := services.NewOIDCService(
+		nil,
+		nil,
+		nil,
+		"oidc-cookie-scope-secret",
+		services.OIDCConfig{
+			DisplayName: "ScopeIdP",
+			IssuerURL:   discSrv.URL,
+			ClientID:    "cid-scope",
+			RedirectURL: "https://cloud.example.com/api/auth/oidc/callback",
+			HTTPClient:  discSrv.Client(),
+		},
+		services.ForwardAuthConfig{},
+	)
+	oidcHandler := NewOIDCHandler(oidcSvc, true, nil, "false", time.Hour)
+
+	// 2. Passkey ceremony cookies MUST be scoped to Path: "/api/auth/passkeys" on both set and clear.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.PasskeyCredential{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{
+		Username: "passkeyuser",
+		Email:    "passkeyuser@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	passkeySvc := services.NewPasskeyService(
+		repositories.NewPasskeyRepository(db),
+		repositories.NewUserRepository(db),
+		nil,
+		nil,
+		services.PasskeyConfig{
+			RPDisplayName:  "0x40 Cloud",
+			RPID:           "cloud.example.com",
+			RPOrigins:      []string{"https://cloud.example.com"},
+			AllowedOrigins: []string{"https://cloud.example.com"},
+		},
+	)
+	passkeyHandler := NewPasskeyHandler(passkeySvc, "false", time.Hour)
+
+	r := gin.New()
+	r.GET("/api/auth/oidc/login", oidcHandler.BeginOIDCLogin)
+	r.GET("/api/auth/oidc/callback", oidcHandler.OIDCCallback)
+	r.POST("/api/auth/passkeys/register/begin", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		passkeyHandler.BeginRegistration(c)
+	})
+	r.POST("/api/auth/passkeys/register/finish", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		passkeyHandler.FinishRegistration(c)
+	})
+	r.POST("/api/auth/passkeys/login/begin", passkeyHandler.BeginLogin)
+	r.POST("/api/auth/passkeys/login/finish", passkeyHandler.FinishLogin)
+
+	findCookie := func(rec *httptest.ResponseRecorder, name string) *http.Cookie {
+		for _, ck := range rec.Result().Cookies() {
+			if ck.Name == name {
+				return ck
+			}
+		}
+		return nil
+	}
+
+	// OIDC login sets oidc_state scoped to /api/auth/oidc.
+	recOIDCLogin := httptest.NewRecorder()
+	r.ServeHTTP(recOIDCLogin, httptest.NewRequest(http.MethodGet, "https://cloud.example.com/api/auth/oidc/login", nil))
+	if recOIDCLogin.Code != http.StatusFound {
+		t.Fatalf("BeginOIDCLogin: expected 302, got %d body=%s", recOIDCLogin.Code, recOIDCLogin.Body.String())
+	}
+	if ck := findCookie(recOIDCLogin, oidcStateCookieName); ck == nil || ck.Path != "/api/auth/oidc" || !ck.HttpOnly {
+		t.Fatalf("expected oidc_state cookie Path=/api/auth/oidc HttpOnly=true, got %+v", ck)
+	}
+
+	// OIDC callback clears oidc_state with the matching Path=/api/auth/oidc.
+	recOIDCCb := httptest.NewRecorder()
+	r.ServeHTTP(recOIDCCb, httptest.NewRequest(http.MethodGet, "https://cloud.example.com/api/auth/oidc/callback?error=access_denied", nil))
+	if ck := findCookie(recOIDCCb, oidcStateCookieName); ck == nil || ck.Path != "/api/auth/oidc" || ck.MaxAge >= 0 {
+		t.Fatalf("expected cleared oidc_state cookie Path=/api/auth/oidc MaxAge<0, got %+v", ck)
+	}
+
+	// Passkey registration begin/finish set & clear passkey_reg_ceremony with Path=/api/auth/passkeys.
+	reqRegBegin := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", nil)
+	reqRegBegin.Header.Set("Origin", "https://cloud.example.com")
+	recRegBegin := httptest.NewRecorder()
+	r.ServeHTTP(recRegBegin, reqRegBegin)
+	if recRegBegin.Code != http.StatusOK {
+		t.Fatalf("BeginRegistration: expected 200, got %d body=%s", recRegBegin.Code, recRegBegin.Body.String())
+	}
+	if ck := findCookie(recRegBegin, passkeyRegCookieName); ck == nil || ck.Path != "/api/auth/passkeys" || !ck.HttpOnly {
+		t.Fatalf("expected passkey_reg_ceremony cookie Path=/api/auth/passkeys HttpOnly=true, got %+v", ck)
+	}
+
+	reqRegFinish := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/finish", bytes.NewBufferString(`{}`))
+	recRegFinish := httptest.NewRecorder()
+	r.ServeHTTP(recRegFinish, reqRegFinish)
+	if ck := findCookie(recRegFinish, passkeyRegCookieName); ck == nil || ck.Path != "/api/auth/passkeys" || ck.MaxAge >= 0 {
+		t.Fatalf("expected cleared passkey_reg_ceremony cookie Path=/api/auth/passkeys MaxAge<0, got %+v", ck)
+	}
+
+	// Passkey login begin/finish set & clear passkey_login_ceremony with Path=/api/auth/passkeys.
+	reqLoginBegin := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/login/begin", bytes.NewBufferString(`{}`))
+	reqLoginBegin.Header.Set("Origin", "https://cloud.example.com")
+	recLoginBegin := httptest.NewRecorder()
+	r.ServeHTTP(recLoginBegin, reqLoginBegin)
+	if recLoginBegin.Code != http.StatusOK {
+		t.Fatalf("BeginLogin: expected 200, got %d body=%s", recLoginBegin.Code, recLoginBegin.Body.String())
+	}
+	if ck := findCookie(recLoginBegin, passkeyLoginCookieName); ck == nil || ck.Path != "/api/auth/passkeys" || !ck.HttpOnly {
+		t.Fatalf("expected passkey_login_ceremony cookie Path=/api/auth/passkeys HttpOnly=true, got %+v", ck)
+	}
+
+	reqLoginFinish := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/login/finish", bytes.NewBufferString(`{}`))
+	recLoginFinish := httptest.NewRecorder()
+	r.ServeHTTP(recLoginFinish, reqLoginFinish)
+	if ck := findCookie(recLoginFinish, passkeyLoginCookieName); ck == nil || ck.Path != "/api/auth/passkeys" || ck.MaxAge >= 0 {
+		t.Fatalf("expected cleared passkey_login_ceremony cookie Path=/api/auth/passkeys MaxAge<0, got %+v", ck)
+	}
+}

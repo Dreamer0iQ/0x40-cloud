@@ -24,8 +24,11 @@ const getApiBaseUrl = (): string => {
 
 export const shareService = {
     // Public methods
-    getPublicShare: async (token: string): Promise<PublicShareInfo> => {
-        const response = await api.get<PublicShareInfo>(`/public/share/${encodeURIComponent(token)}`);
+    getPublicShare: async (token: string, signal?: AbortSignal): Promise<PublicShareInfo> => {
+        const response = await api.get<PublicShareInfo>(
+            `/public/share/${encodeURIComponent(token)}`,
+            { signal }
+        );
         return response.data;
     },
 

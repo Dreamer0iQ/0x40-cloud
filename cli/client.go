@@ -1136,6 +1136,7 @@ func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath 
 		if progress != nil {
 			src = &progressReader{r: r, total: size, notify: progress}
 		}
+		src = &ctxReader{ctx: ctx, r: src}
 		if _, err := io.Copy(part, src); err != nil {
 			wErr = err
 			return
@@ -1155,14 +1156,20 @@ func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath 
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
+	resp, doErr := c.HTTPClient.Do(req)
+	if doErr != nil {
 		_ = pr.Close()
 		wErr := <-writeErrCh
-		if wErr != nil {
-			return nil, 0, false, false, fmt.Errorf("direct upload failed: %w", wErr)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(doErr, ctxErr) {
+				return nil, 0, false, false, fmt.Errorf("direct upload canceled: %w", doErr)
+			}
+			return nil, 0, false, false, fmt.Errorf("direct upload canceled: %w", ctxErr)
 		}
-		return nil, 0, false, isRetryableError(err), fmt.Errorf("direct upload request failed: %w", err)
+		if wErr != nil && !errors.Is(wErr, io.ErrClosedPipe) && errors.Is(doErr, wErr) {
+			return nil, 0, false, false, fmt.Errorf("direct upload body read failed: %w", wErr)
+		}
+		return nil, 0, false, isRetryableError(doErr), fmt.Errorf("direct upload request failed: %w", doErr)
 	}
 	defer resp.Body.Close()
 
@@ -1179,7 +1186,7 @@ func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath 
 			resp.StatusCode == http.StatusGatewayTimeout
 		return nil, retryAfter, hasRA, retryable, apiErr
 	}
-	if wErr != nil {
+	if wErr != nil && !errors.Is(wErr, io.ErrClosedPipe) {
 		return nil, 0, false, false, fmt.Errorf("direct upload body stream error: %w", wErr)
 	}
 

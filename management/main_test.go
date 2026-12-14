@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -432,11 +435,11 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 	}
 }
 
-// --- v2.8.0 Hardening Tests ---
+// --- v2.9.0 Hardening Tests ---
 
-func TestVersionIs280(t *testing.T) {
-	if Version != "2.8.0" {
-		t.Fatalf("Version = %q, want 2.8.0", Version)
+func TestVersionIs290(t *testing.T) {
+	if Version != "2.9.0" {
+		t.Fatalf("Version = %q, want 2.9.0", Version)
 	}
 }
 
@@ -644,29 +647,6 @@ func TestRunEnvWriteSelfTest(t *testing.T) {
 	}
 }
 
-func TestRestartContainerPropagatesUpErrorWithoutDown(t *testing.T) {
-	orig := runComposeFn
-	defer func() { runComposeFn = orig }()
-
-	var calls [][]string
-	wantErr := errors.New("compose up failed: port already allocated")
-	runComposeFn = func(_ string, args ...string) error {
-		calls = append(calls, append([]string(nil), args...))
-		return wantErr
-	}
-
-	err := restartContainer()
-	if !errors.Is(err, wantErr) {
-		t.Fatalf("restartContainer() error = %v, want wrapped %v", err, wantErr)
-	}
-	if len(calls) != 1 {
-		t.Fatalf("restartContainer must NOT escalate to docker compose down; expected 1 call, got %d: %v", len(calls), calls)
-	}
-	if strings.Join(calls[0], " ") != "up -d --force-recreate --remove-orphans" {
-		t.Fatalf("unexpected compose args: %v", calls[0])
-	}
-}
-
 func TestRestartServicesDoesNotEscalateToFullRestartOrDown(t *testing.T) {
 	origCompose := runComposeFn
 	origRunning := isCloudRunningFn
@@ -806,5 +786,109 @@ func TestMergeAllowedOriginsPreservesCustomOrigins(t *testing.T) {
 				t.Fatalf("mergeAllowedOrigins() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// --- P0-1: DooD OX40_WORKDIR resolution, canonical -p 0x40-cloud --project-directory args & stack check ---
+
+func TestP0_1_WorkdirPathOX40WorkdirAndFallbacks(t *testing.T) {
+	// 1. OX40_WORKDIR takes highest precedence over both /app/workdir and os.Getwd().
+	hostDir := t.TempDir()
+	t.Setenv("OX40_WORKDIR", "  "+hostDir+string(os.PathSeparator)+"  ")
+	if got := workdirPath(); got != filepath.Clean(hostDir) {
+		t.Fatalf("workdirPath() with OX40_WORKDIR = %q, want %q", got, filepath.Clean(hostDir))
+	}
+
+	// 2. When OX40_WORKDIR is empty, fall back to /app/workdir if docker-compose.yml exists.
+	fakeStatCompose := func(name string) (os.FileInfo, error) {
+		if name == "/app/workdir/docker-compose.yml" {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := resolveWorkdirPath("", fakeStatCompose, func() (string, error) { return "/srv/cwd", nil }); got != "/app/workdir" {
+		t.Fatalf("resolveWorkdirPath(/app/workdir/docker-compose.yml) = %q, want /app/workdir", got)
+	}
+
+	// 3. When OX40_WORKDIR is empty and /app/workdir has neither docker-compose.yml nor .env, fall back to os.Getwd().
+	statMissing := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	if got := resolveWorkdirPath("", statMissing, func() (string, error) { return "/srv/0x40-cloud", nil }); got != filepath.Clean("/srv/0x40-cloud") {
+		t.Fatalf("resolveWorkdirPath(os.Getwd fallback) = %q, want /srv/0x40-cloud", got)
+	}
+
+	// 4. When Getwd also fails, fall back cleanly to ".".
+	if got := resolveWorkdirPath("", statMissing, func() (string, error) { return "", errors.New("getwd failed") }); got != "." {
+		t.Fatalf("resolveWorkdirPath(error fallback) = %q, want .", got)
+	}
+
+	// 5. Real workdirPath() with empty OX40_WORKDIR resolves to current working directory when /app/workdir is absent.
+	if _, err := os.Stat("/app/workdir/docker-compose.yml"); errors.Is(err, os.ErrNotExist) {
+		t.Setenv("OX40_WORKDIR", "")
+		cwd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := workdirPath(); got != filepath.Clean(cwd) {
+			t.Fatalf("workdirPath() without OX40_WORKDIR = %q, want cwd %q", got, filepath.Clean(cwd))
+		}
+	}
+}
+
+func TestP0_1_RunComposePassesCanonicalProjectNameAndDirectory(t *testing.T) {
+	origCmdFn := composeCommandFn
+	defer func() { composeCommandFn = origCmdFn }()
+
+	workDir := t.TempDir()
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify buildComposeArgs directly.
+	gotBuilt := buildComposeArgs(workDir, "up", "-d", "--remove-orphans")
+	wantBuilt := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "up", "-d", "--remove-orphans"}
+	if !reflect.DeepEqual(gotBuilt, wantBuilt) {
+		t.Fatalf("buildComposeArgs() = %v, want %v", gotBuilt, wantBuilt)
+	}
+
+	// Verify runCompose and runComposeWithTimeout pass -p 0x40-cloud --project-directory <workdir>.
+	var capturedBin string
+	var capturedArgs []string
+	composeCommandFn = func(ctx context.Context, name string, arg ...string) *exec.Cmd {
+		capturedBin = name
+		capturedArgs = append([]string(nil), arg...)
+		return exec.CommandContext(ctx, "sh", "-c", ":")
+	}
+
+	if err := runCompose(workDir, "down"); err != nil {
+		t.Fatalf("runCompose(down) failed: %v", err)
+	}
+	if capturedBin != "docker" {
+		t.Fatalf("runCompose binary = %q, want docker", capturedBin)
+	}
+	wantDown := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "down"}
+	if !reflect.DeepEqual(capturedArgs, wantDown) {
+		t.Fatalf("runCompose(down) args = %v, want %v", capturedArgs, wantDown)
+	}
+
+	if err := runComposeWithTimeout(workDir, 10*time.Second, "pull"); err != nil {
+		t.Fatalf("runComposeWithTimeout(pull) failed: %v", err)
+	}
+	wantPull := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "pull"}
+	if !reflect.DeepEqual(capturedArgs, wantPull) {
+		t.Fatalf("runComposeWithTimeout(pull) args = %v, want %v", capturedArgs, wantPull)
+	}
+}
+
+func TestHasRunningStackContainerChecksAllServices(t *testing.T) {
+	for _, svc := range []string{"0x40-backend", "0x40-postgres", "0x40-redis", "0x40-caddy", "0x40-frontend"} {
+		if !hasRunningStackContainer("other-app\n" + svc + "\n") {
+			t.Errorf("expected %s to report stack as running", svc)
+		}
+	}
+	for _, nonStack := range []string{"", "   \n", "nginx\npostgres\nredis\n0x40-other\n"} {
+		if hasRunningStackContainer(nonStack) {
+			t.Errorf("unexpectedly reported stack running for %q", nonStack)
+		}
 	}
 }

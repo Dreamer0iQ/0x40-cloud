@@ -39,6 +39,7 @@ var (
 	ErrShareTooManyAttempts = errors.New("too many failed unlock attempts, please try again later")
 	ErrSharePreviewDisabled = errors.New("preview is disabled for this share")
 	ErrShareBurnInProgress  = errors.New("burn-after-read download is already in progress")
+	ErrShareBurnUnavailable = errors.New("burn-after-read download coordination is temporarily unavailable, please retry")
 )
 
 // PublicShareTarget describes the resolved target for a public share download or preview request.
@@ -61,6 +62,12 @@ type ShareStore interface {
 	Delete(token string) error
 	TryIncrementDownloads(token string) (bool, error)
 	DeleteIfBurnAfterRead(token string) error
+}
+
+// AtomicBurnShareStore is an optional extension of ShareStore that atomically deletes
+// a burn-after-read share and reports whether a row was actually removed (RowsAffected == 1).
+type AtomicBurnShareStore interface {
+	DeleteIfBurnAfterReadAtomic(token string) (bool, error)
 }
 
 // ShareFileStore defines file metadata lookup operations required by ShareService.
@@ -120,9 +127,11 @@ type ShareService struct {
 	notifier         Notifier
 	auditRecorder    AuditRecorder
 
-	burnLeaseMu   sync.Mutex
-	burnInFlight  map[string]struct{}
-	redisClient   *redis.Client
+	burnLeaseMu  sync.Mutex
+	burnInFlight map[string]struct{}
+	burnLeaseTTL time.Duration
+	redisClient  *redis.Client
+	db           *gorm.DB
 
 	zkKeyLocksMu sync.Mutex
 	zkKeyLocks   map[string]*fileLockEntry
@@ -165,7 +174,27 @@ func newShareServiceWithStores(
 		accessHMACKey:  deriveOrGenerateAccessKey(jwtSecret, shareAccessHKDFSalt, shareAccessHKDFInfo),
 		unlockAttempts: newUnlockAttemptTracker(nil, "share:unlock:fail:"),
 		burnInFlight:   make(map[string]struct{}),
+		burnLeaseTTL:   burnDownloadLeaseTTL,
 	}
+}
+
+// SetDB attaches the underlying *gorm.DB so BurnIfRequired enforces atomic RowsAffected == 1
+// single-winner semantics across replicas before deleting ZK blobs or firing notifications.
+func (s *ShareService) SetDB(db *gorm.DB) {
+	s.burnLeaseMu.Lock()
+	s.db = db
+	s.burnLeaseMu.Unlock()
+}
+
+// SetBurnDownloadLeaseTTL overrides the burn-after-read distributed lease TTL (default 15m;
+// heartbeat renews every ttl/3). Primarily intended for tuning or testing.
+func (s *ShareService) SetBurnDownloadLeaseTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.burnLeaseMu.Lock()
+	s.burnLeaseTTL = ttl
+	s.burnLeaseMu.Unlock()
 }
 
 // SetRedisClient attaches an optional Redis client for distributed per-token unlock lockout
@@ -1047,16 +1076,27 @@ const (
 	burnDownloadLeaseTTL    = 15 * time.Minute
 )
 
-var burnDownloadLeaseReleaseScript = redis.NewScript(`
+var (
+	burnDownloadLeaseReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("DEL", KEYS[1])
 end
 return 0
 `)
 
+	burnDownloadLeaseRenewScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`)
+)
+
 // AcquireBurnDownloadLease serializes concurrent downloads of a Burn-After-Read share so
-// two callers cannot stream the same one-time payload simultaneously while allowing clean
-// retries if a single caller's connection drops mid-stream (P0).
+// two callers cannot stream the same one-time payload simultaneously (P0 / P1-1).
+// When Redis is configured, failures fail closed with ErrShareBurnUnavailable (HTTP 503),
+// and a background heartbeat renews the lease TTL every ttl/3 (5m for the default 15m TTL)
+// via a Lua fencing-token check until release() is called.
 func (s *ShareService) AcquireBurnDownloadLease(ctx context.Context, token string) (func(), error) {
 	if token == "" {
 		return func() {}, nil
@@ -1075,11 +1115,17 @@ func (s *ShareService) AcquireBurnDownloadLease(ctx context.Context, token strin
 	}
 	s.burnInFlight[token] = struct{}{}
 	rdb := s.redisClient
+	leaseTTL := s.burnLeaseTTL
 	s.burnLeaseMu.Unlock()
+	if leaseTTL <= 0 {
+		leaseTTL = burnDownloadLeaseTTL
+	}
 
 	var (
 		redisKey string
 		leaseVal string
+		hbCancel context.CancelFunc
+		hbDone   chan struct{}
 	)
 	if rdb != nil {
 		raw := make([]byte, 16)
@@ -1089,30 +1135,71 @@ func (s *ShareService) AcquireBurnDownloadLease(ctx context.Context, token strin
 			leaseVal = fmt.Sprintf("%d", time.Now().UnixNano())
 		}
 		redisKey = burnDownloadLeasePrefix + token
-		acquired, err := rdb.SetNX(ctx, redisKey, leaseVal, burnDownloadLeaseTTL).Result()
-		if err == nil && !acquired {
+		acquired, err := rdb.SetNX(ctx, redisKey, leaseVal, leaseTTL).Result()
+		if err != nil {
+			// P1-1: Fail closed when distributed Redis lease coordination is unavailable
+			// rather than silently degrading to local-only locking across replicas.
+			s.burnLeaseMu.Lock()
+			delete(s.burnInFlight, token)
+			s.burnLeaseMu.Unlock()
+			return nil, fmt.Errorf("%w: %v", ErrShareBurnUnavailable, err)
+		}
+		if !acquired {
 			s.burnLeaseMu.Lock()
 			delete(s.burnInFlight, token)
 			s.burnLeaseMu.Unlock()
 			return nil, ErrShareBurnInProgress
 		}
-		if err != nil {
-			// Fall back to local in-process lease if Redis is transiently unreachable.
-			redisKey = ""
+
+		// Background lease-TTL heartbeat so >15m burn-after-read downloads keep strict
+		// distributed mutual exclusion via Lua fencing-token check until release().
+		var hbCtx context.Context
+		hbCtx, hbCancel = context.WithCancel(context.Background())
+		hbDone = make(chan struct{})
+		hbInterval := leaseTTL / 3
+		if hbInterval < 10*time.Millisecond {
+			hbInterval = 10 * time.Millisecond
 		}
+		ttlMs := leaseTTL.Milliseconds()
+		if ttlMs < 1 {
+			ttlMs = 1
+		}
+		go func(key, val string, interval time.Duration, ms int64) {
+			defer close(hbDone)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			ttlMsArg := strconv.FormatInt(ms, 10)
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
+					_, renewErr := burnDownloadLeaseRenewScript.Run(rCtx, rdb, []string{key}, val, ttlMsArg).Result()
+					rCancel()
+					if renewErr != nil && hbCtx.Err() == nil {
+						log.Printf("Warning: failed to renew burn download lease for %s: %v", token, renewErr)
+					}
+				}
+			}
+		}(redisKey, leaseVal, hbInterval, ttlMs)
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.burnLeaseMu.Lock()
-			delete(s.burnInFlight, token)
-			s.burnLeaseMu.Unlock()
+			if hbCancel != nil {
+				hbCancel()
+				<-hbDone
+			}
 			if rdb != nil && redisKey != "" {
 				relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				_ = burnDownloadLeaseReleaseScript.Run(relCtx, rdb, []string{redisKey}, leaseVal).Err()
 			}
+			s.burnLeaseMu.Lock()
+			delete(s.burnInFlight, token)
+			s.burnLeaseMu.Unlock()
 		})
 	}, nil
 }
@@ -1153,7 +1240,8 @@ func (s *ShareService) ConsumeDownloadSlot(token string) error {
 }
 
 // BurnIfRequired permanently deletes a Burn-After-Read share record (and its stored ZK
-// ciphertext object, if applicable) once its download completes.
+// ciphertext object, if applicable) with single-winner semantics (RowsAffected == 1) so
+// share.burned notifications and ZK blob deletions fire strictly once.
 func (s *ShareService) BurnIfRequired(token string) error {
 	if token == "" {
 		return nil
@@ -1161,16 +1249,67 @@ func (s *ShareService) BurnIfRequired(token string) error {
 	var (
 		zkKeyToDelete string
 		burnedShare   *models.SharedFile
+		deleted       bool
 	)
-	if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
-		burnedShare = share
-		if share.IsZK {
-			zkKeyToDelete = share.ZKObjectKey
+
+	s.burnLeaseMu.Lock()
+	db := s.db
+	s.burnLeaseMu.Unlock()
+
+	if db != nil {
+		if s.repo != nil {
+			if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
+				burnedShare = share
+				if share.IsZK {
+					zkKeyToDelete = share.ZKObjectKey
+				}
+			}
+		} else {
+			var sh models.SharedFile
+			if err := db.Preload("File").Where("token = ?", token).First(&sh).Error; err == nil && sh.BurnAfterRead {
+				burnedShare = &sh
+				if sh.IsZK {
+					zkKeyToDelete = sh.ZKObjectKey
+				}
+			}
 		}
+		res := db.Where("token = ? AND burn_after_read = ?", token, true).Delete(&models.SharedFile{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected == 1
+	} else if atomicStore, ok := s.repo.(AtomicBurnShareStore); ok {
+		if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
+			burnedShare = share
+			if share.IsZK {
+				zkKeyToDelete = share.ZKObjectKey
+			}
+		}
+		var err error
+		deleted, err = atomicStore.DeleteIfBurnAfterReadAtomic(token)
+		if err != nil {
+			return err
+		}
+	} else if s.repo != nil {
+		unlock := s.lockZKObjectKey("burn:" + token)
+		if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
+			burnedShare = share
+			if share.IsZK {
+				zkKeyToDelete = share.ZKObjectKey
+			}
+			if err := s.repo.DeleteIfBurnAfterRead(token); err != nil {
+				unlock()
+				return err
+			}
+			deleted = true
+		}
+		unlock()
 	}
-	if err := s.repo.DeleteIfBurnAfterRead(token); err != nil {
-		return err
+
+	if !deleted {
+		return nil
 	}
+
 	if zkKeyToDelete != "" && s.fileService != nil {
 		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), zkKeyToDelete); delErr != nil {
 			log.Printf("Warning: failed to delete burned ZK object %s: %v", zkKeyToDelete, delErr)
@@ -1295,20 +1434,17 @@ func (s *ShareService) PreparePublicShareStream(
 						}
 						zipFile, createErr := zipWriter.CreateHeader(hdr)
 						if createErr != nil {
-							_ = zipWriter.Close()
 							return fmt.Errorf("failed to create zip entry %s: %w", entry.zipPath, createErr)
 						}
 						if i == 0 {
 							streamErr := firstPrepared.StreamTo(zipFile)
 							firstPrepared.Close()
 							if streamErr != nil {
-								_ = zipWriter.Close()
 								return fmt.Errorf("failed to stream file %s into zip: %w", entry.file.OriginalName, streamErr)
 							}
 							continue
 						}
 						if streamErr := fs.StreamFile(ctx, &entry.file, nil, zipFile); streamErr != nil {
-							_ = zipWriter.Close()
 							return fmt.Errorf("failed to stream file %s into zip: %w", entry.file.OriginalName, streamErr)
 						}
 					}
@@ -1375,9 +1511,27 @@ func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarg
 	return prepared.StreamTo(dst)
 }
 
+type shareDownstreamTracker struct {
+	dst          io.Writer
+	writtenBytes int64
+	writeErr     error
+}
+
+func (w *shareDownstreamTracker) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.writtenBytes += int64(n)
+	}
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
 // StreamPublicShare enforces share rules, pre-opens storage BEFORE consuming a download slot
 // or arming burn-after-read destruction (P0), ignores byte ranges on burn-after-read shares,
-// and only consumes/burns a burn-after-read share AFTER StreamTo(dst) completes with nil error.
+// preserves the share if upstream fails before any byte is written, and burns immediately
+// whenever StreamTo completes cleanly OR >= 1 authenticated payload byte was written to dst (P1-1).
 func (s *ShareService) StreamPublicShare(
 	ctx context.Context,
 	token string,
@@ -1422,15 +1576,16 @@ func (s *ShareService) StreamPublicShare(
 		}
 	}
 
-	if err := prepared.StreamTo(dst); err != nil {
-		return err
-	}
+	tracker := &shareDownstreamTracker{dst: dst}
+	streamErr := prepared.StreamTo(tracker)
 
-	if isDownload && isBurn {
+	if isDownload && isBurn && (streamErr == nil || tracker.writtenBytes > 0) {
 		_ = s.ConsumeDownloadSlot(token)
-		return s.BurnIfRequired(token)
+		if burnErr := s.BurnIfRequired(token); burnErr != nil && streamErr == nil {
+			return burnErr
+		}
 	}
-	return nil
+	return streamErr
 }
 
 func (s *ShareService) ListUserShares(userID uint) ([]models.SharedFile, error) {

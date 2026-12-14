@@ -717,3 +717,80 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+func TestFileService_SetBaseContextAndAtomicPermanentDeleteWithVersions(t *testing.T) {
+	ctx := context.Background()
+	db, fileSvc, _, backend, user, _ := setupSQLiteFileAndUploadServices(t)
+
+	// 1. SetBaseContext propagates cancellation to FileService.baseContext().
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	fileSvc.SetBaseContext(baseCtx)
+	if got := fileSvc.baseContext(); got != baseCtx {
+		t.Fatalf("expected baseContext() to return configured ctx")
+	}
+	baseCancel()
+	if fileSvc.baseContext().Err() == nil {
+		t.Fatalf("expected canceled baseContext()")
+	}
+	fileSvc.SetBaseContext(context.Background())
+
+	// 2. Wire versioning, create two files with historical versions, and verify both
+	//    DeleteFilePermanently and BatchAction("permanent_delete") atomically remove
+	//    all version rows AND all physical storage blobs via DeletePermanentlyWithVersions.
+	versionRepo := repositories.NewFileVersionRepository(db)
+	fileSvc.SetVersionRepository(versionRepo)
+	fileSvc.SetMaxVersionsProvider(func() int { return 5 })
+
+	fA, err := fileSvc.StoreFromReader(ctx, user.ID, "alpha.txt", "/", "", 5, "text/plain", bytes.NewReader([]byte("v1aaa")))
+	if err != nil {
+		t.Fatalf("StoreFromReader(alpha v1): %v", err)
+	}
+	v1KeyA := fA.ObjectKey
+	fA2, err := fileSvc.StoreFromReader(ctx, user.ID, "alpha.txt", "/", "", 5, "text/plain", bytes.NewReader([]byte("v2aaa")))
+	if err != nil {
+		t.Fatalf("StoreFromReader(alpha v2): %v", err)
+	}
+	v2KeyA := fA2.ObjectKey
+
+	fB, err := fileSvc.StoreFromReader(ctx, user.ID, "beta.txt", "/", "", 5, "text/plain", bytes.NewReader([]byte("v1bbb")))
+	if err != nil {
+		t.Fatalf("StoreFromReader(beta v1): %v", err)
+	}
+	v1KeyB := fB.ObjectKey
+	fB2, err := fileSvc.StoreFromReader(ctx, user.ID, "beta.txt", "/", "", 5, "text/plain", bytes.NewReader([]byte("v2bbb")))
+	if err != nil {
+		t.Fatalf("StoreFromReader(beta v2): %v", err)
+	}
+	v2KeyB := fB2.ObjectKey
+
+	// DeleteFilePermanently on alpha removes DB row, version rows, and BOTH physical keys.
+	if err := fileSvc.DeleteFilePermanently(ctx, fA2.ID, user.ID); err != nil {
+		t.Fatalf("DeleteFilePermanently(alpha): %v", err)
+	}
+	for _, k := range []string{v1KeyA, v2KeyA} {
+		if _, err := backend.Stat(ctx, k); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected %q deleted after DeleteFilePermanently, stat err=%v", k, err)
+		}
+	}
+	var alphaVers int64
+	_ = db.Model(&models.FileVersion{}).Where("file_id = ?", fA2.ID).Count(&alphaVers).Error
+	if alphaVers != 0 {
+		t.Fatalf("expected 0 alpha versions remaining, got %d", alphaVers)
+	}
+
+	// BatchAction("permanent_delete") on beta removes DB row, version rows, and BOTH physical keys.
+	affected, err := fileSvc.BatchAction(ctx, user.ID, "permanent_delete", []uuid.UUID{fB2.ID}, "")
+	if err != nil || affected != 1 {
+		t.Fatalf("BatchAction(permanent_delete) = (%d, %v), want (1, nil)", affected, err)
+	}
+	for _, k := range []string{v1KeyB, v2KeyB} {
+		if _, err := backend.Stat(ctx, k); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected %q deleted after BatchAction(permanent_delete), stat err=%v", k, err)
+		}
+	}
+	var betaVers int64
+	_ = db.Model(&models.FileVersion{}).Where("file_id = ?", fB2.ID).Count(&betaVers).Error
+	if betaVers != 0 {
+		t.Fatalf("expected 0 beta versions remaining, got %d", betaVers)
+	}
+}
+

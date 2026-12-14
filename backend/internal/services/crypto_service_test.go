@@ -18,8 +18,10 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -916,4 +918,169 @@ func TestCryptoService_MultiReplicaOnDemandReloadAndDBRotation(t *testing.T) {
 		t.Fatalf("expected %d distinct KEKIDs across replicas, got %d", perReplica*2, len(seen))
 	}
 }
+
+func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(
+		&models.EncryptionKey{},
+		&models.SystemSetting{},
+		&models.User{},
+		&models.File{},
+		&models.FileVersion{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	masterKey := makeTestMasterKey(0x66)
+
+	keyRepo := repositories.NewEncryptionKeyRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	fileRepo := repositories.NewFileRepository(db)
+	versionRepo := repositories.NewFileVersionRepository(db)
+
+	// 1. Concurrent multi-replica BootstrapKeyRing on empty DB must never hit PK collision on KEK 0.
+	replicaA := NewCryptoService(keyRepo, settingsRepo, userRepo, fileRepo, versionRepo, backend)
+	replicaA.SetDB(db)
+	replicaB := NewCryptoService(keyRepo, settingsRepo, userRepo, fileRepo, versionRepo, backend)
+	replicaB.SetDB(db)
+	replicaB.SetActiveRefreshInterval(30 * time.Millisecond)
+
+	var (
+		bootWG  sync.WaitGroup
+		ringA   *appcrypto.KeyRing
+		ringB   *appcrypto.KeyRing
+		errA    error
+		errB    error
+		startCh = make(chan struct{})
+	)
+	bootWG.Add(2)
+	go func() {
+		defer bootWG.Done()
+		<-startCh
+		ringA, _, errA = replicaA.BootstrapKeyRing(ctx, masterKey, nil)
+	}()
+	go func() {
+		defer bootWG.Done()
+		<-startCh
+		ringB, _, errB = replicaB.BootstrapKeyRing(ctx, masterKey, nil)
+	}()
+	close(startCh)
+	bootWG.Wait()
+	if errA != nil || errB != nil || ringA == nil || ringB == nil {
+		t.Fatalf("concurrent BootstrapKeyRing failed: errA=%v errB=%v", errA, errB)
+	}
+
+	// Configure PQ recovery public key on shared DB.
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := replicaA.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+
+	// 2. Replica A rotates active KEK to ID 1. Replica B has NOT decrypted any KEK 1 file.
+	// Replica B's GetCryptoStatus MUST explicitly reload and immediately report ActiveKEKID == 1!
+	if rot1, err := replicaA.RotateActiveKEK(ctx); err != nil || rot1.ActiveKEKID != 1 {
+		t.Fatalf("Replica A RotateActiveKEK #1: res=%+v err=%v", rot1, err)
+	}
+	statusB, err := replicaB.GetCryptoStatus(ctx)
+	if err != nil {
+		t.Fatalf("Replica B GetCryptoStatus: %v", err)
+	}
+	if statusB.ActiveKEKID != 1 || statusB.TotalKEKVersions != 2 {
+		t.Fatalf("Replica B GetCryptoStatus stale after Replica A rotation: active=%d total=%d", statusB.ActiveKEKID, statusB.TotalKEKVersions)
+	}
+
+	// 3. Replica A rotates again to KEK 2. Replica B calls SyncManifest WITHOUT touching KEK 2 first.
+	// Replica B's SyncManifest MUST explicitly reload and include KEKs [0, 1, 2] in _0x40/manifest.enc!
+	if rot2, err := replicaA.RotateActiveKEK(ctx); err != nil || rot2.ActiveKEKID != 2 {
+		t.Fatalf("Replica A RotateActiveKEK #2: res=%+v err=%v", rot2, err)
+	}
+	syncRes, err := replicaB.SyncManifest(ctx)
+	if err != nil {
+		t.Fatalf("Replica B SyncManifest: %v", err)
+	}
+	if syncRes.KEKsCount != 3 {
+		t.Fatalf("Replica B SyncManifest omitted rotated KEKs: got KEKsCount=%d, want 3", syncRes.KEKsCount)
+	}
+
+	// Decrypt _0x40/manifest.enc offline and confirm KEK 0, 1, and 2 are all present.
+	rc, _, err := backend.Get(ctx, ManifestObjectKey)
+	if err != nil {
+		t.Fatalf("backend.Get(manifest): %v", err)
+	}
+	sealed, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	gzBytes, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+	if err != nil {
+		t.Fatalf("OpenHybrid(manifest): %v", err)
+	}
+	gzR, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	rawManifest, _ := io.ReadAll(gzR)
+	_ = gzR.Close()
+	var parsed RescueManifest
+	if err := json.Unmarshal(rawManifest, &parsed); err != nil {
+		t.Fatalf("Unmarshal(RescueManifest): %v", err)
+	}
+	if parsed.InstanceVersion != "2.9.0" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.9.0", parsed.InstanceVersion)
+	}
+	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
+		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)
+	}
+
+	// 4. Replica A rotates again to KEK 3. After Replica B's periodic refresh interval (30ms) elapses,
+	// Replica B's KeyRing.Active() MUST automatically pick up KEK 3 without calling SyncManifest or GetCryptoStatus!
+	if rot3, err := replicaA.RotateActiveKEK(ctx); err != nil || rot3.ActiveKEKID != 3 {
+		t.Fatalf("Replica A RotateActiveKEK #3: res=%+v err=%v", rot3, err)
+	}
+	time.Sleep(45 * time.Millisecond)
+	if activeID, key := ringB.Active(); activeID != 3 || len(key) != 32 {
+		t.Fatalf("Replica B ringB.Active() after periodic refresh = %d (len=%d), want 3", activeID, len(key))
+	}
+
+	// 5. Distributed Redis lease on SyncManifest prevents concurrent peer overwrites and releases cleanly.
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	replicaA.SetRedisClient(rdb)
+	replicaB.SetRedisClient(rdb)
+
+	// Hold foreign lease token in Redis -> SyncManifest returns ErrManifestSyncInProgress and preserves foreign token.
+	if err := mr.Set(manifestSyncLeaseKey, "foreign-replica-lease"); err != nil {
+		t.Fatalf("mr.Set: %v", err)
+	}
+	if _, err := replicaB.SyncManifest(ctx); !errors.Is(err, ErrManifestSyncInProgress) {
+		t.Fatalf("SyncManifest while Redis lease held: got %v, want ErrManifestSyncInProgress", err)
+	}
+	if got, err := mr.Get(manifestSyncLeaseKey); err != nil || got != "foreign-replica-lease" {
+		t.Fatalf("foreign manifest lease was modified: got=%q err=%v", got, err)
+	}
+
+	// Release foreign lease -> SyncManifest acquires, writes manifest, and releases its lease via Lua script.
+	mr.Del(manifestSyncLeaseKey)
+	if _, err := replicaB.SyncManifest(ctx); err != nil {
+		t.Fatalf("SyncManifest after lease release: %v", err)
+	}
+	if mr.Exists(manifestSyncLeaseKey) {
+		t.Fatalf("expected SyncManifest to release Redis lease key %s on completion", manifestSyncLeaseKey)
+	}
+}
+
 

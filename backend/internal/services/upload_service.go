@@ -12,9 +12,11 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -31,12 +33,14 @@ const (
 	defaultUploadLockTTL                     = 10 * time.Minute
 	defaultUploadInitLockTTL                 = 15 * time.Second
 	defaultUploadInitLockWait                = 3 * time.Second
+	uploadChunkStoragePrefix                 = "_0x40/upload-chunks"
 )
 
 var (
 	ErrUploadNotFound   = errors.New("upload session not found")
 	ErrUploadInProgress = errors.New("upload completion already in progress")
 	ErrUploadIncomplete = errors.New("upload is missing chunks or size mismatch")
+	ErrUploadLockLost   = errors.New("upload completion lock lost")
 )
 
 type InitUploadRequest struct {
@@ -88,6 +92,14 @@ return 0
 	uploadLockRenewScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`)
+
+	uploadPendingRestoreScript = redis.NewScript(`
+if redis.call("EXISTS", KEYS[1]) == 1 then
+	redis.call("HSET", KEYS[2], ARGV[1], ARGV[2])
+	return 1
 end
 return 0
 `)
@@ -275,6 +287,27 @@ func (m *memUploadStore) renewLockWithToken(uploadID, token string, ttl time.Dur
 	return true
 }
 
+func (m *memUploadStore) isLockedWithToken(uploadID, token string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.locks[uploadID]
+	if !ok || lk.token != token || !time.Now().Before(lk.expiresAt) {
+		return false
+	}
+	return true
+}
+
+func (m *memUploadStore) setSessionPendingSize(uploadID string, size int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[uploadID]
+	if !ok || !time.Now().Before(sess.expiresAt) {
+		return false
+	}
+	sess.size = size
+	return true
+}
+
 func (m *memUploadStore) deleteSession(uploadID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -288,6 +321,8 @@ type UploadService struct {
 	quotaProvider QuotaProvider
 	tempUploadDir string
 	lockTTL       time.Duration
+	initLockWait  time.Duration
+	chunkStorage  storage.Backend
 
 	userInitMu    sync.Mutex
 	userInitLocks map[uint]*fileLockEntry
@@ -321,6 +356,7 @@ func NewUploadService(
 		quotaProvider: quotaProvider,
 		tempUploadDir: tempUploadDir,
 		lockTTL:       defaultUploadLockTTL,
+		initLockWait:  defaultUploadInitLockWait,
 	}, nil
 }
 
@@ -344,13 +380,57 @@ func (s *UploadService) completionLockTTL() time.Duration {
 	return defaultUploadLockTTL
 }
 
+// SetInitLockWait overrides the distributed upload-init lock acquisition wait timeout (used for tuning or testing).
+func (s *UploadService) SetInitLockWait(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.userInitMu.Lock()
+	s.initLockWait = d
+	s.userInitMu.Unlock()
+}
+
+func (s *UploadService) getInitLockWait() time.Duration {
+	s.userInitMu.Lock()
+	wait := s.initLockWait
+	s.userInitMu.Unlock()
+	if wait > 0 {
+		return wait
+	}
+	return defaultUploadInitLockWait
+}
+
+// SetChunkStorage configures an optional shared storage.Backend (e.g. S3) for staging
+// resumable upload chunks under _0x40/upload-chunks/<uploadID>/<index> across replicas.
+// Passing nil restores the fast local tempUploadDir default for single-node deployments.
+func (s *UploadService) SetChunkStorage(backend storage.Backend) {
+	s.userInitMu.Lock()
+	s.chunkStorage = backend
+	s.userInitMu.Unlock()
+}
+
+func (s *UploadService) getChunkStorage() storage.Backend {
+	s.userInitMu.Lock()
+	b := s.chunkStorage
+	s.userInitMu.Unlock()
+	return b
+}
+
 func uploadSessionKey(uploadID string) string  { return "upload:session:" + uploadID }
 func uploadChunksKey(uploadID string) string   { return "upload:chunks:" + uploadID }
 func uploadLockKey(uploadID string) string     { return "upload:lock:" + uploadID }
 func uploadUserSessionsKey(userID uint) string { return fmt.Sprintf("upload:user_sessions:%d", userID) }
 func uploadInitLockKey(userID uint) string     { return fmt.Sprintf("upload:init_lock:%d", userID) }
 
-func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
+func uploadChunkObjectKey(uploadID string, chunkIndex int) string {
+	return fmt.Sprintf("%s/%s/%d", uploadChunkStoragePrefix, uploadID, chunkIndex)
+}
+
+func uploadChunkObjectPrefix(uploadID string) string {
+	return fmt.Sprintf("%s/%s/", uploadChunkStoragePrefix, uploadID)
+}
+
+func (s *UploadService) lockUserInit(ctx context.Context, userID uint) (func(), error) {
 	s.userInitMu.Lock()
 	if s.userInitLocks == nil {
 		s.userInitLocks = make(map[uint]*fileLockEntry)
@@ -364,6 +444,15 @@ func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
 	s.userInitMu.Unlock()
 
 	entry.mu.Lock()
+	releaseLocal := func() {
+		entry.mu.Unlock()
+		s.userInitMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.userInitLocks[userID] == entry {
+			delete(s.userInitLocks, userID)
+		}
+		s.userInitMu.Unlock()
+	}
 
 	var (
 		lockKey     string
@@ -373,10 +462,11 @@ func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
 	if s.redis != nil {
 		lockKey = uploadInitLockKey(userID)
 		lockToken = uuid.NewString()
-		deadline := time.Now().Add(defaultUploadInitLockWait)
+		deadline := time.Now().Add(s.getInitLockWait())
 		for {
 			if ctx != nil && ctx.Err() != nil {
-				break
+				releaseLocal()
+				return nil, ctx.Err()
 			}
 			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			acquired, err := s.redis.SetNX(rCtx, lockKey, lockToken, defaultUploadInitLockTTL).Result()
@@ -390,7 +480,8 @@ func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
 				break
 			}
 			if time.Now().After(deadline) {
-				break
+				releaseLocal()
+				return nil, ErrQuotaBusy
 			}
 			time.Sleep(15 * time.Millisecond)
 		}
@@ -402,14 +493,8 @@ func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
 			_, _ = uploadLockReleaseScript.Run(rCtx, s.redis, []string{lockKey}, lockToken).Result()
 			rCancel()
 		}
-		entry.mu.Unlock()
-		s.userInitMu.Lock()
-		entry.refs--
-		if entry.refs == 0 && s.userInitLocks[userID] == entry {
-			delete(s.userInitLocks, userID)
-		}
-		s.userInitMu.Unlock()
-	}
+		releaseLocal()
+	}, nil
 }
 
 func (s *UploadService) getUserPendingUploads(ctx context.Context, userID uint) (int, int64, error) {
@@ -538,7 +623,10 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	// performing potentially multi-GB server-side SHA-256 CoW deduplication so other
 	// concurrent InitUpload requests for the same user are never blocked.
 	if req.SHA256 != "" && req.Size > 0 {
-		unlockInit := s.lockUserInit(ctx, userID)
+		unlockInit, lockErr := s.lockUserInit(ctx, userID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
 		_, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
 		if err != nil {
 			unlockInit()
@@ -577,7 +665,10 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 		}
 	}
 
-	unlockUser := s.lockUserInit(ctx, userID)
+	unlockUser, lockErr := s.lockUserInit(ctx, userID)
+	if lockErr != nil {
+		return nil, lockErr
+	}
 	defer unlockUser()
 
 	activeSessions, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
@@ -625,14 +716,19 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 		CreatedAt:   time.Now().UTC(),
 	}
 
+	cs := s.getChunkStorage()
 	dir := s.sessionDir(uploadID)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create upload session directory: %w", err)
+	if cs == nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create upload session directory: %w", err)
+		}
 	}
 
 	payload, err := json.Marshal(session)
 	if err != nil {
-		_ = os.RemoveAll(dir)
+		if cs == nil {
+			_ = os.RemoveAll(dir)
+		}
 		return nil, fmt.Errorf("failed to serialize upload session: %w", err)
 	}
 
@@ -643,12 +739,16 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 		pipe.HSet(ctx, uploadUserSessionsKey(userID), uploadID, strconv.FormatInt(billedPendingBytes, 10))
 		pipe.Expire(ctx, uploadUserSessionsKey(userID), UploadSessionTTL)
 		if _, err := pipe.Exec(ctx); err != nil {
-			_ = os.RemoveAll(dir)
+			if cs == nil {
+				_ = os.RemoveAll(dir)
+			}
 			return nil, fmt.Errorf("failed to persist upload session: %w", err)
 		}
 	} else {
 		if err := s.memStore.setSession(uploadID, userID, billedPendingBytes, payload, UploadSessionTTL); err != nil {
-			_ = os.RemoveAll(dir)
+			if cs == nil {
+				_ = os.RemoveAll(dir)
+			}
 			return nil, err
 		}
 	}
@@ -662,7 +762,7 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 }
 
 // UploadChunk validates ownership, completion lock, index bounds, and size limit,
-// then atomically writes the chunk to disk via a unique temp file (SEC-40).
+// then atomically writes the chunk to local temp storage or shared chunkStorage (SEC-40).
 func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID string, chunkIndex int, body io.Reader) (*ChunkUploadResponse, error) {
 	session, err := s.loadSession(ctx, userID, uploadID)
 	if err != nil {
@@ -690,14 +790,21 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 		maxAllowed = session.Size - int64(chunkIndex)*session.ChunkSize
 	}
 
-	dir := s.sessionDir(uploadID)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to ensure upload directory: %w", err)
+	cs := s.getChunkStorage()
+	stageDir := s.tempUploadDir
+	var finalPath string
+	if cs == nil {
+		dir := s.sessionDir(uploadID)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to ensure upload directory: %w", err)
+		}
+		stageDir = dir
+		finalPath = filepath.Join(dir, fmt.Sprintf("chunk_%d", chunkIndex))
+	} else if err := os.MkdirAll(stageDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to ensure upload temp directory: %w", err)
 	}
 
-	finalPath := filepath.Join(dir, fmt.Sprintf("chunk_%d", chunkIndex))
-
-	f, err := os.CreateTemp(dir, fmt.Sprintf("chunk_%d-*.part", chunkIndex))
+	f, err := os.CreateTemp(stageDir, fmt.Sprintf("chunk_%d-*.part", chunkIndex))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create chunk file: %w", err)
 	}
@@ -708,35 +815,52 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 	if body != nil {
 		written, err = io.Copy(f, io.LimitReader(body, maxAllowed+1))
 	}
-	closeErr := f.Close()
 	if err != nil {
+		_ = f.Close()
 		_ = os.Remove(partPath)
 		return nil, fmt.Errorf("failed to write chunk %d: %w", chunkIndex, err)
 	}
-	if closeErr != nil {
-		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("failed to close chunk %d: %w", chunkIndex, closeErr)
-	}
 
 	if written > maxAllowed {
+		_ = f.Close()
 		_ = os.Remove(partPath)
 		return nil, fmt.Errorf("%w: chunk %d exceeds allowed size %d bytes", ErrInvalidInput, chunkIndex, maxAllowed)
 	}
 
-	// Re-verify completion has not started before committing chunk to final path (SEC-40).
+	// Re-verify completion has not started before committing chunk (SEC-40).
 	locked, err = s.isUploadLocked(ctx, uploadID)
 	if err != nil {
+		_ = f.Close()
 		_ = os.Remove(partPath)
 		return nil, err
 	}
 	if locked {
+		_ = f.Close()
 		_ = os.Remove(partPath)
 		return nil, ErrUploadInProgress
 	}
 
-	if err := os.Rename(partPath, finalPath); err != nil {
+	if cs != nil {
+		if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+			_ = f.Close()
+			_ = os.Remove(partPath)
+			return nil, fmt.Errorf("failed to rewind chunk %d: %w", chunkIndex, seekErr)
+		}
+		putErr := cs.Put(ctx, uploadChunkObjectKey(uploadID, chunkIndex), f, written)
+		_ = f.Close()
 		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("failed to finalize chunk %d: %w", chunkIndex, err)
+		if putErr != nil {
+			return nil, fmt.Errorf("failed to stage chunk %d in shared storage: %w", chunkIndex, putErr)
+		}
+	} else {
+		if closeErr := f.Close(); closeErr != nil {
+			_ = os.Remove(partPath)
+			return nil, fmt.Errorf("failed to close chunk %d: %w", chunkIndex, closeErr)
+		}
+		if err := os.Rename(partPath, finalPath); err != nil {
+			_ = os.Remove(partPath)
+			return nil, fmt.Errorf("failed to finalize chunk %d: %w", chunkIndex, err)
+		}
 	}
 
 	var uploadedCount int
@@ -796,6 +920,51 @@ func (s *UploadService) GetUploadStatus(ctx context.Context, userID uint, upload
 	}, nil
 }
 
+func (s *UploadService) setSessionPendingBytes(ctx context.Context, userID uint, uploadID string, bytes int64) {
+	if s.redis != nil {
+		_ = s.redis.HSet(ctx, uploadUserSessionsKey(userID), uploadID, strconv.FormatInt(bytes, 10)).Err()
+		return
+	}
+	if s.memStore != nil {
+		s.memStore.setSessionPendingSize(uploadID, bytes)
+	}
+}
+
+func (s *UploadService) restoreSessionPendingBytes(userID uint, uploadID string, bytes int64) {
+	if s.redis != nil {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = uploadPendingRestoreScript.Run(
+			rCtx,
+			s.redis,
+			[]string{uploadSessionKey(uploadID), uploadUserSessionsKey(userID)},
+			uploadID,
+			strconv.FormatInt(bytes, 10),
+		).Result()
+		rCancel()
+		return
+	}
+	if s.memStore != nil {
+		s.memStore.setSessionPendingSize(uploadID, bytes)
+	}
+}
+
+func (s *UploadService) verifyCompletionLock(lockKey, uploadID, lockToken string, lockTTL time.Duration) bool {
+	if s.redis != nil {
+		ttlMs := lockTTL.Milliseconds()
+		if ttlMs < 1 {
+			ttlMs = 1
+		}
+		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		renewed, err := uploadLockRenewScript.Run(rCtx, s.redis, []string{lockKey}, lockToken, strconv.FormatInt(ttlMs, 10)).Int64()
+		rCancel()
+		return err == nil && renewed > 0
+	}
+	if s.memStore != nil {
+		return s.memStore.isLockedWithToken(uploadID, lockToken)
+	}
+	return true
+}
+
 // CompleteUpload verifies all chunks and total byte size, streams encryption directly
 // into storage.Backend using one file descriptor at a time, persists the file record,
 // triggers thumbnail generation, and cleans up temporary chunks and session state.
@@ -824,6 +993,13 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 
 	// P1-1: Renew the completion lock every lockTTL/3 with a fencing-token check so
 	// multi-GB encryption + S3 uploads exceeding 10 minutes never lose mutual exclusion.
+	// If the lock is lost (renewed == 0) or renewal fails past the lock deadline, cancel
+	// workCtx immediately and abort with ErrUploadLockLost before touching session state.
+	workCtx, workCancel := context.WithCancel(ctx)
+	defer workCancel()
+
+	var lockLost atomic.Bool
+
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
 	hbInterval := lockTTL / 3
@@ -839,6 +1015,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
 		ttlMsArg := strconv.FormatInt(ttlMs, 10)
+		lastRenewed := time.Now()
 		for {
 			select {
 			case <-hbCtx.Done():
@@ -846,20 +1023,50 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 			case <-ticker.C:
 				if s.redis != nil {
 					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
-					_, renewErr := uploadLockRenewScript.Run(rCtx, s.redis, []string{lockKey}, lockToken, ttlMsArg).Result()
+					renewed, renewErr := uploadLockRenewScript.Run(rCtx, s.redis, []string{lockKey}, lockToken, ttlMsArg).Int64()
 					rCancel()
-					if renewErr != nil && hbCtx.Err() == nil {
+					if hbCtx.Err() != nil {
+						return
+					}
+					if renewErr == nil {
+						if renewed == 0 {
+							log.Printf("Warning: upload completion lock lost for %s; cancelling completion", uploadID)
+							lockLost.Store(true)
+							workCancel()
+							return
+						}
+						lastRenewed = time.Now()
+					} else {
 						log.Printf("Warning: failed to renew upload completion lock for %s: %v", uploadID, renewErr)
+						if time.Since(lastRenewed) >= lockTTL {
+							log.Printf("Warning: upload completion lock deadline exceeded for %s; cancelling completion", uploadID)
+							lockLost.Store(true)
+							workCancel()
+							return
+						}
 					}
 				} else if s.memStore != nil {
-					s.memStore.renewLockWithToken(uploadID, lockToken, lockTTL)
+					if !s.memStore.renewLockWithToken(uploadID, lockToken, lockTTL) {
+						log.Printf("Warning: in-memory upload completion lock lost for %s; cancelling completion", uploadID)
+						lockLost.Store(true)
+						workCancel()
+						return
+					}
+					lastRenewed = time.Now()
 				}
 			}
 		}
 	}()
+
+	var stopHBOnce sync.Once
+	stopHeartbeat := func() {
+		stopHBOnce.Do(func() {
+			hbCancel()
+			<-hbDone
+		})
+	}
 	defer func() {
-		hbCancel()
-		<-hbDone
+		stopHeartbeat()
 		if s.redis != nil {
 			_, _ = uploadLockReleaseScript.Run(context.Background(), s.redis, []string{lockKey}, lockToken).Result()
 		} else if s.memStore != nil {
@@ -867,32 +1074,105 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		}
 	}()
 
-	dir := s.sessionDir(uploadID)
-	var totalBytes int64
-	for i := 0; i < session.TotalChunks; i++ {
-		chunkPath := filepath.Join(dir, fmt.Sprintf("chunk_%d", i))
-		info, statErr := os.Stat(chunkPath)
-		if statErr != nil {
-			if os.IsNotExist(statErr) {
-				return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
+	cs := s.getChunkStorage()
+	var (
+		totalBytes  int64
+		chunkReader io.ReadCloser
+	)
+	if cs != nil {
+		for i := 0; i < session.TotalChunks; i++ {
+			chunkSize, statErr := cs.Stat(workCtx, uploadChunkObjectKey(uploadID, i))
+			if statErr != nil {
+				if lockLost.Load() {
+					return nil, ErrUploadLockLost
+				}
+				if errors.Is(statErr, storage.ErrNotFound) {
+					return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
+				}
+				return nil, fmt.Errorf("failed to stat chunk %d: %w", i, statErr)
 			}
-			return nil, fmt.Errorf("failed to stat chunk %d: %w", i, statErr)
+			totalBytes += chunkSize
 		}
-		totalBytes += info.Size()
-	}
-
-	if totalBytes != session.Size {
-		return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d bytes", ErrUploadIncomplete, totalBytes, session.Size)
-	}
-
-	chunkReader := &sequentialChunkReader{
-		dir:         dir,
-		totalChunks: session.TotalChunks,
+		if totalBytes != session.Size {
+			return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d bytes", ErrUploadIncomplete, totalBytes, session.Size)
+		}
+		chunkReader = &backendSequentialChunkReader{
+			ctx:         workCtx,
+			backend:     cs,
+			uploadID:    uploadID,
+			totalChunks: session.TotalChunks,
+		}
+	} else {
+		dir := s.sessionDir(uploadID)
+		for i := 0; i < session.TotalChunks; i++ {
+			chunkPath := filepath.Join(dir, fmt.Sprintf("chunk_%d", i))
+			info, statErr := os.Stat(chunkPath)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
+				}
+				return nil, fmt.Errorf("failed to stat chunk %d: %w", i, statErr)
+			}
+			totalBytes += info.Size()
+		}
+		if totalBytes != session.Size {
+			return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d bytes", ErrUploadIncomplete, totalBytes, session.Size)
+		}
+		chunkReader = &sequentialChunkReader{
+			ctx:         workCtx,
+			dir:         dir,
+			totalChunks: session.TotalChunks,
+		}
 	}
 	defer chunkReader.Close()
 
-	fileModel, err := s.fileService.StoreFromReader(
-		ctx,
+	// P1-2: Atomically hand off this session's pending quota entry into FileService's
+	// in-flight quota reservation so StoreFromReader never double-counts the session.
+	unlockInit, lockErr := s.lockUserInit(workCtx, userID)
+	if lockErr != nil {
+		if lockLost.Load() {
+			return nil, ErrUploadLockLost
+		}
+		return nil, lockErr
+	}
+	sessionBilled := estimatedBilledEncryptedSize(session.Size)
+	_, pendingBytes, err := s.getUserPendingUploads(workCtx, userID)
+	if err != nil {
+		unlockInit()
+		if lockLost.Load() {
+			return nil, ErrUploadLockLost
+		}
+		return nil, err
+	}
+	otherPending := pendingBytes - sessionBilled
+	if otherPending < 0 {
+		otherPending = 0
+	}
+	releaseQuota, err := s.fileService.ReserveUploadQuotaWithPending(userID, session.Size, otherPending)
+	if err != nil {
+		unlockInit()
+		if lockLost.Load() {
+			return nil, ErrUploadLockLost
+		}
+		return nil, err
+	}
+	s.setSessionPendingBytes(workCtx, userID, uploadID, 0)
+	unlockInit()
+
+	restorePending := true
+	defer func() {
+		if restorePending {
+			s.restoreSessionPendingBytes(userID, uploadID, sessionBilled)
+		}
+		releaseQuota()
+	}()
+
+	if lockLost.Load() {
+		return nil, ErrUploadLockLost
+	}
+
+	fileModel, err := s.fileService.storeFromReaderWithOptions(
+		workCtx,
 		userID,
 		session.Filename,
 		session.VirtualPath,
@@ -900,11 +1180,25 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		session.Size,
 		session.MimeType,
 		chunkReader,
+		StoreOptions{
+			CreateVersionOnOverwrite: true,
+			SkipQuotaReservation:     true,
+		},
 	)
 	if err != nil {
+		if lockLost.Load() {
+			return nil, ErrUploadLockLost
+		}
 		return nil, err
 	}
 
+	// Stop heartbeat and verify we still own the completion lock BEFORE touching session state.
+	stopHeartbeat()
+	if lockLost.Load() || !s.verifyCompletionLock(lockKey, uploadID, lockToken, lockTTL) {
+		return nil, ErrUploadLockLost
+	}
+
+	restorePending = false
 	s.cleanupSession(context.Background(), session.UserID, uploadID)
 	return fileModel, nil
 }
@@ -930,6 +1224,20 @@ func (s *UploadService) cleanupSession(ctx context.Context, userID uint, uploadI
 	if err := os.RemoveAll(s.sessionDir(uploadID)); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: failed to remove temp upload dir for %s: %v", uploadID, err)
 	}
+	if cs := s.getChunkStorage(); cs != nil {
+		var keys []string
+		listErr := cs.List(ctx, uploadChunkObjectPrefix(uploadID), func(obj storage.ObjectInfo) error {
+			keys = append(keys, obj.Key)
+			return nil
+		})
+		if listErr != nil {
+			log.Printf("Warning: failed to list shared upload chunks for %s: %v", uploadID, listErr)
+		} else if len(keys) > 0 {
+			if _, err := storage.DeleteBatch(ctx, cs, keys); err != nil {
+				log.Printf("Warning: failed to remove shared upload chunks for %s: %v", uploadID, err)
+			}
+		}
+	}
 	if s.redis != nil {
 		pipe := s.redis.Pipeline()
 		// P1-12: Never blindly delete uploadLockKey here; CompleteUpload's defer releases
@@ -948,6 +1256,7 @@ func (s *UploadService) cleanupSession(ctx context.Context, userID uint, uploadI
 
 // sequentialChunkReader streams chunk_0..chunk_{N-1} sequentially using at most one open FD.
 type sequentialChunkReader struct {
+	ctx         context.Context
 	dir         string
 	totalChunks int
 	currentIdx  int
@@ -956,6 +1265,11 @@ type sequentialChunkReader struct {
 
 func (r *sequentialChunkReader) Read(p []byte) (int, error) {
 	for {
+		if r.ctx != nil {
+			if err := r.ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 		if r.currentFile == nil {
 			if r.currentIdx >= r.totalChunks {
 				return 0, io.EOF
@@ -991,6 +1305,64 @@ func (r *sequentialChunkReader) Close() error {
 	if r.currentFile != nil {
 		err := r.currentFile.Close()
 		r.currentFile = nil
+		return err
+	}
+	return nil
+}
+
+// backendSequentialChunkReader streams staged chunks _0x40/upload-chunks/<uploadID>/<index>
+// sequentially from a shared storage.Backend using one open reader at a time.
+type backendSequentialChunkReader struct {
+	ctx         context.Context
+	backend     storage.Backend
+	uploadID    string
+	totalChunks int
+	currentIdx  int
+	currentRC   io.ReadCloser
+}
+
+func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
+	for {
+		if r.ctx != nil {
+			if err := r.ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+		if r.currentRC == nil {
+			if r.currentIdx >= r.totalChunks {
+				return 0, io.EOF
+			}
+			rc, _, err := r.backend.Get(r.ctx, uploadChunkObjectKey(r.uploadID, r.currentIdx))
+			if err != nil {
+				return 0, err
+			}
+			r.currentRC = rc
+		}
+
+		n, err := r.currentRC.Read(p)
+		if n > 0 {
+			if errors.Is(err, io.EOF) {
+				_ = r.currentRC.Close()
+				r.currentRC = nil
+				r.currentIdx++
+				return n, nil
+			}
+			return n, err
+		}
+		if errors.Is(err, io.EOF) {
+			_ = r.currentRC.Close()
+			r.currentRC = nil
+			r.currentIdx++
+			continue
+		}
+		return 0, err
+	}
+}
+
+func (r *backendSequentialChunkReader) Close() error {
+	if r.currentRC != nil {
+		err := r.currentRC.Close()
+		r.currentRC = nil
 		return err
 	}
 	return nil

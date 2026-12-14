@@ -563,6 +563,157 @@ func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
 	})
 }
 
+// DeletePermanentlyWithVersions locks all matching parent file rows (FOR UPDATE on PostgreSQL
+// in deterministic UUID order), atomically collects all physical storage keys across files,
+// thumbnails, file_versions, and ZK shares, and deletes the file rows and all dependent rows
+// inside ONE database transaction (eliminating cross-replica version-key leaks and N+1 transactions).
+func (r *FileRepository) DeletePermanentlyWithVersions(ctx context.Context, userID uint, fileIDs []uuid.UUID) (int64, []string, error) {
+	if len(fileIDs) == 0 {
+		return 0, nil, nil
+	}
+
+	seenIDs := make(map[uuid.UUID]struct{}, len(fileIDs))
+	uniqueIDs := make([]uuid.UUID, 0, len(fileIDs))
+	for _, id := range fileIDs {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, dup := seenIDs[id]; dup {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return 0, nil, nil
+	}
+	sort.Slice(uniqueIDs, func(i, j int) bool {
+		return uniqueIDs[i].String() < uniqueIDs[j].String()
+	})
+
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
+	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+	hasStars := r.hasTable(&models.StarredFile{}, "starred_files")
+
+	type keyRow struct {
+		ObjectKey    string
+		ThumbnailKey string
+	}
+
+	keySet := make(map[string]struct{})
+	addKey := func(k string) {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			keySet[k] = struct{}{}
+		}
+	}
+
+	var deletedCount int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		seenFolders := make(map[string]struct{})
+		for start := 0; start < len(uniqueIDs); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(uniqueIDs) {
+				end = len(uniqueIDs)
+			}
+			chunk := uniqueIDs[start:end]
+
+			var lockedFiles []models.File
+			q := tx.Unscoped().Where("id IN ? AND user_id = ?", chunk, userID).Order("id ASC")
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			if err := q.Find(&lockedFiles).Error; err != nil {
+				return err
+			}
+			if len(lockedFiles) == 0 {
+				continue
+			}
+
+			matchedIDs := make([]uuid.UUID, 0, len(lockedFiles))
+			for _, f := range lockedFiles {
+				matchedIDs = append(matchedIDs, f.ID)
+				addKey(f.ObjectKey)
+				addKey(f.ThumbnailKey)
+				if hasShares && f.MimeType == "inode/directory" && f.OriginalName != "" {
+					folderPrefix := normalizeDirPath(path.Join(f.VirtualPath, f.OriginalName))
+					if _, ok := seenFolders[folderPrefix]; !ok {
+						seenFolders[folderPrefix] = struct{}{}
+						if err := collectFolderShareZKKeysInTx(tx, userID, folderPrefix, addKey); err != nil {
+							return err
+						}
+						if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
+							return err
+						}
+					}
+				}
+			}
+
+			if hasVersions {
+				var verRows []keyRow
+				if err := tx.Model(&models.FileVersion{}).
+					Select("object_key, thumbnail_key").
+					Where("file_id IN ?", matchedIDs).
+					Find(&verRows).Error; err != nil {
+					return err
+				}
+				for _, row := range verRows {
+					addKey(row.ObjectKey)
+					addKey(row.ThumbnailKey)
+				}
+				if err := tx.Where("file_id IN ?", matchedIDs).Delete(&models.FileVersion{}).Error; err != nil {
+					return err
+				}
+			}
+
+			if hasShares {
+				var zkRows []struct {
+					ZKObjectKey string `gorm:"column:zk_object_key"`
+				}
+				if err := tx.Model(&models.SharedFile{}).
+					Select("zk_object_key").
+					Where("file_id IN ? AND zk_object_key != ''", matchedIDs).
+					Find(&zkRows).Error; err != nil {
+					return err
+				}
+				for _, row := range zkRows {
+					addKey(row.ZKObjectKey)
+				}
+				if err := tx.Where("file_id IN ?", matchedIDs).Delete(&models.SharedFile{}).Error; err != nil {
+					return err
+				}
+			}
+
+			if hasStars {
+				if err := tx.Where("file_id IN ?", matchedIDs).Delete(&models.StarredFile{}).Error; err != nil {
+					return err
+				}
+			}
+
+			res := tx.Unscoped().Where("id IN ? AND user_id = ?", matchedIDs, userID).Delete(&models.File{})
+			if res.Error != nil {
+				return res.Error
+			}
+			deletedCount += res.RowsAffected
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return deletedCount, keys, nil
+}
+
 // DeleteTrashedPermanently atomically deletes a soft-deleted file (and its dependent versions,
 // shares, folder shares, and stars) ONLY if deleted_at IS NOT NULL (and deleted_at < cutoff
 // when cutoff is non-zero) inside a single transaction.

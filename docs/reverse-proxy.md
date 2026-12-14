@@ -44,7 +44,7 @@ Every reverse proxy sitting in front of 0x40 Cloud must satisfy five requirement
 2. **Unbuffered streaming**: Disable request and response buffering (`flush_interval -1` in Caddy; `proxy_request_buffering off` and `proxy_buffering off` in Nginx) so multi-GB uploads, HTTP `Range 206` video seeks, ZIP exports, and WebDAV transfers run in constant memory.
 3. **Long upstream timeouts**: Set read/write/send timeouts to at least `30m` for large uploads and WebDAV transfers.
 4. **Accurate forwarded headers**: Set `Host`, `X-Real-IP`, `X-Forwarded-For`, and overwrite `X-Forwarded-Proto` with the real client scheme (`https`) so `COOKIE_SECURE=auto` works and clients cannot spoof headers.
-5. **Keep `/metrics` private**: Block `/metrics` at the external proxy (or require a strong `METRICS_TOKEN` Bearer secret if you intentionally scrape it externally).
+5. **Keep `/metrics` private**: Block both `/metrics` and `/metrics/*` at the external proxy (or require a strong `METRICS_TOKEN` Bearer secret if you intentionally scrape it externally).
 
 ---
 
@@ -59,8 +59,8 @@ cloud.example.com {
 		max_size 6GB
 	}
 
-	# Keep Prometheus /metrics internal-only
-	@metrics path /metrics
+	# Keep Prometheus /metrics internal-only (block trailing-slash / subpath variants too)
+	@metrics path /metrics /metrics/*
 	respond @metrics 404
 
 	# Enable HSTS over HTTPS
@@ -110,8 +110,11 @@ server {
     # Allow arbitrarily large uploads (backend enforces MAX_UPLOAD_SIZE)
     client_max_body_size 0;
 
-    # Block external access to Prometheus metrics
+    # Block external access to Prometheus metrics (/metrics and /metrics/*)
     location = /metrics {
+        return 404;
+    }
+    location ^~ /metrics/ {
         return 404;
     }
 
@@ -157,7 +160,7 @@ Remove `ports:` from `docker-compose.aio.yml`, attach `0x40-cloud` to your exter
 ```yaml
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.8.0
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.9.0
     # No host ports needed when attached to Traefik's Docker network
     environment:
       - ALLOWED_ORIGINS=https://cloud.example.com
@@ -168,8 +171,8 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=proxy"
-      # Exclude /metrics from the public router
-      - "traefik.http.routers.ox40.rule=Host(`cloud.example.com`) && !Path(`/metrics`)"
+      # Exclude /metrics and /metrics/* from the public router
+      - "traefik.http.routers.ox40.rule=Host(`cloud.example.com`) && !Path(`/metrics`) && !PathPrefix(`/metrics/`)"
       - "traefik.http.routers.ox40.entrypoints=websecure"
       - "traefik.http.routers.ox40.tls.certresolver=letsencrypt"
       - "traefik.http.routers.ox40.middlewares=ox40-hsts"
@@ -213,8 +216,9 @@ Run these checks from an external client once your reverse proxy is live:
 curl -fsS https://cloud.example.com/health && echo
 curl -fsS https://cloud.example.com/readyz && echo
 
-# 2. /metrics is NOT publicly reachable (expect 404 or 403)
+# 2. /metrics and /metrics/ are NOT publicly reachable (expect 404 or 403)
 curl -s -o /dev/null -w "%{http_code}\n" https://cloud.example.com/metrics
+curl -s -o /dev/null -w "%{http_code}\n" https://cloud.example.com/metrics/
 
 # 3. HSTS and security headers are present
 curl -fsSI https://cloud.example.com/ | grep -iE 'strict-transport-security|content-security-policy|x-frame-options'

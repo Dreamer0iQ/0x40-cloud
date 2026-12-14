@@ -42,7 +42,6 @@ const (
 	maxDropBoxPreEncryptNonces = 50_000
 	dropBoxPQKeyCacheMaxSize   = 1024
 	dropBoxShellUnsafeRunes    = "<>:\"|?*$`;&()'!"
-	dropBoxReceiptV2Purpose    = "dropbox-receipt-v2"
 )
 
 // maxDropBoxPreEncryptNoncesLimit is a package variable so unit tests can exercise
@@ -231,14 +230,11 @@ func deriveDropBoxReceiptMasterKey(masterKey []byte) ([]byte, error) {
 	if len(masterKey) == 0 {
 		return nil, nil
 	}
-	if len(masterKey) == 32 {
-		return crypto.DeriveSubkey(masterKey, dropBoxReceiptV2Purpose)
-	}
-	return hkdf.Key(sha256.New, masterKey, []byte(dropBoxAccessHKDFSalt), dropBoxReceiptV2Purpose, 32)
+	return crypto.DeriveDropBoxReceiptKey(masterKey)
 }
 
 // SetReceiptMasterKey derives the Drop-Box delivery receipt HMAC key via
-// crypto.DeriveSubkey(masterKey, "dropbox-receipt-v2") so rotating JWT_SECRET no longer
+// crypto.DeriveDropBoxReceiptKey(masterKey) ("dropbox-receipt-v2") so rotating JWT_SECRET no longer
 // invalidates previously issued receipts. Pass nil/empty to revert to legacy jwtSecret fallback.
 func (s *DropBoxService) SetReceiptMasterKey(masterKey []byte) {
 	derived, err := deriveDropBoxReceiptMasterKey(masterKey)
@@ -1252,8 +1248,9 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) s
 }
 
 // VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in
-// constant time against the primary receipt key (master-key-derived when SetReceiptMasterKey
-// is configured, or legacy jwtSecret subkey otherwise) plus any configured fallback keys.
+// constant time against the primary receipt key (master-key-derived dropbox-receipt-v2 when
+// SetReceiptMasterKey is configured), any configured ENCRYPTION_KEY rotation fallback keys,
+// and the legacy JWT_SECRET-derived dropbox-receipt-v1 subkey so pre-v2.8 receipts continue verifying.
 func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxReceipt) bool {
 	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
 		return false
@@ -1261,7 +1258,7 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 	payload := dropBoxReceiptPayload(boxToken, receipt)
 
 	s.receiptKeyMu.RLock()
-	candidates := make([][]byte, 0, 1+len(s.fallbackReceiptKeys))
+	candidates := make([][]byte, 0, 2+len(s.fallbackReceiptKeys))
 	if len(s.receiptKey) > 0 {
 		cp := make([]byte, len(s.receiptKey))
 		copy(cp, s.receiptKey)
@@ -1277,8 +1274,22 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 	}
 	s.receiptKeyMu.RUnlock()
 
-	if len(candidates) == 0 {
-		candidates = append(candidates, s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo))
+	// Append legacy JWT_SECRET-derived dropbox-receipt-v1 key as fallback so receipts issued
+	// before v2.8.0 continue verifying after SetReceiptMasterKey is enabled.
+	if len(candidates) == 0 || strings.TrimSpace(s.jwtSecret) != "" {
+		legacyV1 := s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+		dup := false
+		for _, existing := range candidates {
+			if bytes.Equal(existing, legacyV1) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			clear(legacyV1)
+		} else {
+			candidates = append(candidates, legacyV1)
+		}
 	}
 	defer func() {
 		for _, k := range candidates {

@@ -97,12 +97,13 @@ export default function PdfViewer({
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
 
+    setError(null);
+
     const renderPage = async () => {
       const canvas = canvasRef.current;
       if (!canvas) return;
 
       setRendering(true);
-      setError(null);
       try {
         const page = await pdfDoc.getPage(pageNum);
         if (cancelled) return;
@@ -258,7 +259,7 @@ export default function PdfViewer({
           </div>
         )}
 
-        {error ? (
+        {error && (
           <div className={styles.errorState} role="alert">
             <p>{error}</p>
             {onDownload && (
@@ -271,15 +272,15 @@ export default function PdfViewer({
               </button>
             )}
           </div>
-        ) : (
-          <div className={styles.canvasWrap}>
-            <canvas
-              ref={canvasRef}
-              className={`${styles.canvas} ${rendering ? styles.canvasRendering : ''}`}
-              aria-label={`${title} — page ${pageNum} of ${numPages || 1}`}
-            />
-          </div>
         )}
+
+        <div className={styles.canvasWrap} hidden={Boolean(error)}>
+          <canvas
+            ref={canvasRef}
+            className={`${styles.canvas} ${rendering ? styles.canvasRendering : ''}`}
+            aria-label={`${title} — page ${pageNum} of ${numPages || 1}`}
+          />
+        </div>
       </div>
     </div>
   );

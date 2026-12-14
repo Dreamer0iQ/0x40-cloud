@@ -17,6 +17,7 @@ export interface ContextMenuState {
   item: FileMetadata;
   x: number;
   y: number;
+  triggerEl?: HTMLElement | null;
 }
 
 export interface MoveCopyState {

@@ -69,6 +69,9 @@ func writeShareError(c *gin.Context, err error) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrShareBurnInProgress):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrShareBurnUnavailable):
+		log.Printf("Burn-after-read lease unavailable (%s %s): %v", c.Request.Method, c.FullPath(), err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": services.ErrShareBurnUnavailable.Error()})
 	case errors.Is(err, context.DeadlineExceeded):
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
 	case errors.Is(err, context.Canceled):
@@ -351,6 +354,57 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"unlocked": true})
 }
 
+type downstreamTrackingWriter struct {
+	dst          io.Writer
+	onFirstWrite func()
+	firstWritten bool
+	writtenBytes int64
+	writeErr     error
+}
+
+func (w *downstreamTrackingWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && !w.firstWritten {
+		w.firstWritten = true
+		if w.onFirstWrite != nil {
+			w.onFirstWrite()
+		}
+	}
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.writtenBytes += int64(n)
+	}
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+func (h *ShareHandler) clearShareUnlockCookie(c *gin.Context, token string) {
+	secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     shareAccessCookieName(token),
+		Value:    "",
+		Path:     shareAccessCookiePath(token),
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func clearPreparedDownloadHeaders(c *gin.Context) {
+	hdr := c.Writer.Header()
+	hdr.Del("Content-Type")
+	hdr.Del("Content-Length")
+	hdr.Del("Content-Range")
+	hdr.Del("Content-Disposition")
+	hdr.Del("Accept-Ranges")
+	hdr.Del("Content-Security-Policy")
+	hdr.Del("X-0x40-ZK")
+	hdr.Del("X-0x40-Object-Key")
+}
+
 // PreviewSharedFile streams an inline preview (with HTTP Range 206 support) for a shared file,
 // a Zero-Knowledge ciphertext blob, or a specific ?file_id= inside a shared folder, enforcing
 // password unlock, allow_preview, and storage preflight BEFORE writing 200/206 headers (P0-2).
@@ -373,11 +427,21 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		totalSize = target.File.Size
 	}
 
-	byteRange, hasRange, rangeErr := utils.ParseRangeHeader(c.GetHeader("Range"), totalSize)
-	if rangeErr != nil {
-		c.Header("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-		c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
-		return
+	// P1-7: Check IsCompressed BEFORE parsing Range so compressed shares ignore Range
+	// (including out-of-bounds ranges) and serve 200 OK full body consistently with file_handler_files.go.
+	isCompressed := !target.IsZK && target.File != nil && target.File.IsCompressed
+	var (
+		byteRange *utils.ByteRange
+		hasRange  bool
+	)
+	if !isCompressed {
+		var rangeErr error
+		byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), totalSize)
+		if rangeErr != nil {
+			c.Header("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 	}
 
 	// P0-2: Preflight storage/stream BEFORE committing 200/206 response headers.
@@ -430,8 +494,10 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 }
 
 // DownloadSharedFile preflights storage FIRST, ignores HTTP Range headers on Burn-After-Read
-// shares (always serving full 200 OK with Accept-Ranges: none), and only burns the share (and
-// deletes any ZK ciphertext blob) AFTER StreamTo(c.Writer) completes cleanly with nil error.
+// and compressed shares (always serving full 200 OK with Accept-Ranges: none), preserves
+// Burn-After-Read shares if upstream storage/AEAD fails before any byte is written, and
+// consumes/burns immediately whenever streaming succeeds OR >= 1 authenticated payload byte
+// has been written to the client (closing the mid-stream disconnect bypass, P1-1).
 func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -449,10 +515,9 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	isBurn := target.BurnAfterRead || (target.Share != nil && target.Share.BurnAfterRead)
 
 	// For Burn-After-Read shares, serialize in-flight full-body downloads via a lease so
-	// concurrent callers cannot both download, while mid-stream failures release the lease
-	// without burning the share or deleting the ZK blob so the user can retry.
-	// Re-resolve target AFTER acquiring the lease to eliminate any TOCTOU window where
-	// another downloader finished burning a regular file share right before we acquired the lease.
+	// concurrent callers cannot both download simultaneously. Re-resolve target AFTER
+	// acquiring the lease to eliminate any TOCTOU window where another downloader finished
+	// burning the share right before we acquired the lease.
 	if isBurn {
 		releaseBurn, leaseErr := h.service.AcquireBurnDownloadLease(c.Request.Context(), token)
 		if leaseErr != nil {
@@ -479,9 +544,11 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		} else {
 			totalSize = target.File.Size
 		}
-		// P0: For Burn-After-Read shares, ignore any incoming Range header completely and
-		// force byteRange = nil so partial range probes never truncate or burn a one-time share.
-		if !isBurn {
+		isCompressed := !target.IsZK && target.File != nil && target.File.IsCompressed
+		// P0 / P1-7: Ignore any incoming Range header completely for Burn-After-Read shares
+		// and Zstd-compressed streams (consistent with file_handler_files.go) so partial or
+		// out-of-bounds Range probes never return 416 or truncate a one-time share.
+		if !isBurn && !isCompressed {
 			var rangeErr error
 			byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), totalSize)
 			if rangeErr != nil {
@@ -503,7 +570,7 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	defer prepared.Close()
 
 	// For non-burn shares, atomically enforce limit & expiration right after preflight.
-	// For burn-after-read shares, consume & burn ONLY AFTER StreamTo succeeds completely.
+	// For burn-after-read shares, consume & burn ONLY after streaming completes or >= 1 byte is written.
 	if !isBurn {
 		if err := h.service.ConsumeDownloadSlot(token); err != nil {
 			writeShareError(c, err)
@@ -511,19 +578,16 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
-	if isBurn && target.Share != nil && target.Share.PasswordHash != "" {
-		// Clear any share unlock cookie scoped to this token before response headers are committed.
-		secure := utils.ShouldUseSecureCookie(c, h.cookieSecureMode)
-		http.SetCookie(c.Writer, &http.Cookie{
-			Name:     shareAccessCookieName(token),
-			Value:    "",
-			Path:     shareAccessCookiePath(token),
-			MaxAge:   -1,
-			Expires:  time.Unix(0, 0),
-			HttpOnly: true,
-			Secure:   secure,
-			SameSite: http.SameSiteLaxMode,
-		})
+	hasBurnPassword := isBurn && target.Share != nil && target.Share.PasswordHash != ""
+	tracker := &downstreamTrackingWriter{
+		dst: c.Writer,
+	}
+	if hasBurnPassword {
+		// Clear the unlock cookie only when the first authenticated payload byte is written
+		// (never before streaming starts, so upstream failures before byte 1 keep the cookie intact).
+		tracker.onFirstWrite = func() {
+			h.clearShareUnlockCookie(c, token)
+		}
 	}
 
 	if target.IsZip {
@@ -536,63 +600,70 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		c.Header("Accept-Ranges", "none")
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Status(http.StatusOK)
-
-		if err := prepared.StreamTo(c.Writer); err != nil {
-			log.Printf("Warning: download shared folder zip %s failed: %v", token, err)
-			return
-		}
-		if isBurn {
-			_ = h.service.ConsumeDownloadSlot(token)
-			if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
-				log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
+	} else {
+		if target.IsZK {
+			c.Header("Content-Type", "application/octet-stream")
+			c.Header("X-0x40-ZK", "1")
+			c.Header("X-0x40-Object-Key", target.ZKObjectKey)
+			c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.Share.ZKFileName))
+		} else {
+			mimeType := target.File.MimeType
+			if mimeType == "" {
+				mimeType = "application/octet-stream"
+			}
+			c.Header("Content-Type", mimeType)
+			c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
+			if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
+				c.Header("Content-Security-Policy", svgSandboxCSP)
 			}
 		}
-		return
-	}
 
-	if target.IsZK {
-		c.Header("Content-Type", "application/octet-stream")
-		c.Header("X-0x40-ZK", "1")
-		c.Header("X-0x40-Object-Key", target.ZKObjectKey)
-		c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.Share.ZKFileName))
-	} else {
-		mimeType := target.File.MimeType
-		if mimeType == "" {
-			mimeType = "application/octet-stream"
+		if isBurn || (!target.IsZK && target.File != nil && (target.File.IsCompressed || prepared.IsCompressed())) {
+			c.Header("Accept-Ranges", "none")
+		} else {
+			c.Header("Accept-Ranges", "bytes")
 		}
-		c.Header("Content-Type", mimeType)
-		c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
-		if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
-			c.Header("Content-Security-Policy", svgSandboxCSP)
+		c.Header("X-Content-Type-Options", "nosniff")
+
+		if !isBurn && hasRange && byteRange != nil && prepared.IsRange() {
+			contentLen := byteRange.End - byteRange.Start + 1
+			c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
+			c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
+			c.Status(http.StatusPartialContent)
+		} else {
+			c.Header("Content-Length", strconv.FormatInt(totalSize, 10))
+			c.Status(http.StatusOK)
 		}
 	}
 
-	if isBurn || (!target.IsZK && target.File != nil && (target.File.IsCompressed || prepared.IsCompressed())) {
-		c.Header("Accept-Ranges", "none")
-	} else {
-		c.Header("Accept-Ranges", "bytes")
-	}
-	c.Header("X-Content-Type-Options", "nosniff")
-
-	if !isBurn && hasRange && byteRange != nil && prepared.IsRange() {
-		contentLen := byteRange.End - byteRange.Start + 1
-		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
-		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
-		c.Status(http.StatusPartialContent)
-	} else {
-		c.Header("Content-Length", strconv.FormatInt(totalSize, 10))
-		c.Status(http.StatusOK)
+	streamErr := prepared.StreamTo(tracker)
+	if streamErr != nil {
+		if target.IsZip {
+			log.Printf("Warning: download shared folder zip %s failed: %v", token, streamErr)
+		} else {
+			log.Printf("Warning: download shared file %s failed: %v", token, streamErr)
+		}
 	}
 
-	if err := prepared.StreamTo(c.Writer); err != nil {
-		log.Printf("Warning: download shared file %s failed: %v", token, err)
-		return
-	}
-	if isBurn {
+	if isBurn && (streamErr == nil || tracker.writtenBytes > 0) {
 		_ = h.service.ConsumeDownloadSlot(token)
 		if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
 			log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
 		}
+		// For 0-byte empty files (where Write was never called), clear the unlock cookie
+		// after burn fires and before headers are flushed.
+		if hasBurnPassword && !tracker.firstWritten && !c.Writer.Written() {
+			h.clearShareUnlockCookie(c, token)
+			c.Writer.WriteHeaderNow()
+		}
+		return
+	}
+
+	// Upstream storage/AEAD failed before any payload byte was written: preserve share & unlock
+	// cookie and return a clean JSON error instead of an empty 200 response.
+	if streamErr != nil && tracker.writtenBytes == 0 && tracker.writeErr == nil && !c.Writer.Written() {
+		clearPreparedDownloadHeaders(c)
+		writeShareError(c, streamErr)
 	}
 }
 

@@ -318,7 +318,7 @@
   &.filterChipActive {
     border-color: rgba(0, 97, 255, 0.45);
     background: rgba(0, 97, 255, 0.12);
-    color: var(--accent-primary);
+    color: var(--accent-text);
   }
 }
 
@@ -366,7 +366,7 @@
 .folderIcon {
   background: rgba(0, 97, 255, 0.1);
   border-color: rgba(0, 97, 255, 0.26);
-  color: var(--accent-primary);
+  color: var(--accent-text);
 }
 
 .fileInfo {
@@ -404,7 +404,7 @@
   border-radius: 3px;
   background: rgba(0, 97, 255, 0.12);
   border: 1px solid rgba(0, 97, 255, 0.25);
-  color: var(--accent-primary);
+  color: var(--accent-text);
   flex-shrink: 0;
 }
 

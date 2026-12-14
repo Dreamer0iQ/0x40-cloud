@@ -19,6 +19,7 @@ const (
 	PurposeSettingsSecret = "settings-secret-v1"
 	PurposeOIDCState      = "oidc-state-v1"
 	PurposePasskeyDummyID = "passkey-dummy-id"
+	PurposeDropBoxReceipt = "dropbox-receipt-v2"
 
 	hkdfSalt = "0x40-cloud-v2-hkdf-salt"
 )
@@ -39,6 +40,12 @@ func DeriveSubkey(masterKey []byte, purpose string) ([]byte, error) {
 		return nil, fmt.Errorf("crypto: derive subkey for %q: %w", purpose, err)
 	}
 	return subkey, nil
+}
+
+// DeriveDropBoxReceiptKey derives the domain-separated 32-byte HKDF-SHA256 HMAC key
+// ("dropbox-receipt-v2") for Drop-Box delivery receipts from the 32-byte ENCRYPTION_KEY.
+func DeriveDropBoxReceiptKey(masterKey []byte) ([]byte, error) {
+	return DeriveSubkey(masterKey, PurposeDropBoxReceipt)
 }
 
 // DeriveSubkeyFromSecret derives a domain-separated 32-byte subkey from an arbitrary-length

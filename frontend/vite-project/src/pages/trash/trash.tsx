@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { fileService } from '../../services/fileService';
 import styles from './trash.module.scss';
 import FileList from '../../elements/fileList/fileList';
@@ -11,12 +11,6 @@ export default function Trash() {
     const [refreshTrigger, setRefreshTrigger] = useState(0);
     const { addToast } = useToast();
     const confirm = useConfirm();
-
-    useEffect(() => {
-        return () => {
-            document.body.style.overflow = 'unset';
-        };
-    }, []);
 
     const handleEmptyTrash = async () => {
         const confirmed = await confirm({

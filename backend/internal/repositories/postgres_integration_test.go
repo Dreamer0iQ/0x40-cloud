@@ -168,11 +168,16 @@ func TestPostgresIntegration_InitDatabaseIndexesCollationLocksAndQueries(t *test
 		"idx_files_user_media_timeline",
 		"idx_files_thumbnail_key_nonempty",
 		"idx_file_versions_thumbnail_key_nonempty",
+		"idx_users_lower_email",
+		"idx_shared_files_expires_at",
 	}
 	for _, name := range requiredIndexes {
 		if _, ok := indexMap[name]; !ok {
 			t.Fatalf("expected PostgreSQL index %q to exist after InitDatabase/ensureDatabaseIndexes", name)
 		}
+	}
+	if !strings.Contains(strings.ToUpper(indexMap["idx_files_user_vpath_name_active"]), "UNIQUE") {
+		t.Fatalf("expected idx_files_user_vpath_name_active to be UNIQUE, got: %s", indexMap["idx_files_user_vpath_name_active"])
 	}
 	if !strings.Contains(indexMap["idx_files_user_vpath_c"], `COLLATE "C"`) {
 		t.Fatalf("expected idx_files_user_vpath_c to include COLLATE \"C\", got: %s", indexMap["idx_files_user_vpath_c"])
@@ -448,5 +453,170 @@ func TestPostgresIntegration_InitDatabaseIndexesCollationLocksAndQueries(t *test
 	// Deleting adminA while adminB is active exercises pg_advisory_xact_lock(40400001) cleanly.
 	if _, err := fileRepo.DeleteAllUserDataAndAccountUnscoped(adminA.ID); err != nil && !errors.Is(err, ErrCannotDeleteLastAdmin) {
 		t.Fatalf("DeleteAllUserDataAndAccountUnscoped(adminA): %v", err)
+	}
+}
+
+func TestInitDatabase_NoRedundantIndexRebuildAndUniquePathIndex(t *testing.T) {
+	ctx := context.Background()
+	dbPath := t.TempDir() + "/schema-regression.db"
+	cfg := &config.Config{
+		Server: config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	}
+
+	// First InitDatabase call.
+	db1, err := config.InitDatabase(cfg)
+	if err != nil {
+		t.Fatalf("InitDatabase #1: %v", err)
+	}
+	sqlDB1, err := db1.DB()
+	if err != nil {
+		t.Fatalf("db1.DB(): %v", err)
+	}
+	_ = sqlDB1.Close()
+
+	// Second InitDatabase call (simulating server restart).
+	db2, err := config.InitDatabase(cfg)
+	if err != nil {
+		t.Fatalf("InitDatabase #2: %v", err)
+	}
+	sqlDB2, err := db2.DB()
+	if err != nil {
+		t.Fatalf("db2.DB(): %v", err)
+	}
+	defer sqlDB2.Close()
+
+	// Run bare AutoMigrate directly WITHOUT calling ensureDatabaseIndexes afterwards to prove
+	// GORM struct tags themselves NEVER recreate any of the 5 dropped redundant indexes (P0-2).
+	if err := db2.AutoMigrate(&models.File{}, &models.FileVersion{}, &models.SharedFile{}, &models.User{}); err != nil {
+		t.Fatalf("bare AutoMigrate: %v", err)
+	}
+
+	type sqliteIdxRow struct {
+		Name string `gorm:"column:name"`
+		SQL  string `gorm:"column:sql"`
+	}
+	var idxRows []sqliteIdxRow
+	if err := db2.Raw(`SELECT name, COALESCE(sql, '') AS sql FROM sqlite_master WHERE type = 'index'`).Scan(&idxRows).Error; err != nil {
+		t.Fatalf("query sqlite_master indexes: %v", err)
+	}
+	idxMap := make(map[string]string, len(idxRows))
+	for _, row := range idxRows {
+		idxMap[row.Name] = row.SQL
+	}
+
+	for _, forbidden := range []string{
+		"idx_files_user_id",
+		"idx_files_virtual_path",
+		"idx_files_sha256",
+		"idx_files_taken_at",
+		"idx_file_versions_file_id",
+	} {
+		if _, exists := idxMap[forbidden]; exists {
+			t.Fatalf("P0-2 regression: redundant index %q was recreated by AutoMigrate/InitDatabase!", forbidden)
+		}
+	}
+
+	activePathSQL, ok := idxMap["idx_files_user_vpath_name_active"]
+	if !ok {
+		t.Fatalf("expected idx_files_user_vpath_name_active to exist")
+	}
+	if !strings.Contains(strings.ToUpper(activePathSQL), "UNIQUE") {
+		t.Fatalf("expected idx_files_user_vpath_name_active to be UNIQUE, got: %s", activePathSQL)
+	}
+	if _, ok := idxMap["idx_users_lower_email"]; !ok {
+		t.Fatalf("expected functional index idx_users_lower_email on users(LOWER(email))")
+	}
+	if _, ok := idxMap["idx_shared_files_expires_at"]; !ok {
+		t.Fatalf("expected index idx_shared_files_expires_at on shared_files(expires_at)")
+	}
+
+	// Verify legacy non-unique idx_files_user_vpath_name_active upgrades cleanly to UNIQUE on InitDatabase.
+	if err := db2.Exec(`DROP INDEX idx_files_user_vpath_name_active`).Error; err != nil {
+		t.Fatalf("drop unique index: %v", err)
+	}
+	if err := db2.Exec(`CREATE INDEX idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`).Error; err != nil {
+		t.Fatalf("create legacy non-unique index: %v", err)
+	}
+	if err := config.RunMigrations(db2); err != nil {
+		t.Fatalf("RunMigrations upgrade legacy non-unique index: %v", err)
+	}
+	var upgradedSQL string
+	if err := db2.Raw(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_user_vpath_name_active'`).Scan(&upgradedSQL).Error; err != nil {
+		t.Fatalf("query upgraded index: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(upgradedSQL), "UNIQUE") {
+		t.Fatalf("expected legacy non-unique index to upgrade to UNIQUE, got: %s", upgradedSQL)
+	}
+
+	// Verify UNIQUE partial index rejects duplicate active rows while allowing soft-deleted + new active row.
+	u := &models.User{Username: "uniq_u", Email: "Uniq@Example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db2.Create(u).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	userRepo := NewUserRepository(db2)
+	foundUser, err := userRepo.FindByEmail("uniq@example.com")
+	if err != nil || foundUser.ID != u.ID {
+		t.Fatalf("FindByEmail(case-insensitive) = (%+v, %v), want user %d", foundUser, err, u.ID)
+	}
+
+	fileRepo := NewFileRepository(db2)
+	versionRepo := NewFileVersionRepository(db2)
+	f1 := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "a.txt", OriginalName: "report.txt",
+		ObjectKey: "users/1/f1.enc", ThumbnailKey: "thumbs/1/f1.enc", VirtualPath: "/Docs/", MimeType: "text/plain", Size: 10,
+	}
+	if err := fileRepo.Create(f1); err != nil {
+		t.Fatalf("create f1: %v", err)
+	}
+	dup := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "b.txt", OriginalName: "report.txt",
+		ObjectKey: "users/1/f2.enc", VirtualPath: "/Docs/", MimeType: "text/plain", Size: 10,
+	}
+	if err := fileRepo.Create(dup); err == nil {
+		t.Fatalf("expected UNIQUE partial index to reject duplicate active (user_id, virtual_path, original_name)")
+	}
+
+	// Soft-deleting f1 allows inserting a new active file at the same path.
+	if err := fileRepo.Delete(f1.ID); err != nil {
+		t.Fatalf("soft-delete f1: %v", err)
+	}
+	if err := fileRepo.Create(dup); err != nil {
+		t.Fatalf("expected active insert after soft-delete to succeed, got: %v", err)
+	}
+
+	// Verify DeletePermanentlyWithVersions atomically deletes parent + versions and returns all storage keys.
+	v1 := &models.FileVersion{
+		ID: uuid.New(), FileID: dup.ID, UserID: u.ID, VersionNumber: 1,
+		ObjectKey: "users/1/f2-v1.enc", ThumbnailKey: "thumbs/1/f2-v1.enc", Size: 10,
+	}
+	if err := versionRepo.Create(v1); err != nil {
+		t.Fatalf("create v1: %v", err)
+	}
+	deletedCount, keys, err := fileRepo.DeletePermanentlyWithVersions(ctx, u.ID, []uuid.UUID{f1.ID, dup.ID})
+	if err != nil {
+		t.Fatalf("DeletePermanentlyWithVersions: %v", err)
+	}
+	if deletedCount != 2 {
+		t.Fatalf("deletedCount = %d, want 2", deletedCount)
+	}
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		keySet[k] = true
+	}
+	for _, wantKey := range []string{"users/1/f1.enc", "thumbs/1/f1.enc", "users/1/f2.enc", "users/1/f2-v1.enc", "thumbs/1/f2-v1.enc"} {
+		if !keySet[wantKey] {
+			t.Fatalf("DeletePermanentlyWithVersions missing expected storage key %q (got %v)", wantKey, keys)
+		}
+	}
+	var remVersions int64
+	if err := db2.Model(&models.FileVersion{}).Where("file_id = ?", dup.ID).Count(&remVersions).Error; err != nil {
+		t.Fatalf("count remaining versions: %v", err)
+	}
+	if remVersions != 0 {
+		t.Fatalf("expected 0 remaining file_versions after atomic permanent delete, got %d", remVersions)
 	}
 }

@@ -134,8 +134,12 @@ func (b *LocalBackend) Put(ctx context.Context, key string, r io.Reader, size in
 		return fmt.Errorf("storage: chmod temp file: %w", err)
 	}
 
-	if _, err := io.Copy(tmpFile, &ctxReader{ctx: ctx, r: r}); err != nil {
+	written, err := io.Copy(tmpFile, &ctxReader{ctx: ctx, r: r})
+	if err != nil {
 		return fmt.Errorf("storage: write temp file: %w", err)
+	}
+	if size >= 0 && written != size {
+		return fmt.Errorf("storage: short or mismatched write for %q: wrote %d bytes, expected %d", key, written, size)
 	}
 
 	if err := tmpFile.Sync(); err != nil {
@@ -149,6 +153,15 @@ func (b *LocalBackend) Put(ctx context.Context, key string, r io.Reader, size in
 		return fmt.Errorf("storage: atomic rename: %w", err)
 	}
 	cleanup = false
+
+	syncDir := parentRel
+	if syncDir == "" {
+		syncDir = "."
+	}
+	if dirF, dirErr := b.root.Open(syncDir); dirErr == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
 	return nil
 }
 
@@ -232,7 +245,7 @@ func (b *LocalBackend) GetRange(ctx context.Context, key string, offset, length 
 	}
 
 	return &limitedReadCloser{
-		r: io.LimitReader(f, length),
+		r: &ctxReader{ctx: ctx, r: io.LimitReader(f, length)},
 		c: f,
 	}, nil
 }

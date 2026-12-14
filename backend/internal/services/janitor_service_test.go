@@ -860,3 +860,81 @@ func TestJanitorService_SkipsStatWhenDBSizesKnown(t *testing.T) {
 	assertObjectExists(t, local, verKey, false)
 	assertObjectExists(t, local, zkKey, false)
 }
+
+func TestJanitorService_MultipartSpillSweepAndStartupPurge(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	staleSpill := filepath.Join(tempDir, "multipart-stale-12345")
+	freshSpill := filepath.Join(tempDir, "multipart-fresh-67890")
+	otherFile := filepath.Join(tempDir, "keep-me.tmp")
+	outsideTarget := filepath.Join(t.TempDir(), "outside-secret.txt")
+	symlinkSpill := filepath.Join(tempDir, "multipart-symlink-999")
+
+	if err := os.WriteFile(staleSpill, bytes.Repeat([]byte("S"), 2048), 0600); err != nil {
+		t.Fatalf("write staleSpill: %v", err)
+	}
+	if err := os.WriteFile(freshSpill, bytes.Repeat([]byte("F"), 1024), 0600); err != nil {
+		t.Fatalf("write freshSpill: %v", err)
+	}
+	if err := os.WriteFile(otherFile, []byte("keep"), 0600); err != nil {
+		t.Fatalf("write otherFile: %v", err)
+	}
+	if err := os.WriteFile(outsideTarget, []byte("outside"), 0600); err != nil {
+		t.Fatalf("write outsideTarget: %v", err)
+	}
+	if err := os.Symlink(outsideTarget, symlinkSpill); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	oldMod := now.Add(-30 * time.Hour)
+	freshMod := now.Add(-2 * time.Hour)
+	_ = os.Chtimes(staleSpill, oldMod, oldMod)
+	_ = os.Chtimes(freshSpill, freshMod, freshMod)
+	_ = os.Chtimes(otherFile, oldMod, oldMod)
+
+	janitor := NewJanitorServiceWithStores(nil, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetTempUploadDir(tempDir)
+
+	// 1. Scheduled live Run sweeps ONLY stale (>24h) regular multipart-* files.
+	rep, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("janitor.Run: %v", err)
+	}
+	if rep.StaleUploadsDeleted != 1 || rep.BytesReclaimed != 2048 {
+		t.Fatalf("unexpected janitor report: %+v (want StaleUploadsDeleted=1 BytesReclaimed=2048)", rep)
+	}
+	if _, err := os.Stat(staleSpill); !os.IsNotExist(err) {
+		t.Fatalf("expected stale multipart spill removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(freshSpill); err != nil {
+		t.Fatalf("expected fresh multipart spill preserved during scheduled run, stat err=%v", err)
+	}
+	if _, err := os.Stat(otherFile); err != nil {
+		t.Fatalf("expected non-multipart file preserved, stat err=%v", err)
+	}
+	if _, err := os.Lstat(symlinkSpill); err != nil {
+		t.Fatalf("expected symlink skipped, lstat err=%v", err)
+	}
+	if _, err := os.Stat(outsideTarget); err != nil {
+		t.Fatalf("expected symlink target untouched, stat err=%v", err)
+	}
+
+	// 2. Startup SweepOrphanedMultipartSpills(0) purges remaining fresh multipart-* spills immediately
+	//    while still preserving non-multipart files and symlinks.
+	sweptCount, sweptBytes := janitor.SweepOrphanedMultipartSpills(0)
+	if sweptCount != 1 || sweptBytes != 1024 {
+		t.Fatalf("SweepOrphanedMultipartSpills(0) = (%d, %d), want (1, 1024)", sweptCount, sweptBytes)
+	}
+	if _, err := os.Stat(freshSpill); !os.IsNotExist(err) {
+		t.Fatalf("expected fresh multipart spill purged on startup sweep, stat err=%v", err)
+	}
+	if _, err := os.Stat(otherFile); err != nil {
+		t.Fatalf("expected non-multipart file preserved on startup sweep, stat err=%v", err)
+	}
+	if _, err := os.Lstat(symlinkSpill); err != nil {
+		t.Fatalf("expected symlink skipped on startup sweep, lstat err=%v", err)
+	}
+}

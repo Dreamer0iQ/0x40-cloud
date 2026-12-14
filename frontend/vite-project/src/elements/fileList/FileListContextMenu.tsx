@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { FileMetadata } from '../../types/file';
 import styles from './fileList.module.scss';
 import {
@@ -56,6 +56,15 @@ export default function FileListContextMenu({
 }: FileListContextMenuProps) {
   const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const triggerElRef = useRef<HTMLElement | null>(null);
+
+  const restoreTriggerFocus = useCallback(() => {
+    const trigger = triggerElRef.current;
+    triggerElRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, []);
 
   // Smart viewport clamping for floating context menu
   useLayoutEffect(() => {
@@ -75,28 +84,60 @@ export default function FileListContextMenu({
     );
   }, [contextMenu]);
 
-  // Close context menu on outside click, scroll, resize, or Escape; Arrow keys rove focus
+  // WAI-ARIA role="menu" focus management & outside-click/scroll/resize dismissal
   useEffect(() => {
     if (!contextMenu) return;
 
+    const active = document.activeElement;
+    if (contextMenu.triggerEl) {
+      triggerElRef.current = contextMenu.triggerEl;
+    } else if (active instanceof HTMLElement && !contextMenuRef.current?.contains(active)) {
+      triggerElRef.current = active;
+    }
+
+    const firstButton = contextMenuRef.current?.querySelector<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled)'
+    );
+    firstButton?.focus();
+
     const handleMouseDown = (e: MouseEvent) => {
       if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        triggerElRef.current = null;
         onClose();
       }
     };
-    const handleScrollOrResize = () => onClose();
+    const handleScrollOrResize = () => {
+      triggerElRef.current = null;
+      onClose();
+    };
     const handleMenuKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' || e.key === 'Tab') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
+        restoreTriggerFocus();
         return;
       }
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
         e.preventDefault();
+        e.stopPropagation();
         const buttons = contextMenuRef.current?.querySelectorAll<HTMLButtonElement>(
           'button[role="menuitem"]:not(:disabled)'
         );
         if (!buttons || buttons.length === 0) return;
+        if (e.key === 'Home') {
+          buttons[0]?.focus();
+          return;
+        }
+        if (e.key === 'End') {
+          buttons[buttons.length - 1]?.focus();
+          return;
+        }
         const idx = Array.from(buttons).indexOf(document.activeElement as HTMLButtonElement);
         const nextIdx =
           e.key === 'ArrowDown'
@@ -121,7 +162,7 @@ export default function FileListContextMenu({
       window.removeEventListener('resize', handleScrollOrResize);
       window.removeEventListener('keydown', handleMenuKeyDown);
     };
-  }, [contextMenu, onClose]);
+  }, [contextMenu, onClose, restoreTriggerFocus]);
 
   if (!contextMenu) return null;
 
@@ -146,6 +187,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -173,6 +215,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -192,6 +235,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -210,6 +254,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={`${styles.menuItem} ${styles.menuDanger}`}
             onClick={() => {
               onClose();
@@ -231,6 +276,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -267,6 +313,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -290,6 +337,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -313,6 +361,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -333,6 +382,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -353,6 +403,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -373,6 +424,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -398,6 +450,7 @@ export default function FileListContextMenu({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className={styles.menuItem}
               onClick={() => {
                 onClose();
@@ -419,6 +472,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -438,6 +492,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={styles.menuItem}
             onClick={() => {
               onClose();
@@ -466,6 +521,7 @@ export default function FileListContextMenu({
           <button
             type="button"
             role="menuitem"
+              tabIndex={-1}
             className={`${styles.menuItem} ${styles.menuDanger}`}
             onClick={() => {
               onClose();

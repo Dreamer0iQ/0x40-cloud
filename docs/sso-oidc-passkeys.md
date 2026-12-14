@@ -41,6 +41,7 @@ OIDC_AUTO_LINK_BY_EMAIL=false
 - **`OIDC_AUTO_REGISTER=false` (default)**: Unknown OIDC subjects are rejected unless you explicitly set `true` and restrict application access inside your IdP (e.g., via groups or policies).
 - **`OIDC_AUTO_LINK_BY_EMAIL=false` (default)**: Prevents an IdP login from silently attaching to an existing local account solely by matching email address.
 - **Protected Accounts**: Even when `OIDC_AUTO_LINK_BY_EMAIL=true`, 0x40 Cloud **requires `email_verified: true`** from the IdP and **always blocks email auto-linking** onto **admin**, **TOTP-enabled**, **Passkey-protected**, or **inactive** accounts.
+- **Scoped State Cookie**: The signed `oidc_state` cookie is `HttpOnly`, `SameSite`, and path-scoped strictly to `/api/auth/oidc`.
 
 ---
 
@@ -182,5 +183,6 @@ WEBAUTHN_RP_ORIGINS=https://cloud.example.com
 
 - **User Verification (`UV=1`) Required**: 0x40 Cloud sets `UserVerification=required` on both registration and login ceremonies and verifies the `UV` authenticator flag on the current assertion. Hardware security keys (such as YubiKey) must have a FIDO2 PIN configured, and platform authenticators (Touch ID, Face ID, Windows Hello, Android biometrics) will prompt for biometric or device PIN verification — touch-only keys without UV are rejected.
 - **Discoverable & Email-Scoped Login**: Users can sign in with a discoverable (usernameless) passkey or by entering their email first. For unknown or disabled emails, 0x40 Cloud returns deterministic synthetic credential IDs derived via `HKDF(ENCRYPTION_KEY, "passkey-dummy-id")` so repeated probes cannot enumerate accounts.
+- **Scoped Ceremony Cookies**: `passkey_reg_ceremony` and `passkey_login_ceremony` cookies are `HttpOnly`, `SameSite`, and path-scoped strictly to `/api/auth/passkeys`.
 - **Enrollment**: Sign in normally, open **Settings → Security & 2FA → Passkeys**, register a security key or platform passkey, and verify login in an incognito window before relying on it as your primary login method.
 - **RP ID Immutability**: WebAuthn credentials are cryptographically bound to `WEBAUTHN_RP_ID`. Changing your domain later requires signing in with password/TOTP/OIDC and registering new passkeys under the new RP ID.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useRef } from 'react';
+import { useCallback, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './storage.module.scss';
@@ -30,12 +30,6 @@ export default function Storage() {
             { replace: true }
         );
     }, [setSearchParams]);
-
-    useEffect(() => {
-        return () => {
-            document.body.style.overflow = 'unset';
-        };
-    }, []);
 
     const handleFileUploaded = () => {
         setRefreshTrigger(prev => prev + 1);

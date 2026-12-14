@@ -61,6 +61,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
     const titleId = useId();
+    const expiryLabelId = useId();
     const modalRef = useRef<HTMLDivElement>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const mountedRef = useRef(true);
@@ -348,7 +349,8 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                             type="button"
                                             className={styles.eyeBtn}
                                             onClick={() => setShowPassword(!showPassword)}
-                                            aria-label="Toggle password visibility"
+                                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                            aria-pressed={showPassword}
                                         >
                                             {showPassword ? 'Hide' : 'Show'}
                                         </button>
@@ -357,8 +359,8 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                             </div>
 
                             <div className={styles.field}>
-                                <label>Expires In</label>
-                                <div className={styles.presetsRow}>
+                                <span id={expiryLabelId} className={styles.fieldLabel}>Expires In</span>
+                                <div className={styles.presetsRow} role="group" aria-labelledby={expiryLabelId}>
                                     {EXPIRY_OPTIONS.map((opt) => (
                                         <button
                                             key={opt.key}
@@ -366,6 +368,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                             className={`${styles.presetBtn} ${expiryPreset === opt.key ? styles.presetActive : ''}`}
                                             onClick={() => setExpiryPreset(opt.key)}
                                             disabled={loading}
+                                            aria-pressed={expiryPreset === opt.key}
                                         >
                                             {opt.label}
                                         </button>
@@ -505,7 +508,12 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                         )}
 
                         <div className={styles.linkGroup}>
-                            <input readOnly value={shareUrl} onFocus={(e) => e.currentTarget.select()} />
+                            <input
+                                readOnly
+                                aria-label="Share link URL"
+                                value={shareUrl}
+                                onFocus={(e) => e.currentTarget.select()}
+                            />
                             <button type="button" onClick={copyToClipboard}>
                                 {copied ? 'Copied!' : 'Copy'}
                             </button>

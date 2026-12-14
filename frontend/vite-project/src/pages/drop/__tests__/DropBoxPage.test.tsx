@@ -127,17 +127,31 @@ describe('DropBoxPage >100 MiB PQ consent gate, client-side WASM E2EE, AbortCont
     const oversizedFile = makeSizedFile('archive.tar', 120 * 1024 * 1024);
     fireEvent.change(fileInput!, { target: { files: [oversizedFile] } });
 
-    // MUST prompt via alertdialog and MUST NOT silently start uploading plaintext
+    // MUST prompt via alertdialog with focus moved inside, aria-describedby linked, and MUST NOT silently upload
     const consentDialog = await screen.findByRole('alertdialog');
     expect(consentDialog).toHaveTextContent(/File exceeds the 100 MiB browser E2EE limit/i);
     expect(consentDialog).toHaveTextContent(/archive\.tar/);
+    const descId = consentDialog.getAttribute('aria-describedby');
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)).toHaveTextContent(/archive\.tar/);
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    await waitFor(() => expect(cancelBtn).toHaveFocus());
     expect(dropboxService.uploadToDropBox).not.toHaveBeenCalled();
     expect(dropboxService.initPreEncryptedUpload).not.toHaveBeenCalled();
     expect(wasmCrypto.encryptPQFile).not.toHaveBeenCalled();
 
     await expectNoAxeViolations(container);
 
-    // Clicking Cancel aborts fallback cleanly without uploading
+    // Escape dismisses alertdialog cleanly without uploading
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    });
+    expect(dropboxService.uploadToDropBox).not.toHaveBeenCalled();
+
+    // Selecting again, clicking Cancel also aborts cleanly
+    fireEvent.change(fileInput!, { target: { files: [oversizedFile] } });
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     expect(dropboxService.uploadToDropBox).not.toHaveBeenCalled();

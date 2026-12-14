@@ -340,6 +340,10 @@ func twoFAEnableScope(userID uint) string {
 	return fmt.Sprintf("enable:%d", userID)
 }
 
+func changePassUserScope(userID uint) string {
+	return fmt.Sprintf("changepw:%d", userID)
+}
+
 // Check2FAAttempt returns ErrTooMany2FAAttempts if the given scope has reached
 // the maximum failed 2FA verification attempts within the current window.
 func (s *AuthService) Check2FAAttempt(ctx context.Context, scope string) error {
@@ -1212,7 +1216,8 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 }
 
 // ChangePasswordWithOptions updates the user's password after verifying their current
-// password (and mandatory 2FA TOTP/backup code whenever TOTP is enabled), revoking other
+// password (enforcing per-user failed-password lockout of 5 failures / 15m even when 2FA
+// is disabled) and mandatory 2FA TOTP/backup code whenever TOTP is enabled, revoking other
 // sessions by default and revoking Personal Access Tokens when enabled (defaults to
 // matching revoke_other_sessions, overridable via opts.RevokeAPITokens).
 func (s *AuthService) ChangePasswordWithOptions(
@@ -1224,6 +1229,11 @@ func (s *AuthService) ChangePasswordWithOptions(
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	pwScope := changePassUserScope(userID)
+	if err := s.Check2FAAttempt(ctx, pwScope); err != nil {
+		return err
 	}
 
 	user, err := s.userRepo.FindByID(userID)
@@ -1239,9 +1249,15 @@ func (s *AuthService) ChangePasswordWithOptions(
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
 			return verifyErr
 		}
+		if limitErr := s.record2FAFailureWithTTL(ctx, pwScope, twoFAUserLockoutTTL); limitErr != nil {
+			return limitErr
+		}
 		return ErrInvalidPassword
 	}
 	if !ok {
+		if limitErr := s.record2FAFailureWithTTL(ctx, pwScope, twoFAUserLockoutTTL); limitErr != nil {
+			return limitErr
+		}
 		return ErrInvalidPassword
 	}
 
@@ -1281,6 +1297,8 @@ func (s *AuthService) ChangePasswordWithOptions(
 	if err := s.userRepo.Update(user); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}
+
+	s.clear2FAAttempts(ctx, pwScope)
 
 	revokeOthers := req.ShouldRevokeOtherSessions()
 	if revokeOthers {
@@ -1450,7 +1468,7 @@ func (s *AuthService) Disable2FAWithContext(ctx context.Context, userID uint, pa
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attemptScope := fmt.Sprintf("disable:%d", userID)
+	attemptScope := twoFAUserScope(userID)
 
 	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
 		return err

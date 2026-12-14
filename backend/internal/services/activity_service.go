@@ -327,7 +327,6 @@ func (s *ActivityService) Close(ctx context.Context) error {
 		if cancel != nil {
 			cancel()
 		}
-		<-doneCh
 		return ctx.Err()
 	}
 }

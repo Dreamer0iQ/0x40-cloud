@@ -91,6 +91,7 @@ jobs:
           trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
+          go test -run=^$ -fuzz=FuzzDecryptStreamHeader -fuzztime=2s ./internal/crypto
           go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
@@ -171,9 +172,58 @@ jobs:
             nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e \
             nginx -t
 
+  postgres-redis-integration:
+    name: Release Postgres 16 + Redis 7 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+        env:
+          POSTGRES_DB: 0x40_cloud_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d 0x40_cloud_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.26.12
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.12"
+          check-latest: false
+          cache-dependency-path: backend/go.sum
+
+      - name: Run PostgreSQL 16 + Redis 7 integration tests
+        working-directory: ./backend
+        env:
+          TEST_POSTGRES_DSN: postgres://postgres:ci_postgres_password@127.0.0.1:5432/0x40_cloud_test?sslmode=disable
+          TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: |
+          go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
+          go test -v -count=1 -race ./internal/services -run TestRedisIntegration
+
   docker-release:
     name: Build & Push Multi-Arch Release (${{ matrix.component }})
-    needs: verify
+    needs: [verify, postgres-redis-integration]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -245,28 +295,54 @@ jobs:
             org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.licenses=MIT
 
-      - name: Build local release image for Trivy scan
+      - name: Build local release image for Trivy scan (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
           load: true
           build-args: ${{ matrix.component == 'management' && format('VERSION={0}', env.RELEASE_VERSION) || '' }}
-          tags: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}
+          tags: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}-amd64
           cache-from: type=gha,scope=release-${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
 
-      - name: Trivy CVE scan (${{ matrix.component }})
+      - name: Trivy CVE scan (${{ matrix.component }} linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}
+          image-ref: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}-amd64
           format: table
           exit-code: "1"
           ignore-unfixed: true
           vuln-type: os,library
           scanners: vuln
           severity: CRITICAL,HIGH
+
+      - name: Build local release image for Trivy scan (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/arm64
+          load: true
+          build-args: ${{ matrix.component == 'management' && format('VERSION={0}', env.RELEASE_VERSION) || '' }}
+          tags: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}-arm64
+          cache-from: type=gha,scope=release-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
+
+      - name: Trivy CVE scan (${{ matrix.component }} linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}-arm64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          skip-setup-trivy: true
 
       - name: Build and push multi-arch release image
         id: build
@@ -293,7 +369,7 @@ jobs:
 
   github-release:
     name: Build CLI, Migrator & Management Binaries & Publish GitHub Release
-    needs: [verify, docker-release]
+    needs: [verify, postgres-redis-integration, docker-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -339,6 +415,19 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-cloud-management-linux-amd64 .
             CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-cloud-management-linux-arm64 .
           )
+
+      - name: Generate CycloneDX SBOM for release modules
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: cyclonedx
+          output: dist/0x40-cloud-sbom.cdx.json
+          skip-dirs: dist
+          exit-code: "0"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
           (
             cd dist
             sha256sum 0x40-* > SHA256SUMS.txt
@@ -379,4 +468,5 @@ jobs:
             dist/0x40-migrate-darwin-arm64
             dist/0x40-cloud-management-linux-amd64
             dist/0x40-cloud-management-linux-arm64
+            dist/0x40-cloud-sbom.cdx.json
             dist/SHA256SUMS.txt

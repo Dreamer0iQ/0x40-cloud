@@ -24,6 +24,8 @@ import (
 const (
 	s3MaxDeleteBatchSize = 1000
 	s3SingleShotMaxSize  = 5 << 20 // 5 MiB single-shot PutObject threshold
+	maxS3ProbeBuffers    = 32
+	s3MetaSHA256Key      = "ox40-sha256"
 )
 
 var (
@@ -40,6 +42,7 @@ type S3Backend struct {
 	region   string
 	endpoint string
 	prefix   string
+	probeSem chan struct{}
 }
 
 // NewS3Backend initializes an S3Backend using static credentials when configured, or the
@@ -98,6 +101,7 @@ func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) 
 		region:   region,
 		endpoint: endpoint,
 		prefix:   prefix,
+		probeSem: make(chan struct{}, maxS3ProbeBuffers),
 	}, nil
 }
 
@@ -157,6 +161,13 @@ func (b *S3Backend) stripKeyPrefix(fullKey string) (string, bool) {
 	return key, true
 }
 
+func s3MetadataForContext(ctx context.Context) map[string]string {
+	if sha := expectedSHA256FromContext(ctx); sha != "" {
+		return map[string]string{s3MetaSHA256Key: sha}
+	}
+	return nil
+}
+
 func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	if r == nil {
 		return errors.New("storage: reader is nil")
@@ -166,6 +177,8 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	if err != nil {
 		return err
 	}
+
+	metadata := s3MetadataForContext(ctx)
 
 	// Single-shot PutObject fast path for small objects (<= 5 MiB) and unknown-size
 	// streams (size < 0, e.g. Zstd-compressed payloads) that fit within 5 MiB avoids
@@ -178,6 +191,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				Body:              bytes.NewReader(nil),
 				ContentLength:     aws.Int64(0),
 				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+				Metadata:          metadata,
 			})
 			if err != nil {
 				return fmt.Errorf("storage: s3 put %q: %w", key, err)
@@ -192,6 +206,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 					Body:              rs,
 					ContentLength:     aws.Int64(size),
 					ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+					Metadata:          metadata,
 				})
 				if err != nil {
 					return fmt.Errorf("storage: s3 put %q: %w", key, err)
@@ -199,8 +214,17 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				return nil
 			}
 		}
-		// Non-seekable or unknown-size stream: probe up to 5 MiB so small streams use
-		// single-shot PutObject (with SigV4 + SHA-256 checksum) across S3/R2/MinIO/B2.
+		// Non-seekable or unknown-size stream: probe up to 5 MiB under bounded concurrency
+		// so small streams use single-shot PutObject (with SigV4 + SHA-256 checksum) across
+		// S3/R2/MinIO/B2 while capping concurrent probe memory to maxS3ProbeBuffers * 5 MiB.
+		if b.probeSem != nil {
+			select {
+			case b.probeSem <- struct{}{}:
+				defer func() { <-b.probeSem }()
+			case <-ctx.Done():
+				return fmt.Errorf("storage: s3 put %q: %w", key, ctx.Err())
+			}
+		}
 		buf, readErr := io.ReadAll(io.LimitReader(r, s3SingleShotMaxSize+1))
 		if readErr != nil {
 			return fmt.Errorf("storage: s3 read payload %q: %w", key, readErr)
@@ -212,6 +236,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				Body:              bytes.NewReader(buf),
 				ContentLength:     aws.Int64(int64(len(buf))),
 				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+				Metadata:          metadata,
 			})
 			if err != nil {
 				return fmt.Errorf("storage: s3 put %q: %w", key, err)
@@ -227,6 +252,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 		Key:               aws.String(fullKey),
 		Body:              r,
 		ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+		Metadata:          metadata,
 	})
 	if err != nil {
 		return fmt.Errorf("storage: s3 upload %q: %w", key, err)

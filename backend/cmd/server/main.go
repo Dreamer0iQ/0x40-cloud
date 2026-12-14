@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
 	"path/filepath"
@@ -148,6 +149,9 @@ func main() {
 	)
 	cryptoService.SetAuditRecorder(auditService)
 	cryptoService.SetDB(db)
+	if redisClient != nil {
+		cryptoService.SetRedisClient(redisClient)
+	}
 	keyRing, rewrapped, err := cryptoService.BootstrapKeyRing(
 		ctx,
 		cfg.Storage.EncryptionKeyBytes,
@@ -197,10 +201,14 @@ func main() {
 	if redisClient != nil {
 		fileService.SetRedisClient(redisClient)
 	}
+	fileService.SetBaseContext(ctx)
 
 	uploadService, err := services.NewUploadService(redisClient, fileService, settingsService, cfg.Storage.TempUploadDir)
 	if err != nil {
 		log.Fatalf("Failed to initialize upload service: %v", err)
+	}
+	if redisClient != nil && storageBackend.Name() == "s3" {
+		uploadService.SetChunkStorage(storageBackend)
 	}
 
 	notificationService := services.NewNotificationServiceWithContext(ctx, settingsService)
@@ -210,6 +218,7 @@ func main() {
 	shareService.SetBrandingProvider(settingsService)
 	shareService.SetNotifier(notificationService)
 	shareService.SetAuditRecorder(auditService)
+	shareService.SetDB(db)
 	if redisClient != nil {
 		shareService.SetRedisClient(redisClient)
 	}
@@ -238,6 +247,12 @@ func main() {
 	janitorService.SetTempUploadDir(cfg.Storage.TempUploadDir)
 	janitorService.SetShareStore(sharedFileRepo)
 	janitorService.SetAuditRecorder(auditService)
+	if redisClient != nil {
+		janitorService.SetRedisClient(redisClient)
+	}
+	if swept, bytes := janitorService.SweepOrphanedMultipartSpills(0); swept > 0 {
+		log.Printf("✓ Startup swept %d orphaned multipart spill files (%d bytes)", swept, bytes)
+	}
 
 	passkeyService := services.NewPasskeyService(
 		passkeyRepo,
@@ -422,8 +437,8 @@ func main() {
 			protected.DELETE("/auth/sessions/:id", sessionOnly, authHandler.RevokeSession)
 			protected.DELETE("/auth/sessions", sessionOnly, authHandler.RevokeOtherSessions)
 			protected.POST("/auth/2fa/setup", sessionOnly, authHandler.Setup2FA)
-			protected.POST("/auth/2fa/verify", sessionOnly, authHandler.Verify2FA)
-			protected.POST("/auth/2fa/disable", sessionOnly, authHandler.Disable2FA)
+			protected.POST("/auth/2fa/verify", authLimiter, sessionOnly, authHandler.Verify2FA)
+			protected.POST("/auth/2fa/disable", authLimiter, sessionOnly, authHandler.Disable2FA)
 
 			// Passkeys / WebAuthn management (session-only)
 			protected.POST("/auth/passkeys/register/begin", sessionOnly, passkeyHandler.BeginRegistration)
@@ -587,13 +602,13 @@ func main() {
 				return
 			case <-ticker.C:
 				bgCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-				if report, err := janitorService.Run(bgCtx, false); err != nil {
+				if report, err := janitorService.Run(bgCtx, false); err != nil && !errors.Is(err, services.ErrJanitorAlreadyRunning) {
 					log.Printf("Warning: background janitor failed: %v", err)
-				} else if report.TrashedPurged > 0 || report.OrphansDeleted > 0 || report.StaleUploadsDeleted > 0 {
+				} else if err == nil && (report.TrashedPurged > 0 || report.OrphansDeleted > 0 || report.StaleUploadsDeleted > 0) {
 					log.Printf("Janitor completed: purged %d trashed files, deleted %d orphaned objects, swept %d stale upload sessions (%d bytes reclaimed)",
 						report.TrashedPurged, report.OrphansDeleted, report.StaleUploadsDeleted, report.BytesReclaimed)
 				}
-				if syncRes, err := cryptoService.SyncManifest(bgCtx); err != nil && !errors.Is(err, services.ErrPQRecoveryNotConfigured) {
+				if syncRes, err := cryptoService.SyncManifest(bgCtx); err != nil && !errors.Is(err, services.ErrPQRecoveryNotConfigured) && !errors.Is(err, services.ErrManifestSyncInProgress) {
 					log.Printf("Warning: background PQ manifest sync failed: %v", err)
 				} else if err == nil {
 					log.Printf("✓ Synced PQ recovery manifest %s (%d files, %d versions, %d bytes)",
@@ -609,6 +624,9 @@ func main() {
 		Handler:           r,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
 	}
 
 	go func() {
@@ -625,21 +643,24 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("Shutting down server gracefully...")
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer shutdownCancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := srv.Shutdown(httpShutdownCtx); err != nil {
 		log.Printf("Forced server shutdown: %v", err)
 	}
-	if err := thumbnailService.Close(shutdownCtx); err != nil {
+	httpShutdownCancel()
+
+	workerShutdownCtx, workerShutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer workerShutdownCancel()
+	if err := thumbnailService.Close(workerShutdownCtx); err != nil {
 		log.Printf("Warning: background thumbnail tasks did not finish before shutdown timeout: %v", err)
 	}
-	if err := fileService.WaitBackgroundTasks(shutdownCtx); err != nil {
+	if err := fileService.WaitBackgroundTasks(workerShutdownCtx); err != nil {
 		log.Printf("Warning: background file tasks did not finish before shutdown timeout: %v", err)
 	}
-	if err := activityService.Close(shutdownCtx); err != nil {
+	if err := activityService.Close(workerShutdownCtx); err != nil {
 		log.Printf("Warning: background activity worker did not finish before shutdown timeout: %v", err)
 	}
-	if err := notificationService.CloseWithContext(shutdownCtx); err != nil {
+	if err := notificationService.CloseWithContext(workerShutdownCtx); err != nil {
 		log.Printf("Warning: notification worker did not finish before shutdown timeout: %v", err)
 	}
 	bgDone := make(chan struct{})
@@ -649,7 +670,7 @@ func main() {
 	}()
 	select {
 	case <-bgDone:
-	case <-shutdownCtx.Done():
+	case <-workerShutdownCtx.Done():
 		log.Printf("Warning: background maintenance workers did not stop before shutdown timeout")
 	}
 	if closer, ok := storageBackend.(io.Closer); ok {

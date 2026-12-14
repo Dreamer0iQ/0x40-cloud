@@ -66,6 +66,9 @@ export default function DropBoxModal({
     const { addToast } = useToast();
     const modalRef = useRef<HTMLDivElement>(null);
     const titleId = useId();
+    const expiryLabelId = useId();
+    const maxFileLabelId = useId();
+    const maxTotalLabelId = useId();
 
     useDialogA11y({
         isOpen,
@@ -280,7 +283,8 @@ export default function DropBoxModal({
                                             type="button"
                                             className={styles.eyeBtn}
                                             onClick={() => setShowPassword(!showPassword)}
-                                            aria-label="Toggle password visibility"
+                                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                            aria-pressed={showPassword}
                                         >
                                             {showPassword ? 'Hide' : 'Show'}
                                         </button>
@@ -289,14 +293,15 @@ export default function DropBoxModal({
                             </div>
 
                             <div className={styles.field}>
-                                <label>Expires In</label>
-                                <div className={styles.presetsRow5}>
+                                <span id={expiryLabelId} className={styles.fieldLabel}>Expires In</span>
+                                <div className={styles.presetsRow5} role="group" aria-labelledby={expiryLabelId}>
                                     {EXPIRY_OPTIONS.map((opt) => (
                                         <button
                                             key={opt.key}
                                             type="button"
                                             className={`${styles.presetBtn} ${expiryPreset === opt.key ? styles.presetActive : ''}`}
                                             onClick={() => setExpiryPreset(opt.key)}
+                                            aria-pressed={expiryPreset === opt.key}
                                         >
                                             {opt.label}
                                         </button>
@@ -305,14 +310,15 @@ export default function DropBoxModal({
                             </div>
 
                             <div className={styles.field}>
-                                <label>Max File Size</label>
-                                <div className={styles.presetsRow4}>
+                                <span id={maxFileLabelId} className={styles.fieldLabel}>Max File Size</span>
+                                <div className={styles.presetsRow4} role="group" aria-labelledby={maxFileLabelId}>
                                     {MAX_FILE_SIZE_OPTIONS.map((opt) => (
                                         <button
                                             key={opt.label}
                                             type="button"
                                             className={`${styles.presetBtn} ${maxFileSize === opt.bytes ? styles.presetActive : ''}`}
                                             onClick={() => handleSelectMaxFileSize(opt.bytes)}
+                                            aria-pressed={maxFileSize === opt.bytes}
                                         >
                                             {opt.label}
                                         </button>
@@ -321,14 +327,15 @@ export default function DropBoxModal({
                             </div>
 
                             <div className={styles.field}>
-                                <label>Max Total Size</label>
-                                <div className={styles.presetsRow3}>
+                                <span id={maxTotalLabelId} className={styles.fieldLabel}>Max Total Size</span>
+                                <div className={styles.presetsRow3} role="group" aria-labelledby={maxTotalLabelId}>
                                     {MAX_TOTAL_SIZE_OPTIONS.map((opt) => (
                                         <button
                                             key={opt.label}
                                             type="button"
                                             className={`${styles.presetBtn} ${maxTotalSize === opt.bytes ? styles.presetActive : ''}`}
                                             onClick={() => handleSelectMaxTotalSize(opt.bytes)}
+                                            aria-pressed={maxTotalSize === opt.bytes}
                                         >
                                             {opt.label}
                                         </button>
@@ -371,12 +378,16 @@ export default function DropBoxModal({
                                         strokeWidth="2"
                                         strokeLinecap="round"
                                         strokeLinejoin="round"
+                                        aria-hidden="true"
                                     >
                                         <polyline points="6 9 12 15 18 9" />
                                     </svg>
                                 </button>
                                 {pqSectionOpen && (
                                     <div className={styles.collapsibleBody}>
+                                        <label htmlFor="dropbox-pq-key" className="srOnly">
+                                            Post-Quantum offline public key
+                                        </label>
                                         <textarea
                                             id="dropbox-pq-key"
                                             className={styles.monoTextarea}
@@ -447,7 +458,12 @@ export default function DropBoxModal({
                         </div>
 
                         <div className={styles.linkGroup}>
-                            <input readOnly value={dropUrl} onFocus={(e) => e.currentTarget.select()} />
+                            <input
+                                readOnly
+                                aria-label="Drop-Box link URL"
+                                value={dropUrl}
+                                onFocus={(e) => e.currentTarget.select()}
+                            />
                             <button type="button" onClick={copyToClipboard}>
                                 {copied ? 'Copied!' : 'Copy'}
                             </button>

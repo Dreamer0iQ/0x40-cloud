@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.9.0] - 2026-12-14
+
+Burn-After-Read first-byte destruction & fail-closed Redis burn leases, unified 2FA/password-change rate limiting & lockouts, path-scoped OIDC/Passkey ceremony cookies, Drop-Box receipt HKDF separation (`dropbox-receipt-v2`), explicit `> 100 MiB` PQ Drop-Box consent gate, `multipart-*` temp-file sweeping, expanded `v2.9.0` CI verification, and operational runbook parity.
+
+> **Upgrading / Breaking Notes**
+> - **Burn-After-Read fail-closed semantics**: Burn-After-Read shares now burn once authenticated payload bytes are written to the client (closing mid-stream TCP-reset bypasses while preserving shares if storage/decryption fails before the first byte) and fail closed with `503 Service Unavailable` on Redis burn-lease outages.
+> - **Runtime `system_settings` precedence**: Once saved via the First-Run Setup Wizard or **Admin → Settings**, database `system_settings` values take precedence over `.env` across restarts for `DISABLE_REGISTRATION`, `STORAGE_LIMIT_BYTES`, `MAX_UPLOAD_SIZE`, `TRASH_RETENTION_DAYS`, and `MAX_VERSIONS_PER_FILE`.
+> - **Upgrading from `v2.6.x`?** Also review the `v2.8.0` and `v2.7.0` upgrading notes below (fail-closed registration/OIDC defaults, two-tier Compose networks, mandatory 2FA step-up on password change, and CLI guardrails).
+
+### Security
+- **Burn-After-Read First-Byte Destruction & Fail-Closed Leases (`backend/`)**:
+  - Triggered burn-after-read share destruction once authenticated payload bytes are written to the client — preventing mid-stream TCP-reset replays while preserving shares if upstream storage or decryption errors occur before the first byte.
+  - Failed closed (`503 Service Unavailable`) on Redis burn-lease outages so concurrent or race-window requests cannot bypass one-time consumption.
+- **Unified 2FA & Password-Change Rate Limiting / Lockouts (`backend/`)**:
+  - Enforced `authLimiter` (15 req/min) and unified per-user 2FA/password-change failure lockouts across `POST /api/auth/2fa/verify`, `POST /api/auth/2fa/disable`, and `POST /api/auth/change-password`.
+- **Path-Scoped OIDC & Passkey Ceremony Cookies (`backend/`)**:
+  - Restricted `oidc_state` cookies strictly to `/api/auth/oidc` and `passkey_reg_ceremony` / `passkey_login_ceremony` cookies strictly to `/api/auth/passkeys` instead of site-wide `Path=/`.
+- **Drop-Box Receipt HKDF Key Separation (`backend/internal/crypto/hkdf.go`, `services/`)**:
+  - Formalized `PurposeDropBoxReceipt` (`dropbox-receipt-v2`, derived from `ENCRYPTION_KEY`) with historical receipt-key retention across O(1) `ENCRYPTION_KEY` rotations alongside `pat-pepper`, `backup-pepper`, and `audit-chain-v1`; retained `dropbox-receipt-v1` (under `JWT_SECRET`) strictly as a legacy verification fallback for pre-`v2.8` receipts.
+- **Explicit `> 100 MiB` PQ Drop-Box Consent Gate (`frontend/`)**:
+  - Ensured browser uploads to offline-key PQ Drop-Boxes larger than `100 MiB` never silently fall back to server-side PQ encapsulation — senders must explicitly confirm before transmitting plaintext over TLS for server-side encapsulation.
+- **Orphaned Multipart Temp-File Sweeping (`backend/`)**:
+  - Added startup and periodic Janitor sweeps for orphaned `multipart-*` spill files inside `TEMP_UPLOAD_DIR`.
+
+### Changed & Fixed
+- **Expanded `v2.9.0` CI Gates (`.github/workflows/ci.yml`)**:
+  - Verified live PostgreSQL 16 + live Redis 7 (`TEST_REDIS_ADDR`) integration tests, 2-second Go fuzz smoke checks, Phase-1 `root` → `su-exec` privilege-drop smoke tests for `aio` and `backend`, live frontend HTTP + `.mjs` immutable cache smoke testing, management DooD Compose verification, and Trivy container image CVE scans.
+- **Documentation, Runbooks & `.env.example` Parity**:
+  - Removed inaccurate claims telling users to use the `0x40` CLI for `> 100 MiB` client-side E2EE uploads in `README.md` and `SECURITY.md`, clarifying browser WASM `100 MiB` scope, explicit PQ Drop-Box confirmation, and actual `0x40` CLI capabilities (`keygen`, `get --pq-key`, `decrypt`, `rescue`, plus server-encrypted streaming `put`/`sync`/`bisync`).
+  - Synced `SECURITY.md` and `docs/disaster-recovery.md` with `dropbox-receipt-v2` / `dropbox-receipt-v1` HKDF separation, adaptive Zstd bounds (`[1 KiB, 32 MiB]`, 4-slot concurrency cap), Burn-After-Read, unified auth lockouts, cookie path scoping, and `multipart-*` sweeping.
+  - Updated `docs/backup-and-restore.md` so the Alpine AIO online SQLite backup runs `sqlite3` as `${PUID:-1000}:${PGID:-1000}` via `su-exec` with `umask 077` and in-container `PRAGMA integrity_check;` (eliminating `root:root 0600` files and WAL ownership lockouts), and moved `chmod 700 ./backend/storage` after `rsync -a` in Multi-Container restores.
+  - Updated `docs/reverse-proxy.md` to block both `/metrics` and `/metrics/*` across Caddy, Nginx, and Traefik v3.
+  - Separated Multi-Container vs. AIO defaults and documented DB `system_settings` precedence in `.env.example` (plus `backend/.env.example` and `README.md`), removed the fork-template contact placeholder from `CODE_OF_CONDUCT.md`, synced `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` with `v2.9.0` CI, and bumped default release tags/templates to `v2.9.0`.
+
+---
+
 ## [2.8.0] - 2026-12-14
 
 Bundled Vite module Web Worker for `0x40-crypto.wasm`, mandatory 2FA step-up on password changes, expanded OIDC JWKS & PKCE public-client support, transactional `REPEATABLE READ` audit chain verification, path-scoped share/Drop-Box unlock cookies, `TMPDIR` upload routing, expanded `PUID`/`PGID` bounds, and operational documentation & CI hardening.
@@ -399,7 +435,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.8.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.3...v2.7.0
 [2.6.3]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.2...v2.6.3

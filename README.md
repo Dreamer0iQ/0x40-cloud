@@ -42,7 +42,7 @@
 
 ## Features
 
-- **Storage & encryption**: Local disk or S3-compatible backends (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud, Selectel). Files are encrypted with per-object AES-256-GCM keys in 64 KiB chunks (`0X40V2`), automatic adaptive Zstd compression before encryption (for compressible types shrinking by ≥10%), HTTP Range (`206`) seeking, 128B header LRU caching, pre-upload SHA-256 deduplication, and S3 batch `DeleteObjects`.
+- **Storage & encryption**: Local disk or S3-compatible backends (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud, Selectel). Files are encrypted with per-object AES-256-GCM keys in 64 KiB chunks (`0X40V2`), automatic adaptive Zstd compression before encryption (for compressible files in `[1 KiB, 32 MiB]` shrinking by ≥10%, bounded to 4 concurrent compression slots with O(1) streaming fallback), HTTP Range (`206`) seeking, 128B header LRU caching, pre-upload SHA-256 deduplication, and S3 batch `DeleteObjects`.
 - **Client-side cryptography (WASM)**: `backend/internal/crypto` compiles to WebAssembly (`0x40-crypto.wasm`, running in a bundled Vite module Web Worker with build-time SHA-384 SRI) for browser-side `X25519 + ML-KEM-768` Drop-Box encryption (`≤100 MiB`), in-browser decryption of `.0x40enc` files, local recovery key generation, and Zero-Knowledge share links where the decryption key stays in the URL `#key=` fragment.
 - **File management**: List and grid views, column sorting, keyboard navigation, context menus, slide-over file inspector, move/copy modal, inline text/Markdown editor with copy-on-write version history, operator search (`type:`, `>10mb`, `is:e2ee`, `is:starred`, `in:`), SHA-256 duplicate finder, recursive folder uploads, and trash retention with background garbage collection.
 - **Media**: Pure-Go JPEG EXIF parsing (capture time, camera make/model, dimensions, GPS, orientation auto-rotate), cursor-paginated photo and video timeline, lightbox with EXIF drawer, and multi-select batch actions.
@@ -55,7 +55,7 @@
 ## Scope & Trade-offs
 
 - **Single-node personal cloud, not a groupware suite**: Designed for fast, low-footprint personal file storage, encrypted S3 proxying, and sharing — not collaborative document editing, calendars, or contacts like Nextcloud.
-- **Browser WASM `100 MiB` cap**: In-browser WASM decryption (`.0x40enc` files and `#key=` shares) and `#key=` share creation cap at `100 MiB` to keep tab memory bounded. Browser uploads to offline-key PQ Drop-Boxes larger than `100 MiB` fall back to server-side PQ encapsulation over TLS; use the `0x40` CLI for strict client-side E2EE above `100 MiB` or compromised-host resistance.
+- **Browser WASM `100 MiB` cap & PQ Drop-Box fallback**: Browser WASM handles client-side PQ Drop-Box sealing, `#key=` Zero-Knowledge shares, and in-browser decryption (`.0x40enc` files and `#key=` shares) up to `100 MiB` in memory. For PQ Drop-Box files `> 100 MiB`, the browser **never silently falls back** — it prompts for explicit sender confirmation before falling back to server-side PQ encapsulation over TLS. The `0x40` CLI provides offline PQ `keygen`, `get --pq-key`, `decrypt`, and `rescue` (plus streaming server-encrypted `put`/`sync`/`bisync` with no browser RAM cap).
 - **Server-managed vs. offline-key files**: Standard uploaded files are encrypted at rest with server-managed KEKs so web previews, thumbnails, search, and WebDAV work directly (protecting against leaked disks or S3 buckets). Offline-key PQ Drop-Boxes (`FlagE2EE`) and `_0x40/manifest.enc` recovery kits keep private keys strictly off the server.
 - **Host TUI scope**: The interactive `0x40-cloud` management TUI manages multi-container Compose stacks (`docker-compose.yml` + `.env`); single-container AIO deployments are configured directly via environment variables in `docker-compose.aio.yml` (or a co-located `.env`).
 
@@ -70,7 +70,7 @@ Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one 
 One-command launch:
 
 ```bash
-curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/docker-compose.aio.yml
+curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/docker-compose.aio.yml
 docker compose -f docker-compose.aio.yml up -d
 ```
 
@@ -89,9 +89,9 @@ Open `http://localhost:8080` to create the initial administrator account via `/s
 Interactive installer (configures `.env`, generates secrets, sets up domain/HTTPS and local or S3 storage — pass `--offline` to skip outbound public IP lookup on air-gapped or LAN hosts):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/install.sh)
 # Air-gapped / LAN install (skips public IP lookup):
-# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/install.sh) --offline
+# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/install.sh) --offline
 ```
 
 Or configure manually:
@@ -113,7 +113,7 @@ sudo chown -R 1000:1000 ./backend/storage
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=v2.8.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=v2.9.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -228,14 +228,16 @@ Repository layout:
 
 - **Probes**: `GET /health` (liveness) and `GET /readyz` (checks database, storage backend, and Redis/cache).
 - **Metrics**: `GET /metrics` exposes `ox40_*` Prometheus text metrics (restricted to loopback/RFC1918 by default, or authenticated via `METRICS_TOKEN`).
+- **Runtime settings precedence**: Once saved via the First-Run Setup Wizard or **Admin → Settings**, database `system_settings` values take precedence over `.env` defaults for `DISABLE_REGISTRATION`, `STORAGE_LIMIT_BYTES`, `MAX_UPLOAD_SIZE`, `TRASH_RETENTION_DAYS`, and `MAX_VERSIONS_PER_FILE` across restarts.
 - **Host TUI**: `0x40-cloud` manages stack status, storage presets, domain/HTTPS, registration lock, quotas, and secret rotation on the host.
 
-### Upgrading from `v2.6.x`
+### Upgrading from `v2.6.x` – `v2.8.x`
 
-Before updating `IMAGE_TAG=v2.8.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
-- `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` now default fail-closed (set explicitly in `.env` if you intentionally rely on open registration or email-based OIDC linking).
+Before updating `IMAGE_TAG=v2.9.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
+- `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` default fail-closed (set explicitly in `.env` or Admin Settings if you intentionally rely on open registration or email-based OIDC linking).
 - Multi-container Compose uses two-tier networks (`0x40-edge` + internal-only `0x40-internal`); update any custom Compose override referencing the legacy `0x40-network`.
-- `POST /api/auth/change-password` requires 2FA step-up (TOTP or backup code) whenever TOTP is enabled on the account.
+- `POST /api/auth/change-password` requires 2FA step-up (TOTP or backup code) whenever TOTP is enabled on the account, and shares unified rate limits/lockouts with `/api/auth/2fa/verify` and `/api/auth/2fa/disable`.
+- Burn-After-Read shares burn once authenticated payload bytes are written to the client and fail closed (`503`) on Redis burn-lease outages.
 - CLI guardrails: `0x40 rescue --verify-only` exits non-zero on missing or corrupted objects, and `0x40 keygen --out` refuses to overwrite existing files without `--force`.
 
 ---

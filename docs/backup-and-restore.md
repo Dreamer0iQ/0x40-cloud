@@ -38,41 +38,44 @@ chmod 600 ./0x40-secrets.env.bak
 #### Option A: Safe Online Backup via SQLite Backup API (Zero Downtime)
 Use `sqlite3`'s `.backup` command, which acquires a safe read snapshot across the main DB and WAL log without stopping 0x40 Cloud.
 
-If you bind-mount `/data` on the host (e.g., `./data:/data`):
+If you bind-mount `/data` on the host (e.g., `./data:/data`), run as the same UID/GID that owns `./data` (`PUID:PGID`):
 
 ```bash
 mkdir -p ./backups && chmod 700 ./backups
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 (umask 077 && sqlite3 ./data/0x40.db ".backup './backups/0x40-${TS}.db'")
 chmod 600 "./backups/0x40-${TS}.db"
+sqlite3 "./backups/0x40-${TS}.db" "PRAGMA integrity_check;"
+# Expected output: ok
 ```
 
-If you use the default named Docker volume (`0x40_data`) from `docker-compose.aio.yml` (the minimal AIO image does not ship `sqlite3`, so run it via a one-shot Alpine helper container sharing the volume):
+If you use the default named Docker volume (`0x40_data`) from `docker-compose.aio.yml` (the minimal AIO image does not ship `sqlite3`, so run it via a one-shot Alpine helper container sharing the volume). Running `sqlite3` as `${PUID:-1000}:${PGID:-1000}` via `su-exec` with `umask 077` ensures SQLite never creates `root:root`-owned `-wal`/`-shm` files inside `/data` (which would lock out the running non-root container) and writes a `0600` backup snapshot owned by your operator UID/GID. Integrity verification runs inside the same helper container before exiting so host `sqlite3` is not required:
 
 ```bash
+# Ensure ./backups is writable by ${PUID:-1000}:${PGID:-1000} (defaults to 1000:1000)
 mkdir -p ./backups && chmod 700 ./backups
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DATA_VOL="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Name }}{{ end }}{{ end }}' 0x40-cloud)"
 
 docker run --rm \
   -e "TS=${TS}" \
+  -e "PUID=${PUID:-1000}" \
+  -e "PGID=${PGID:-1000}" \
   -v "${DATA_VOL}:/data" \
   -v "$(pwd)/backups:/backup" \
   alpine:3.21 sh -ec '
-    umask 077
-    apk add --no-cache sqlite >/dev/null
-    out="/backup/0x40-${TS}.db"
-    sqlite3 /data/0x40.db ".backup '\''${out}'\''"
-    chmod 600 "$out"
+    apk add --no-cache sqlite su-exec >/dev/null
+    exec su-exec "${PUID}:${PGID}" sh -ec '\''
+      umask 077
+      out="/backup/0x40-${TS}.db"
+      sqlite3 /data/0x40.db ".backup ${out}"
+      chmod 600 "$out"
+      res="$(sqlite3 "$out" "PRAGMA integrity_check;")"
+      echo "$res"
+      [ "$res" = "ok" ]
+    '\''
   '
-```
-
-Verify the latest backup snapshot immediately (avoiding unquoted globs when multiple snapshots exist):
-
-```bash
-LATEST="$(ls -1t ./backups/0x40-*.db | head -n1)"
-sqlite3 "$LATEST" "PRAGMA integrity_check;"
-# Expected output: ok
+# Expected output: ok (exits non-zero if integrity_check fails)
 ```
 
 #### Option B: Cold (Offline) Backup
@@ -174,11 +177,11 @@ docker run --rm \
 
 ### Restoring Multi-Container Stack (PostgreSQL + Local/S3)
 
-1. Restore `.env` from your separate secrets vault (`chmod 600 .env`) and local storage if `STORAGE_BACKEND=local`:
+1. Restore `.env` from your separate secrets vault (`chmod 600 .env`) and local storage if `STORAGE_BACKEND=local` (run `chmod 700` **after** `rsync -a`, since `rsync -a` preserves the backup source directory mode):
    ```bash
    mkdir -p ./backend/storage
-   chmod 700 ./backend/storage
    rsync -a /mnt/backups/0x40-storage/ ./backend/storage/
+   chmod 700 ./backend/storage
    sudo chown -R 1000:1000 ./backend/storage
    ```
 2. Start PostgreSQL alone and restore the specific dump snapshot (replace `<TIMESTAMP>` with your dump timestamp):

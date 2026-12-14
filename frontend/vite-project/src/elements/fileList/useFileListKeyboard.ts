@@ -69,6 +69,13 @@ export function useFileListKeyboard({
       }
 
       const target = e.target as HTMLElement | null;
+      const isFileListCheckbox = Boolean(
+        target &&
+          target.tagName === 'INPUT' &&
+          (target as HTMLInputElement).type === 'checkbox' &&
+          containerRef.current?.contains(target)
+      );
+
       if (
         target &&
         (target.tagName === 'INPUT' ||
@@ -76,6 +83,20 @@ export function useFileListKeyboard({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
+        if (isFileListCheckbox && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (e.key === 'Delete' || e.key === 'Backspace') {
+            if (selectedCount > 0) {
+              e.preventDefault();
+              onBatchDelete(mode === 'trash' ? 'permanent_delete' : 'delete');
+            } else if (focusedItem) {
+              e.preventDefault();
+              onDelete(focusedItem);
+            }
+          } else if (e.key === 'Escape' && selectedCount > 0) {
+            e.preventDefault();
+            onClearSelection();
+          }
+        }
         return;
       }
 
@@ -134,6 +155,7 @@ export function useFileListKeyboard({
       const isInteractiveTarget =
         target &&
         (target.tagName === 'BUTTON' || target.tagName === 'A' || target.closest('button, a'));
+      const isGridItemTrigger = Boolean(target?.hasAttribute('data-item-key'));
 
       if ((e.key === 'Enter' || e.key === ' ') && focusedItem && !isInteractiveTarget) {
         e.preventDefault();
@@ -162,13 +184,16 @@ export function useFileListKeyboard({
         return;
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && !isInteractiveTarget) {
-        if (focusedItem) {
-          e.preventDefault();
-          onDelete(focusedItem);
-        } else if (selectedCount > 0) {
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        (!isInteractiveTarget || isGridItemTrigger)
+      ) {
+        if (selectedCount > 0) {
           e.preventDefault();
           onBatchDelete(mode === 'trash' ? 'permanent_delete' : 'delete');
+        } else if (focusedItem) {
+          e.preventDefault();
+          onDelete(focusedItem);
         }
       }
     };

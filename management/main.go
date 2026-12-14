@@ -25,10 +25,12 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.8.0" .
-var Version = "2.8.0"
+// go build -ldflags "-X main.Version=2.9.0" .
+var Version = "2.9.0"
 
 const (
+	composeProjectName = "0x40-cloud"
+
 	maxEnvFileBytes int64 = 1 << 20 // 1 MiB safety cap for .env reads
 
 	dockerStatusTimeout  = 30 * time.Second
@@ -235,14 +237,28 @@ func main() {
 	}
 }
 
-func workdirPath() string {
-	if _, err := os.Stat("/app/workdir/docker-compose.yml"); err == nil {
-		return "/app/workdir"
+func resolveWorkdirPath(envDir string, statFn func(string) (os.FileInfo, error), getwdFn func() (string, error)) string {
+	if trimmed := strings.TrimSpace(envDir); trimmed != "" {
+		return filepath.Clean(trimmed)
 	}
-	if _, err := os.Stat("/app/workdir/.env"); err == nil {
-		return "/app/workdir"
+	if statFn != nil {
+		if _, err := statFn("/app/workdir/docker-compose.yml"); err == nil {
+			return "/app/workdir"
+		}
+		if _, err := statFn("/app/workdir/.env"); err == nil {
+			return "/app/workdir"
+		}
+	}
+	if getwdFn != nil {
+		if wd, err := getwdFn(); err == nil && strings.TrimSpace(wd) != "" {
+			return filepath.Clean(wd)
+		}
 	}
 	return "."
+}
+
+func workdirPath() string {
+	return resolveWorkdirPath(os.Getenv("OX40_WORKDIR"), os.Stat, os.Getwd)
 }
 
 func envFilePath() string {
@@ -510,16 +526,31 @@ func containerStatus(containerName string) string {
 	return status
 }
 
+func hasRunningStackContainer(psNamesOutput string) bool {
+	for _, line := range strings.Split(psNamesOutput, "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		for _, spec := range managedContainers {
+			if name == spec.name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isCloudRunning() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), dockerStatusTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "ps", "--filter", "name=^/0x40-backend$", "--format", "{{.Status}}")
+	cmd := exec.CommandContext(ctx, "docker", "ps", "--format", "{{.Names}}")
 	cmd.Env = cleanComposeEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(string(out)) != ""
+	return hasRunningStackContainer(string(out))
 }
 
 // parsePublicIPResponse strictly validates an external IP lookup HTTP response
@@ -1158,10 +1189,29 @@ func toggleRegistration() {
 	loadEnv()
 	current := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "true"))
 	newVal := "true"
+	actionDesc := "DISABLE public registration (private instance)"
 	if current == "true" {
 		newVal = "false"
+		actionDesc = "ENABLE public registration (anyone can sign up)"
 	}
 	fmt.Println("ℹ️  Note: .env DISABLE_REGISTRATION controls the startup default. Once the Setup Wizard has run, DB system_settings (Admin UI -> System Settings) takes precedence over .env.")
+
+	confirm := false
+	err := huh.NewForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title(fmt.Sprintf("Set DISABLE_REGISTRATION=%s to %s?", newVal, actionDesc)).
+				Description("Updates .env and restarts the backend container if running.").
+				Affirmative("Yes, apply change").
+				Negative("No, cancel").
+				Value(&confirm),
+		),
+	).WithTheme(huh.ThemeCatppuccin()).Run()
+	if err != nil || !confirm {
+		fmt.Println("Cancelled. DISABLE_REGISTRATION unchanged.")
+		return
+	}
+
 	if err := updateEnv("DISABLE_REGISTRATION", newVal); err != nil {
 		fmt.Printf("❌ Failed to update DISABLE_REGISTRATION in .env: %v\n", err)
 		return
@@ -1749,15 +1799,38 @@ func composeTimeoutForArgs(args []string) time.Duration {
 	return composeActionTimeout
 }
 
-var runComposeFn = runCompose
+var (
+	runComposeFn     = runCompose
+	composeCommandFn = exec.CommandContext
+)
+
+// buildComposeArgs constructs the canonical `docker compose` argv with explicit
+// project name (-p 0x40-cloud) and --project-directory so host and DooD TUI
+// invocations always share identical project, volume, and bind-mount paths.
+func buildComposeArgs(dir string, args ...string) []string {
+	projectDir := strings.TrimSpace(dir)
+	if projectDir == "" {
+		projectDir = workdirPath()
+	}
+	if absDir, err := filepath.Abs(projectDir); err == nil {
+		projectDir = absDir
+	}
+	fullArgs := make([]string, 0, 5+len(args))
+	fullArgs = append(fullArgs, "compose", "-p", composeProjectName, "--project-directory", projectDir)
+	fullArgs = append(fullArgs, args...)
+	return fullArgs
+}
 
 func runCompose(dir string, args ...string) error {
-	timeout := composeTimeoutForArgs(args)
+	return runComposeWithTimeout(dir, composeTimeoutForArgs(args), args...)
+}
+
+func runComposeWithTimeout(dir string, timeout time.Duration, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	fullArgs := append([]string{"compose"}, args...)
-	cmd := exec.CommandContext(ctx, "docker", fullArgs...)
+	fullArgs := buildComposeArgs(dir, args...)
+	cmd := composeCommandFn(ctx, "docker", fullArgs...)
 	cmd.Dir = dir
 	cmd.Env = cleanComposeEnv()
 	cmd.Stdout = os.Stdout
@@ -1778,15 +1851,6 @@ func restartServices(services ...string) error {
 	args := append([]string{"up", "-d", "--force-recreate", "--no-deps"}, services...)
 	if err := runComposeFn(dir, args...); err != nil {
 		return fmt.Errorf("docker compose %s failed (no unrelated services were stopped): %w", strings.Join(args, " "), err)
-	}
-	return nil
-}
-
-func restartContainer() error {
-	dir := workdirPath()
-	fmt.Println("Recreating containers with updated configuration...")
-	if err := runComposeFn(dir, "up", "-d", "--force-recreate", "--remove-orphans"); err != nil {
-		return fmt.Errorf("docker compose up -d --force-recreate failed: %w", err)
 	}
 	return nil
 }

@@ -25,8 +25,11 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+	xwebdav "golang.org/x/net/webdav"
 )
 
 // memEncryptedBackend implements FileBackend using an in-memory metadata catalog
@@ -1444,6 +1447,159 @@ func TestWebDAV_CompressedRangeDisabledAnd507Vs413(t *testing.T) {
 	}
 	if code := putStatus("over-maxfile.bin", 2500); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("PUT exceeding maxUploadSize status = %d, want 413", code)
+	}
+}
+
+type reservedQuotaMemBackend struct {
+	*memEncryptedBackend
+	reserved int64
+}
+
+func (r *reservedQuotaMemBackend) GetStorageStats(_ context.Context, _ uint) (*models.StorageStats, error) {
+	return &models.StorageStats{TotalUsed: 0}, nil
+}
+
+func (r *reservedQuotaMemBackend) GetReservedQuota(_ uint) int64 {
+	return r.reserved
+}
+
+func TestWebDAV_EffectiveUploadLimitsSubtractsReservedQuotaAndEncryptedOverhead(t *testing.T) {
+	base := newMemEncryptedBackend(t, 4096, 1000)
+	rb := &reservedQuotaMemBackend{
+		memEncryptedBackend: base,
+		reserved:            600, // 400 bytes remaining quota
+	}
+	quota := &mockQuotaProvider{maxUploadSize: 4096, userLimit: 1000}
+
+	h := newHandlerWithBackend(rb, func(_ context.Context, username, password string) (uint, bool, error) {
+		if username == "alice" && password == "pw" {
+			return 1, true, nil
+		}
+		return 0, false, services.ErrAccessDenied
+	}, quota, nil, t.TempDir())
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// 300B plaintext -> 128 + 300 + 16 = 444B billed encrypted size > 400B remaining (1000 - 600 reserved) -> MUST fail fast with 507!
+	reqFail, _ := http.NewRequest(http.MethodPut, srv.URL+"/dav/too-big-encrypted.bin", bytes.NewReader(bytes.Repeat([]byte("A"), 300)))
+	reqFail.SetBasicAuth("alice", "pw")
+	respFail, err := srv.Client().Do(reqFail)
+	if err != nil {
+		t.Fatalf("Do PUT (over encrypted quota): %v", err)
+	}
+	respFail.Body.Close()
+	if respFail.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("PUT 300B plaintext (444B billed > 400B remaining) status = %d, want 507", respFail.StatusCode)
+	}
+
+	// 200B plaintext -> 128 + 200 + 16 = 344B billed <= 400B remaining -> MUST succeed!
+	reqOK, _ := http.NewRequest(http.MethodPut, srv.URL+"/dav/fits-encrypted.bin", bytes.NewReader(bytes.Repeat([]byte("B"), 200)))
+	reqOK.SetBasicAuth("alice", "pw")
+	respOK, err := srv.Client().Do(reqOK)
+	if err != nil {
+		t.Fatalf("Do PUT (within encrypted quota): %v", err)
+	}
+	respOK.Body.Close()
+	if respOK.StatusCode != http.StatusCreated && respOK.StatusCode != http.StatusNoContent {
+		t.Fatalf("PUT 200B plaintext (344B billed <= 400B remaining) status = %d, want 201/204", respOK.StatusCode)
+	}
+}
+
+func TestWebDAV_RedisLockSystemLifecycleAndHierarchy(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	// Two independent LockSystem instances (simulating 2 pods) sharing the same Redis key.
+	lsA := NewRedisLockSystem(rdb)
+	lsB := NewRedisLockSystem(rdb)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	// 1. OwnerXML cap rejection.
+	if _, err := lsA.Create(now, xwebdav.LockDetails{
+		Root:     "/a.txt",
+		Duration: time.Minute,
+		OwnerXML: strings.Repeat("x", davMaxLockOwnerBytes+1),
+	}); !errors.Is(err, errLockOwnerTooLarge) {
+		t.Fatalf("expected errLockOwnerTooLarge, got %v", err)
+	}
+
+	// 2. Infinite-depth lock on /docs blocks child /docs/sub/file.txt on peer pod B.
+	tokDir, err := lsA.Create(now, xwebdav.LockDetails{
+		Root:      "/docs",
+		Duration:  10 * time.Minute,
+		OwnerXML:  "<owner>podA|special</owner>",
+		ZeroDepth: false,
+	})
+	if err != nil || !strings.HasPrefix(tokDir, "urn:uuid:") {
+		t.Fatalf("Create(/docs): tok=%q err=%v", tokDir, err)
+	}
+	if _, err := lsB.Create(now, xwebdav.LockDetails{
+		Root:      "/docs/sub/file.txt",
+		Duration:  time.Minute,
+		ZeroDepth: true,
+	}); !errors.Is(err, xwebdav.ErrLocked) {
+		t.Fatalf("peer Create(/docs/sub/file.txt) under infinite lock = %v, want ErrLocked", err)
+	}
+
+	// 3. Confirm on peer pod B matches descendant via ancestor infinite-depth lock and holds exclusively.
+	release, err := lsB.Confirm(now, "/docs/sub/file.txt", "", xwebdav.Condition{Token: tokDir})
+	if err != nil {
+		t.Fatalf("peer Confirm(/docs/sub/file.txt): %v", err)
+	}
+	// While held, a second Confirm, Refresh, and Unlock must all reject cleanly.
+	if _, err := lsA.Confirm(now, "/docs/sub/file.txt", "", xwebdav.Condition{Token: tokDir}); !errors.Is(err, xwebdav.ErrConfirmationFailed) {
+		t.Fatalf("Confirm while held = %v, want ErrConfirmationFailed", err)
+	}
+	if _, err := lsA.Refresh(now, tokDir, 5*time.Minute); !errors.Is(err, xwebdav.ErrLocked) {
+		t.Fatalf("Refresh while held = %v, want ErrLocked", err)
+	}
+	if err := lsA.Unlock(now, tokDir); !errors.Is(err, xwebdav.ErrLocked) {
+		t.Fatalf("Unlock while held = %v, want ErrLocked", err)
+	}
+
+	// Release hold -> Refresh succeeds and preserves OwnerXML (including '|') and Root.
+	release()
+	details, err := lsB.Refresh(now.Add(time.Second), tokDir, 2*time.Hour) // clamped to davMaxLockDuration (1h)
+	if err != nil {
+		t.Fatalf("Refresh after release: %v", err)
+	}
+	if details.Root != "/docs" || details.OwnerXML != "<owner>podA|special</owner>" || details.ZeroDepth || details.Duration != davMaxLockDuration {
+		t.Fatalf("unexpected refreshed details: %+v", details)
+	}
+
+	// Unlock on peer pod B succeeds; second Unlock returns ErrNoSuchLock.
+	if err := lsB.Unlock(now.Add(2*time.Second), tokDir); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if err := lsA.Unlock(now.Add(2*time.Second), tokDir); !errors.Is(err, xwebdav.ErrNoSuchLock) {
+		t.Fatalf("second Unlock = %v, want ErrNoSuchLock", err)
+	}
+
+	// 4. Zero-depth lock on /dir does NOT block child /dir/child.txt, and expires cleanly past TTL.
+	tokZero, err := lsA.Create(now, xwebdav.LockDetails{
+		Root:      "/dir",
+		Duration:  30 * time.Second,
+		ZeroDepth: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(/dir zero-depth): %v", err)
+	}
+	tokChild, err := lsB.Create(now, xwebdav.LockDetails{
+		Root:      "/dir/child.txt",
+		Duration:  30 * time.Second,
+		ZeroDepth: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(/dir/child.txt) under zero-depth /dir failed: %v", err)
+	}
+	// After TTL elapses, both locks auto-prune and /dir can be re-locked immediately.
+	future := now.Add(31 * time.Second)
+	if err := lsA.Unlock(future, tokZero); !errors.Is(err, xwebdav.ErrNoSuchLock) {
+		t.Fatalf("expected expired zero-depth lock pruned, got %v", err)
+	}
+	if _, err := lsB.Create(future, xwebdav.LockDetails{Root: "/dir", Duration: time.Minute}); err != nil {
+		t.Fatalf("re-lock /dir after expiry (tokChild=%s): %v", tokChild, err)
 	}
 }
 

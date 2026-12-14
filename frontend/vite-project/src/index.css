@@ -15,11 +15,12 @@
   --text-primary: #EDEDED;
   --text-secondary: #8F8F96;
   --text-tertiary: #80808A;
-  --text-muted: #4A4A52;
+  --text-muted: #7A7A85;
 
   /* Surgical Dropbox Blue + High-contrast Vercel monochrome CTA */
   --accent-primary: #0061FF;
   --accent-primary-hover: #1A73FF;
+  --accent-text: #4D94FF;
   --accent-error: #E5484D;
   --accent-success: #30A46C;
 
@@ -50,10 +51,11 @@
   --text-primary: #0A0A0A;
   --text-secondary: #5C5C66;
   --text-tertiary: #6A6A74;
-  --text-muted: #ADADB8;
+  --text-muted: #5E5E6B;
 
   --accent-primary: #0061FF;
   --accent-primary-hover: #0052D9;
+  --accent-text: #0052D9;
   --accent-error: #D9383E;
   --accent-success: #258A58;
 

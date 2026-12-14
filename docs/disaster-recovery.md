@@ -81,7 +81,7 @@ Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypai
 
 ## 2. Zero-Downtime O(1) `ENCRYPTION_KEY` Rotation
 
-0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds while preserving historical `pat-pepper`, `backup-pepper`, and `audit-chain-v1` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
+0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds while preserving historical `pat-pepper`, `backup-pepper`, `audit-chain-v1`, and `dropbox-receipt-v2` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
 
 > **Never rotate a second time while `ENCRYPTION_KEY_PREVIOUS` is still set.** Complete cleanup (clearing `ENCRYPTION_KEY_PREVIOUS` and restarting) before performing another rotation.
 

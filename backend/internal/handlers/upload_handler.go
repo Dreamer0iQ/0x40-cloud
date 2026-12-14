@@ -23,7 +23,8 @@ func writeUploadError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrUploadNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrUploadInProgress):
+	case errors.Is(err, services.ErrUploadInProgress),
+		errors.Is(err, services.ErrUploadLockLost):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrUploadIncomplete):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -41,6 +42,11 @@ func (h *UploadHandler) InitUpload(c *gin.Context) {
 
 	var req services.InitUploadRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "filename and valid metadata are required"})
 		return
 	}

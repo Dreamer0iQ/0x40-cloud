@@ -151,11 +151,23 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 	}
 
 	if err := s.fileRepo.Create(fileModel); err != nil {
-		// SEC-15: Never delete objectKey when DB rejected the insert due to a unique key
-		// conflict, because another winner may own the object at objectKey.
-		if !isUniqueConstraintError(err) {
-			_ = s.storageBackend.Delete(context.Background(), objectKey)
+		if isUniqueConstraintError(err) {
+			// SEC-15: If fileID itself collided, another winner already owns objectKey; never delete it.
+			if _, idErr := s.fileRepo.FindByIDUnscoped(fileID); idErr == nil {
+				return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
+			}
+			// Otherwise the collision was on the active (user_id, virtual_path, original_name)
+			// unique index; disambiguate the filename without overwriting existing files.
+			if retryErr := s.createWithCollisionSafeName(s.fileRepo, fileModel); retryErr == nil {
+				return fileModel, nil
+			} else {
+				if !isUniqueConstraintError(retryErr) {
+					_ = s.storageBackend.Delete(context.Background(), objectKey)
+				}
+				return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", retryErr)
+			}
 		}
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
 	}
 	return fileModel, nil
