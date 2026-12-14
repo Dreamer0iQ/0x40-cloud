@@ -5,20 +5,12 @@ interface LogoProps {
 
 export default function Logo({ width = 64, height = 64 }: LogoProps) {
     return (
-        <svg width={width} height={height} viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-            {/* Left Blue Block */}
-            <path d="M25 25 L50 37.5 L50 62.5 L25 50 Z" fill="#3B82F6" />
-            <path d="M25 25 L50 12.5 L75 25 L50 37.5 Z" fill="#60A5FA" />
-
-            {/* Right Darker Block */}
-            <path d="M75 25 L50 37.5 L50 62.5 L75 50 Z" fill="#2563EB" />
-
-            {/* Bottom Center Block (The "Base") */}
-            <path d="M50 62.5 L25 50 L25 75 L50 87.5 Z" fill="#1D4ED8" />
-            <path d="M50 62.5 L75 50 L75 75 L50 87.5 Z" fill="#1E40AF" />
-
-            {/* Floating "Data" bit (Top) */}
-            <rect x="42" y="5" width="16" height="16" transform="rotate(45 50 13)" fill="#93C5FD" className="opacity-80" />
+        <svg width={width} height={height} viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="4" y="4" width="56" height="56" rx="14" fill="#0061FF" />
+            <path d="M32 14L48 23.2V41.6L32 50.8L16 41.6V23.2L32 14Z" fill="#FFFFFF" fillOpacity="0.16" />
+            <path d="M32 14L48 23.2L32 32.4L16 23.2L32 14Z" fill="#FFFFFF" />
+            <path d="M16 23.2L32 32.4V50.8L16 41.6V23.2Z" fill="#FFFFFF" fillOpacity="0.72" />
+            <path d="M48 23.2L32 32.4V50.8L48 41.6V23.2Z" fill="#FFFFFF" fillOpacity="0.42" />
         </svg>
     )
 }
