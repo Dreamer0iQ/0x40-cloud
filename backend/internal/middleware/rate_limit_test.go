@@ -172,8 +172,18 @@ func TestMemRateLimiter_EnforcesMaxEntriesCap(t *testing.T) {
 
 	limiter.mu.Lock()
 	size := len(limiter.entries)
+	orderLen := limiter.order.Len()
+	// SEC-67: oldest entries (0..249) must be evicted; newest entries (250..349) must remain.
+	_, oldestPresent := limiter.entries["ratelimit:test:10.0.0.0"]
+	_, newestPresent := limiter.entries[fmt.Sprintf("ratelimit:test:10.0.%d.%d", 349/256, 349%256)]
 	limiter.mu.Unlock()
-	if size > 100 {
-		t.Fatalf("memRateLimiter exceeded cap: len=%d > 100", size)
+	if size > 100 || orderLen != size {
+		t.Fatalf("memRateLimiter exceeded cap or order mismatch: len=%d order=%d", size, orderLen)
+	}
+	if oldestPresent {
+		t.Fatalf("expected oldest entry to be evicted deterministically")
+	}
+	if !newestPresent {
+		t.Fatalf("expected newest entry to be retained")
 	}
 }

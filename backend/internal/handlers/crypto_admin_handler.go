@@ -57,23 +57,13 @@ func (h *CryptoAdminHandler) RotateKEK(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
-// GeneratePQRecoveryKey handles POST /api/admin/crypto/pq-recovery/generate.
-// The private key is returned once and never stored server-side.
+// GeneratePQRecoveryKey handles legacy POST /api/admin/crypto/pq-recovery/generate.
+// SEC-28: Server-side private recovery key generation is disabled; operators must generate
+// hybrid PQ keypairs offline and register only the public key via PUT /api/admin/crypto/pq-recovery/public-key.
 func (h *CryptoAdminHandler) GeneratePQRecoveryKey(c *gin.Context) {
-	if h.cryptoService == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "crypto service unavailable"})
-		return
-	}
-
-	res, err := h.cryptoService.GeneratePQRecoveryKeypair()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate post-quantum recovery keypair"})
-		return
-	}
-
-	c.Header("Cache-Control", "no-store")
-	c.Header("Pragma", "no-cache")
-	c.JSON(http.StatusOK, res)
+	c.JSON(http.StatusGone, gin.H{
+		"error": "server-side post-quantum recovery key generation has been removed; generate a keypair offline and upload only the public key",
+	})
 }
 
 // SetPQRecoveryPublicKey handles PUT /api/admin/crypto/pq-recovery/public-key.
@@ -91,7 +81,7 @@ func (h *CryptoAdminHandler) SetPQRecoveryPublicKey(c *gin.Context) {
 		return
 	}
 
-	status, err := h.cryptoService.SetPQRecoveryPublicKey(req.PublicKey)
+	status, err := h.cryptoService.SetPQRecoveryPublicKeyWithContext(c.Request.Context(), req.PublicKey)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

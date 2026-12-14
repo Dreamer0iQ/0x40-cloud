@@ -21,6 +21,7 @@ const (
 	s3EmptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 	s3DefaultRegion      = "us-east-1"
 	s3MaxListPages       = 100000
+	maxS3ListXMLBytes    = 32 << 20 // 32 MiB cap on ListObjectsV2 XML page
 )
 
 // S3Config holds connection and signing settings for the zero-dependency
@@ -54,14 +55,16 @@ type S3Error struct {
 }
 
 func (e *S3Error) Error() string {
-	if e.Code != "" && e.Message != "" {
-		return fmt.Sprintf("S3 error (%d %s): %s", e.StatusCode, e.Code, e.Message)
+	code := sanitizeTerminalString(e.Code)
+	msg := sanitizeTerminalString(e.Message)
+	if code != "" && msg != "" {
+		return fmt.Sprintf("S3 error (%d %s): %s", e.StatusCode, code, msg)
 	}
-	if e.Code != "" {
-		return fmt.Sprintf("S3 error (%d %s)", e.StatusCode, e.Code)
+	if code != "" {
+		return fmt.Sprintf("S3 error (%d %s)", e.StatusCode, code)
 	}
-	if e.Message != "" {
-		return fmt.Sprintf("S3 error (%d): %s", e.StatusCode, e.Message)
+	if msg != "" {
+		return fmt.Sprintf("S3 error (%d): %s", e.StatusCode, msg)
 	}
 	return fmt.Sprintf("S3 error (%d): %s", e.StatusCode, http.StatusText(e.StatusCode))
 }
@@ -107,11 +110,53 @@ type S3Client struct {
 	UserAgent      string
 }
 
+func validateS3BucketName(bucket string) error {
+	if len(bucket) < 3 || len(bucket) > 63 {
+		return fmt.Errorf("s3: invalid bucket name %q (must be 3-63 characters)", bucket)
+	}
+	if strings.Contains(bucket, "..") {
+		return fmt.Errorf("s3: invalid bucket name %q (consecutive dots not allowed)", bucket)
+	}
+	for i := 0; i < len(bucket); i++ {
+		c := bucket[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(bucket)-1 {
+			if !isAlphaNum {
+				return fmt.Errorf("s3: invalid bucket name %q (must start and end with lowercase letter or digit)", bucket)
+			}
+		} else if !isAlphaNum && c != '-' && c != '.' {
+			return fmt.Errorf("s3: invalid bucket name %q (only lowercase letters, digits, hyphens, and dots allowed)", bucket)
+		}
+	}
+	return nil
+}
+
+func validateS3RegionName(region string) error {
+	if len(region) < 1 || len(region) > 64 {
+		return fmt.Errorf("s3: invalid region %q", region)
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(region)-1 {
+			if !isAlphaNum {
+				return fmt.Errorf("s3: invalid region %q", region)
+			}
+		} else if !isAlphaNum && c != '-' {
+			return fmt.Errorf("s3: invalid region %q", region)
+		}
+	}
+	return nil
+}
+
 // NewS3Client validates cfg and builds a ready-to-use SigV4 S3 client.
 func NewS3Client(cfg S3Config, httpClient *http.Client) (*S3Client, error) {
 	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
 	if cfg.Bucket == "" {
 		return nil, errors.New("s3: bucket is required (pass --s3-bucket or set S3_BUCKET)")
+	}
+	if err := validateS3BucketName(cfg.Bucket); err != nil {
+		return nil, err
 	}
 	cfg.AccessKey = strings.TrimSpace(cfg.AccessKey)
 	cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
@@ -121,6 +166,9 @@ func NewS3Client(cfg S3Config, httpClient *http.Client) (*S3Client, error) {
 	cfg.Region = strings.TrimSpace(cfg.Region)
 	if cfg.Region == "" {
 		cfg.Region = s3DefaultRegion
+	}
+	if err := validateS3RegionName(cfg.Region); err != nil {
+		return nil, err
 	}
 	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
 	cfg.Prefix = strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
@@ -146,8 +194,14 @@ func NewS3Client(cfg S3Config, httpClient *http.Client) (*S3Client, error) {
 		if scheme != "http" && scheme != "https" {
 			return nil, fmt.Errorf("s3: unsupported endpoint scheme %q", u.Scheme)
 		}
-		if u.Host == "" {
+		if u.User != nil {
+			return nil, fmt.Errorf("s3: endpoint %q must not contain userinfo", cfg.Endpoint)
+		}
+		if u.Host == "" || u.Hostname() == "" {
 			return nil, fmt.Errorf("s3: endpoint %q missing host", cfg.Endpoint)
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(rawEndpoint, "#") {
+			return nil, fmt.Errorf("s3: endpoint %q must not contain query or fragment", cfg.Endpoint)
 		}
 		basePath = strings.TrimRight(u.Path, "/")
 		if cfg.UsePathStyle {
@@ -268,10 +322,17 @@ func (c *S3Client) ListObjectsV2WithMaxKeys(ctx context.Context, subPrefix strin
 			return nil, fmt.Errorf("s3: ListObjectsV2: %w", err)
 		}
 
-		var parsed s3ListObjectsV2XML
-		decErr := xml.NewDecoder(resp.Body).Decode(&parsed)
+		xmlData, readErr := io.ReadAll(io.LimitReader(resp.Body, maxS3ListXMLBytes+1))
 		_ = resp.Body.Close()
-		if decErr != nil {
+		if readErr != nil {
+			return nil, fmt.Errorf("s3: read ListObjectsV2 XML: %w", readErr)
+		}
+		if int64(len(xmlData)) > maxS3ListXMLBytes {
+			return nil, fmt.Errorf("s3: ListObjectsV2 XML response exceeds safety limit of %d bytes", maxS3ListXMLBytes)
+		}
+
+		var parsed s3ListObjectsV2XML
+		if decErr := xml.Unmarshal(xmlData, &parsed); decErr != nil {
 			return nil, fmt.Errorf("s3: decode ListObjectsV2 XML: %w", decErr)
 		}
 
@@ -478,7 +539,10 @@ func signAWSV4(req *http.Request, canonicalURI, canonicalQuery, payloadHash, acc
 	}, "\n")
 
 	signingKey := deriveAWSV4SigningKey(secretKey, dateStamp, region, service)
-	signature := hex.EncodeToString(hmacSHA256Bytes(signingKey, []byte(stringToSign)))
+	defer clear(signingKey)
+	sigBytes := hmacSHA256Bytes(signingKey, []byte(stringToSign))
+	defer clear(sigBytes)
+	signature := hex.EncodeToString(sigBytes)
 
 	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		accessKey, credentialScope, signedHeaders, signature)
@@ -486,9 +550,14 @@ func signAWSV4(req *http.Request, canonicalURI, canonicalQuery, payloadHash, acc
 }
 
 func deriveAWSV4SigningKey(secretKey, dateStamp, region, service string) []byte {
-	kDate := hmacSHA256Bytes([]byte("AWS4"+secretKey), []byte(dateStamp))
+	secret := append([]byte("AWS4"), secretKey...)
+	defer clear(secret)
+	kDate := hmacSHA256Bytes(secret, []byte(dateStamp))
+	defer clear(kDate)
 	kRegion := hmacSHA256Bytes(kDate, []byte(region))
+	defer clear(kRegion)
 	kService := hmacSHA256Bytes(kRegion, []byte(service))
+	defer clear(kService)
 	return hmacSHA256Bytes(kService, []byte("aws4_request"))
 }
 

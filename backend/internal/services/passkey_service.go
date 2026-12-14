@@ -3,7 +3,9 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,9 +14,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/go-webauthn/webauthn/protocol"
@@ -61,13 +65,16 @@ var (
 
 // PasskeyConfig configures WebAuthn Relying Party settings.
 // When RPID is empty, RPID and RPOrigins are derived dynamically from each request's
-// Origin/Host headers (validated against AllowedOrigins / RPOrigins when configured).
+// Origin/Host headers and strictly validated against AllowedOrigins / RPOrigins (fail-closed).
 type PasskeyConfig struct {
 	Disabled       bool
 	RPDisplayName  string
 	RPID           string
 	RPOrigins      []string
 	AllowedOrigins []string
+	// DummyIDSecret seeds deterministic synthetic credential IDs for unknown/disabled emails
+	// in BeginLogin so repeated probes cannot distinguish real vs nonexistent accounts (SEC-31).
+	DummyIDSecret []byte
 }
 
 type passkeyCeremonyRecord struct {
@@ -88,6 +95,24 @@ type PasskeyService struct {
 	audit         AuditRecorder
 	ceremonies    *ephemeralStore
 	cfg           PasskeyConfig
+
+	dummyMu    sync.RWMutex
+	dummyIDKey []byte
+}
+
+func derivePasskeyDummyKey(secret []byte) []byte {
+	if len(secret) == 0 {
+		rnd := make([]byte, 32)
+		_, _ = rand.Read(rnd)
+		secret = rnd
+	}
+	if derived, err := appcrypto.DeriveSubkeyFromSecret(secret, appcrypto.PurposePasskeyDummyID); err == nil {
+		return derived
+	}
+	sum := sha256.Sum256(append([]byte(appcrypto.PurposePasskeyDummyID+":"), secret...))
+	out := make([]byte, len(sum))
+	copy(out, sum[:])
+	return out
 }
 
 func NewPasskeyService(
@@ -103,7 +128,33 @@ func NewPasskeyService(
 		sessionIssuer: sessionIssuer,
 		ceremonies:    newEphemeralStore(redisClient, "webauthn:ceremony:"),
 		cfg:           cfg,
+		dummyIDKey:    derivePasskeyDummyKey(cfg.DummyIDSecret),
 	}
+}
+
+// SetDummyIDSecret configures the secret used to derive deterministic synthetic passkey
+// credential IDs via HKDF("passkey-dummy-id") + HMAC-SHA256(email) (SEC-31).
+func (s *PasskeyService) SetDummyIDSecret(secret []byte) {
+	if s == nil || len(secret) == 0 {
+		return
+	}
+	derived := derivePasskeyDummyKey(secret)
+	s.dummyMu.Lock()
+	if len(s.dummyIDKey) > 0 {
+		clear(s.dummyIDKey)
+	}
+	s.dummyIDKey = derived
+	s.dummyMu.Unlock()
+}
+
+func (s *PasskeyService) deriveDummyCredentialID(normalizedEmail string) []byte {
+	s.dummyMu.RLock()
+	key := s.dummyIDKey
+	s.dummyMu.RUnlock()
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("passkey-dummy-id:"))
+	mac.Write([]byte(normalizedEmail))
+	return mac.Sum(nil)
 }
 
 // SetAuditRecorder attaches an optional AuditRecorder for passkey security events.
@@ -259,6 +310,10 @@ func (s *PasskeyService) FinishRegistration(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPasskeyVerifyFailed, err)
 	}
+	// SEC-32: Explicitly verify User Verified (UV=1) on the current registration ceremony.
+	if !parsedCreation.Response.AttestationObject.AuthData.Flags.HasUserVerified() {
+		return nil, fmt.Errorf("%w: user verification (UV=1) is required", ErrPasskeyVerifyFailed)
+	}
 
 	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
 	existing, err := s.passkeyRepo.FindByCredentialID(credIDB64)
@@ -385,8 +440,9 @@ func (s *PasskeyService) BeginLogin(
 			waUser = buildWebAuthnUser(user, storedCreds)
 		}
 
-		// Anti-enumeration: never differentiate nonexistent, deactivated, or no-passkey
-		// accounts by HTTP status; emit a synthetic dummy challenge that always fails in FinishLogin.
+		// Anti-enumeration (SEC-31): never differentiate nonexistent, deactivated, or no-passkey
+		// accounts by HTTP status or rotating IDs; emit a deterministic synthetic credential ID
+		// derived via HMAC-SHA256(HKDF("passkey-dummy-id"), email) that always fails in FinishLogin.
 		if waUser == nil || len(waUser.creds) == 0 {
 			assertion, session, err = wa.BeginDiscoverableLogin(
 				webauthn.WithUserVerification(protocol.VerificationRequired),
@@ -394,10 +450,7 @@ func (s *PasskeyService) BeginLogin(
 			if err != nil {
 				return nil, "", fmt.Errorf("failed to begin passkey login: %w", err)
 			}
-			fakeID := make([]byte, 32)
-			if _, randErr := rand.Read(fakeID); randErr != nil {
-				return nil, "", fmt.Errorf("failed to generate synthetic passkey credential: %w", randErr)
-			}
+			fakeID := s.deriveDummyCredentialID(trimmedEmail)
 			assertion.Response.AllowedCredentials = []protocol.CredentialDescriptor{
 				{
 					Type:         protocol.PublicKeyCredentialType,
@@ -530,9 +583,7 @@ func (s *PasskeyService) FinishLogin(
 			if u == nil {
 				return nil, ErrPasskeyNotFound
 			}
-			if !u.IsActive {
-				return nil, ErrAccountDeactivated
-			}
+			// SEC-31: Do NOT short-circuit on !u.IsActive before cryptographic signature verification.
 			storedCreds, listErr := s.passkeyRepo.ListByUserID(u.ID)
 			if listErr != nil {
 				return nil, listErr
@@ -543,9 +594,6 @@ func (s *PasskeyService) FinishLogin(
 
 		_, verified, err = wa.ValidatePasskeyLogin(handler, rec.Session, parsedAssertion)
 		if err != nil {
-			if errors.Is(err, ErrAccountDeactivated) {
-				return nil, "", ErrAccountDeactivated
-			}
 			return nil, "", fmt.Errorf("%w: %v", ErrPasskeyVerifyFailed, err)
 		}
 		matchedUser = resolvedUser
@@ -557,9 +605,7 @@ func (s *PasskeyService) FinishLogin(
 		if u == nil {
 			return nil, "", ErrUserNotFound
 		}
-		if !u.IsActive {
-			return nil, "", ErrAccountDeactivated
-		}
+		// SEC-31: Verify cryptographic assertion BEFORE checking !u.IsActive.
 		storedCreds, listErr := s.passkeyRepo.ListByUserID(u.ID)
 		if listErr != nil {
 			return nil, "", fmt.Errorf("failed to load user passkeys: %w", listErr)
@@ -576,9 +622,11 @@ func (s *PasskeyService) FinishLogin(
 	if matchedUser == nil || verified == nil {
 		return nil, "", ErrPasskeyVerifyFailed
 	}
-	if !verified.Flags.UserVerified {
+	// SEC-32: Check UV=1 on the CURRENT assertion's AuthenticatorData (not latched credential flags).
+	if !parsedAssertion.Response.AuthenticatorData.Flags.HasUserVerified() {
 		return nil, "", fmt.Errorf("%w: user verification (UV=1) is required", ErrPasskeyVerifyFailed)
 	}
+	// SEC-31: Check active status strictly AFTER cryptographic assertion & UV verification.
 	if !matchedUser.IsActive {
 		return nil, "", ErrAccountDeactivated
 	}
@@ -646,6 +694,16 @@ func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*w
 		}
 	} else {
 		// Self-hosted dynamic fallback from request Origin / Host.
+		// SEC-64: Strictly fail closed unless a non-empty parsed origin allowlist is configured
+		// via RPOrigins or AllowedOrigins so unconfigured/wildcard CORS cannot trust arbitrary origins.
+		allowlist := configuredOrigins
+		if len(allowlist) == 0 {
+			allowlist = allowedOrigins
+		}
+		if len(allowlist) == 0 {
+			return nil, "", nil, fmt.Errorf("%w: no trusted passkey origins configured", ErrPasskeyVerifyFailed)
+		}
+
 		var candidateOrigin string
 		if normOrigin, host, ok := parseValidHTTPOrigin(reqOrigin); ok {
 			rpID = host
@@ -665,26 +723,12 @@ func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*w
 			} else {
 				candidateOrigin = scheme + "://" + strings.TrimSpace(reqHost)
 			}
-		} else {
-			rpID = "localhost"
 		}
 
-		// When RPOrigins or AllowedOrigins is configured, strictly validate the dynamic
-		// origin so untrusted Origin/Host headers cannot mint arbitrary RPIDs.
-		allowlist := configuredOrigins
-		if len(allowlist) == 0 {
-			allowlist = allowedOrigins
+		if candidateOrigin == "" || !originInList(candidateOrigin, allowlist) {
+			return nil, "", nil, fmt.Errorf("%w: untrusted passkey origin", ErrPasskeyVerifyFailed)
 		}
-		if len(allowlist) > 0 {
-			if candidateOrigin == "" || !originInList(candidateOrigin, allowlist) {
-				return nil, "", nil, fmt.Errorf("%w: untrusted passkey origin", ErrPasskeyVerifyFailed)
-			}
-			origins = []string{candidateOrigin}
-		} else if candidateOrigin != "" {
-			origins = []string{candidateOrigin}
-		} else {
-			origins = []string{"http://localhost", "https://localhost"}
-		}
+		origins = []string{candidateOrigin}
 	}
 
 	wa, err := s.newWebAuthnInstance(rpID, origins)

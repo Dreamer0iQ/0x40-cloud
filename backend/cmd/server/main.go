@@ -70,15 +70,9 @@ func main() {
 	r.Use(metrics.Middleware())
 	r.MaxMultipartMemory = 32 << 20 // 32 MiB before spilling to disk
 
-	// Trust RFC1918 / loopback reverse proxies (e.g. Caddy in Docker network)
-	if err := r.SetTrustedProxies([]string{
-		"127.0.0.1/8",
-		"::1/128",
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-	}); err != nil {
-		log.Printf("Warning: failed to set trusted proxies: %v", err)
+	// Configure Gin trusted proxies strictly from GIN_TRUSTED_PROXIES (loopback-only by default; SEC-08)
+	if err := r.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Fatalf("Failed to configure trusted proxies: %v", err)
 	}
 
 	r.Use(middleware.SecurityHeadersMiddleware())
@@ -110,7 +104,7 @@ func main() {
 			return stats, err
 		}
 		var used int64
-		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Select("COALESCE(SUM(size), 0)").Scan(&used).Error; err != nil {
+		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Select("COALESCE(SUM(CASE WHEN encrypted_size > size THEN encrypted_size ELSE size END), 0)").Scan(&used).Error; err != nil {
 			return stats, err
 		}
 		stats.StorageUsedBytes = used
@@ -155,7 +149,11 @@ func main() {
 		if err := tokenService.SetPreviousMasterKey(cfg.Storage.PreviousEncryptionKeyBytes); err != nil {
 			log.Printf("Warning: failed to register ENCRYPTION_KEY_PREVIOUS PAT fallback pepper: %v", err)
 		}
+		if err := auditService.SetPreviousMasterKey(cfg.Storage.PreviousEncryptionKeyBytes); err != nil {
+			log.Printf("Warning: failed to register ENCRYPTION_KEY_PREVIOUS audit chain fallback key: %v", err)
+		}
 	}
+	auditService.SetFallbackChainKeys(cryptoService.FallbackAuditChainKeys())
 	tokenService.SetFallbackPeppers(cryptoService.FallbackPATPeppers())
 	authService.SetFallbackBackupPeppers(cryptoService.FallbackBackupPeppers())
 	log.Printf("✓ Encryption KeyRing ready (active KEK ID=%d, total versions=%d)", activeKEKID, len(keyRing.IDs()))
@@ -194,8 +192,13 @@ func main() {
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
 	shareService.SetBrandingProvider(settingsService)
 	shareService.SetNotifier(notificationService)
+	shareService.SetAuditRecorder(auditService)
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	dropBoxService.SetNotifier(notificationService)
+	dropBoxService.SetAuditRecorder(auditService)
+	if redisClient != nil {
+		dropBoxService.SetRedisClient(redisClient)
+	}
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
 	adminService.SetAuditRecorder(auditService)
 	janitorService := services.NewJanitorService(
@@ -208,6 +211,8 @@ func main() {
 		24*time.Hour,
 	)
 	janitorService.SetTempUploadDir(cfg.Storage.TempUploadDir)
+	janitorService.SetShareStore(sharedFileRepo)
+	janitorService.SetAuditRecorder(auditService)
 
 	passkeyService := services.NewPasskeyService(
 		passkeyRepo,
@@ -219,6 +224,7 @@ func main() {
 			RPID:           cfg.WebAuthn.RPID,
 			RPOrigins:      cfg.WebAuthn.RPOrigins,
 			AllowedOrigins: cfg.CORS.AllowedOrigins,
+			DummyIDSecret:  cfg.Storage.EncryptionKeyBytes,
 		},
 	)
 	passkeyService.SetAuditRecorder(auditService)
@@ -243,6 +249,10 @@ func main() {
 			AutoRegister: cfg.ForwardAuth.AutoRegister,
 		},
 	)
+	oidcService.SetPasskeyChecker(func(userID uint) (bool, error) {
+		creds, err := passkeyRepo.ListByUserID(userID)
+		return len(creds) > 0, err
+	})
 	oidcService.SetAuditRecorder(auditService)
 
 	// Handlers
@@ -307,6 +317,20 @@ func main() {
 	r.GET("/metrics", metrics.Handler(cfg.Server.MetricsToken))
 
 	api := r.Group("/api")
+	// SEC-35: Cap non-upload API request bodies (all 27 JSON endpoints) to 1 MiB.
+	// File upload, chunked upload, ZK share upload, Drop-Box upload, and text editor routes enforce their own dedicated limits.
+	api.Use(func(c *gin.Context) {
+		p := c.Request.URL.Path
+		isDedicatedUpload := p == "/api/files/upload" ||
+			p == "/api/shares/zk" ||
+			strings.HasPrefix(p, "/api/files/uploads/") ||
+			(strings.HasPrefix(p, "/api/public/drop/") && strings.HasSuffix(p, "/upload")) ||
+			(strings.HasPrefix(p, "/api/files/") && strings.HasSuffix(p, "/content"))
+		if !isDedicatedUpload && c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+		}
+		c.Next()
+	})
 	{
 		// First-Run Setup Wizard (locks automatically with 409 once admin exists)
 		setup := api.Group("/setup")
@@ -321,7 +345,7 @@ func main() {
 			auth.POST("/register", authLimiter, authHandler.Register)
 			auth.POST("/login", authLimiter, authHandler.Login)
 			auth.POST("/login/2fa", authLimiter, authHandler.Login2FA)
-			auth.POST("/logout", authHandler.Logout)
+			auth.POST("/logout", authLimiter, authHandler.Logout)
 			auth.GET("/registration-status", authHandler.GetRegistrationStatus)
 			auth.GET("/providers", oidcHandler.GetProviders)
 			auth.GET("/oidc/login", authLimiter, oidcHandler.BeginOIDCLogin)
@@ -365,7 +389,7 @@ func main() {
 			protected.GET("/auth/me", authHandler.GetMe)
 
 			// Security-sensitive account controls (session-only — PATs strictly forbidden)
-			protected.POST("/auth/change-password", sessionOnly, authHandler.ChangePassword)
+			protected.POST("/auth/change-password", authLimiter, sessionOnly, authHandler.ChangePassword)
 			protected.GET("/auth/sessions", sessionOnly, authHandler.ListSessions)
 			protected.DELETE("/auth/sessions/:id", sessionOnly, authHandler.RevokeSession)
 			protected.DELETE("/auth/sessions", sessionOnly, authHandler.RevokeOtherSessions)
@@ -464,7 +488,6 @@ func main() {
 				// Cryptography, O(1) KEK rotation, PQ Disaster Recovery & Storage Janitor
 				admin.GET("/crypto/status", cryptoAdminHandler.GetCryptoStatus)
 				admin.POST("/crypto/rotate-kek", cryptoAdminHandler.RotateKEK)
-				admin.POST("/crypto/pq-recovery/generate", cryptoAdminHandler.GeneratePQRecoveryKey)
 				admin.PUT("/crypto/pq-recovery/public-key", cryptoAdminHandler.SetPQRecoveryPublicKey)
 				admin.POST("/crypto/manifest/sync", cryptoAdminHandler.SyncManifest)
 				admin.POST("/maintenance/janitor", cryptoAdminHandler.RunJanitor)
@@ -473,6 +496,7 @@ func main() {
 	}
 
 	// Dynamic OpenGraph metadata for public /share/:token and /drop/:token links (never leaks locked shares)
+	spa.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
 	spa.SetOGResolver(func(reqPath string) (string, string, bool) {
 		switch {
 		case strings.HasPrefix(reqPath, "/share/"):

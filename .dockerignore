@@ -1,0 +1,51 @@
+# Git metadata & local agent/CI artifacts (never leak .git/config tokens into BuildKit context)
+.git
+.gitignore
+.gitattributes
+.github
+.agents
+
+# Environment files & secrets
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+**/*.env
+backend/.env*
+frontend/vite-project/.env*
+management/.env*
+
+# Runtime storage, local databases & backups
+backend/storage
+backend/storage/**
+*.db
+*.db-wal
+*.db-shm
+*.db*
+*.bak.*
+*.tmp.*
+
+# Dependencies, build outputs & local binaries
+**/node_modules
+**/dist
+frontend/vite-project/coverage
+management/management
+backend/server
+backend/0x40-migrate
+backend/coverage.out
+cli/0x40
+
+# Documentation & media assets not needed for image builds
+docs/screenshots
+
+# Logs, temporary files & editor/OS noise
+*.log
+tmp/
+temp/
+.vscode
+.idea
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

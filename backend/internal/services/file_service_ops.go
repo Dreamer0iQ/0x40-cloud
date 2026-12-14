@@ -116,10 +116,6 @@ func (s *FileService) UpdateTextContent(
 		return nil, fmt.Errorf("%w: offline E2EE files cannot be edited on the server", ErrInvalidInput)
 	}
 
-	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && newSize > maxUpload {
-		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
-	}
-
 	versionRepo := s.getVersionRepo()
 	maxVersions := s.getMaxVersionsPerFile()
 	useVersioning := versionRepo != nil && maxVersions > 0 && existing.ObjectKey != ""
@@ -129,19 +125,11 @@ func (s *FileService) UpdateTextContent(
 		reclaimedBytes = existing.Size
 	}
 
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
-		stats, err := s.fileRepo.GetStorageStats(userID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check storage quota: %w", err)
-		}
-		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize - reclaimedBytes
-		if netUsed < 0 {
-			netUsed = 0
-		}
-		if netUsed+newSize > limit {
-			return nil, ErrQuotaExceeded
-		}
+	releaseQuota, err := s.reserveUserQuota(userID, newSize, reclaimedBytes)
+	if err != nil {
+		return nil, err
 	}
+	defer releaseQuota()
 
 	sampleLen := len(content)
 	if sampleLen > 512 {
@@ -202,44 +190,66 @@ func (s *FileService) UpdateTextContent(
 			return nil, err
 		}
 	} else {
-		// Identical content: discard duplicate blob and update timestamp.
-		if existing.SHA256 == encRes.sha256 && existing.Size == newSize {
+		// Serialize non-versioned in-place updates with DeleteFilePermanently and concurrent edits (SEC-16).
+		unlock := s.lockFileVersion(fileID)
+		current, lookupErr := s.GetFile(fileID, userID)
+		if lookupErr != nil {
+			unlock()
 			s.headerCache.Delete(newObjectKey)
 			_ = s.storageBackend.Delete(context.Background(), newObjectKey)
-			existing.UpdatedAt = time.Now().UTC()
-			if err := s.fileRepo.Update(existing); err != nil {
+			return nil, lookupErr
+		}
+		if current.MimeType == "inode/directory" || current.IsE2EE {
+			unlock()
+			s.headerCache.Delete(newObjectKey)
+			_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+			return nil, fmt.Errorf("%w: file cannot be edited on the server", ErrInvalidInput)
+		}
+
+		// Identical content: discard duplicate blob and update timestamp.
+		if current.SHA256 == encRes.sha256 && current.Size == newSize {
+			current.UpdatedAt = time.Now().UTC()
+			if err := s.fileRepo.Update(current); err != nil {
+				unlock()
+				s.headerCache.Delete(newObjectKey)
+				_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 				return nil, fmt.Errorf("failed to update file timestamp: %w", err)
 			}
-			updated = existing
+			unlock()
+			s.headerCache.Delete(newObjectKey)
+			_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+			updated = current
 		} else {
-			oldObjKey := existing.ObjectKey
-			oldThumbKey := existing.ThumbnailKey
-			prev := *existing
+			oldObjKey := current.ObjectKey
+			oldThumbKey := current.ThumbnailKey
+			prev := *current
 
-			existing.ObjectKey = newObjectKey
-			existing.StorageBackend = s.storageBackend.Name()
-			existing.SHA256 = encRes.sha256
-			existing.MimeType = mimeType
-			existing.Size = newSize
-			existing.EncryptedSize = encRes.encSize
-			existing.IsCompressed = encRes.compressed
-			existing.HasThumbnail = false
-			existing.ThumbnailKey = ""
-			existing.UpdatedAt = time.Now().UTC()
+			current.ObjectKey = newObjectKey
+			current.StorageBackend = s.storageBackend.Name()
+			current.SHA256 = encRes.sha256
+			current.MimeType = mimeType
+			current.Size = newSize
+			current.EncryptedSize = encRes.encSize
+			current.IsCompressed = encRes.compressed
+			current.HasThumbnail = false
+			current.ThumbnailKey = ""
+			current.UpdatedAt = time.Now().UTC()
 
-			if err := s.fileRepo.Update(existing); err != nil {
-				*existing = prev
+			if err := s.fileRepo.Update(current); err != nil {
+				*current = prev
+				unlock()
 				s.headerCache.Delete(newObjectKey)
 				_ = s.storageBackend.Delete(context.Background(), newObjectKey)
 				return nil, fmt.Errorf("failed to update file metadata: %w", err)
 			}
+			unlock()
 
 			s.deletePhysicalObjects(context.Background(), []models.File{{
 				ObjectKey:    oldObjKey,
 				ThumbnailKey: oldThumbKey,
 			}})
-			s.triggerThumbnailGeneration(ctx, existing)
-			updated = existing
+			s.triggerThumbnailGeneration(ctx, current)
+			updated = current
 		}
 	}
 
@@ -303,6 +313,9 @@ func (s *FileService) CopyFiles(
 ) ([]models.File, error) {
 	if len(fileIDs) == 0 {
 		return nil, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
+	}
+	if len(fileIDs) > MaxBatchFileIDs {
+		return nil, fmt.Errorf("%w: cannot copy more than %d items at once", ErrInvalidInput, MaxBatchFileIDs)
 	}
 
 	parsedIDs := make([]uuid.UUID, 0, len(fileIDs))
@@ -399,6 +412,9 @@ func (s *FileService) CopyFiles(
 					targetDir: dstChildDir,
 					dstName:   child.OriginalName,
 				})
+				if len(filePlans) > MaxZipEntries {
+					return nil, fmt.Errorf("%w: copy exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
+				}
 			}
 			continue
 		}
@@ -416,18 +432,17 @@ func (s *FileService) CopyFiles(
 			targetDir: targetDir,
 			dstName:   dstName,
 		})
+		if len(filePlans) > MaxZipEntries {
+			return nil, fmt.Errorf("%w: copy exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
+		}
 	}
 
-	// Upfront total storage quota check before creating any copied objects.
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
-		stats, err := s.fileRepo.GetStorageStats(userID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check storage quota: %w", err)
-		}
-		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+totalBytes > limit {
-			return nil, ErrQuotaExceeded
-		}
+	// Atomically reserve aggregate copy quota before creating any copied objects (SEC-12).
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, totalBytes, 0, false)
+	if err != nil {
+		return nil, err
 	}
+	defer releaseQuota()
 
 	copied := make([]models.File, 0, len(folderPlans)+len(filePlans))
 
@@ -482,7 +497,7 @@ func (s *FileService) copyRegularFile(
 			0,
 			src.MimeType,
 			bytes.NewReader(nil),
-			StoreOptions{CreateVersionOnOverwrite: false},
+			StoreOptions{CreateVersionOnOverwrite: false, SkipQuotaReservation: true},
 		)
 	}
 
@@ -506,7 +521,7 @@ func (s *FileService) copyRegularFile(
 		src.Size,
 		src.MimeType,
 		pr,
-		StoreOptions{CreateVersionOnOverwrite: false},
+		StoreOptions{CreateVersionOnOverwrite: false, SkipQuotaReservation: true},
 	)
 	_ = pr.Close()
 	cancel()

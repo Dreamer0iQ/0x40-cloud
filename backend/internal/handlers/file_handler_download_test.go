@@ -147,3 +147,230 @@ func TestDownloadFileAndVersionPreCheckMissingObjectReturnsJSON404(t *testing.T)
 		t.Fatalf("DownloadFile E2EE missing blob status = %d, want 404 (body=%q)", recE2EE.Code, recE2EE.Body.String())
 	}
 }
+
+type staticQuotaProvider struct {
+	maxUpload int64
+	limit     int64
+}
+
+func (q *staticQuotaProvider) GetUserStorageLimit(uint) int64 { return q.limit }
+func (q *staticQuotaProvider) GetMaxUploadSize() int64        { return q.maxUpload }
+
+func TestHandlers_SecurityHardening(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}, &models.SharedFile{}, &models.DropBox{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "sec_tester", Email: "sec@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+	dropBoxRepo := repositories.NewDropBoxRepository(db)
+	quota := &staticQuotaProvider{maxUpload: 64 * 1024} // 64 KiB max upload
+
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, backend, kek, quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	shareSvc := services.NewShareService(shareRepo, fileRepo, fileSvc, "handler-test-secret")
+	dropBoxSvc := services.NewDropBoxService(dropBoxRepo, fileSvc, quota, "handler-test-secret")
+
+	fileHandler := NewFileHandler(fileSvc, nil)
+	shareHandler := NewShareHandler(shareSvc, "never")
+	dropBoxHandler := NewDropBoxHandler(dropBoxSvc, "never")
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		c.Set("username", user.Username)
+		c.Next()
+	})
+	r.POST("/api/files/upload", fileHandler.Upload)
+	r.GET("/api/files/:id/download", fileHandler.DownloadFile)
+	r.POST("/api/files/batch", fileHandler.BatchAction)
+	r.POST("/api/files/batch-download", fileHandler.BatchDownload)
+	r.POST("/api/files/copy", fileHandler.CopyFiles)
+	r.GET("/api/files/recent", fileHandler.GetRecentFiles)
+	r.GET("/api/public/share/:token", shareHandler.GetSharedFile)
+	r.GET("/api/public/drop/:token", dropBoxHandler.GetPublicDropBox)
+
+	ctx := context.Background()
+
+	// 1. SEC-10: Oversized multipart Upload returns 413 cleanly via MaxBytesReader.
+	t.Run("SEC-10 oversized multipart upload returns 413", func(t *testing.T) {
+		// maxUpload (64 KiB) + 4 MiB overhead = 4,259,840 B; send 4.5 MiB body.
+		oversized := bytes.Repeat([]byte("A"), (4<<20)+512*1024)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/files/upload", bytes.NewReader(oversized))
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=testbound")
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%q)", rec.Code, rec.Body.String())
+		}
+	})
+
+	// 2. SEC-63: Compressed file returns Accept-Ranges: none; uncompressed returns Accept-Ranges: bytes.
+	t.Run("SEC-63 Accept-Ranges none for compressed streams", func(t *testing.T) {
+		// Compressible text >= 1024 bytes triggers adaptive Zstd compression.
+		compressible := bytes.Repeat([]byte("hello world repeated line for zstd compression\n"), 80)
+		compFile, err := fileSvc.StoreFromReader(ctx, user.ID, "notes.txt", "/", "", int64(len(compressible)), "text/plain", bytes.NewReader(compressible))
+		if err != nil {
+			t.Fatalf("StoreFromReader(comp): %v", err)
+		}
+		if !compFile.IsCompressed {
+			t.Fatalf("expected notes.txt to be stored with IsCompressed=true")
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/files/"+compFile.ID.String()+"/download", nil)
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("compressed download status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Accept-Ranges"); got != "none" {
+			t.Fatalf("Accept-Ranges for compressed file = %q, want %q", got, "none")
+		}
+
+		// Tiny binary file is not compressed -> Accept-Ranges: bytes.
+		rawFile, err := fileSvc.StoreFromReader(ctx, user.ID, "tiny.bin", "/", "", 16, "application/octet-stream", bytes.NewReader([]byte("0123456789abcdef")))
+		if err != nil {
+			t.Fatalf("StoreFromReader(raw): %v", err)
+		}
+		recRaw := httptest.NewRecorder()
+		reqRaw := httptest.NewRequest(http.MethodGet, "/api/files/"+rawFile.ID.String()+"/download", nil)
+		r.ServeHTTP(recRaw, reqRaw)
+		if got := recRaw.Header().Get("Accept-Ranges"); got != "bytes" {
+			t.Fatalf("Accept-Ranges for uncompressed file = %q, want %q", got, "bytes")
+		}
+	})
+
+	// 3. SEC-45: Legacy stored SVG record receives frame-ancestors 'none' sandbox CSP.
+	t.Run("SEC-45 SVG CSP includes frame-ancestors none", func(t *testing.T) {
+		svgFile, err := fileSvc.StoreFromReader(ctx, user.ID, "icon.txt", "/", "", 32, "text/plain", bytes.NewReader([]byte("<svg xmlns='http://www.w3.org/2000/svg'/>"[:32])))
+		if err != nil {
+			t.Fatalf("StoreFromReader: %v", err)
+		}
+		// Simulate legacy pre-SEC-01 database row with image/svg+xml MIME type.
+		if err := db.Model(&models.File{}).Where("id = ?", svgFile.ID).Update("mime_type", "image/svg+xml").Error; err != nil {
+			t.Fatalf("update svg mime: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/files/"+svgFile.ID.String()+"/download?inline=true", nil)
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("svg download status = %d, want 200", rec.Code)
+		}
+		wantCSP := "default-src 'none'; frame-ancestors 'none'; sandbox"
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+			t.Fatalf("SVG CSP = %q, want %q", got, wantCSP)
+		}
+	})
+
+	// 4. SEC-35: Batch endpoints reject > 500 file_ids.
+	t.Run("SEC-35 batch endpoints reject >500 file_ids", func(t *testing.T) {
+		ids := make([]string, services.MaxBatchFileIDs+1)
+		for i := range ids {
+			ids[i] = uuid.New().String()
+		}
+		for _, tc := range []struct {
+			path string
+			body map[string]any
+		}{
+			{"/api/files/batch-download", map[string]any{"file_ids": ids}},
+			{"/api/files/copy", map[string]any{"file_ids": ids, "target_path": "/"}},
+			{"/api/files/batch", map[string]any{"action": "delete", "file_ids": ids}},
+		} {
+			raw, _ := json.Marshal(tc.body)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s with 501 IDs: status = %d, want 400 (body=%q)", tc.path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	// 5. SEC-38: Locked share and locked Drop-Box return ONLY minimal JSON keys.
+	t.Run("SEC-38 locked share and dropbox return minimal JSON", func(t *testing.T) {
+		secretPDF := []byte("%PDF-1.7 confidential")
+		f, err := fileSvc.StoreFromReader(ctx, user.ID, "secret-salary.pdf", "/", "", int64(len(secretPDF)), "application/pdf", bytes.NewReader(secretPDF))
+		if err != nil {
+			t.Fatalf("store secret file: %v", err)
+		}
+		share, err := shareSvc.CreateShare(user.ID, f.ID, models.CreateShareRequest{Password: "TopSecret!"})
+		if err != nil {
+			t.Fatalf("CreateShare: %v", err)
+		}
+		recShare := httptest.NewRecorder()
+		reqShare := httptest.NewRequest(http.MethodGet, "/api/public/share/"+share.Token, nil)
+		r.ServeHTTP(recShare, reqShare)
+		if recShare.Code != http.StatusOK {
+			t.Fatalf("locked share status = %d, want 200", recShare.Code)
+		}
+		var shareBody map[string]any
+		if err := json.Unmarshal(recShare.Body.Bytes(), &shareBody); err != nil {
+			t.Fatalf("unmarshal locked share: %v", err)
+		}
+		for _, forbidden := range []string{"filename", "name", "size", "mime_type", "downloads", "limit", "is_zk", "sender_note"} {
+			if _, exists := shareBody[forbidden]; exists {
+				t.Fatalf("locked share response leaked key %q: %s", forbidden, recShare.Body.String())
+			}
+		}
+
+		box, err := dropBoxSvc.CreateDropBox(user.ID, models.CreateDropBoxRequest{
+			Title:       "Board Merger Docs",
+			Description: "Confidential M&A",
+			FolderPath:  "/Merger",
+			Password:    "TopSecret!",
+		})
+		if err != nil {
+			t.Fatalf("CreateDropBox: %v", err)
+		}
+		recBox := httptest.NewRecorder()
+		reqBox := httptest.NewRequest(http.MethodGet, "/api/public/drop/"+box.Token, nil)
+		r.ServeHTTP(recBox, reqBox)
+		if recBox.Code != http.StatusOK {
+			t.Fatalf("locked dropbox status = %d, want 200", recBox.Code)
+		}
+		var boxBody map[string]any
+		if err := json.Unmarshal(recBox.Body.Bytes(), &boxBody); err != nil {
+			t.Fatalf("unmarshal locked dropbox: %v", err)
+		}
+		for _, forbidden := range []string{"title", "description", "pq_public_key", "upload_count", "remaining_bytes", "max_file_size", "max_total_size"} {
+			if _, exists := boxBody[forbidden]; exists {
+				t.Fatalf("locked dropbox response leaked key %q: %s", forbidden, recBox.Body.String())
+			}
+		}
+	})
+
+	// 6. SEC-68: writeFileServiceError hides raw 500 error details.
+	t.Run("SEC-68 500 responses do not leak internal error strings", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/files/test", nil)
+		writeFileServiceError(c, gorm.ErrInvalidDB)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+		if bytes.Contains(rec.Body.Bytes(), []byte(gorm.ErrInvalidDB.Error())) {
+			t.Fatalf("500 response leaked raw error string: %s", rec.Body.String())
+		}
+	})
+}

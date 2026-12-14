@@ -1067,7 +1067,9 @@
 
   @media (max-width: 768px) {
     left: 50%;
-    bottom: 68px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    z-index: 1050;
     flex-direction: column;
     align-items: stretch;
     gap: 10px;

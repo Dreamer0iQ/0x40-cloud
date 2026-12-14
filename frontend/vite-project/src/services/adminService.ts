@@ -8,7 +8,6 @@ import type {
     PublicBranding,
     CryptoStatusResponse,
     RotateKEKResponse,
-    PQKeypairGenerateResponse,
     ManifestSyncResponse,
     JanitorReport,
     AuditLogEntry,
@@ -63,11 +62,6 @@ export const adminService = {
 
     rotateKEK: async (): Promise<RotateKEKResponse> => {
         const response = await api.post<RotateKEKResponse>('/admin/crypto/rotate-kek');
-        return response.data;
-    },
-
-    generatePQRecoveryKey: async (): Promise<PQKeypairGenerateResponse> => {
-        const response = await api.post<PQKeypairGenerateResponse>('/admin/crypto/pq-recovery/generate');
         return response.data;
     },
 

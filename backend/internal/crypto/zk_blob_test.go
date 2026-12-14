@@ -2,6 +2,9 @@ package crypto
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"testing"
 )
 
@@ -89,5 +92,95 @@ func TestZKBytesRoundTrip(t *testing.T) {
 	// Wrong key must fail.
 	if _, _, err := DecryptZKBytes("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", objectKey, ct); err == nil {
 		t.Fatalf("expected auth failure with wrong ZK key")
+	}
+}
+
+func TestInspectStreamHeader_StrictTLVValidation(t *testing.T) {
+	makeBlobWithExt := func(entries []TLVEntry) []byte {
+		ext, err := EncodeTLV(entries)
+		if err != nil {
+			t.Fatalf("EncodeTLV: %v", err)
+		}
+		var hdr [HeaderSize]byte
+		copy(hdr[0:8], streamMagic[:])
+		binary.BigEndian.PutUint16(hdr[8:10], StreamVersion)
+		binary.BigEndian.PutUint32(hdr[10:14], DefaultChunkSize)
+		binary.BigEndian.PutUint16(hdr[14:16], FlagE2EE|FlagExtHeader)
+		binary.BigEndian.PutUint32(hdr[100:104], uint32(len(ext)))
+		return append(hdr[:], ext...)
+	}
+
+	validKEM := make([]byte, HybridKEMCiphertextSize)
+	validFP := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+
+	// Duplicate HybridKEM TLV must be rejected.
+	dupKEM := makeBlobWithExt([]TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: validKEM},
+		{Type: TLVTypeHybridKEM, Value: validKEM},
+	})
+	if _, err := InspectStreamHeader(bytes.NewReader(dupKEM)); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader for duplicate HybridKEM TLV, got %v", err)
+	}
+
+	// Duplicate RecipientFP TLV must be rejected.
+	dupFP := makeBlobWithExt([]TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: validKEM},
+		{Type: TLVTypeRecipientFP, Value: validFP},
+		{Type: TLVTypeRecipientFP, Value: validFP},
+	})
+	if _, err := InspectStreamHeader(bytes.NewReader(dupFP)); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader for duplicate RecipientFP TLV, got %v", err)
+	}
+
+	// Non-8-byte RecipientFP TLV must be rejected.
+	badFP := makeBlobWithExt([]TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: validKEM},
+		{Type: TLVTypeRecipientFP, Value: []byte{1, 2, 3, 4}},
+	})
+	if _, err := InspectStreamHeader(bytes.NewReader(badFP)); !errors.Is(err, ErrInvalidHeader) {
+		t.Fatalf("expected ErrInvalidHeader for non-8-byte RecipientFP TLV, got %v", err)
+	}
+}
+
+func TestDecryptPQAndZKBytes_RejectCompressedStreams(t *testing.T) {
+	priv, pub, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	// Build a valid FlagCompressed stream using encryptStreamInternal.
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	var compressedZK bytes.Buffer
+	if _, _, err := encryptStreamInternal(key, 0, FlagCompressed, nil, "zk/compressed.enc", 5, bytes.NewReader([]byte("hello")), &compressedZK); err != nil {
+		t.Fatalf("encryptStreamInternal(ZK compressed): %v", err)
+	}
+	keyB64 := base64.RawURLEncoding.EncodeToString(key)
+	if _, _, err := DecryptZKBytes(keyB64, "zk/compressed.enc", compressedZK.Bytes()); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("DecryptZKBytes(FlagCompressed): expected ErrUnsupportedFormat, got %v", err)
+	}
+
+	wrapKey, kemCT, err := EncapsulateHybrid(pub, PQStreamKEMContext)
+	if err != nil {
+		t.Fatalf("EncapsulateHybrid: %v", err)
+	}
+	defer clear(wrapKey)
+	fp := pub.FingerprintBytes()
+	extHeader, err := EncodeTLV([]TLVEntry{
+		{Type: TLVTypeHybridKEM, Value: kemCT},
+		{Type: TLVTypeRecipientFP, Value: fp[:]},
+	})
+	if err != nil {
+		t.Fatalf("EncodeTLV: %v", err)
+	}
+	var compressedPQ bytes.Buffer
+	if _, _, err := encryptStreamInternal(wrapKey, 0, FlagE2EE|FlagExtHeader|FlagCompressed, extHeader, "pq/compressed.enc", 5, bytes.NewReader([]byte("hello")), &compressedPQ); err != nil {
+		t.Fatalf("encryptStreamInternal(PQ compressed): %v", err)
+	}
+	if _, _, err := DecryptPQBytes(priv.String(), "pq/compressed.enc", compressedPQ.Bytes()); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("DecryptPQBytes(FlagCompressed): expected ErrUnsupportedFormat, got %v", err)
 	}
 }

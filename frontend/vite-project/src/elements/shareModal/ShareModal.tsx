@@ -53,6 +53,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [burnAfterRead, setBurnAfterRead] = useState(false);
     const [zeroKnowledge, setZeroKnowledge] = useState(false);
     const [senderNote, setSenderNote] = useState('');
+    const [hadPassword, setHadPassword] = useState(false);
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
@@ -65,19 +66,20 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const targetTitle = file ? file.original_name : folderName || folderPath || 'Folder';
 
     useEffect(() => {
+        setShareUrl(null);
+        setCreatedShare(null);
+        setZkStatus(null);
+        setPassword('');
+        setShowPassword(false);
+        setHadPassword(false);
+        setCopied(false);
         if (isOpen) {
-            setShareUrl(null);
-            setCreatedShare(null);
-            setZkStatus(null);
-            setPassword('');
-            setShowPassword(false);
             setDownloadLimit('');
             setExpiryPreset('never');
             setAllowPreview(true);
             setBurnAfterRead(false);
             setZeroKnowledge(false);
             setSenderNote('');
-            setCopied(false);
         }
     }, [isOpen, file?.id, folderPath]);
 
@@ -125,6 +127,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             }
 
             const trimmedNote = senderNote.trim();
+            const trimmedPassword = password.trim();
 
             if (zeroKnowledge && canUseZK && file) {
                 const activeUser = user ?? (await authService.getMe());
@@ -145,16 +148,19 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 }
 
                 setZkStatus('Uploading encrypted ciphertext...');
-                const encryptedBlob = new Blob([new Uint8Array(encResult.ciphertext)], {
+                const ctCopy = new Uint8Array(encResult.ciphertext);
+                const encryptedBlob = new Blob([ctCopy], {
                     type: 'application/octet-stream',
                 });
+                ctCopy.fill(0);
+                encResult.ciphertext.fill(0);
 
                 const response = await shareService.createZKShare(encryptedBlob, {
                     object_key: objectKey,
                     original_name: file.original_name,
                     mime_type: file.mime_type || 'application/octet-stream',
                     size: file.size,
-                    ...(password.trim() ? { password: password.trim() } : {}),
+                    ...(trimmedPassword ? { password: trimmedPassword } : {}),
                     ...(expiresAt ? { expires_at: expiresAt } : {}),
                     ...(chosenExpiry?.hours ? { expires_in_hours: chosenExpiry.hours } : {}),
                     ...(limit ? { download_limit: limit } : {}),
@@ -164,6 +170,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 });
 
                 const url = `${window.location.origin}/share/${response.token}#key=${encodeURIComponent(encResult.keyB64)}`;
+                setHadPassword(Boolean(trimmedPassword));
+                setPassword('');
+                setShowPassword(false);
                 setCreatedShare(response);
                 setShareUrl(url);
                 addToast('Zero-Knowledge share link created', 'success');
@@ -171,7 +180,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             }
 
             const payload = {
-                ...(password.trim() ? { password: password.trim() } : {}),
+                ...(trimmedPassword ? { password: trimmedPassword } : {}),
                 ...(limit ? { limit } : {}),
                 ...(expiresAt ? { expires_at: expiresAt } : {}),
                 allow_preview: burnAfterRead ? false : allowPreview,
@@ -184,6 +193,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 : await shareService.createShare(file!.id, payload);
 
             const url = `${window.location.origin}/share/${response.token}`;
+            setHadPassword(Boolean(trimmedPassword));
+            setPassword('');
+            setShowPassword(false);
             setCreatedShare(response);
             setShareUrl(url);
             addToast('Share link created', 'success');
@@ -425,7 +437,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                             {isBurnResult && (
                                 <span className={`${styles.pill} ${styles.burnPill}`}>Burn after read</span>
                             )}
-                            {(createdShare?.has_password || password.trim()) && (
+                            {(createdShare?.has_password || hadPassword) && (
                                 <span className={styles.pill}>Password protected</span>
                             )}
                             {createdShare?.expires_at && (

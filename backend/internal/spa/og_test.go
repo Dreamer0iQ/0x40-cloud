@@ -115,3 +115,29 @@ func TestSPA_DynamicOpenGraphInjectionOnShareAndDropRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPublicRequestURL_AllowedOriginsValidation(t *testing.T) {
+	t.Cleanup(func() { SetAllowedOrigins(nil) })
+
+	// Without configured allowed origins, spoofed Host must NOT be reflected.
+	SetAllowedOrigins(nil)
+	reqNoCfg := httptest.NewRequest(http.MethodGet, "http://evil.attacker.test/share/tok1", nil)
+	reqNoCfg.Header.Set("X-Forwarded-Proto", "https")
+	if got := buildPublicRequestURL(reqNoCfg); got != "" {
+		t.Fatalf("expected empty og:url when allowed origins unconfigured, got %q", got)
+	}
+
+	// With configured allowed origins, matching host uses canonical origin; spoofed host falls back to primary origin.
+	SetAllowedOrigins([]string{"https://cloud.example.com", "https://alt.example.com:8443", "*"})
+
+	reqMatch := httptest.NewRequest(http.MethodGet, "http://alt.example.com:8443/share/tok2", nil)
+	if got := buildPublicRequestURL(reqMatch); got != "https://alt.example.com:8443/share/tok2" {
+		t.Fatalf("expected canonical matching origin, got %q", got)
+	}
+
+	reqSpoof := httptest.NewRequest(http.MethodGet, "http://evil.attacker.test/share/tok3", nil)
+	reqSpoof.Header.Set("X-Forwarded-Proto", "http")
+	if got := buildPublicRequestURL(reqSpoof); got != "https://cloud.example.com/share/tok3" {
+		t.Fatalf("expected spoofed host to fall back to primary allowed origin, got %q", got)
+	}
+}

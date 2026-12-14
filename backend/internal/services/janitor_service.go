@@ -46,12 +46,19 @@ type JanitorTokenStore interface {
 	DeleteExpired() (int64, error)
 }
 
+// JanitorShareStore defines expired/exhausted share cleanup operations required by JanitorService (SEC-39).
+type JanitorShareStore interface {
+	FindExpiredOrExhaustedShares(now time.Time) ([]models.SharedFile, error)
+	DeleteExpiredOrExhaustedZKShares(now time.Time) (int64, []string, error)
+}
+
 // Compile-time interface satisfaction checks.
 var (
 	_ JanitorFileStore    = (*repositories.FileRepository)(nil)
 	_ JanitorVersionStore = (*repositories.FileVersionRepository)(nil)
 	_ JanitorSessionStore = (*repositories.SessionRepository)(nil)
 	_ JanitorTokenStore   = (*repositories.APITokenRepository)(nil)
+	_ JanitorShareStore   = (*repositories.SharedFileRepository)(nil)
 )
 
 // JanitorReport summarizes the actions (or dry-run scan findings) of a janitor pass.
@@ -69,14 +76,16 @@ type JanitorReport struct {
 	RanAt                  time.Time `json:"ran_at"`
 }
 
-// JanitorService performs trash auto-purge, orphaned storage object garbage collection,
-// expired session/token cleanup, and stale abandoned upload session sweeping.
+// JanitorService performs trash auto-purge, expired/exhausted share cleanup, orphaned storage
+// object garbage collection, expired session/token cleanup, and stale abandoned upload sweeping.
 type JanitorService struct {
 	storageBackend    storage.Backend
 	fileStore         JanitorFileStore
 	versionStore      JanitorVersionStore
 	sessionStore      JanitorSessionStore
 	tokenStore        JanitorTokenStore
+	shareStore        JanitorShareStore
+	auditRecorder     AuditRecorder
 	getRetentionDays  func() int
 	orphanGracePeriod time.Duration
 	tempUploadDir     string
@@ -156,6 +165,21 @@ func (s *JanitorService) SetTempUploadDir(dir string) {
 	s.mu.Unlock()
 }
 
+// SetShareStore attaches a share repository for purging expired and download-exhausted
+// shares (including Zero-Knowledge ciphertext blobs) before orphan GC (SEC-39).
+func (s *JanitorService) SetShareStore(store JanitorShareStore) {
+	s.mu.Lock()
+	s.shareStore = store
+	s.mu.Unlock()
+}
+
+// SetAuditRecorder attaches an optional tamper-evident audit recorder (SEC-28).
+func (s *JanitorService) SetAuditRecorder(recorder AuditRecorder) {
+	s.mu.Lock()
+	s.auditRecorder = recorder
+	s.mu.Unlock()
+}
+
 func (s *JanitorService) now() time.Time {
 	if s.nowFunc != nil {
 		return s.nowFunc()
@@ -165,8 +189,10 @@ func (s *JanitorService) now() time.Time {
 
 // Run executes a single serialized janitor cycle:
 //  1. Trash auto-purge (files soft-deleted longer than trash_retention_days)
+//  1b. Expired / download-exhausted shares & ZK ciphertext cleanup (SEC-39)
 //  2. Orphaned storage object GC across users/ and thumbs/ (strictly preserving _0x40/ and grace period)
 //  3. Expired session & API token DB cleanup
+//  4. Stale abandoned chunked/WebDAV upload staging cleanup
 func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -201,6 +227,8 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 				return nil, err
 			}
 			if dryRun {
+				// SEC-68: Report eligible trashed files in dry-run preview without deleting anything.
+				report.TrashedPurged++
 				continue
 			}
 
@@ -235,6 +263,30 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 				return nil, err
 			}
 			report.BytesReclaimed += reclaimed
+		}
+	}
+
+	// Step 1b: Expired & download-exhausted shares cleanup (including ZK ciphertext blobs) BEFORE Orphan GC (SEC-39).
+	if s.shareStore != nil {
+		if dryRun {
+			expiredShares, err := s.shareStore.FindExpiredOrExhaustedShares(now)
+			if err != nil {
+				return nil, fmt.Errorf("janitor: find expired shares: %w", err)
+			}
+			report.ExpiredSharesDeleted = int64(len(expiredShares))
+		} else {
+			deletedShares, zkKeys, err := s.shareStore.DeleteExpiredOrExhaustedZKShares(now)
+			if err != nil {
+				return nil, fmt.Errorf("janitor: delete expired shares: %w", err)
+			}
+			report.ExpiredSharesDeleted = deletedShares
+			if s.storageBackend != nil && len(zkKeys) > 0 {
+				reclaimed, err := s.batchDeleteAndMeasure(ctx, zkKeys)
+				if err != nil {
+					return nil, err
+				}
+				report.BytesReclaimed += reclaimed
+			}
 		}
 	}
 
@@ -344,6 +396,24 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	}
 
 	report.DurationMs = time.Since(startMono).Milliseconds()
+
+	// SEC-28: Record tamper-evident audit event for janitor run.
+	if s.auditRecorder != nil {
+		actor := auditActorFromContext(ctx)
+		s.auditRecorder.Record(actor.UserID, actor.Username, "admin.janitor.run", "janitor", actor.IP, map[string]any{
+			"dry_run":                  report.DryRun,
+			"trashed_purged":           report.TrashedPurged,
+			"expired_shares_deleted":   report.ExpiredSharesDeleted,
+			"orphans_found":            report.OrphansFound,
+			"orphans_deleted":          report.OrphansDeleted,
+			"bytes_reclaimed":          report.BytesReclaimed,
+			"expired_sessions_deleted": report.ExpiredSessionsDeleted,
+			"expired_tokens_deleted":   report.ExpiredTokensDeleted,
+			"stale_uploads_deleted":    report.StaleUploadsDeleted,
+			"duration_ms":              report.DurationMs,
+		})
+	}
+
 	return report, nil
 }
 

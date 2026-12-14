@@ -17,9 +17,15 @@ import (
 const (
 	adaptiveCompressMinSize int64 = 1024
 	adaptiveCompressMaxSize int64 = 32 * 1024 * 1024
+	maxConcurrentZstdBuffer       = 4
 )
 
 var (
+	// adaptiveZstdSem bounds concurrent in-memory Zstd compression buffers to at most 4
+	// simultaneous requests (~256-384 MiB peak worst case); excess callers fall back
+	// immediately to O(1) streaming uncompressed encryption without blocking.
+	adaptiveZstdSem = make(chan struct{}, maxConcurrentZstdBuffer)
+
 	incompressibleMIMEs = map[string]struct{}{
 		"image/jpeg":                   {},
 		"image/jpg":                    {},
@@ -161,9 +167,9 @@ func ShouldCompressMIME(mimeType, filename string) bool {
 // active KEK from kr. For compressible MIME types/extensions in [1 KiB, 32 MiB], it buffers
 // the plaintext, computes the SHA-256 of the uncompressed plaintext, compresses with Zstd
 // (SpeedDefault), and writes a FlagCompressed 0X40V2 stream only when compression saves at
-// least 10% (len(compressed) < plaintextSize*9/10). Otherwise it falls back cleanly to
-// standard uncompressed EncryptStreamWithKeyRing (streaming with zero extra buffering for
-// ineligible MIMEs or sizes outside [1 KiB, 32 MiB]).
+// least 10% (len(compressed) < plaintextSize*9/10). Otherwise (or when all 4 adaptive
+// compression slots are busy) it falls back cleanly to standard uncompressed
+// EncryptStreamWithKeyRing with O(1) RAM.
 func EncryptStreamAdaptiveWithKeyRing(
 	kr *KeyRing,
 	objectKey, mimeType, filename string,
@@ -191,7 +197,17 @@ func EncryptStreamAdaptiveWithKeyRing(
 		return encSize, shaHex, false, encErr
 	}
 
+	select {
+	case adaptiveZstdSem <- struct{}{}:
+		defer func() { <-adaptiveZstdSem }()
+	default:
+		// All adaptive buffering slots are occupied; fall back immediately to O(1) streaming.
+		encSize, shaHex, encErr := EncryptStreamWithKeyRing(kr, objectKey, plaintextSize, src, dst)
+		return encSize, shaHex, false, encErr
+	}
+
 	plain := make([]byte, plaintextSize)
+	defer clear(plain)
 	if _, err := io.ReadFull(src, plain); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return 0, "", false, fmt.Errorf("%w: source shorter than expected %d bytes", ErrSizeMismatch, plaintextSize)
@@ -218,6 +234,7 @@ func EncryptStreamAdaptiveWithKeyRing(
 		}
 	}
 	compressedBytes := enc.EncodeAll(plain, make([]byte, 0, len(plain)/2))
+	defer clear(compressedBytes)
 	zstdEncoderPool.Put(enc)
 
 	if int64(len(compressedBytes)) < plaintextSize*9/10 {

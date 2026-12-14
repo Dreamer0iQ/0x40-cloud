@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 
@@ -131,10 +132,15 @@ func (h *AdminHandler) UpdateSettings(c *gin.Context) {
 
 	settings, err := h.adminService.UpdateSettingsWithContext(c.Request.Context(), &req)
 	if err != nil {
+		if errors.Is(err, services.ErrSSRFBlocked) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": services.ErrSSRFBlocked.Error()})
+			return
+		}
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		log.Printf("admin settings update failed: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update system settings"})
 		return
 	}
@@ -156,11 +162,16 @@ func (h *AdminHandler) SendTestNotification(c *gin.Context) {
 	}
 
 	if err := h.notificationService.SendTest(c.Request.Context()); err != nil {
-		if errors.Is(err, services.ErrInvalidInput) || errors.Is(err, services.ErrSSRFBlocked) {
+		if errors.Is(err, services.ErrSSRFBlocked) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": services.ErrSSRFBlocked.Error()})
+			return
+		}
+		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		log.Printf("admin test notification delivery failed: %v", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to deliver test notification"})
 		return
 	}
 

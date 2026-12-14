@@ -92,7 +92,7 @@ _0x40_completions() {
             ;;
         put)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--name --share --copy --ttl --burn --limit --password --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--name --share --copy --ttl --burn --limit --password --password-stdin --json" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
@@ -108,7 +108,7 @@ _0x40_completions() {
             COMPREPLY=( $(compgen -W "--folder --json" -- "$cur") )
             ;;
         share)
-            COMPREPLY=( $(compgen -W "--ttl --limit --burn --password --copy --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--ttl --limit --burn --password --password-stdin --copy --json" -- "$cur") )
             ;;
         sync)
             if [[ "$cur" == -* ]]; then
@@ -213,6 +213,7 @@ _0x40() {
                         '--burn[Burn share link after first download]' \
                         '--limit[Maximum download count]:count:' \
                         '--password[Protect share link with a password]:password:' \
+                        '--password-stdin[Read share link password from stdin]' \
                         '--json[Output structured JSON]' \
                         '1:local file:_files' \
                         '2:remote path:'
@@ -236,6 +237,7 @@ _0x40() {
                         '--limit[Maximum download count]:count:' \
                         '--burn[Burn share link after first download]' \
                         '--password[Protect share link with a password]:password:' \
+                        '--password-stdin[Read share link password from stdin]' \
                         '--copy[Copy share URL to system clipboard]' \
                         '--json[Output structured JSON]' \
                         '1:remote path or UUID:'
@@ -341,6 +343,7 @@ complete -c 0x40 -n '__fish_seen_subcommand_from put' -l ttl -r -d 'Share expira
 complete -c 0x40 -n '__fish_seen_subcommand_from put' -l burn -d 'Burn share link after first download'
 complete -c 0x40 -n '__fish_seen_subcommand_from put' -l limit -r -d 'Maximum download count'
 complete -c 0x40 -n '__fish_seen_subcommand_from put' -l password -r -d 'Protect share link with a password'
+complete -c 0x40 -n '__fish_seen_subcommand_from put' -l password-stdin -d 'Read share link password from stdin'
 
 # get
 complete -c 0x40 -n '__fish_seen_subcommand_from get' -l pq-key -r -F -d 'Post-Quantum private key or recovery kit file'
@@ -353,6 +356,7 @@ complete -c 0x40 -n '__fish_seen_subcommand_from share' -l ttl -r -d 'Share expi
 complete -c 0x40 -n '__fish_seen_subcommand_from share' -l limit -r -d 'Maximum download count'
 complete -c 0x40 -n '__fish_seen_subcommand_from share' -l burn -d 'Burn share link after first download'
 complete -c 0x40 -n '__fish_seen_subcommand_from share' -l password -r -d 'Protect share link with a password'
+complete -c 0x40 -n '__fish_seen_subcommand_from share' -l password-stdin -d 'Read share link password from stdin'
 complete -c 0x40 -n '__fish_seen_subcommand_from share' -l copy -d 'Copy share URL to system clipboard'
 
 # sync

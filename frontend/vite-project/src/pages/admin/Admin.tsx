@@ -205,6 +205,13 @@ export default function Admin() {
     }, [currentUser, navigate, addToast]);
 
     useEffect(() => {
+        if (activeTab !== 'crypto') {
+            setGeneratedKeypair(null);
+        }
+        if (activeTab !== 'overview') {
+            setWebhookSecret('');
+            setTelegramBotToken('');
+        }
         if (activeTab === 'crypto' && !cryptoStatus && !cryptoLoading && !cryptoError) {
             void loadCryptoStatus();
         }

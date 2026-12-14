@@ -115,10 +115,14 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	return db, nil
 }
 
-// RunMigrations runs GORM AutoMigrate for all core database models.
+// RunMigrations runs pre-migration schema fixups followed by GORM AutoMigrate for all core models.
 // Exported for integration tests and tooling.
 func RunMigrations(db *gorm.DB) error {
 	log.Println("Running database migrations...")
+
+	if err := migrateLegacyOIDCColumns(db); err != nil {
+		return fmt.Errorf("failed to migrate legacy OIDC columns: %w", err)
+	}
 
 	if err := db.AutoMigrate(
 		&models.User{},
@@ -139,5 +143,48 @@ func RunMigrations(db *gorm.DB) error {
 	}
 
 	log.Println("✓ Migrations completed successfully")
+	return nil
+}
+
+// migrateLegacyOIDCColumns safely renames legacy GORM-generated columns
+// o_id_c_issuer -> oidc_issuer and o_id_c_subject -> oidc_subject on the users table
+// if they exist from v2.6.0/v2.6.1 deployments (idempotent on both SQLite and PostgreSQL).
+func migrateLegacyOIDCColumns(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable("users") {
+		return nil
+	}
+
+	renames := []struct {
+		oldCol string
+		newCol string
+	}{
+		{oldCol: "o_id_c_issuer", newCol: "oidc_issuer"},
+		{oldCol: "o_id_c_subject", newCol: "oidc_subject"},
+	}
+
+	for _, col := range renames {
+		hasOld := db.Migrator().HasColumn("users", col.oldCol)
+		if !hasOld {
+			continue
+		}
+		hasNew := db.Migrator().HasColumn("users", col.newCol)
+		if !hasNew {
+			sql := fmt.Sprintf("ALTER TABLE users RENAME COLUMN %s TO %s", col.oldCol, col.newCol)
+			if err := db.Exec(sql).Error; err != nil {
+				return fmt.Errorf("rename column %s -> %s: %w", col.oldCol, col.newCol, err)
+			}
+			log.Printf("✓ Renamed legacy users.%s column to users.%s", col.oldCol, col.newCol)
+		} else {
+			// Both columns exist (e.g. manual patch); backfill any missing values idempotently.
+			sql := fmt.Sprintf(
+				"UPDATE users SET %s = %s WHERE (%s IS NULL OR %s = '') AND %s IS NOT NULL AND %s != ''",
+				col.newCol, col.oldCol, col.newCol, col.newCol, col.oldCol, col.oldCol,
+			)
+			if err := db.Exec(sql).Error; err != nil {
+				return fmt.Errorf("backfill column %s -> %s: %w", col.oldCol, col.newCol, err)
+			}
+		}
+	}
+
 	return nil
 }

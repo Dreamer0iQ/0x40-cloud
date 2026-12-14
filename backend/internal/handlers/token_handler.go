@@ -34,7 +34,7 @@ func (h *TokenHandler) CreateToken(c *gin.Context) {
 		return
 	}
 
-	token, rawToken, err := h.tokenService.CreateToken(userID, req)
+	token, rawToken, err := h.tokenService.CreateTokenWithContext(c.Request.Context(), userID, req)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -84,7 +84,7 @@ func (h *TokenHandler) RevokeToken(c *gin.Context) {
 		return
 	}
 
-	if err := h.tokenService.RevokeToken(userID, tokenID); err != nil {
+	if err := h.tokenService.RevokeTokenWithContext(c.Request.Context(), userID, tokenID); err != nil {
 		if errors.Is(err, services.ErrAPITokenNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return

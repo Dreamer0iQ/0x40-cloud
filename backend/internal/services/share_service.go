@@ -16,6 +16,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -101,6 +102,10 @@ type ShareService struct {
 	jwtSecret        string
 	brandingProvider BrandingProvider
 	notifier         Notifier
+	auditRecorder    AuditRecorder
+
+	zkKeyLocksMu sync.Mutex
+	zkKeyLocks   map[string]*fileLockEntry
 }
 
 func NewShareService(
@@ -148,6 +153,48 @@ func (s *ShareService) SetBrandingProvider(provider BrandingProvider) {
 // SetNotifier attaches an optional non-blocking notifier for share download/burn alerts.
 func (s *ShareService) SetNotifier(notifier Notifier) {
 	s.notifier = notifier
+}
+
+// SetAuditRecorder attaches an optional tamper-evident audit recorder (SEC-28).
+func (s *ShareService) SetAuditRecorder(recorder AuditRecorder) {
+	s.auditRecorder = recorder
+}
+
+func (s *ShareService) recordAudit(ctx context.Context, fallbackUserID uint, action, target string, metadata map[string]any) {
+	if s.auditRecorder == nil {
+		return
+	}
+	actor := auditActorFromContext(ctx)
+	actorID := actor.UserID
+	if actorID == 0 {
+		actorID = fallbackUserID
+	}
+	s.auditRecorder.Record(actorID, actor.Username, action, target, actor.IP, metadata)
+}
+
+func (s *ShareService) lockZKObjectKey(objectKey string) func() {
+	s.zkKeyLocksMu.Lock()
+	if s.zkKeyLocks == nil {
+		s.zkKeyLocks = make(map[string]*fileLockEntry)
+	}
+	entry, ok := s.zkKeyLocks[objectKey]
+	if !ok {
+		entry = &fileLockEntry{}
+		s.zkKeyLocks[objectKey] = entry
+	}
+	entry.refs++
+	s.zkKeyLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.zkKeyLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.zkKeyLocks[objectKey] == entry {
+			delete(s.zkKeyLocks, objectKey)
+		}
+		s.zkKeyLocksMu.Unlock()
+	}
 }
 
 func (s *ShareService) getBranding() models.PublicBrandingDTO {
@@ -201,6 +248,9 @@ func resolveShareOptions(reqLimit *int, reqAllowPreview *bool, burnAfterRead boo
 	if reqLimit != nil {
 		v := *reqLimit
 		limitCopy = &v
+		// SEC-34: Disable inline preview when a download limit is enforced so callers cannot
+		// bypass the download quota via unlimited /preview requests.
+		return limitCopy, false, nil
 	}
 	allowPreview := true
 	if reqAllowPreview != nil {
@@ -210,6 +260,10 @@ func resolveShareOptions(reqLimit *int, reqAllowPreview *bool, burnAfterRead boo
 }
 
 func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.CreateShareRequest) (*models.SharedFile, error) {
+	return s.CreateShareWithContext(context.Background(), userID, fileID, req)
+}
+
+func (s *ShareService) CreateShareWithContext(ctx context.Context, userID uint, fileID uuid.UUID, req models.CreateShareRequest) (*models.SharedFile, error) {
 	file, err := s.fileRepo.FindByID(fileID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -223,7 +277,7 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 
 	// If an explicit folder marker UUID is passed, create a folder share seamlessly.
 	if file.MimeType == "inode/directory" {
-		return s.CreateFolderShare(userID, models.CreateFolderShareRequest{
+		return s.CreateFolderShareWithContext(ctx, userID, models.CreateFolderShareRequest{
 			Path:          joinDirPath(file.VirtualPath, file.OriginalName),
 			Password:      req.Password,
 			Limit:         req.Limit,
@@ -272,10 +326,22 @@ func (s *ShareService) CreateShare(userID uint, fileID uuid.UUID, req models.Cre
 		return nil, fmt.Errorf("failed to create share: %w", err)
 	}
 
+	s.recordAudit(ctx, userID, "share.create", file.ID.String(), map[string]any{
+		"share_type":      share.ShareType,
+		"has_password":    share.HasPassword,
+		"burn_after_read": share.BurnAfterRead,
+		"allow_preview":   share.AllowPreview,
+		"is_zk":           false,
+	})
+
 	return share, nil
 }
 
 func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderShareRequest) (*models.SharedFile, error) {
+	return s.CreateFolderShareWithContext(context.Background(), userID, req)
+}
+
+func (s *ShareService) CreateFolderShareWithContext(ctx context.Context, userID uint, req models.CreateFolderShareRequest) (*models.SharedFile, error) {
 	parentPath, folderName, folderPrefix, err := splitFolderPath(req.Path)
 	if err != nil {
 		return nil, err
@@ -324,13 +390,22 @@ func (s *ShareService) CreateFolderShare(userID uint, req models.CreateFolderSha
 		return nil, fmt.Errorf("failed to create folder share: %w", err)
 	}
 
+	s.recordAudit(ctx, userID, "share.create", share.FolderPath, map[string]any{
+		"share_type":      share.ShareType,
+		"has_password":    share.HasPassword,
+		"burn_after_read": share.BurnAfterRead,
+		"allow_preview":   share.AllowPreview,
+		"is_zk":           false,
+	})
+
 	return share, nil
 }
 
 // CreateZKShare validates and stores a client-encrypted 0X40V2 ciphertext blob for a
-// Zero-Knowledge `#key=` share link. The server verifies the 0X40V2 header magic and exact
-// ciphertext byte length, enforces user quota, and never sees the decryption key (which
-// stays exclusively in the client URL fragment).
+// Zero-Knowledge `#key=` share link. The server verifies the 0X40V2 header magic, requires
+// Flags==0 and ExtHeaderLen==0 (SEC-36, SEC-60), verifies exact ciphertext byte length,
+// enforces user quota, guards objectKey with a per-key lock (SEC-15), and never sees the
+// decryption key (which stays exclusively in the client URL fragment).
 func (s *ShareService) CreateZKShare(
 	ctx context.Context,
 	userID uint,
@@ -390,8 +465,10 @@ func (s *ShareService) CreateZKShare(
 		return nil, fmt.Errorf("%w: invalid 0X40V2 header: %v", ErrInvalidInput, err)
 	}
 	hdr := inspected.Header
-	if hdr.Flags&crypto.FlagCompressed != 0 {
-		return nil, fmt.Errorf("%w: FlagCompressed is not permitted on client-encrypted ZK uploads", ErrInvalidInput)
+	// SEC-36, SEC-60: Reject any non-zero flags (including FlagCompressed, FlagE2EE, FlagExtHeader)
+	// and any extended header bytes on #key= ZK shares.
+	if hdr.Flags != 0 || hdr.ExtHeaderLen != 0 {
+		return nil, fmt.Errorf("%w: ZK share stream must have Flags=0 and ExtHeaderLen=0", ErrInvalidInput)
 	}
 	if hdr.ChunkSize != crypto.DefaultChunkSize {
 		return nil, fmt.Errorf("%w: ZK upload chunk size must be %d bytes", ErrInvalidInput, crypto.DefaultChunkSize)
@@ -417,8 +494,19 @@ func (s *ShareService) CreateZKShare(
 		rc,
 	)
 
+	// SEC-15: Serialize StoreRawCiphertext + DB Create per ZK objectKey so concurrent requests
+	// for the same key cannot race or delete an existing winner's ciphertext blob.
+	unlockKey := s.lockZKObjectKey(resolvedObjectKey)
+	defer unlockKey()
+
 	if err := s.fileService.StoreRawCiphertext(ctx, userID, resolvedObjectKey, headerPlaintextSize, expectedCiphertextLen, fullCiphertext); err != nil {
 		return nil, err
+	}
+
+	// SEC-36: Bill MAX(headerPlaintextSize, expectedCiphertextLen) in ZKSize.
+	zkBilledSize := headerPlaintextSize
+	if expectedCiphertextLen > zkBilledSize {
+		zkBilledSize = expectedCiphertextLen
 	}
 
 	share := &models.SharedFile{
@@ -437,15 +525,28 @@ func (s *ShareService) CreateZKShare(
 		ZKObjectKey:   resolvedObjectKey,
 		ZKFileName:    cleanName,
 		ZKMimeType:    safeMime,
-		ZKSize:        headerPlaintextSize,
+		ZKSize:        zkBilledSize,
 	}
 
 	if err := s.repo.Create(share); err != nil {
-		if delErr := s.fileService.DeleteRawObjectKey(context.Background(), resolvedObjectKey); delErr != nil {
-			log.Printf("Warning: failed to clean up ZK object %s after DB error: %v", resolvedObjectKey, delErr)
+		// SEC-15: Never delete resolvedObjectKey on unique constraint conflict because
+		// another committed share owns that key.
+		if !isUniqueConstraintError(err) {
+			if delErr := s.fileService.DeleteRawObjectKey(context.Background(), resolvedObjectKey); delErr != nil {
+				log.Printf("Warning: failed to clean up ZK object %s after DB error: %v", resolvedObjectKey, delErr)
+			}
 		}
 		return nil, fmt.Errorf("failed to create ZK share: %w", err)
 	}
+
+	s.recordAudit(ctx, userID, "share.create", resolvedObjectKey, map[string]any{
+		"share_type":      share.ShareType,
+		"has_password":    share.HasPassword,
+		"burn_after_read": share.BurnAfterRead,
+		"allow_preview":   share.AllowPreview,
+		"is_zk":           true,
+		"zk_size":         share.ZKSize,
+	})
 
 	return share, nil
 }
@@ -554,7 +655,9 @@ func (s *ShareService) loadActiveShare(token string) (*models.SharedFile, error)
 
 // GetPublicShareInfo returns sanitized metadata safe for unauthenticated public clients.
 // It never exposes ObjectKey (except ZKObjectKey for unlocked ZK shares), PasswordHash,
-// internal FolderPath, or owner Email.
+// internal FolderPath, or owner Email. When locked == true, all private metadata (filename,
+// size, mime_type, downloads, limit, expires_at, created_at, sender_note, is_zk) is withheld
+// and folder contents are NOT queried (SEC-38).
 func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.PublicShareInfo, error) {
 	share, err := s.loadActiveShare(token)
 	if err != nil {
@@ -565,11 +668,22 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 	locked := hasPassword && !unlocked
 	branding := s.getBranding()
 
+	if locked {
+		return &models.PublicShareInfo{
+			Token:           share.Token,
+			ShareType:       share.ShareType,
+			HasPassword:     true,
+			Locked:          true,
+			InstanceName:    branding.InstanceName,
+			InstanceTagline: branding.InstanceTagline,
+		}, nil
+	}
+
 	info := &models.PublicShareInfo{
 		Token:           share.Token,
 		ShareType:       share.ShareType,
 		HasPassword:     hasPassword,
-		Locked:          locked,
+		Locked:          false,
 		AllowPreview:    share.AllowPreview,
 		BurnAfterRead:   share.BurnAfterRead,
 		InstanceName:    branding.InstanceName,
@@ -580,7 +694,7 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 		ExpiresAt:       share.ExpiresAt,
 		CreatedAt:       share.CreatedAt,
 	}
-	if !locked && share.SenderNote != "" {
+	if share.SenderNote != "" {
 		info.SenderNote = share.SenderNote
 	}
 
@@ -589,9 +703,7 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 		info.Filename = share.ZKFileName
 		info.Size = share.ZKSize
 		info.MimeType = share.ZKMimeType
-		if !locked {
-			info.ZKObjectKey = share.ZKObjectKey
-		}
+		info.ZKObjectKey = share.ZKObjectKey
 		return info, nil
 	}
 
@@ -600,16 +712,14 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 		info.Filename = share.File.OriginalName
 		info.Size = share.File.Size
 		info.MimeType = share.File.MimeType
-		if !locked {
-			info.File = &models.PublicFileMeta{
-				ID:           share.File.ID,
-				OriginalName: share.File.OriginalName,
-				VirtualPath:  "/",
-				MimeType:     share.File.MimeType,
-				Size:         share.File.Size,
-				HasThumbnail: share.File.HasThumbnail,
-				CreatedAt:    share.File.CreatedAt,
-			}
+		info.File = &models.PublicFileMeta{
+			ID:           share.File.ID,
+			OriginalName: share.File.OriginalName,
+			VirtualPath:  "/",
+			MimeType:     share.File.MimeType,
+			Size:         share.File.Size,
+			HasThumbnail: share.File.HasThumbnail,
+			CreatedAt:    share.File.CreatedAt,
 		}
 		return info, nil
 	}
@@ -635,24 +745,20 @@ func (s *ShareService) GetPublicShareInfo(token string, unlocked bool) (*models.
 			continue
 		}
 		totalSize += f.Size
-		if !locked {
-			relPath := "/" + strings.TrimPrefix(normalizeDirPath(f.VirtualPath), folderPrefix)
-			publicFiles = append(publicFiles, models.PublicFileMeta{
-				ID:           f.ID,
-				OriginalName: f.OriginalName,
-				VirtualPath:  relPath,
-				MimeType:     f.MimeType,
-				Size:         f.Size,
-				HasThumbnail: f.HasThumbnail,
-				CreatedAt:    f.CreatedAt,
-			})
-		}
+		relPath := "/" + strings.TrimPrefix(normalizeDirPath(f.VirtualPath), folderPrefix)
+		publicFiles = append(publicFiles, models.PublicFileMeta{
+			ID:           f.ID,
+			OriginalName: f.OriginalName,
+			VirtualPath:  relPath,
+			MimeType:     f.MimeType,
+			Size:         f.Size,
+			HasThumbnail: f.HasThumbnail,
+			CreatedAt:    f.CreatedAt,
+		})
 	}
 
 	info.Size = totalSize
-	if !locked {
-		info.Files = publicFiles
-	}
+	info.Files = publicFiles
 
 	return info, nil
 }
@@ -732,7 +838,8 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 	if share.PasswordHash != "" && !unlocked {
 		return nil, ErrShareLocked
 	}
-	if !isDownload && (!share.AllowPreview || share.BurnAfterRead) {
+	// SEC-34: Also deny preview whenever a positive download limit is set on the share.
+	if !isDownload && (!share.AllowPreview || share.BurnAfterRead || (share.Limit != nil && *share.Limit > 0)) {
 		return nil, ErrSharePreviewDisabled
 	}
 
@@ -943,6 +1050,10 @@ func (s *ShareService) ListUserShares(userID uint) ([]models.SharedFile, error) 
 }
 
 func (s *ShareService) RevokeShare(userID uint, token string) error {
+	return s.RevokeShareWithContext(context.Background(), userID, token)
+}
+
+func (s *ShareService) RevokeShareWithContext(ctx context.Context, userID uint, token string) error {
 	share, err := s.repo.GetByToken(token)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -964,6 +1075,19 @@ func (s *ShareService) RevokeShare(userID uint, token string) error {
 			log.Printf("Warning: failed to clean up revoked ZK object %s: %v", share.ZKObjectKey, delErr)
 		}
 	}
+
+	target := share.FolderPath
+	if share.IsZK {
+		target = share.ZKObjectKey
+	} else if share.FileID != nil {
+		target = share.FileID.String()
+	}
+	s.recordAudit(ctx, userID, "share.revoke", target, map[string]any{
+		"share_id":   share.ID,
+		"share_type": share.ShareType,
+		"is_zk":      share.IsZK,
+	})
+
 	return nil
 }
 

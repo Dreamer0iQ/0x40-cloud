@@ -11,7 +11,7 @@ RUN go mod download
 COPY backend/ ./
 
 RUN mkdir -p /out \
-    && GOOS=js GOARCH=wasm go build -trimpath -ldflags="-w -s" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
+    && GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
     && if [ -f "$(go env GOROOT)/lib/wasm/wasm_exec.js" ]; then \
            cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/wasm_exec.js; \
        else \
@@ -48,5 +48,8 @@ COPY frontend/vite-project/nginx.conf /etc/nginx/conf.d/default.conf
 
 # Expose non-privileged port
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/ || exit 1
 
 CMD ["nginx", "-g", "daemon off;"]

@@ -453,3 +453,74 @@ func TestThumbnailGenerateForFileSingleflightDeduplication(t *testing.T) {
 		t.Fatalf("expected singleflight to coalesce storage Put calls to 1, got %d", got)
 	}
 }
+
+func buildMinimalPNGHeader(width, height uint32, bitDepth, colorType byte) []byte {
+	var buf bytes.Buffer
+	// PNG signature
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	// IHDR chunk (length = 13)
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], width)
+	binary.BigEndian.PutUint32(ihdr[4:8], height)
+	ihdr[8] = bitDepth
+	ihdr[9] = colorType
+	ihdr[10] = 0 // compression
+	ihdr[11] = 0 // filter
+	ihdr[12] = 0 // interlace
+	_ = binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.WriteString("IHDR")
+	buf.Write(ihdr[:])
+	// CRC32 over "IHDR" + ihdr data
+	crcInput := append([]byte("IHDR"), ihdr[:]...)
+	var crc uint32 = 0xffffffff
+	for _, b := range crcInput {
+		crc ^= uint32(b)
+		for range 8 {
+			if crc&1 != 0 {
+				crc = (crc >> 1) ^ 0xedb88320
+			} else {
+				crc >>= 1
+			}
+		}
+	}
+	_ = binary.Write(&buf, binary.BigEndian, ^crc)
+	return buf.Bytes()
+}
+
+func TestThumbnailRejectsHuge16BitPNG(t *testing.T) {
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	svc, err := NewThumbnailService(backend, kek)
+	if err != nil {
+		t.Fatalf("NewThumbnailService: %v", err)
+	}
+
+	// 8000x8000 16-bit RGBA PNG = 64 MP (within pixel limit) * 8 B/px = 512 MB > 192 MiB cap (SEC-14).
+	huge16BitPNG := buildMinimalPNGHeader(8000, 8000, 16, 6) // bitDepth=16, colorType=6 (RGBA64/NRGBA64)
+	if _, err := svc.GenerateThumbnail(context.Background(), 1, uuid.New(), bytes.NewReader(huge16BitPNG)); err == nil {
+		t.Fatalf("expected 8000x8000 16-bit RGBA PNG (512 MB decoded) to be rejected before full decode")
+	} else if !bytes.Contains([]byte(err.Error()), []byte("safety limit")) {
+		t.Fatalf("expected safety limit rejection error, got: %v", err)
+	}
+
+	// A normal 16-bit NRGBA64 PNG within budget should still succeed cleanly.
+	small16 := image.NewNRGBA64(image.Rect(0, 0, 200, 100))
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 200; x++ {
+			small16.SetNRGBA64(x, y, color.NRGBA64{R: 40000, G: 20000, B: 10000, A: 65535})
+		}
+	}
+	var smallBuf bytes.Buffer
+	if err := png.Encode(&smallBuf, small16); err != nil {
+		t.Fatalf("png.Encode(small16): %v", err)
+	}
+	if key, err := svc.GenerateThumbnail(context.Background(), 1, uuid.New(), bytes.NewReader(smallBuf.Bytes())); err != nil || key == "" {
+		t.Fatalf("expected small 16-bit PNG to succeed, key=%q err=%v", key, err)
+	}
+}

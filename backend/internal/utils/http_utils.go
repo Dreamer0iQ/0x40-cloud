@@ -229,7 +229,6 @@ var extensionMimeMap = map[string]string{
 	".avif": "image/avif",
 	".heic": "image/heic",
 	".heif": "image/heif",
-	".svg":  "image/svg+xml",
 
 	// Documents
 	".pdf":  "application/pdf",
@@ -255,7 +254,7 @@ var extensionMimeMap = map[string]string{
 	".yaml":     "application/x-yaml",
 	".yml":      "application/x-yaml",
 	".toml":     "application/toml",
-	".css":      "text/css; charset=utf-8",
+	".css":      "text/plain; charset=utf-8",
 	".ts":       "text/plain; charset=utf-8",
 	".tsx":      "text/plain; charset=utf-8",
 	".go":       "text/plain; charset=utf-8",
@@ -282,36 +281,143 @@ var extensionMimeMap = map[string]string{
 }
 
 var dangerousExtensions = map[string]bool{
-	".html":  true,
-	".htm":   true,
-	".xhtml": true,
-	".shtml": true,
-	".mhtml": true,
-	".mht":   true,
-	".js":    true,
-	".mjs":   true,
-	".cjs":   true,
-	".jsx":   true,
-	".vbs":   true,
-	".swf":   true,
-	".php":   true,
-	".jsp":   true,
-	".asp":   true,
-	".aspx":  true,
+	".html":   true,
+	".htm":    true,
+	".xhtml":  true,
+	".xht":    true,
+	".shtml":  true,
+	".mhtml":  true,
+	".mht":    true,
+	".js":     true,
+	".mjs":    true,
+	".cjs":    true,
+	".jsx":    true,
+	".vbs":    true,
+	".swf":    true,
+	".php":    true,
+	".jsp":    true,
+	".asp":    true,
+	".aspx":   true,
+	".svg":    true,
+	".svgz":   true,
+	".xml":    true,
+	".xsl":    true,
+	".xslt":   true,
+	".rdf":    true,
+	".atom":   true,
+	".rss":    true,
+	".mathml": true,
+	".mml":    true,
+	".xul":    true,
+	".wml":    true,
+}
+
+var binaryDangerousExtensions = map[string]bool{
+	".swf":  true,
+	".svgz": true,
+}
+
+// safePassiveMimeAllowlist is the strict allowlist of passive MIME types permitted
+// by DetectSafeMimeType (SEC-01). Any XML, SVG, HTML, multipart, script, or unknown
+// MIME type is neutralized to application/octet-stream (or text/plain; charset=utf-8
+// for text extensions).
+var safePassiveMimeAllowlist = map[string]string{
+	// Documents
+	"application/pdf":                                                           "application/pdf",
+	"application/msword":                                                        "application/msword",
+	"application/vnd.ms-excel":                                                  "application/vnd.ms-excel",
+	"application/vnd.ms-powerpoint":                                             "application/vnd.ms-powerpoint",
+	"application/vnd.openxmlformats-officedocument.wordprocessingml.document":   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"application/vnd.openxmlformats-officedocument.presentationml.presentation": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"application/vnd.oasis.opendocument.text":                                   "application/vnd.oasis.opendocument.text",
+	"application/vnd.oasis.opendocument.spreadsheet":                            "application/vnd.oasis.opendocument.spreadsheet",
+	"application/vnd.oasis.opendocument.presentation":                           "application/vnd.oasis.opendocument.presentation",
+	"application/rtf":      "application/rtf",
+	"application/epub+zip": "application/epub+zip",
+
+	// Images (strictly excluding image/svg*)
+	"image/jpeg":               "image/jpeg",
+	"image/png":                "image/png",
+	"image/gif":                "image/gif",
+	"image/webp":               "image/webp",
+	"image/avif":               "image/avif",
+	"image/heic":               "image/heic",
+	"image/heif":               "image/heif",
+	"image/bmp":                "image/bmp",
+	"image/x-icon":             "image/x-icon",
+	"image/vnd.microsoft.icon": "image/vnd.microsoft.icon",
+	"image/tiff":               "image/tiff",
+
+	// Video (standard types)
+	"video/mp4":        "video/mp4",
+	"video/webm":       "video/webm",
+	"video/quicktime":  "video/quicktime",
+	"video/x-matroska": "video/x-matroska",
+	"video/x-msvideo":  "video/x-msvideo",
+	"video/ogg":        "video/ogg",
+	"video/mpeg":       "video/mpeg",
+	"video/3gpp":       "video/3gpp",
+	"video/3gpp2":      "video/3gpp2",
+
+	// Audio (standard types)
+	"audio/mpeg":   "audio/mpeg",
+	"audio/wav":    "audio/wav",
+	"audio/x-wav":  "audio/x-wav",
+	"audio/wave":   "audio/wave",
+	"audio/ogg":    "audio/ogg",
+	"audio/flac":   "audio/flac",
+	"audio/x-flac": "audio/x-flac",
+	"audio/aac":    "audio/aac",
+	"audio/mp4":    "audio/mp4",
+	"audio/opus":   "audio/opus",
+	"audio/webm":   "audio/webm",
+
+	// Text / structured passive types
+	"text/plain":         "text/plain; charset=utf-8",
+	"text/csv":           "text/csv; charset=utf-8",
+	"text/markdown":      "text/markdown; charset=utf-8",
+	"application/json":   "application/json",
+	"application/x-yaml": "application/x-yaml",
+	"application/toml":   "application/toml",
+
+	// Archives / generic binary
+	"application/zip":             "application/zip",
+	"application/gzip":            "application/gzip",
+	"application/x-gzip":          "application/gzip",
+	"application/x-tar":           "application/x-tar",
+	"application/x-7z-compressed": "application/x-7z-compressed",
+	"application/vnd.rar":         "application/vnd.rar",
+	"application/octet-stream":    "application/octet-stream",
+}
+
+func isSafePlainTextExtension(ext string) bool {
+	mapped, ok := extensionMimeMap[ext]
+	return ok && strings.HasPrefix(mapped, "text/")
 }
 
 func isDangerousActiveMime(m string) bool {
 	base := baseMediaType(m)
+	if base == "" {
+		return false
+	}
+	if strings.HasPrefix(base, "text/html") ||
+		base == "text/xml" ||
+		base == "application/xml" ||
+		strings.HasSuffix(base, "+xml") ||
+		strings.HasPrefix(base, "image/svg") ||
+		strings.HasPrefix(base, "multipart/") {
+		return true
+	}
 	switch base {
-	case "text/html",
-		"application/xhtml+xml",
-		"text/javascript",
+	case "text/javascript",
 		"application/javascript",
 		"application/x-javascript",
 		"text/ecmascript",
 		"application/ecmascript",
 		"text/xsl",
-		"application/xslt+xml",
+		"text/cache-manifest",
+		"message/rfc822",
 		"application/x-shockwave-flash",
 		"application/x-httpd-php":
 		return true
@@ -331,15 +437,29 @@ func baseMediaType(m string) string {
 	return strings.ToLower(strings.TrimSpace(mediaType))
 }
 
-// DetectSafeMimeType determines a safe MIME type by sniffing sample bytes with
-// http.DetectContentType, refining generic container/text types using the file
-// extension, and neutralizing active HTML/JS payloads so inline serving cannot
-// trigger stored XSS.
+func neutralizeUnsafeMime(ext string) string {
+	if isSafePlainTextExtension(ext) {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/octet-stream"
+}
+
+func hasPDFMagic(sample []byte) bool {
+	return bytes.HasPrefix(bytes.TrimLeft(sample, " \t\r\n"), []byte("%PDF-"))
+}
+
+// DetectSafeMimeType determines a safe passive MIME type by sniffing sample bytes with
+// http.DetectContentType, refining generic container/text types using the file extension,
+// and enforcing a strict allowlist of passive MIME types so active HTML/JS/XML/SVG/multipart
+// payloads cannot trigger stored XSS.
 func DetectSafeMimeType(sample []byte, filename string, clientMime string) string {
 	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
 
-	// Never serve dangerous active script/HTML file extensions as active MIME types.
+	// Never serve dangerous active script/HTML/XML/SVG file extensions as active MIME types.
 	if dangerousExtensions[ext] {
+		if binaryDangerousExtensions[ext] {
+			return "application/octet-stream"
+		}
 		return "text/plain; charset=utf-8"
 	}
 
@@ -349,21 +469,16 @@ func DetectSafeMimeType(sample []byte, filename string, clientMime string) strin
 	}
 	sniffedBase := baseMediaType(sniffed)
 
-	// If content itself sniffs as HTML or active content, neutralize it immediately.
+	// If content itself sniffs as HTML, XML, SVG, multipart, or other active content, neutralize immediately.
 	if isDangerousActiveMime(sniffedBase) {
-		return "text/plain; charset=utf-8"
+		return neutralizeUnsafeMime(ext)
 	}
 
 	// Refine with extension when sample is empty or sniffed type is generic/container.
 	if mapped, ok := extensionMimeMap[ext]; ok {
 		switch {
-		case ext == ".svg":
-			// Only accept SVG if sample does not embed script tags or event handlers.
-			lowerSample := bytes.ToLower(sample)
-			if bytes.Contains(lowerSample, []byte("<script")) || bytes.Contains(lowerSample, []byte("javascript:")) {
-				return "text/plain; charset=utf-8"
-			}
-			if len(sample) == 0 || sniffedBase == "text/plain" || sniffedBase == "text/xml" || sniffedBase == "application/xml" || sniffedBase == "application/octet-stream" {
+		case ext == ".pdf":
+			if len(sample) == 0 || hasPDFMagic(sample) {
 				return mapped
 			}
 		case len(sample) == 0:
@@ -381,27 +496,29 @@ func DetectSafeMimeType(sample []byte, filename string, clientMime string) strin
 		}
 	}
 
-	// Fallback to safe non-active clientMime only when content is still opaque octet-stream.
+	// Fallback to strictly allowlisted passive clientMime only when content is opaque octet-stream.
 	result := sniffed
 	if baseMediaType(result) == "application/octet-stream" && strings.TrimSpace(clientMime) != "" {
 		if mediaType, _, err := mime.ParseMediaType(clientMime); err == nil {
 			clientBase := strings.ToLower(strings.TrimSpace(mediaType))
-			if strings.ContainsRune(clientBase, '/') &&
-				clientBase != "application/octet-stream" &&
-				clientBase != "image/svg+xml" &&
-				clientBase != "text/xml" &&
-				clientBase != "application/xml" &&
-				!strings.HasPrefix(clientBase, "multipart/") &&
-				!isDangerousActiveMime(clientBase) {
-				result = clientBase
+			if !isDangerousActiveMime(clientBase) && clientBase != "application/octet-stream" {
+				if clientBase == "application/pdf" && len(sample) > 0 && !hasPDFMagic(sample) {
+					// Refuse to claim application/pdf when sample bytes lack %PDF- magic.
+				} else if canonical, ok := safePassiveMimeAllowlist[clientBase]; ok {
+					result = canonical
+				}
 			}
 		}
 	}
 
-	if isDangerousActiveMime(result) {
-		return "text/plain; charset=utf-8"
+	resultBase := baseMediaType(result)
+	if isDangerousActiveMime(resultBase) {
+		return neutralizeUnsafeMime(ext)
 	}
-	return result
+	if canonical, ok := safePassiveMimeAllowlist[resultBase]; ok {
+		return canonical
+	}
+	return neutralizeUnsafeMime(ext)
 }
 
 // ShouldUseSecureCookie determines whether auth/session cookies should set the Secure attribute.

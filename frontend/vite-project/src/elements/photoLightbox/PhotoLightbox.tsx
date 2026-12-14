@@ -151,6 +151,7 @@ export default function PhotoLightbox({
 
     // Reset zoom/pan and load full-res image or video stream (with lazy heic2any fallback)
     const photoId = photo?.id;
+    const photoSize = photo?.size ?? 0;
     const isHeic = photo ? isHeicFile(photo) : false;
 
     useEffect(() => {
@@ -158,6 +159,7 @@ export default function PhotoLightbox({
         let cancelled = false;
         let objectUrl: string | null = null;
         const abortController = new AbortController();
+        const MAX_HEIC_PREVIEW_BYTES = 25 * 1024 * 1024; // 25 MiB cap before heic2any
 
         setZoom(1);
         setPan({ x: 0, y: 0 });
@@ -173,16 +175,31 @@ export default function PhotoLightbox({
         }
 
         setResolvedUrl(null);
+        if (photoSize > MAX_HEIC_PREVIEW_BYTES) {
+            setMediaError('HEIC image exceeds the 25 MB browser preview limit. Please download the original.');
+            setMediaLoading(false);
+            return;
+        }
+
         const convertHeic = async () => {
             try {
-                const [resp, { default: heic2any }] = await Promise.all([
-                    fetch(streamUrl, { credentials: 'include', signal: abortController.signal }),
-                    import('heic2any'),
-                ]);
+                const resp = await fetch(streamUrl, {
+                    credentials: 'include',
+                    signal: abortController.signal,
+                });
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
                 }
+                const contentLength = Number(resp.headers.get('content-length') || '0');
+                if (contentLength > MAX_HEIC_PREVIEW_BYTES) {
+                    throw new Error('HEIC_TOO_LARGE');
+                }
                 const rawBlob = await resp.blob();
+                if (cancelled || abortController.signal.aborted) return;
+                if (rawBlob.size > MAX_HEIC_PREVIEW_BYTES) {
+                    throw new Error('HEIC_TOO_LARGE');
+                }
+                const { default: heic2any } = await import('heic2any');
                 if (cancelled || abortController.signal.aborted) return;
                 const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
                 const converted = await heic2any({
@@ -196,6 +213,11 @@ export default function PhotoLightbox({
                 setResolvedUrl(objectUrl);
             } catch (err) {
                 if (cancelled || abortController.signal.aborted) return;
+                if (err instanceof Error && err.message === 'HEIC_TOO_LARGE') {
+                    setMediaError('HEIC image exceeds the 25 MB browser preview limit. Please download the original.');
+                    setMediaLoading(false);
+                    return;
+                }
                 console.error('Failed to convert HEIC in lightbox:', err);
                 setMediaError('Unable to decode HEIC image in browser');
                 setMediaLoading(false);
@@ -211,7 +233,7 @@ export default function PhotoLightbox({
                 URL.revokeObjectURL(objectUrl);
             }
         };
-    }, [photoId, isVideo, isHeic]);
+    }, [photoId, photoSize, isVideo, isHeic]);
 
     // Preload immediate neighbor images subtly for instant switching (skip videos & HEIC)
     useEffect(() => {

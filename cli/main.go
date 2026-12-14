@@ -16,8 +16,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.6.1" .
-var Version = "2.6.1"
+// go build -ldflags "-X main.Version=2.6.2" .
+var Version = "2.6.2"
 
 // App encapsulates CLI dependencies for clean execution and race-free testing.
 type App struct {
@@ -127,6 +127,7 @@ func (a *App) newClientFromConfig() (*Client, Config, error) {
 	if err != nil {
 		return nil, cfg, err
 	}
+	warnInsecureHTTP(a.Stderr, client.BaseURL)
 	if a.ChunkThreshold > 0 {
 		client.ChunkThreshold = a.ChunkThreshold
 	}
@@ -265,6 +266,7 @@ Commands:
                --burn              Burn share link after first download
                --limit <N>         Maximum download count for share link
                --password <pw>     Protect share link with a password
+               --password-stdin    Read share link password from stdin (avoids shell history/argv)
 
   get        [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -]
              Download a file to local-file, current directory, or stdout ("-").
@@ -273,7 +275,7 @@ Commands:
   rm         <remote-path-or-uuid> [--folder]
              Delete a file (or folder when --folder is specified)
 
-  share      <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw>] [--copy]
+  share      <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw> | --password-stdin] [--copy]
              Create a public share link, print its URL, and optionally copy to clipboard
 
   sync       <local-dir> <remote-dir> [--delete] [--dry-run]

@@ -55,17 +55,26 @@ func InspectStreamHeader(r io.Reader) (*InspectedHeader, error) {
 		}
 		res.ExtHeaderBytes = ext
 		res.TLVEntries = entries
+		hasRecipFP := false
 		for _, e := range entries {
 			switch e.Type {
 			case TLVTypeHybridKEM:
+				if res.HasHybridKEM {
+					return nil, fmt.Errorf("%w: duplicate hybrid KEM TLV entry", ErrInvalidHeader)
+				}
 				if len(e.Value) != HybridKEMCiphertextSize {
 					return nil, fmt.Errorf("%w: invalid hybrid KEM ciphertext length %d", ErrInvalidPQCiphertext, len(e.Value))
 				}
 				res.HasHybridKEM = true
 			case TLVTypeRecipientFP:
-				if len(e.Value) == 8 {
-					res.RecipientFP = hex.EncodeToString(e.Value)
+				if hasRecipFP {
+					return nil, fmt.Errorf("%w: duplicate recipient fingerprint TLV entry", ErrInvalidHeader)
 				}
+				if len(e.Value) != 8 {
+					return nil, fmt.Errorf("%w: invalid recipient fingerprint TLV length %d", ErrInvalidHeader, len(e.Value))
+				}
+				res.RecipientFP = hex.EncodeToString(e.Value)
+				hasRecipFP = true
 			}
 		}
 	}
@@ -91,7 +100,19 @@ func EncryptPQBytes(recipientPubEncoded, objectKey string, plaintext []byte) (ci
 
 // DecryptPQBytes decrypts a 0X40V2 PQ-E2EE ciphertext in memory using an offline
 // 0x40_pqsec_... private key and returns the plaintext bytes and verified SHA-256 hex.
+// Rejects FlagCompressed streams to prevent in-memory WASM decompression bombs (SEC-43).
 func DecryptPQBytes(recipientPrivEncoded, objectKey string, ciphertext []byte) (plaintext []byte, sha256Hex string, err error) {
+	if len(ciphertext) < HeaderSize {
+		return nil, "", fmt.Errorf("%w: ciphertext shorter than %d-byte header", ErrInvalidHeader, HeaderSize)
+	}
+	hdr, err := ParseHeaderMetadata(ciphertext[:HeaderSize])
+	if err != nil {
+		return nil, "", err
+	}
+	if hdr.Flags&FlagCompressed != 0 {
+		return nil, "", fmt.Errorf("%w: compressed streams are not permitted in in-memory PQ decryption", ErrUnsupportedFormat)
+	}
+
 	priv, err := ParseHybridPrivateKey(recipientPrivEncoded)
 	if err != nil {
 		return nil, "", err
@@ -127,7 +148,19 @@ func EncryptZKBytes(objectKey string, plaintext []byte) (ciphertext []byte, keyB
 
 // DecryptZKBytes decrypts a Zero-Knowledge 0X40V2 ciphertext blob using the base64url
 // 256-bit key extracted from the URL #key= fragment.
+// Rejects FlagCompressed streams to prevent in-memory WASM decompression bombs (SEC-43).
 func DecryptZKBytes(keyB64, objectKey string, ciphertext []byte) (plaintext []byte, sha256Hex string, err error) {
+	if len(ciphertext) < HeaderSize {
+		return nil, "", fmt.Errorf("%w: ciphertext shorter than %d-byte header", ErrInvalidHeader, HeaderSize)
+	}
+	hdr, err := ParseHeaderMetadata(ciphertext[:HeaderSize])
+	if err != nil {
+		return nil, "", err
+	}
+	if hdr.Flags&FlagCompressed != 0 {
+		return nil, "", fmt.Errorf("%w: compressed streams are not permitted in in-memory ZK decryption", ErrUnsupportedFormat)
+	}
+
 	key, err := base64.RawURLEncoding.DecodeString(keyB64)
 	if err != nil || len(key) != keySize {
 		return nil, "", ErrInvalidKey

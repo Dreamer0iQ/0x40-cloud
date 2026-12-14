@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +16,9 @@ const (
 	EnvURL   = "OX40_URL"
 	EnvToken = "OX40_TOKEN"
 )
+
+// insecureHTTPWarnWriter controls where NormalizeServerURL prints plaintext HTTP warnings (overridable in tests).
+var insecureHTTPWarnWriter io.Writer = os.Stderr
 
 // Config holds the persisted CLI authentication settings.
 type Config struct {
@@ -37,10 +42,36 @@ func DefaultConfigPath(getenv func(string) string) (string, error) {
 	return filepath.Join(home, ".config", "0x40", "config.json"), nil
 }
 
-// NormalizeServerURL trims whitespace and trailing slashes and validates http/https scheme.
-func NormalizeServerURL(raw string) (string, error) {
+func isLoopbackHost(hostname string) bool {
+	h := strings.TrimSpace(hostname)
+	if h == "" {
+		return false
+	}
+	lower := strings.ToLower(h)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.IsLoopback()
+}
+
+func isInsecureHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname())
+}
+
+func warnInsecureHTTP(w io.Writer, serverURL string) {
+	if w == nil || !isInsecureHTTPURL(serverURL) {
+		return
+	}
+	fmt.Fprintf(w, "Warning: using plaintext HTTP for non-loopback server %s — your Personal Access Token will be sent unencrypted. Prefer https://.\n", sanitizeTerminalString(serverURL))
+}
+
+func normalizeServerURL(raw string, warnOut io.Writer) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimRight(trimmed, "/")
 	if trimmed == "" {
 		return "", errors.New("server URL is required")
 	}
@@ -52,11 +83,30 @@ func NormalizeServerURL(raw string) (string, error) {
 	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("server URL must start with http:// or https:// (got %q)", raw)
 	}
-	if u.Host == "" {
+	if u.User != nil {
+		return "", fmt.Errorf("server URL must not contain userinfo: %q", raw)
+	}
+	if u.Host == "" || u.Hostname() == "" {
 		return "", fmt.Errorf("server URL is missing host: %q", raw)
 	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return "", fmt.Errorf("server URL must not contain query parameters: %q", raw)
+	}
+	if u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("server URL must not contain a fragment: %q", raw)
+	}
 	u.Scheme = scheme
-	return strings.TrimRight(u.String(), "/"), nil
+	norm := strings.TrimRight(u.String(), "/")
+	if warnOut != nil && scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		warnInsecureHTTP(warnOut, norm)
+	}
+	return norm, nil
+}
+
+// NormalizeServerURL trims whitespace and trailing slashes, validates http/https scheme,
+// rejects userinfo/query/fragment, and warns on stderr for plaintext HTTP to non-loopback hosts.
+func NormalizeServerURL(raw string) (string, error) {
+	return normalizeServerURL(raw, insecureHTTPWarnWriter)
 }
 
 // LoadConfig reads the config file (if present) and applies OX40_URL / OX40_TOKEN
@@ -94,7 +144,7 @@ func LoadConfig(path string, getenv func(string) string) (Config, error) {
 
 // SaveConfig atomically writes cfg to path with 0700 directory and 0600 file permissions.
 func SaveConfig(path string, cfg Config) error {
-	normURL, err := NormalizeServerURL(cfg.URL)
+	normURL, err := normalizeServerURL(cfg.URL, nil)
 	if err != nil {
 		return err
 	}

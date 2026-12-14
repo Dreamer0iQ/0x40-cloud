@@ -336,16 +336,35 @@ func isPrivateOrLoopbackRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	// Check both Gin's ClientIP (respects trusted proxies) and raw RemoteAddr if present.
+
+	// Strictly verify the direct TCP peer RemoteAddr first (fail closed if missing)
+	// so spoofed X-Forwarded-For / X-Real-IP headers from public peers can never bypass this check.
+	remote := strings.TrimSpace(c.Request.RemoteAddr)
+	if remote == "" {
+		return false
+	}
+	host := remote
+	if h, _, err := net.SplitHostPort(remote); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if !isLoopbackOrRFC1918(host) {
+		return false
+	}
+
+	// Also reject requests forwarded from a public client through a private/loopback proxy.
 	if !isLoopbackOrRFC1918(c.ClientIP()) {
 		return false
 	}
-	if remote := strings.TrimSpace(c.Request.RemoteAddr); remote != "" {
-		host, _, err := net.SplitHostPort(remote)
-		if err != nil {
-			host = remote
+	if xff := strings.TrimSpace(c.GetHeader("X-Forwarded-For")); xff != "" {
+		for _, part := range strings.Split(xff, ",") {
+			if !isLoopbackOrRFC1918(strings.Trim(strings.TrimSpace(part), "[]")) {
+				return false
+			}
 		}
-		if !isLoopbackOrRFC1918(host) {
+	}
+	if xri := strings.TrimSpace(c.GetHeader("X-Real-IP")); xri != "" {
+		if !isLoopbackOrRFC1918(strings.Trim(xri, "[]")) {
 			return false
 		}
 	}

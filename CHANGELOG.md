@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.2] - 2026-12-14
+
+Comprehensive security hardening release closing all 23 High findings (`SEC-01`–`SEC-23`) and high-impact Medium/Low items from the independent multi-agent security audit across backend, frontend, CLI, Management TUI, containers, installer, and CI/CD.
+
+### Security
+- **Eliminated Same-Origin `blob:` Preview XSS & Shell Injection (`SEC-01`, `SEC-02`, `SEC-24`, `SEC-44`, `SEC-45`)**:
+  - Replaced MIME blacklist fallback in `DetectSafeMimeType` with a strict passive MIME allowlist neutralizing XML/SVG/HTML types even on `*.pdf.0x40enc` and XML-bodied `.pdf` uploads; stripped shell metacharacters from Drop-Box filenames.
+  - Required `%PDF-` magic bytes, forced `application/pdf`, and sandboxed PDF iframes in `PQDecryptModal.tsx` and `DownloadPage.tsx`; migrated non-E2EE PDF previews in `filePreview.tsx` to `fetch`+`Blob` so `X-Frame-Options: DENY` and `frame-ancestors 'none'` remain intact; replaced the DOCX sanitizer with lazy-loaded `DOMPurify` + CSS breakout stripping + ZIP uncompressed size caps; hardened Markdown link/image rendering.
+  - Added POSIX single-quote escaping (`posixShellQuote`) across all copyable CLI snippets in `PQDecryptModal.tsx`, `FileInspector.tsx`, `Settings.tsx`, and `cli/commands.go`.
+  - Added full SPA CSP, `X-Frame-Options: DENY`, and `Permissions-Policy` to every `location` block of standalone `frontend/vite-project/nginx.conf`, and aligned `security_headers.go` (`payment=(), usb=()`).
+- **Atomic OIDC Schema, Passkey/MFA, ForwardAuth & User Deletion Fixes (`SEC-05`, `SEC-06`, `SEC-07`, `SEC-23`, `SEC-26`, `SEC-30`–`SEC-33`, `SEC-64`–`SEC-67`)**:
+  - Added explicit `gorm:"column:oidc_issuer"` / `gorm:"column:oidc_subject"` tags with idempotent startup rename migration from legacy `o_id_c_issuer` / `o_id_c_subject` columns (`SEC-23`), atomically shipped with blocking OIDC email auto-linking onto Passkey-only / TOTP / admin accounts and checking `IsActive` before mutation (`SEC-06`), plus switching `OIDC_AUTO_REGISTER` default to `false` (`SEC-07`).
+  - Made `AdminService.DeleteUser` delete `PasskeyCredential`, files, versions, shares, tokens, sessions, and `User` in one atomic DB transaction before post-commit storage deletion (`SEC-05`), and added transactional last-admin guards + persistent `setup_completed` lock.
+  - Fixed login password >1024-byte timing side-channel (`SEC-26`), added context-aware Argon2id semaphore, atomic CAS 2FA backup-code consumption + Redis Lua lockouts (`SEC-30`), deterministic HMAC dummy Passkey IDs + post-crypto `IsActive` check + current-ceremony `HasUserVerified()` + mandatory ceremony cookie (`SEC-31`, `SEC-32`, `SEC-64`), ForwardAuth `0.0.0.0/0` / admin email-fallback blocks (`SEC-33`), `Referer` CSRF fallback (`SEC-65`), and `authLimiter` on `/logout` & `/change-password` (`SEC-66`).
+- **Audit Chain Durability, Encrypted Notification Secrets & SSRF Expansion (`SEC-27`, `SEC-28`, `SEC-29`)**:
+  - Persisted historical `audit-chain-v1` keys across `ENCRYPTION_KEY` rotations, added `pg_advisory_xact_lock` on Postgres `AppendChained`, switched `VerifyChain()` to lock-free 1,000-row streaming batches, wired audit hooks across Share/DropBox/PQ/Janitor/Notification settings with real actor IP, and removed the legacy server-side `POST /api/admin/crypto/pq-recovery/generate` route.
+  - Encrypted `notify_webhook_secret` and `notify_telegram_bot_token` at rest in `system_settings` via `HKDF("settings-secret-v1")` AES-256-GCM with rotation support; expanded SSRF blocklist (NAT64, 6to4, Teredo, `198.18.0.0/15`, `240.0.0.0/4`, doc ranges) and reused a single SSRF-safe `*http.Client`.
+- **Container Root-LPE Elimination, Entrypoints, `install.sh` & AIO Perimeter (`SEC-03`, `SEC-04`, `SEC-08`, `SEC-25`, `SEC-48`, `SEC-54`, `SEC-55`, `SEC-57`, `SEC-58`)**:
+  - Kept `/app`, binaries, and entrypoint scripts owned by `root:root` (`0755`/`0555`) in `Dockerfile.aio` and `backend/Dockerfile`, restricting `chown appuser` strictly to writable data paths.
+  - Hardened `entrypoint.sh` & `entrypoint-aio.sh`: canonical `[1, 65534]` `PUID`/`PGID` validation (rejecting `0`, `00`, leading zeros), symlink checks (`[ ! -L ]` + `chown -Rh`), fail-closed Phase 2 `id -u`/`id -g != 0` check, `umask 077` + `chmod 600` on SQLite files, and separate secret tracking so external `ENCRYPTION_KEY` is never written to `/data/.0x40-secrets.env`.
+  - Bound `docker-compose.aio.yml` to `127.0.0.1:8080` by default, introduced dedicated `GIN_TRUSTED_PROXIES` (loopback default, Caddy bridge in `docker-compose.yml`), moved Redis password out of `--requirepass` argv into `0600` config, removed `build:` from AIO Compose, and added `no-new-privileges` / `cap_drop` / frontend `HEALTHCHECK` / root & `management/` `.dockerignore`.
+  - Hardened `install.sh` with `printf '%q'` wrapper escaping, strict `DOMAIN` / `api.ipify.org` validation, atomic `mktemp` `0600` `.env` writes, removal of secret prefix logging, and `PUID:PGID`-aware `chown -Rh`.
+- **Storage, Upload, WebDAV, CoW Versioning, Drop-Box/ZK & Folder Share Safety (`SEC-10`–`SEC-16`, `SEC-34`–`SEC-42`, `SEC-59`)**:
+  - Wrapped `POST /api/files/upload` and all 27 JSON endpoints in `http.MaxBytesReader`, added per-user quota reservations & concurrent session caps (16/user), bounded WebDAV XML (`256 KiB`), `LOCK` decorator (256/user, 4 KiB owner, max 1h TTL), `Depth: infinity` `403`, per-user WebDAV rate limiter, and fail-closed bounded auth limiter.
+  - Bounded adaptive Zstd buffering to 4 non-blocking slots with O(1) streaming fallback + `clear()` (`SEC-13`); replaced `ThumbnailService` worker count with a `256 MiB` byte-weighted semaphore accounting for `ColorModel` + `ApproxBiLinear` >16 MP (`SEC-14`).
+  - Made Drop-Box `upload_token` strictly single-use, added partial `UNIQUE` index on `shared_files(zk_object_key)`, required `Flags == 0 && ExtHeaderLen == 0` on ZK shares, and billed `MAX(size, encrypted_size)` across quotas (`SEC-15`, `SEC-36`, `SEC-60`).
+  - Serialized `DeleteFileVersion`, `DeleteFilePermanently`, and non-versioned text updates under `lockFileVersion` with transactional `RowsAffected == 1` (`SEC-16`); revoked matching folder shares on `DeleteFolder` / `BatchAction("delete")` / `EmptyTrash` (`SEC-59`); disabled `/preview` when download limits are set (`SEC-34`); withheld locked share/Drop-Box metadata before unlock (`SEC-38`); purged expired ZK shares in Janitor (`SEC-39`); fixed glibc PostgreSQL `COLLATE "C"` folder prefix queries & `drop_boxes.folder_path` updates (`SEC-41`); upgraded `0x40-migrate` to SHA-256 verification and two-pass `--delete-source` (`SEC-42`), and migrated `LocalBackend` to `os.OpenRoot`.
+- **Go CLI (`0x40` v2.6.2) & Management TUI (`SEC-09`, `SEC-17`–`SEC-22`, `SEC-49`–`SEC-53`, `SEC-72`, `SEC-73`)**:
+  - Ported `minChunkSize = 4096` and Zstd decompression bomb limits (`64 MiB` window, 100×/4 GiB cap) into `cli/stream_decrypt.go`.
+  - Fixed `sync`/`bisync` symlink `localDir` (`EvalSymlinks`), `ServerURL` state binding, `os.OpenRoot` confinement, `.0x40ignore` sync exclusion, kernel `flock`/`LockFileEx` locking, strict `CheckRedirect` preventing Bearer PAT leaks, atomic `0600` `cmdGet`, `0600`/`0700` umask-safe output permissions, response/read caps, `--password-stdin` + TTY echo masking, and ANSI output sanitization.
+  - Replaced `godotenv.Overload` in Management TUI with a Compose-accurate local `.env` parser + minimal `cleanComposeEnv()`, blocked double `ENCRYPTION_KEY` rotation while `ENCRYPTION_KEY_PREVIOUS` is set (atomic dual-key rewrite + `0600` `.env.bak`), validated `DOMAIN`/IP, checked all `updateEnv` errors, and fully redacted `maskSecret`.
+- **Toolchain, Supply Chain & Frontend Hygiene (`SEC-43`, `SEC-46`, `SEC-47`, `SEC-56`, `SEC-69`–`SEC-71`, `SEC-74`, `SEC-75`)**:
+  - Upgraded `backend/go.mod`, `cli/go.mod`, and `management/go.mod` to **`go 1.26.12`** (closing 46 Go `1.26.0` stdlib advisories in binary builds), rebuilt `0x40-crypto.wasm` reproducibly with `-buildvcs=false -buildid=`, updated `minimatch` devDeps (`npm audit` = 0 vulnerabilities across prod + dev), added `persist-credentials: false` across workflows, pinned `govulncheck@v1.11.0`, added `.github/dependabot.yml`, cleared `#key=` & `AuthContext` on 401, validated `og:url` against `ALLOWED_ORIGINS`, and synced `.env.example`, `SECURITY.md`, and `CONTRIBUTING.md`.
+
+---
+
 ## [2.6.1] - 2026-12-14
 
 Security, reliability, performance, supply-chain, CI/CD, CLI, Management TUI, and documentation hardening release addressing independent audit findings across backend, frontend, and operations.
@@ -279,7 +315,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.1...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.2...HEAD
+[2.6.2]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.4.0...v2.5.0

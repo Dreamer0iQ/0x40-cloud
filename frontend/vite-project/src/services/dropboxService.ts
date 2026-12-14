@@ -34,20 +34,22 @@ export interface CreateDropBoxRequest {
 
 export interface PublicDropBoxInfo {
     token: string;
-    title: string;
-    description: string;
+    title?: string;
+    description?: string;
     has_password: boolean;
     locked: boolean;
+    instance_name?: string;
+    instance_tagline?: string;
     is_pq_encrypted?: boolean;
     pq_public_key?: string;
     pq_fingerprint?: string;
-    max_file_size: number;
-    max_total_size: number;
-    remaining_bytes: number;
-    max_files: number;
-    upload_count: number;
+    max_file_size?: number;
+    max_total_size?: number;
+    remaining_bytes?: number;
+    max_files?: number;
+    upload_count?: number;
     expires_at?: string | null;
-    created_at: string;
+    created_at?: string;
 }
 
 export interface DropBoxPreEncryptedInitResponse {

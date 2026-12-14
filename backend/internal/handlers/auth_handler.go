@@ -144,6 +144,13 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 }
 
 func (h *AuthHandler) Logout(c *gin.Context) {
+	// SEC-66: When an explicit Bearer PAT header is supplied, ignore any auth_token browser
+	// cookie so a PAT client cannot revoke or clear an unrelated interactive browser session.
+	if hasPATBearerHeader(c) {
+		c.JSON(http.StatusOK, gin.H{"message": "logged out successfully"})
+		return
+	}
+
 	if sessionID, ok := getContextSessionID(c); ok && sessionID != uuid.Nil {
 		_ = h.authService.Logout(c.Request.Context(), sessionID)
 	} else if token := extractBearerOrCookieToken(c); token != "" {
@@ -315,7 +322,7 @@ func (h *AuthHandler) Verify2FA(c *gin.Context) {
 		return
 	}
 
-	backupCodes, err := h.authService.VerifyAndEnable2FA(userID, req.Code)
+	backupCodes, err := h.authService.VerifyAndEnable2FAWithContext(c.Request.Context(), userID, req.Code)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrTooMany2FAAttempts):
@@ -351,7 +358,7 @@ func (h *AuthHandler) Disable2FA(c *gin.Context) {
 		return
 	}
 
-	if err := h.authService.Disable2FA(userID, req.Password, req.Code); err != nil {
+	if err := h.authService.Disable2FAWithContext(c.Request.Context(), userID, req.Password, req.Code); err != nil {
 		switch {
 		case errors.Is(err, services.ErrTooMany2FAAttempts):
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
@@ -420,7 +427,22 @@ func getContextSessionID(c *gin.Context) (uuid.UUID, bool) {
 	return id, ok && id != uuid.Nil
 }
 
+func hasPATBearerHeader(c *gin.Context) bool {
+	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+	if authHeader == "" {
+		return false
+	}
+	parts := strings.SplitN(authHeader, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(parts[1]), models.PATRawPrefix)
+}
+
 func extractBearerOrCookieToken(c *gin.Context) string {
+	if hasPATBearerHeader(c) {
+		return ""
+	}
 	if cookieToken, err := c.Cookie("auth_token"); err == nil && strings.TrimSpace(cookieToken) != "" {
 		return strings.TrimSpace(cookieToken)
 	}

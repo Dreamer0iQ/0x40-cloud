@@ -19,7 +19,9 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return {
       hasError: true,
-      errorMessage: error?.message || 'Unexpected rendering error',
+      errorMessage: import.meta.env.DEV
+        ? error?.message || 'Unexpected rendering error'
+        : '',
     };
   }
 
@@ -52,7 +54,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
             <p className={styles.description}>
               An unexpected interface error occurred. Your files and session are safe — retry the view or reload the page.
             </p>
-            {this.state.errorMessage && (
+            {import.meta.env.DEV && this.state.errorMessage && (
               <pre className={styles.detail}>{this.state.errorMessage}</pre>
             )}
             <div className={styles.actions}>

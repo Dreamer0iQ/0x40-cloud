@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -60,7 +61,9 @@ func writeDropBoxError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrInvalidInput):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// SEC-68: Log internal error server-side and never leak raw details to clients.
+		log.Printf("Internal dropbox service error (%s %s): %v", c.Request.Method, c.FullPath(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 	}
 }
 
@@ -77,7 +80,7 @@ func (h *DropBoxHandler) CreateDropBox(c *gin.Context) {
 		return
 	}
 
-	box, err := h.service.CreateDropBox(userID, req)
+	box, err := h.service.CreateDropBoxWithContext(auditContext(c, userID), userID, req)
 	if err != nil {
 		writeDropBoxError(c, err)
 		return
@@ -127,7 +130,7 @@ func (h *DropBoxHandler) DeleteDropBox(c *gin.Context) {
 	}
 
 	token := c.Param("token")
-	if err := h.service.DeleteDropBox(userID, token); err != nil {
+	if err := h.service.DeleteDropBoxWithContext(auditContext(c, userID), userID, token); err != nil {
 		writeDropBoxError(c, err)
 		return
 	}
@@ -136,7 +139,8 @@ func (h *DropBoxHandler) DeleteDropBox(c *gin.Context) {
 }
 
 // GetPublicDropBox returns safe public metadata for an active drop-box without leaking
-// owner details, password hashes, or destination folder paths.
+// owner details, password hashes, or destination folder paths. When locked == true, returns
+// ONLY minimal lock state without leaking title, description, PQ key, or quotas (SEC-38).
 func (h *DropBoxHandler) GetPublicDropBox(c *gin.Context) {
 	token := c.Param("token")
 	unlocked := h.isDropBoxUnlocked(c, token)
@@ -144,6 +148,15 @@ func (h *DropBoxHandler) GetPublicDropBox(c *gin.Context) {
 	info, err := h.service.GetPublicDropBoxInfo(token, unlocked)
 	if err != nil {
 		writeDropBoxError(c, err)
+		return
+	}
+
+	if info.Locked {
+		c.JSON(http.StatusOK, gin.H{
+			"token":        info.Token,
+			"has_password": true,
+			"locked":       true,
+		})
 		return
 	}
 

@@ -238,4 +238,40 @@ func TestMetrics_AccessControl(t *testing.T) {
 			t.Fatalf("valid token: expected 200, got %d", w3.Code)
 		}
 	})
+
+	t.Run("rejects spoofed X-Forwarded-For, proxied public clients, and empty RemoteAddr", func(t *testing.T) {
+		col := NewCollector(nil)
+		r := gin.New()
+		r.GET("/metrics", col.Handler(""))
+
+		// Public peer spoofing X-Forwarded-For: 127.0.0.1 -> 403.
+		reqSpoof := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		reqSpoof.RemoteAddr = "203.0.113.9:1234"
+		reqSpoof.Header.Set("X-Forwarded-For", "127.0.0.1")
+		reqSpoof.Header.Set("X-Real-IP", "127.0.0.1")
+		wSpoof := httptest.NewRecorder()
+		r.ServeHTTP(wSpoof, reqSpoof)
+		if wSpoof.Code != http.StatusForbidden {
+			t.Fatalf("public RemoteAddr with spoofed XFF: expected 403, got %d", wSpoof.Code)
+		}
+
+		// Private proxy forwarding a public internet client -> 403.
+		reqProxied := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		reqProxied.RemoteAddr = "127.0.0.1:1234"
+		reqProxied.Header.Set("X-Forwarded-For", "198.51.100.42")
+		wProxied := httptest.NewRecorder()
+		r.ServeHTTP(wProxied, reqProxied)
+		if wProxied.Code != http.StatusForbidden {
+			t.Fatalf("loopback RemoteAddr forwarding public XFF: expected 403, got %d", wProxied.Code)
+		}
+
+		// Empty RemoteAddr must fail closed -> 403.
+		reqEmpty := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		reqEmpty.RemoteAddr = ""
+		wEmpty := httptest.NewRecorder()
+		r.ServeHTTP(wEmpty, reqEmpty)
+		if wEmpty.Code != http.StatusForbidden {
+			t.Fatalf("empty RemoteAddr: expected 403, got %d", wEmpty.Code)
+		}
+	})
 }

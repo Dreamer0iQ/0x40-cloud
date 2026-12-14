@@ -214,6 +214,30 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 	if wUserAudit.Code != http.StatusOK {
 		t.Fatalf("GET /api/auth/audit: status=%d", wUserAudit.Code)
 	}
+
+	// 7. SEC-67: Even if all users are deleted later, setup_completed keeps /api/setup/status
+	// and /api/setup/init permanently locked (409 Conflict).
+	if AppVersion != "2.6.2" {
+		t.Fatalf("AppVersion = %q, want 2.6.2", AppVersion)
+	}
+	if err := db.Unscoped().Where("1 = 1").Delete(&models.User{}).Error; err != nil {
+		t.Fatalf("delete all users: %v", err)
+	}
+	wStatusAfterDelete := httptest.NewRecorder()
+	r.ServeHTTP(wStatusAfterDelete, httptest.NewRequest(http.MethodGet, "/api/setup/status", nil))
+	var statusDeleted map[string]any
+	_ = json.Unmarshal(wStatusAfterDelete.Body.Bytes(), &statusDeleted)
+	if statusDeleted["needs_setup"] != false {
+		t.Fatalf("expected needs_setup=false after deleting users once setup completed, got %+v", statusDeleted)
+	}
+
+	reqReinit := httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewReader(initBody))
+	reqReinit.Header.Set("Content-Type", "application/json")
+	wReinit := httptest.NewRecorder()
+	r.ServeHTTP(wReinit, reqReinit)
+	if wReinit.Code != http.StatusConflict {
+		t.Fatalf("POST /api/setup/init after user deletion: expected 409 Conflict, got %d (%s)", wReinit.Code, wReinit.Body.String())
+	}
 }
 
 func TestHealthHandler_HealthAndReadyz(t *testing.T) {

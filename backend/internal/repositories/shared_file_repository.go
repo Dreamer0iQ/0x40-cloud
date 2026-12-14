@@ -13,11 +13,38 @@ type SharedFileRepository struct {
 }
 
 func NewSharedFileRepository(db *gorm.DB) *SharedFileRepository {
-	return &SharedFileRepository{db: db}
+	repo := &SharedFileRepository{db: db}
+	if db != nil && db.Dialector != nil && db.Migrator().HasTable(&models.SharedFile{}) {
+		_ = repo.EnsureIndexes()
+	}
+	return repo
+}
+
+// EnsureIndexes idempotently creates the partial unique index on non-empty zk_object_key
+// across both SQLite and PostgreSQL so two ZK shares can never alias the same object (SEC-15).
+func (r *SharedFileRepository) EnsureIndexes() error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.Exec(
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_shared_files_zk_object_key ON shared_files (zk_object_key) WHERE zk_object_key != ''`,
+	).Error
 }
 
 func (r *SharedFileRepository) Create(share *models.SharedFile) error {
-	if err := r.db.Create(share).Error; err != nil {
+	wantAllowPreview := share.AllowPreview
+	if err := r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(share).Error; err != nil {
+			return err
+		}
+		if !wantAllowPreview {
+			if err := tx.Model(&models.SharedFile{}).Where("id = ?", share.ID).Update("allow_preview", false).Error; err != nil {
+				return err
+			}
+			share.AllowPreview = false
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	share.HasPassword = share.PasswordHash != ""
@@ -85,4 +112,65 @@ func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error)
 // DeleteIfBurnAfterRead permanently deletes a share record if it is configured as burn_after_read.
 func (r *SharedFileRepository) DeleteIfBurnAfterRead(token string) error {
 	return r.db.Where("token = ? AND burn_after_read = true", token).Delete(&models.SharedFile{}).Error
+}
+
+// FindExpiredOrExhaustedShares returns all shares that have passed expires_at or reached their download limit.
+func (r *SharedFileRepository) FindExpiredOrExhaustedShares(now time.Time) ([]models.SharedFile, error) {
+	var shares []models.SharedFile
+	err := r.db.Where(
+		`(expires_at IS NOT NULL AND expires_at <= ?) OR ("limit" IS NOT NULL AND downloads >= "limit")`,
+		now,
+	).Find(&shares).Error
+	return shares, err
+}
+
+// DeleteExpiredOrExhaustedZKShares atomically removes expired or download-exhausted shares
+// (both regular and ZK shares) in a transaction and returns the deleted row count along with
+// all non-empty ZK object keys to be purged from physical storage post-commit (SEC-39).
+func (r *SharedFileRepository) DeleteExpiredOrExhaustedZKShares(now time.Time) (int64, []string, error) {
+	var (
+		deletedCount int64
+		zkKeys       []string
+	)
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var expired []models.SharedFile
+		if err := tx.Where(
+			`(expires_at IS NOT NULL AND expires_at <= ?) OR ("limit" IS NOT NULL AND downloads >= "limit")`,
+			now,
+		).Find(&expired).Error; err != nil {
+			return err
+		}
+		if len(expired) == 0 {
+			return nil
+		}
+
+		ids := make([]uint, 0, len(expired))
+		seenKeys := make(map[string]struct{})
+		for _, sh := range expired {
+			ids = append(ids, sh.ID)
+			if sh.IsZK && sh.ZKObjectKey != "" {
+				if _, exists := seenKeys[sh.ZKObjectKey]; !exists {
+					seenKeys[sh.ZKObjectKey] = struct{}{}
+					zkKeys = append(zkKeys, sh.ZKObjectKey)
+				}
+			}
+		}
+
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			res := tx.Where("id IN ?", ids[start:end]).Delete(&models.SharedFile{})
+			if res.Error != nil {
+				return res.Error
+			}
+			deletedCount += res.RowsAffected
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
+	}
+	return deletedCount, zkKeys, nil
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -91,6 +93,22 @@ func (m *memAuthUserStore) Update(user *models.User) error {
 	m.users[cp.ID] = &cp
 	m.updateHistory = append(m.updateHistory, cp)
 	return nil
+}
+
+func (m *memAuthUserStore) CompareAndSwapBackupCodes(userID uint, expectedBackupCodes, newBackupCodes string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateCalls++
+	if m.failOnUpdateN > 0 && m.updateCalls == m.failOnUpdateN {
+		return false, errors.New("injected db write failure")
+	}
+	u, ok := m.users[userID]
+	if !ok || u.BackupCodes != expectedBackupCodes {
+		return false, nil
+	}
+	u.BackupCodes = newBackupCodes
+	m.updateHistory = append(m.updateHistory, *u)
+	return true, nil
 }
 
 func TestDisable2FA_ConsumesBackupCodeAndRateLimits(t *testing.T) {
@@ -542,10 +560,12 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 	if err != nil {
 		t.Fatalf("ValidateSessionToken: %v", err)
 	}
-	if err := authSvc.ChangePassword(ctx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+	falseVal := false
+	actorCtx := WithAuditActor(ctx, AuditActor{UserID: user.ID, Username: user.Username, IP: "203.0.113.88"})
+	if err := authSvc.ChangePassword(actorCtx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
 		CurrentPassword:     "StartPass!123",
 		NewPassword:         "RotatedPass!789",
-		RevokeOtherSessions: false,
+		RevokeOtherSessions: &falseVal,
 	}); err != nil {
 		t.Fatalf("ChangePassword: %v", err)
 	}
@@ -553,26 +573,45 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 		t.Fatalf("expected auth.password.change audit event")
 	}
 
-	if err := authSvc.Disable2FA(user.ID, "RotatedPass!789", backupCodes[0]); err != nil {
-		t.Fatalf("Disable2FA: %v", err)
+	if err := authSvc.Disable2FAWithContext(actorCtx, user.ID, "RotatedPass!789", backupCodes[0]); err != nil {
+		t.Fatalf("Disable2FAWithContext: %v", err)
 	}
 	if !audit.hasAction("auth.2fa.disable") {
 		t.Fatalf("expected auth.2fa.disable audit event")
 	}
 
-	// 5. TokenService emits token.create & token.revoke.
-	createdTok, _, err := tokenSvc.CreateToken(user.ID, models.CreateAPITokenRequest{
+	// 5. TokenService emits token.create & token.revoke with actor IP from context (SEC-28).
+	createdTok, _, err := tokenSvc.CreateTokenWithContext(actorCtx, user.ID, models.CreateAPITokenRequest{
 		Name:   "ci-bot",
 		Scopes: []string{models.ScopeFilesRead},
 	})
 	if err != nil {
-		t.Fatalf("CreateToken: %v", err)
+		t.Fatalf("CreateTokenWithContext: %v", err)
 	}
-	if err := tokenSvc.RevokeToken(user.ID, createdTok.ID); err != nil {
-		t.Fatalf("RevokeToken: %v", err)
+	if err := tokenSvc.RevokeTokenWithContext(actorCtx, user.ID, createdTok.ID); err != nil {
+		t.Fatalf("RevokeTokenWithContext: %v", err)
 	}
 	if !audit.hasAction("token.create") || !audit.hasAction("token.revoke") {
 		t.Fatalf("expected token.create and token.revoke audit events")
+	}
+	audit.mu.Lock()
+	var sawChangePassIP, sawDisable2FAIP, sawTokenCreateIP, sawTokenRevokeIP bool
+	for _, ev := range audit.events {
+		switch ev.Action {
+		case "auth.password.change":
+			sawChangePassIP = ev.IP == "203.0.113.88"
+		case "auth.2fa.disable":
+			sawDisable2FAIP = ev.IP == "203.0.113.88"
+		case "token.create":
+			sawTokenCreateIP = ev.IP == "203.0.113.88"
+		case "token.revoke":
+			sawTokenRevokeIP = ev.IP == "203.0.113.88"
+		}
+	}
+	audit.mu.Unlock()
+	if !sawChangePassIP || !sawDisable2FAIP || !sawTokenCreateIP || !sawTokenRevokeIP {
+		t.Fatalf("expected audit IP 203.0.113.88 on password/2fa/token events, got change=%v disable=%v create=%v revoke=%v",
+			sawChangePassIP, sawDisable2FAIP, sawTokenCreateIP, sawTokenRevokeIP)
 	}
 
 	// 6. CryptoService emits admin.kek.rotate on KEK rotation.
@@ -597,5 +636,158 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 	}
 	if !audit.hasAction("admin.kek.rotate") {
 		t.Fatalf("expected admin.kek.rotate audit event")
+	}
+}
+
+func TestAuthService_Sec26OversizedPasswordSec30AtomicBackupCASAndSec66Defaults(t *testing.T) {
+	ctx := context.Background()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	masterKey := makeTestMasterKey(0x99)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "sec26-sec30-sec66-auth-test-secret-32-bytes!",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: masterKey,
+		},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+
+	pwHash, err := appcrypto.HashPassword("ValidPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "eve",
+		Email:    "eve@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("userRepo.Create: %v", err)
+	}
+
+	// 1. SEC-26: >1024-byte password rejects uniformly BEFORE DB/Argon2id for both existing and nonexistent users.
+	hugePass := strings.Repeat("A", appcrypto.MaxPasswordBytes+1)
+	startExisting := time.Now()
+	_, errExisting := authSvc.Login(ctx, &models.LoginRequest{Email: user.Email, Password: hugePass}, "UA", "127.0.0.1")
+	elapsedExisting := time.Since(startExisting)
+
+	startMissing := time.Now()
+	_, errMissing := authSvc.Login(ctx, &models.LoginRequest{Email: "nobody@example.com", Password: hugePass}, "UA", "127.0.0.1")
+	elapsedMissing := time.Since(startMissing)
+
+	if !errors.Is(errExisting, ErrInvalidCredentials) || !errors.Is(errMissing, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for oversized passwords, got existing=%v missing=%v", errExisting, errMissing)
+	}
+	// Both must be sub-50ms (no Argon2id ran for either path!).
+	if elapsedExisting > 50*time.Millisecond || elapsedMissing > 50*time.Millisecond {
+		t.Fatalf("oversized password ran slow hash: existing=%v missing=%v", elapsedExisting, elapsedMissing)
+	}
+
+	// 2. SEC-66: ChangePassword with omitted RevokeOtherSessions (nil) defaults to revoking other sessions!
+	_, tok1, err := authSvc.IssueSessionForUser(user, "Session1", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(#1): %v", err)
+	}
+	_, tok2, err := authSvc.IssueSessionForUser(user, "Session2", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(#2): %v", err)
+	}
+	c1, _ := authSvc.ValidateSessionToken(ctx, tok1)
+	if err := authSvc.ChangePassword(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "ValidPass!2026",
+		NewPassword:     "NewValidPass!2026",
+		// RevokeOtherSessions intentionally nil -> must default to true!
+	}); err != nil {
+		t.Fatalf("ChangePassword(default revoke): %v", err)
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, tok1); err != nil {
+		t.Fatalf("current session must remain active, got %v", err)
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, tok2); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("other session must be revoked when RevokeOtherSessions is omitted, got %v", err)
+	}
+
+	// 3. SEC-30: Concurrent parallel login attempts using the SAME one-time backup code
+	// across distinct 2FA challenges MUST allow strictly ONE login to succeed!
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	totpCode, _ := totp.GenerateCode(secret, time.Now())
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, totpCode)
+	if err != nil {
+		t.Fatalf("VerifyAndEnable2FA: %v", err)
+	}
+
+	const parallel = 8
+	challenges := make([]string, parallel)
+	for i := 0; i < parallel; i++ {
+		chResp, err := authSvc.Login(ctx, &models.LoginRequest{
+			Email:    user.Email,
+			Password: "NewValidPass!2026",
+		}, "RaceUA", "10.0.0.9")
+		if err != nil || !chResp.Requires2FA {
+			t.Fatalf("Login(challenge %d): resp=%+v err=%v", i, chResp, err)
+		}
+		challenges[i] = chResp.ChallengeToken
+	}
+
+	startCh := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		successes int
+	)
+	for i := 0; i < parallel; i++ {
+		wg.Add(1)
+		go func(ch string) {
+			defer wg.Done()
+			<-startCh
+			resp, err := authSvc.CompleteLogin2FA(ctx, ch, backupCodes[0], "RaceUA", "10.0.0.9")
+			if err == nil && resp != nil && resp.Token != "" {
+				mu.Lock()
+				successes++
+				mu.Unlock()
+			}
+		}(challenges[i])
+	}
+	close(startCh)
+	wg.Wait()
+
+	if successes != 1 {
+		t.Fatalf("concurrent backup code double-spend: expected strictly 1 success, got %d", successes)
+	}
+
+	// 4. SEC-30: localAttempts map is strictly bounded and evicts expired/oldest entries.
+	origLimit := localAuthMapLimit
+	localAuthMapLimit = 32
+	defer func() { localAuthMapLimit = origLimit }()
+
+	for i := 0; i < 100; i++ {
+		_ = authSvc.record2FAFailureWithTTL(ctx, fmt.Sprintf("spray-scope-%d", i), time.Minute)
+	}
+	authSvc.attemptsMu.Lock()
+	gotLen := len(authSvc.localAttempts)
+	authSvc.attemptsMu.Unlock()
+	if gotLen > 32 {
+		t.Fatalf("localAttempts exceeded configured bound 32: got %d", gotLen)
 	}
 }

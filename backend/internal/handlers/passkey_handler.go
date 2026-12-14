@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -45,22 +46,40 @@ func NewPasskeyHandler(
 func writePasskeyError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrPasskeyDisabled):
-		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		c.JSON(http.StatusForbidden, gin.H{"error": services.ErrPasskeyDisabled.Error()})
 	case errors.Is(err, services.ErrPasskeyNotFound),
 		errors.Is(err, services.ErrUserNotFound),
 		errors.Is(err, services.ErrPasskeyNoCredentials):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrPasskeyAlreadyRegistered):
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		c.JSON(http.StatusConflict, gin.H{"error": services.ErrPasskeyAlreadyRegistered.Error()})
 	case errors.Is(err, services.ErrAccountDeactivated):
-		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrPasskeyCeremonyInvalid),
-		errors.Is(err, services.ErrPasskeyVerifyFailed),
-		errors.Is(err, services.ErrPasskeyCloneDetected):
-		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+		c.JSON(http.StatusForbidden, gin.H{"error": services.ErrAccountDeactivated.Error()})
+	case errors.Is(err, services.ErrPasskeyCeremonyInvalid):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrPasskeyCeremonyInvalid.Error()})
+	case errors.Is(err, services.ErrPasskeyVerifyFailed):
+		log.Printf("passkey verification failed: %v", err)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrPasskeyVerifyFailed.Error()})
+	case errors.Is(err, services.ErrPasskeyCloneDetected):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrPasskeyCloneDetected.Error()})
 	default:
+		log.Printf("passkey operation error: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "passkey operation failed"})
 	}
+}
+
+// writePasskeyLoginError returns a uniform 401 response for all passkey login failures
+// so attackers cannot distinguish deactivated accounts, missing credentials, clone warnings,
+// or internal go-webauthn parse/verification errors (SEC-31).
+func writePasskeyLoginError(c *gin.Context, err error) {
+	if errors.Is(err, services.ErrPasskeyDisabled) {
+		c.JSON(http.StatusForbidden, gin.H{"error": services.ErrPasskeyDisabled.Error()})
+		return
+	}
+	if err != nil {
+		log.Printf("passkey login failed: %v", err)
+	}
+	c.JSON(http.StatusUnauthorized, gin.H{"error": "passkey authentication failed"})
 }
 
 func requestScheme(c *gin.Context) string {
@@ -252,7 +271,7 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 	assertionBytes, ceremonyID, _, mismatch := unpackPasskeyFinishBody(c, rawBody, passkeyLoginCookieName)
 	h.clearCeremonyCookie(c, passkeyLoginCookieName)
 	if mismatch {
-		writePasskeyError(c, services.ErrPasskeyCeremonyInvalid)
+		writePasskeyLoginError(c, services.ErrPasskeyCeremonyInvalid)
 		return
 	}
 
@@ -264,7 +283,7 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 		c.ClientIP(),
 	)
 	if err != nil {
-		writePasskeyError(c, err)
+		writePasskeyLoginError(c, err)
 		return
 	}
 
@@ -276,10 +295,17 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 
 // unpackPasskeyFinishBody accepts either a wrapped envelope
 // (`{"ceremony_id":"...","name":"...","credential":{...}}`) or a raw WebAuthn
-// PublicKeyCredential JSON object with ceremony_id / name supplied via top-level
-// fields, query params, headers, or the HttpOnly ceremony cookie. When the HttpOnly
-// ceremony cookie is present, any explicitly supplied ceremony_id must match it.
+// PublicKeyCredential JSON object.
+// SEC-64: The HttpOnly ceremony cookie is REQUIRED; any explicitly supplied ceremony_id
+// (body or X-WebAuthn-Ceremony-ID header) must match the cookie in constant time, and
+// URL query-string ceremony_id parameters are never accepted.
 func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) (credJSON []byte, ceremonyID string, name string, cookieMismatch bool) {
+	cookieVal, err := c.Cookie(cookieName)
+	cookieVal = strings.TrimSpace(cookieVal)
+	if err != nil || cookieVal == "" {
+		return nil, "", "", true
+	}
+
 	credJSON = rawBody
 
 	var envelope struct {
@@ -298,19 +324,11 @@ func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) 
 	if ceremonyID == "" {
 		ceremonyID = strings.TrimSpace(c.GetHeader("X-WebAuthn-Ceremony-ID"))
 	}
-	if ceremonyID == "" {
-		ceremonyID = strings.TrimSpace(c.Query("ceremony_id"))
+
+	if ceremonyID != "" && subtle.ConstantTimeCompare([]byte(ceremonyID), []byte(cookieVal)) != 1 {
+		return nil, "", "", true
 	}
-	if cookieVal, err := c.Cookie(cookieName); err == nil {
-		cookieVal = strings.TrimSpace(cookieVal)
-		if cookieVal != "" {
-			if ceremonyID == "" {
-				ceremonyID = cookieVal
-			} else if subtle.ConstantTimeCompare([]byte(ceremonyID), []byte(cookieVal)) != 1 {
-				return nil, "", "", true
-			}
-		}
-	}
+	ceremonyID = cookieVal
 
 	if name == "" {
 		name = strings.TrimSpace(c.GetHeader("X-Passkey-Name"))

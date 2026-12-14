@@ -35,9 +35,17 @@ const (
 	streamKeySize         = 32
 	streamNonceSize       = 12
 	streamWrappedDEKSize  = streamKeySize + GCMTagSize // 48 bytes
+	streamMinChunkSize    = 4 * 1024                   // 4 KiB floor prevents 17x tiny-chunk ciphertext amplification
 	streamMaxChunkSize    = 16 * 1024 * 1024           // 16 MiB safety cap
 	streamHeaderAADPrefix = "0x40-v2-hdr:"
+
+	streamZstdDecompressRatio uint64 = 100
+	streamZstdDecompressCap   int64  = 4 << 30 // 4 GiB hard ceiling
+	streamZstdDecoderMaxWin   uint64 = 64 << 20
 )
+
+// streamZstdDecompressFloor is a package variable so unit tests can exercise the bomb cap quickly.
+var streamZstdDecompressFloor int64 = 128 << 20 // 128 MiB minimum allowance
 
 var (
 	v2StreamMagic = [8]byte{'0', 'X', '4', '0', 'V', '2', 0x00, 0x00}
@@ -49,6 +57,24 @@ var (
 	ErrStreamSizeMismatch      = errors.New("stream: plaintext size mismatch")
 	ErrStreamTrailingData      = errors.New("stream: unexpected trailing data after final chunk")
 )
+
+func maxStreamDecompressedBytes(compressedSize uint64) int64 {
+	floor := streamZstdDecompressFloor
+	if floor <= 0 {
+		floor = 128 << 20
+	}
+	if compressedSize >= uint64(streamZstdDecompressCap)/streamZstdDecompressRatio {
+		return streamZstdDecompressCap
+	}
+	limit := int64(compressedSize * streamZstdDecompressRatio)
+	if limit < floor {
+		return floor
+	}
+	if limit > streamZstdDecompressCap {
+		return streamZstdDecompressCap
+	}
+	return limit
+}
 
 // StreamHeader holds the parsed fields of a 128-byte 0X40V2 stream header.
 type StreamHeader struct {
@@ -243,17 +269,26 @@ func DecryptV2Stream(keks map[uint32][]byte, pqPriv *HybridPrivateKey, objectKey
 
 	if h.Flags&FlagCompressed != 0 {
 		cr := newV2ChunkDecryptReader(h, dekGCM, objectKey, src)
-		zr, err := zstd.NewReader(cr, zstd.WithDecoderConcurrency(1))
+		zr, err := zstd.NewReader(cr,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(streamZstdDecoderMaxWin),
+		)
 		if err != nil {
 			return "", fmt.Errorf("stream: init zstd decoder: %w", err)
 		}
 		defer zr.Close()
 
-		if _, err := io.Copy(io.MultiWriter(dst, hasher), zr); err != nil {
+		maxOut := maxStreamDecompressedBytes(h.PlaintextSize)
+		limited := io.LimitReader(zr, maxOut+1)
+		written, copyErr := io.Copy(io.MultiWriter(dst, hasher), limited)
+		if copyErr != nil {
 			if cr.err != nil {
 				return "", cr.err
 			}
-			return "", fmt.Errorf("stream: zstd decompress: %w", err)
+			return "", fmt.Errorf("stream: zstd decompress: %w", copyErr)
+		}
+		if written > maxOut {
+			return "", fmt.Errorf("%w: decompressed stream exceeds safety limit of %d bytes", ErrStreamSizeMismatch, maxOut)
 		}
 		if cr.err != nil {
 			return "", cr.err
@@ -556,7 +591,7 @@ func parseV2HeaderFields(headerBytes []byte) (*StreamHeader, error) {
 	}
 
 	chunkSize := binary.BigEndian.Uint32(headerBytes[10:14])
-	if chunkSize == 0 || chunkSize > streamMaxChunkSize {
+	if chunkSize < streamMinChunkSize || chunkSize > streamMaxChunkSize {
 		return nil, fmt.Errorf("%w: invalid chunk size %d", ErrStreamInvalidHeader, chunkSize)
 	}
 

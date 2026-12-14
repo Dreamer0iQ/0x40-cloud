@@ -1,10 +1,12 @@
 package crypto
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -107,4 +109,37 @@ func TestDummyVerifyAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestVerifyPasswordOverMaxLengthAndContextCancel(t *testing.T) {
+	// SEC-26: DummyVerifyPassword must return immediately for >MaxPasswordBytes, matching VerifyPassword.
+	longPW := strings.Repeat("Z", MaxPasswordBytes+1)
+	start := time.Now()
+	DummyVerifyPassword(longPW)
+	if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+		t.Fatalf("DummyVerifyPassword(>MaxPasswordBytes) took %v; expected immediate return without Argon2id", elapsed)
+	}
+
+	// SEC-63: VerifyPasswordContext must respect ctx.Done() while waiting on the Argon2id semaphore.
+	hash, err := HashPassword("valid-secret")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+
+	for i := 0; i < maxConcurrentArgon2; i++ {
+		argon2Sem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < maxConcurrentArgon2; i++ {
+			<-argon2Sem
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+
+	ok, _, err := VerifyPasswordContext(ctx, hash, "valid-secret")
+	if ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("VerifyPasswordContext with saturated semaphore: ok=%v err=%v, want false/context.DeadlineExceeded", ok, err)
+	}
 }

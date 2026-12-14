@@ -1,6 +1,6 @@
-# Security Policy — 0x40 Cloud v2 (`v2.6.1`)
+# Security Policy — 0x40 Cloud v2 (`v2.6.2`)
 
-Security is a foundational design goal of **0x40 Cloud v2**. This document describes the frozen `0X40V2` cryptographic format (including adaptive Zstd `FlagCompressed`), `HKDF-SHA256` key separation, honest post-quantum and browser WebAssembly threat models, authentication (Argon2id, TOTP, OIDC, ForwardAuth, WebAuthn Passkeys), hash-chained audit logging, SSRF-hardened alerting, exact Content-Security-Policy (CSP), single-container SQLite WAL AIO & multi-container isolation, S3 storage security, and responsible vulnerability disclosure.
+Security is a foundational design goal of **0x40 Cloud v2**. This document describes the frozen `0X40V2` cryptographic format (including adaptive Zstd `FlagCompressed`), `HKDF-SHA256` key separation, honest post-quantum and browser WebAssembly threat models, authentication (Argon2id, TOTP, OIDC, ForwardAuth, WebAuthn Passkeys), tamper-evident hash-chained audit logging, SSRF-hardened alerting, exact Content-Security-Policy (CSP), single-container SQLite WAL AIO & multi-container isolation, S3 storage security, and responsible vulnerability disclosure.
 
 ---
 
@@ -11,7 +11,7 @@ All files and thumbnails stored by 0x40 Cloud v2 — whether on local disk or in
 ### Master Key, `HKDF-SHA256` Domain Separation & O(1) Key Rotation
 * Operators provide a single true **256-bit (32-byte)** random Master Key via `ENCRYPTION_KEY` in `.env` (or auto-generated into `/data/.0x40-secrets.env` with mode `0600` in AIO mode), encoded as **64 hexadecimal characters** (`openssl rand -hex 32`) or **base64 of 32 raw bytes**.
 * The backend validates `ENCRYPTION_KEY` at startup and refuses to boot if the key is missing, shorter than 256 bits, all zeros, or matches any weak placeholder.
-* **Zero-Downtime O(1) Master Key Rotation (`ENCRYPTION_KEY_PREVIOUS`)**: Rotating `ENCRYPTION_KEY` while setting the previous key in `ENCRYPTION_KEY_PREVIOUS` automatically re-wraps versioned storage KEKs, encrypted TOTP secrets, and preserves PAT/backup-code verification on startup without re-encrypting or re-uploading S3 objects.
+* **Zero-Downtime O(1) Master Key Rotation (`ENCRYPTION_KEY_PREVIOUS`)**: Rotating `ENCRYPTION_KEY` while setting the previous key in `ENCRYPTION_KEY_PREVIOUS` automatically re-wraps versioned storage KEKs, encrypted TOTP/notification secrets, and preserves PAT, backup-code, and audit-chain verification on startup without re-encrypting or re-uploading S3 objects.
 * The raw Master Key is **never reused directly across unrelated primitives**. Instead, `HKDF-SHA256` (RFC 5869, protocol salt `0x40-cloud-v2-hkdf-salt`) derives cryptographically isolated 256-bit subkeys with explicit domain-separation labels:
 
 | HKDF Domain Label | Derived Key Purpose |
@@ -21,7 +21,11 @@ All files and thumbnails stored by 0x40 Cloud v2 — whether on local disk or in
 | `totp-secret` | Encrypts user RFC 6238 TOTP 2FA secrets at rest (`AES-256-GCM` + contextual AAD) |
 | `backup-pepper` | Secret key for `HMAC-SHA256` hashing of one-time 2FA recovery backup codes |
 | `pat-pepper` | Secret key for `HMAC-SHA256` hashing of scoped Personal Access Tokens (`0x40_pat_*`) |
-| `manifest` | Dedicated key domain for authenticated encrypted metadata, Drop-Box delivery receipts, and backup manifests |
+| `audit-chain-v1` | Secret key for `HMAC-SHA256` authentication of the tamper-evident `audit_logs` hash chain |
+| `settings-secret-v1` | Encrypts notification secrets (`notify_webhook_secret`, `notify_telegram_bot_token`) at rest in `system_settings` (`AES-256-GCM` + AAD) |
+| `passkey-dummy-id` | Derives deterministic synthetic WebAuthn credential IDs (`HMAC-SHA256`) to eliminate Passkey login enumeration |
+| `oidc-state-v1` | Derives HMAC signing key (from `JWT_SECRET`) for OIDC state cookies and tokens |
+| `share-access-v1` / `dropbox-access-v1` | Domain-separated keys for signed `HttpOnly` password-unlock cookies on public shares and Drop-Boxes |
 
 ### Frozen `0X40V2` Object Stream Format
 Every encrypted object starts with a frozen, self-describing **`0X40V2` header** followed by authenticated ciphertext chunks:
@@ -29,11 +33,11 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
 * **Fixed 128-Byte Base Header**:
   * `magic` (`8 B`, offset `0..8`): `0X40V2\x00\x00`
   * `version` (`2 B`, offset `8..10`): format version (`2`)
-  * `chunk_size` (`4 B`, offset `10..14`): plaintext/compressed payload chunk size (default `65536` / 64 KiB; bounded by 16 MiB safety cap)
+  * `chunk_size` (`4 B`, offset `10..14`): plaintext/compressed payload chunk size (default `65536` / 64 KiB; bounded strictly between `4096` bytes and `16 MiB` across backend, WASM, and `0x40` CLI)
   * `flags` (`2 B`, offset `14..16`): feature bitfield:
     * `bit 0` (`1 << 0` = `FlagE2EE`): payload DEK wrapped to an offline hybrid `X25519 + ML-KEM-768` public key (never unwrapped by server KEKs)
     * `bit 1` (`1 << 1` = `FlagExtHeader`): trailing TLV extension block present
-    * `bit 2` (`1 << 2` = `FlagCompressed`): stream compressed with Zstd *before* `AES-256-GCM` encryption (applied adaptively only to compressible MIME types when size shrinks by ≥10%, skipped for media/archives to preserve O(1) Range seeking; decompressed transparently by backend, WASM, and `0x40` CLI with bounded decompression safeguards)
+    * `bit 2` (`1 << 2` = `FlagCompressed`): stream compressed with Zstd *before* `AES-256-GCM` encryption (applied adaptively only to compressible MIME types when size shrinks by ≥10%, skipped for media/archives to preserve O(1) Range seeking; decompressed transparently by backend, WASM, and `0x40` CLI with bounded Zstd window and expansion safeguards)
     * Unknown flag bits are rejected fail-closed.
   * `header_nonce` (`12 B`, offset `16..28`): random 96-bit nonce for DEK wrapping
   * `wrapped_dek` (`48 B`, offset `28..76`): 32-byte random per-file DEK encrypted with `AES-256-GCM` + 16-byte tag
@@ -57,7 +61,7 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
 
 ## 2. Post-Quantum Cryptography & Browser WASM Threat Model
 
-0x40 Cloud uses Go 1.26 standard library cryptographic primitives (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`) across backend, `0x40` CLI, and the source-built browser WebAssembly module (`0x40-crypto.wasm`):
+0x40 Cloud uses Go 1.26 (`1.26.12+`) standard library cryptographic primitives (`crypto/mlkem`, `crypto/ecdh`, `crypto/hkdf`) across backend, `0x40` CLI, and the source-built browser WebAssembly module (`0x40-crypto.wasm`):
 
 | Protection Layer | Algorithm / Primitive | Status | Practical Guarantee & Scope |
 | --- | --- | --- | --- |
@@ -69,7 +73,7 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
 
 ### Honest Threat Model: Browser WASM vs. Offline `0x40` CLI
 * **Standard server-managed files** use server-held symmetric KEKs to enable web previews, thumbnails, search, and WebDAV, protecting against compromised disks, leaked S3 buckets, and passive storage exposure.
-* **Browser WebAssembly E2EE (`0x40-crypto.wasm`)** protects against storage/S3 compromise, server-side plaintext logging, and passive external inspection — and both `Dockerfile.aio` and `frontend/vite-project/Dockerfile` compile `0x40-crypto.wasm` directly from Go source rather than trusting a prebuilt blob.
+* **Browser WebAssembly E2EE (`0x40-crypto.wasm`)** protects against storage/S3 compromise, server-side plaintext logging, and passive external inspection — and both `Dockerfile.aio` and `frontend/vite-project/Dockerfile` compile `0x40-crypto.wasm` reproducibly (`-trimpath -buildvcs=false -ldflags="-w -s -buildid="`) directly from Go source rather than trusting a prebuilt blob.
 * **Limitation of Browser-Delivered Cryptography**: Because any web browser downloads HTML, JS, and `.wasm` assets from the server on every visit, a live attacker with **full root compromise of the VPS** could tamper with served frontend code to intercept keys entered into the browser. **Full compromised-VPS resistance requires using the offline `0x40` CLI (`0x40 keygen`, `0x40 decrypt`, `0x40 get --pq-key`, `0x40 rescue`) on a trusted local machine** so private keys (`0x40_pqsec_...`) never enter a server-served browser origin.
 
 ---
@@ -78,33 +82,34 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
 
 ### Credentials, Argon2id, Timing-Oracle Defense & Cookies
 * Passwords (user accounts, password-protected share links, and Drop-Boxes) are hashed with memory-hard **Argon2id** (RFC 9106 / OWASP profile: `m=65536` / 64 MiB, `t=3`, `p=1`, 128-bit random salt, 256-bit key, bounded concurrency semaphore to prevent OOM DoS) and verified via `subtle.ConstantTimeCompare`. Legacy `bcrypt` hashes remain verifiable and transparently upgrade to Argon2id on next login.
-* **Login Timing-Oracle Defense**: Unknown-account login attempts execute a dummy **Argon2id** verification so response timing does not leak account existence.
-* **Atomic First-Admin Lock & Setup Wizard**: Initial bootstrap acquires a database-level atomic lock/transaction before creating the first `admin` account; in AIO mode `/api/setup/init` permanently locks with `409 Conflict` once initialized.
+* **Login Timing-Oracle Defense**: Over-length passwords (`> 1024` bytes) are rejected uniformly before database lookup, and unknown-account login attempts execute a dummy **Argon2id** verification so response timing does not leak account existence.
+* **Atomic First-Admin Lock & Setup Wizard**: Initial bootstrap acquires a database-level atomic lock/transaction before creating the first `admin` account; `/api/setup/init` permanently locks with `409 Conflict` once initialized.
 * Session tokens are signed JWTs (`JWT_SECRET`, minimum 32 characters; `install.sh` generates 48 random bytes) stored in **`HttpOnly`**, `SameSite` cookies. `COOKIE_SECURE=auto` (default) sets `Secure` whenever TLS or `X-Forwarded-Proto: https` is detected.
 
 ### OIDC / SSO, Fail-Closed ForwardAuth & WebAuthn Passkeys
-* **OIDC / SSO (`/api/auth/oidc/*`)**: Pure-Go OIDC discovery with mandatory **PKCE (`S256`)**, state/nonce validation, and **JWKS (`RS256` / `ES256`)** signature verification (compatible with Pocket ID, Authentik, Authelia, Keycloak, Zitadel, Google). Auto-provisioning is explicitly gated by `OIDC_AUTO_REGISTER` (`false` default in Compose/`.env.example`).
-* **Fail-Closed ForwardAuth (`/api/auth/forward-login`)**: Disabled unless both `TRUSTED_PROXY_AUTH_HEADER` and `TRUSTED_PROXY_CIDRS` are configured. Strictly verifies the direct TCP `RemoteAddr` (never trusting spoofable `X-Forwarded-For`) against `TRUSTED_PROXY_CIDRS`, and gates auto-provisioning via `TRUSTED_PROXY_AUTO_REGISTER` (`false` default).
-* **FIDO2 / WebAuthn Passkeys**: Hardware security keys and platform authenticators enforce **User Verification (`UV=1`)** to require biometric/PIN confirmation alongside physical possession.
+* **OIDC / SSO (`/api/auth/oidc/*`)**: Pure-Go OIDC discovery with mandatory **PKCE (`S256`)**, state/nonce validation, and **JWKS (`RS256` / `ES256`)** signature verification (compatible with Pocket ID, Authentik, Authelia, Keycloak, Zitadel, Google). `OIDC_AUTO_REGISTER` defaults to **`false`** (fail-closed) across Go backend config, Compose, and `.env.example`, and OIDC email auto-linking is blocked for admin, TOTP-enabled, Passkey-protected, or inactive accounts.
+* **Fail-Closed ForwardAuth (`/api/auth/forward-login`)**: Disabled unless both `TRUSTED_PROXY_AUTH_HEADER` and `TRUSTED_PROXY_CIDRS` are configured. Strictly verifies the direct TCP `RemoteAddr` (never trusting spoofable `X-Forwarded-For`) against `TRUSTED_PROXY_CIDRS` (rejecting wildcard `0.0.0.0/0` / `::/0`; configure the exact proxy `/32`), and gates auto-provisioning via `TRUSTED_PROXY_AUTO_REGISTER` (`false` default).
+* **FIDO2 / WebAuthn Passkeys**: Hardware security keys and platform authenticators enforce per-ceremony **User Verification (`UV=1`)** to require biometric/PIN confirmation alongside physical possession.
 
 ### CSRF Protection (`Sec-Fetch-Site` Guard & CORS)
 * All cookie-authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) are protected by a **`Sec-Fetch-Site` CSRF guard** rejecting `cross-site` browser requests, layered with strict `CORS` allow-listing (`ALLOWED_ORIGINS`) and `SameSite` cookies. Cookie-less Bearer PAT (`0x40_pat_*`) and `/dav/*` WebDAV Basic Auth endpoints enforce explicit token scopes and cannot access admin, 2FA, session, or token-management endpoints.
 
 ### Stateful Session Revocation & Two-Factor Authentication (TOTP)
 * Every login persists a `Session` record keyed by the JWT `jti` UUID alongside client IP, User-Agent, and last-seen metadata. Revocations are enforced immediately via Redis (multi-container) or in-memory cache (AIO) + database persistence.
-* **RFC 6238 TOTP** secrets are encrypted at rest with `HKDF-SHA256` (`totp-secret`) + contextual AAD, protected by per-step replay tracking, and paired with `HMAC-SHA256` (`backup-pepper`) one-time recovery codes. Disabling 2FA is rate-limited and requires password + valid TOTP or backup code.
+* **RFC 6238 TOTP** secrets are encrypted at rest with `HKDF-SHA256` (`totp-secret`) + contextual AAD, protected by per-step replay tracking, and paired with `HMAC-SHA256` (`backup-pepper`) atomically consumed one-time recovery codes. Disabling 2FA is rate-limited and requires password + valid TOTP or backup code.
 
 ### Tamper-Evident Hash-Chained Audit Log
-* Security-relevant events (logins, 2FA/Passkey changes, key rotations, shares, Drop-Boxes, admin mutations) are written to an append-only `audit_logs` table chaining each entry via `SHA-256(prev_hash || ts || actor || action || target || metadata)`.
+* Security-relevant events (logins, 2FA/Passkey changes, key rotations, shares, Drop-Boxes, PQ key/manifest actions, settings changes, and admin mutations) are written to an append-only `audit_logs` table authenticated with `HMAC-SHA256` (`audit-chain-v1`), preserving historical chain keys across `ENCRYPTION_KEY` rotations.
 * Administrators can inspect and cryptographically verify the entire chain via `GET /api/admin/audit` and `GET /api/admin/audit/verify`.
 
 ---
 
 ## 4. Rate Limiting, Public Shares, SSRF-Hardened Alerts & Metrics
 
-* **Rate Limiting**: Auth endpoints, 2FA verification/disable, WebDAV failed auth, public share/Drop-Box unlocks, and general API routes enforce per-IP/per-key rate limits, while chunked uploads use a dedicated high-throughput limiter so multi-gigabyte uploads remain reliable.
-* **Protected Public Shares & Drop-Boxes**: High-entropy random tokens, optional Argon2id password locks (signed `HttpOnly` cookies), expiration timestamps, atomic download/file/byte limits, burn-after-read self-destruct, and dynamic OpenGraph tags that never leak locked share filenames or sender notes.
-* **SSRF-Hardened Async Alerts**: Webhook (`X-0x40-Signature` HMAC-SHA256), ntfy, and Telegram notifications validate destination URLs and resolved IP addresses (blocking loopback, RFC1918 private, link-local, multicast, and cloud metadata IPs at dial time to defend against DNS rebinding).
+* **Rate Limiting**: Auth endpoints, 2FA verification/disable, WebDAV auth/operations, public share/Drop-Box unlocks, and general API routes enforce per-IP/per-key rate limits, while chunked uploads use a dedicated high-throughput limiter so multi-gigabyte uploads remain reliable.
+* **Trusted Proxy IP Extraction (`GIN_TRUSTED_PROXIES`)**: Dedicated from ForwardAuth (`TRUSTED_PROXY_CIDRS`). AIO defaults to loopback (`127.0.0.1/8,::1/128`) so arbitrary LAN/bridge callers cannot spoof `X-Forwarded-For`; multi-container `docker-compose.yml` explicitly forwards Docker bridge ranges so Caddy's `X-Forwarded-For` header preserves real client IPs.
+* **Protected Public Shares & Drop-Boxes**: High-entropy random tokens, optional Argon2id password locks (signed `HttpOnly` cookies), expiration timestamps, atomic download/file/byte limits, burn-after-read self-destruct, and automatic revocation of folder shares on folder deletion. Dynamic OpenGraph meta tag injection operates in AIO / `SPA_DIR` mode (never leaking locked share filenames or sender notes); in multi-container Caddy mode `/share/*` and `/drop/*` are served directly by the static frontend container.
+* **SSRF-Hardened Async Alerts**: Webhook (`X-0x40-Signature` HMAC-SHA256), ntfy, and Telegram notifications encrypt stored secrets at rest and validate destination URLs and resolved IP addresses at dial time (blocking loopback, RFC1918 private, link-local, NAT64, multicast, and cloud metadata IPs to defend against DNS rebinding).
 * **Observability (`/readyz` & `/metrics`)**: `/metrics` requires either a valid `Authorization: Bearer <METRICS_TOKEN>` or a loopback/RFC1918 peer address, and `Caddyfile` intentionally keeps `/metrics` internal-only by default.
 * **Path Traversal Protection**: All virtual paths, folder names, and filenames are validated and sanitized; storage objects use opaque UUID keys (`users/<uid>/<uuid>.enc`).
 
@@ -114,21 +119,24 @@ Every encrypted object starts with a frozen, self-describing **`0X40V2` header**
 
 ### Caddy 2.9 Automatic HTTPS & Exact SPA CSP
 * Production deployments front all traffic with **Caddy 2.9** (`Caddyfile`), enabling automatic Let's Encrypt/ZeroSSL HTTPS with TLS 1.3 (`X25519MLKEM768`), HTTP/3 (QUIC), and HSTS when `DOMAIN` is set.
-* Both `Caddyfile` (multi-container) and `backend/internal/spa/spa.go` (AIO embedded SPA) enforce the exact hardened **Content-Security-Policy (CSP)** with **zero `'unsafe-inline'` or `blob:` in `script-src`**:
+* `Caddyfile` (multi-container), `frontend/vite-project/nginx.conf` (standalone frontend container), and `backend/internal/spa/spa.go` (AIO embedded SPA) enforce the exact hardened **Content-Security-Policy (CSP)** with **zero `'unsafe-inline'` or `blob:` in `script-src`**:
   ```text
   default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
   ```
 * Additional security headers enforced globally: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`, and `-Server`.
 
 ### Multi-Container Compose & Single-Container SQLite WAL AIO Hardening
+* **Immutable Container Application Layer (`Dockerfile.aio`, `backend/Dockerfile`)**: `/app`, server binaries (`/app/0x40-server`, `/app/server`, `/app/0x40-migrate`), and entrypoint scripts remain owned strictly by `root:root` (`0755` for directories/scripts, `0555` for binaries). Only writable data paths (`/data` in AIO; `/app/storage` and `/tmp/0x40-uploads` in multi-container) are owned by `appuser` (`0700`), preventing unprivileged-to-root container escalation on restart or `docker exec`. Run `0x40-migrate` unprivileged with `--user 1000:1000`.
 * **Multi-Container (`docker-compose.yml`)**:
-  * **Zero Internal Ports Exposed**: PostgreSQL 16 (`scram-sha-256`), Redis 7 (`--requirepass` + `REDISCLI_AUTH`), Backend, and Frontend communicate solely over the internal `0x40-network` bridge; only Caddy binds host ports `80`/`443`.
+  * **Zero Internal Ports Exposed**: PostgreSQL 16 (`scram-sha-256`), Redis 7 (password written to a mode `0600` temp config file — never exposed in CLI `--requirepass` argv — plus `REDISCLI_AUTH`), Backend, and Frontend communicate solely over the internal `0x40-network` bridge; only Caddy binds host ports `80`/`443`.
+  * **Runtime Hardening**: `security_opt: ["no-new-privileges:true"]` across all services, `cap_drop: [ALL]` on the unprivileged Nginx frontend, and minimal capabilities (`CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE`) on the backend container for Phase-1 volume setup before `su-exec` privilege drop.
   * **Mandatory Secrets**: `${VAR:?required}` assertions for `DB_PASSWORD`, `REDIS_PASSWORD`, `JWT_SECRET`, and `ENCRYPTION_KEY`.
-  * **Unprivileged Runtime**: Backend drops root to `PUID:PGID` (default `1000:1000`, never `0`) via `su-exec`; Frontend serves static assets via `nginxinc/nginx-unprivileged` on port `8080`.
+  * **Unprivileged Runtime (`backend/entrypoint.sh`)**: Strictly validates `PUID`/`PGID` as canonical non-zero decimal integers in `[1, 65534]` (falling back to `1000`), refuses symlinks (`[ ! -L ]` + `chown -Rh`), drops root via `su-exec` with fail-closed `id -u != 0 && id -g != 0` verification, and sets `umask 077` before exec.
 * **Single-Container All-in-One (`Dockerfile.aio`, `docker-compose.aio.yml`)**:
+  * Binds to loopback by default (`${BIND_ADDR:-127.0.0.1}:${PORT:-8080}:8080`) with `no-new-privileges:true` and minimal capabilities (`CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE`).
   * Pure-Go **SQLite WAL** (`DB_DRIVER=sqlite`, `CGO_ENABLED=0`, `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`) + in-memory cache + embedded SPA.
-  * **Privilege-Drop Before Secret Parsing (`backend/entrypoint-aio.sh`)**: Starts as root only long enough to ensure `/data` ownership for non-zero `PUID:PGID`, immediately re-execs itself via `su-exec "${PUID}:${PGID}"`, and only then reads `/data/.0x40-secrets.env` strictly as data (`grep`/`cut` + allowlist validation — **never** shell `source`/`.`).
-* **Host File Permissions**: `install.sh` and the Management TUI enforce atomic `0600` `.env` writes (escaping `$` as `$$` for Compose safety) and `0700` storage directory permissions.
+  * **Privilege-Drop Before Secret Parsing (`backend/entrypoint-aio.sh`)**: Starts as root only long enough to ensure `/data` ownership (`chown -Rh`, rejecting symlinks) for canonical non-zero `PUID:PGID` (`[1, 65534]`), immediately re-execs via `su-exec`, verifies fail-closed `uid != 0 && gid != 0`, keeps `umask 077` active through `exec` (`0700` on `/data`, `0600` on `/data/0x40.db` + `-wal`/`-shm`), reads `/data/.0x40-secrets.env` strictly as data (never shell `source`/`.`), and never persists externally supplied `ENCRYPTION_KEY`/`JWT_SECRET` environment variables to disk.
+* **Host Installer (`install.sh`) & Management TUI**: Rejects symlink `.env`/storage paths, writes `.env` truly atomically (`mktemp` + `umask 077` + `chmod 600` + `mv`, escaping `$` as `$$` for Compose safety), validates `DOMAIN` (RFC 1123) and public IP detection, avoids printing secret prefixes/suffixes, safely escapes install paths via `printf '%q'` in `/usr/local/bin/0x40-cloud`, and defaults to pinned release tags and `DISABLE_REGISTRATION=true`.
 
 ---
 
@@ -152,11 +160,11 @@ Before exposing an instance to the public internet:
 
 - [ ] Set a real domain in `.env` (`DOMAIN=cloud.example.com`) so Caddy enables automatic HTTPS (TLS 1.3 + HSTS) and `COOKIE_SECURE=auto` enforces `Secure` cookies.
 - [ ] Verify `.env` permissions are `600` (`chmod 600 .env`) and back up `.env` (or `/data/.0x40-secrets.env` in AIO mode) in an encrypted password manager. **Losing `ENCRYPTION_KEY` makes all encrypted files permanently unrecoverable.**
-- [ ] Pin a stable release tag in `.env` (e.g., `IMAGE_TAG=v2.6.1`) rather than `:edge` for production workloads.
-- [ ] Register the first account immediately (atomic admin lock assigns `admin`), enroll **2FA (TOTP)** and/or a **Passkey**, store backup codes offline, and set `DISABLE_REGISTRATION=true` for private deployments.
+- [ ] Pin a stable release tag in `.env` (e.g., `IMAGE_TAG=v2.6.2`) rather than `:edge` or `:latest` for production workloads.
+- [ ] Complete the First-Run Setup Wizard immediately to create the initial `admin` account, enroll **2FA (TOTP)** and/or a **Passkey**, store backup codes offline, and keep `DISABLE_REGISTRATION=true` for private deployments.
 - [ ] Generate an offline hybrid PQ recovery key (`0x40 keygen --out recovery-kit.txt`) and configure the public key in Admin → Crypto & Maintenance so `_0x40/manifest.enc` enables server-less S3/local disaster recovery.
-- [ ] Keep `OIDC_AUTO_REGISTER=false` and `TRUSTED_PROXY_AUTO_REGISTER=false` unless your upstream IdP/proxy strictly restricts group membership.
-- [ ] Configure a host firewall (e.g. `ufw`) allowing only SSH and ports `80`/`443` (TCP + UDP 443 for HTTP/3).
+- [ ] Keep `OIDC_AUTO_REGISTER=false` and `TRUSTED_PROXY_AUTO_REGISTER=false` unless your upstream IdP/proxy strictly restricts group membership, and narrow `TRUSTED_PROXY_CIDRS` to the exact proxy `/32`.
+- [ ] Configure a host firewall (e.g. `ufw`) allowing only SSH and ports `80`/`443` (TCP + UDP 443 for HTTP/3); in AIO mode keep `BIND_ADDR=127.0.0.1` behind a TLS reverse proxy.
 - [ ] Keep Docker images patched (`docker compose pull && docker compose up -d`) and regularly back up both the database (`postgres_data` or `/data/0x40.db`) and encrypted object store (`./backend/storage` or S3 bucket).
 
 ---
@@ -166,7 +174,7 @@ Before exposing an instance to the public internet:
 | Version | Security Updates |
 | --- | --- |
 | **v2.6.x (current)** | Actively supported |
-| **v2.0.x – v2.5.x** | Upgrade to `v2.6.1+` |
+| **v2.0.x – v2.5.x** | Upgrade to `v2.6.2+` |
 | **v1.x** | End of life — upgrade to v2 |
 
 ### Reporting a Vulnerability

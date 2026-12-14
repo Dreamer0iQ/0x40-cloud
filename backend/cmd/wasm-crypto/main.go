@@ -8,6 +8,9 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 )
 
+// Version is embedded into Ox40Crypto.version and may be overridden via -ldflags "-X main.Version=...".
+var Version = "2.6.2"
+
 func uint8ArrayFromBytes(b []byte) js.Value {
 	arr := js.Global().Get("Uint8Array").New(len(b))
 	js.CopyBytesToJS(arr, b)
@@ -45,6 +48,7 @@ func encryptPQFile(_ js.Value, args []js.Value) any {
 		return map[string]any{"error": "usage: encryptPQFile(plaintextUint8Array, pqPublicKey, objectKey)"}
 	}
 	plain := bytesFromUint8Array(args[0])
+	defer clear(plain)
 	pubKey := args[1].String()
 	objectKey := args[2].String()
 
@@ -71,6 +75,7 @@ func decryptPQFile(_ js.Value, args []js.Value) any {
 	if err != nil {
 		return jsErrorResult(err)
 	}
+	defer clear(plain)
 	return map[string]any{
 		"plaintext": uint8ArrayFromBytes(plain),
 		"sha256":    shaHex,
@@ -82,6 +87,7 @@ func encryptZKFile(_ js.Value, args []js.Value) any {
 		return map[string]any{"error": "usage: encryptZKFile(plaintextUint8Array, objectKey)"}
 	}
 	plain := bytesFromUint8Array(args[0])
+	defer clear(plain)
 	objectKey := args[1].String()
 
 	ct, keyB64, shaHex, err := crypto.EncryptZKBytes(objectKey, plain)
@@ -108,6 +114,7 @@ func decryptZKFile(_ js.Value, args []js.Value) any {
 	if err != nil {
 		return jsErrorResult(err)
 	}
+	defer clear(plain)
 	return map[string]any{
 		"plaintext": uint8ArrayFromBytes(plain),
 		"sha256":    shaHex,
@@ -116,7 +123,7 @@ func decryptZKFile(_ js.Value, args []js.Value) any {
 
 func main() {
 	api := js.Global().Get("Object").New()
-	api.Set("version", "2.5.0")
+	api.Set("version", Version)
 	api.Set("suite", "0X40V2 / X25519 + ML-KEM-768")
 	api.Set("generatePQKeypair", js.FuncOf(generatePQKeypair))
 	api.Set("encryptPQFile", js.FuncOf(encryptPQFile))

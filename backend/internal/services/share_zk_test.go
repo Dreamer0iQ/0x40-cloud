@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -155,8 +159,9 @@ func TestZKShareEndToEndUploadDownloadAndRevokeCleanup(t *testing.T) {
 		t.Fatalf("CreateZKShare: %v", err)
 	}
 
-	if !share.IsZK || share.FileID != nil || share.ZKObjectKey != objectKey || share.ZKFileName != "secret-notes.pdf" || share.ZKSize != int64(len(plaintext)) {
-		t.Fatalf("unexpected ZK share metadata: %+v", share)
+	wantZKSize := int64(len(ciphertext))
+	if !share.IsZK || share.FileID != nil || share.ZKObjectKey != objectKey || share.ZKFileName != "secret-notes.pdf" || share.ZKSize != wantZKSize {
+		t.Fatalf("unexpected ZK share metadata: %+v (want ZKSize=%d)", share, wantZKSize)
 	}
 	if !share.AllowPreview {
 		t.Fatalf("expected AllowPreview=true by default for non-burn ZK share")
@@ -165,17 +170,17 @@ func TestZKShareEndToEndUploadDownloadAndRevokeCleanup(t *testing.T) {
 
 	// ShareListItem exposes IsZK & ZKObjectKey cleanly.
 	item := share.ToListItem()
-	if !item.IsZK || item.ZKObjectKey != objectKey || item.Name != "secret-notes.pdf" || item.Size != int64(len(plaintext)) {
+	if !item.IsZK || item.ZKObjectKey != objectKey || item.Name != "secret-notes.pdf" || item.Size != wantZKSize {
 		t.Fatalf("unexpected ShareListItem: %+v", item)
 	}
 
-	// Locked public info hides ZKObjectKey until unlocked.
+	// SEC-38: Locked public info hides filename, size, mime_type, is_zk, and zk_object_key until unlocked.
 	lockedInfo, err := shareSvc.GetPublicShareInfo(share.Token, false)
 	if err != nil {
 		t.Fatalf("GetPublicShareInfo(locked): %v", err)
 	}
-	if !lockedInfo.IsZK || !lockedInfo.Locked || lockedInfo.ZKObjectKey != "" || lockedInfo.Filename != "secret-notes.pdf" {
-		t.Fatalf("unexpected locked ZK info: %+v", lockedInfo)
+	if !lockedInfo.Locked || !lockedInfo.HasPassword || lockedInfo.IsZK || lockedInfo.ZKObjectKey != "" || lockedInfo.Filename != "" || lockedInfo.Name != "" || lockedInfo.Size != 0 || lockedInfo.MimeType != "" {
+		t.Fatalf("locked ZK info leaked metadata: %+v", lockedInfo)
 	}
 
 	// Download blocked while locked.
@@ -197,7 +202,7 @@ func TestZKShareEndToEndUploadDownloadAndRevokeCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetPublicShareInfo(unlocked): %v", err)
 	}
-	if !info.IsZK || info.Locked || info.ZKObjectKey != objectKey || info.Filename != "secret-notes.pdf" || info.MimeType != "application/pdf" || info.Size != int64(len(plaintext)) {
+	if !info.IsZK || info.Locked || info.ZKObjectKey != objectKey || info.Filename != "secret-notes.pdf" || info.MimeType != "application/pdf" || info.Size != wantZKSize {
 		t.Fatalf("unexpected unlocked ZK info: %+v", info)
 	}
 
@@ -372,5 +377,154 @@ func TestZKShareValidationRejections(t *testing.T) {
 	expiredCookie := shareSvc.signShareAccessAt("tok1", time.Now().UTC().Add(-time.Minute).Unix())
 	if shareSvc.VerifyShareAccess("tok1", expiredCookie) {
 		t.Fatalf("expected expired share access cookie to be rejected")
+	}
+}
+
+type countingShareFileStore struct {
+	ShareFileStore
+	recursiveCalls int
+}
+
+func (c *countingShareFileStore) FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error) {
+	c.recursiveCalls++
+	return c.ShareFileStore.FindAllRecursively(userID, virtualPathPrefix)
+}
+
+func TestShareService_SecurityHardeningAndFolderRevocation(t *testing.T) {
+	ctx := context.Background()
+
+	// Real SQLite DB with repositories to test SEC-15, SEC-28, SEC-34, SEC-36, SEC-38, SEC-59, SEC-60 end-to-end.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}, &models.StarredFile{}, &models.StarredFolder{}, &models.SharedFile{}, &models.DropBox{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "share_sec", Email: "share_sec@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+	fileSvc, err := NewFileService(fileRepo, nil, nil, backend, kek, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+
+	countingFiles := &countingShareFileStore{ShareFileStore: fileRepo}
+	shareSvc := newShareServiceWithStores(shareRepo, countingFiles, fileSvc, "sec-share-secret")
+	audit := &mockAuditRecorder{}
+	shareSvc.SetAuditRecorder(audit)
+
+	// 1. SEC-34: Share with Limit > 0 forces AllowPreview=false and rejects preview requests.
+	doc, err := fileSvc.StoreFromReader(ctx, user.ID, "limited.txt", "/", "", 11, "text/plain", bytes.NewReader([]byte("limited doc")))
+	if err != nil {
+		t.Fatalf("StoreFromReader: %v", err)
+	}
+	limit2 := 2
+	wantTrue := true
+	actorCtx := WithAuditActor(ctx, AuditActor{UserID: user.ID, Username: user.Username, IP: "127.0.0.1"})
+	limitedShare, err := shareSvc.CreateShareWithContext(actorCtx, user.ID, doc.ID, models.CreateShareRequest{
+		Limit:        &limit2,
+		AllowPreview: &wantTrue, // caller attempts to enable preview alongside a download limit
+	})
+	if err != nil {
+		t.Fatalf("CreateShareWithContext: %v", err)
+	}
+	if limitedShare.AllowPreview {
+		t.Fatalf("SEC-34: expected AllowPreview=false when Limit=%d", limit2)
+	}
+	if _, err := shareSvc.ResolvePublicShareTarget(limitedShare.Token, nil, true, false); !errors.Is(err, ErrSharePreviewDisabled) {
+		t.Fatalf("SEC-34: expected ErrSharePreviewDisabled for preview on limited share, got %v", err)
+	}
+	if !audit.hasAction("share.create") {
+		t.Fatalf("SEC-28: expected share.create audit event")
+	}
+
+	// 2. SEC-36 + SEC-60: CreateZKShare rejects non-zero Flags (FlagE2EE) and non-zero ExtHeaderLen.
+	zkKey := "users/" + string(rune('0'+user.ID)) + "/zk/" + uuid.New().String() + ".enc"
+	validCT, _, _, err := crypto.EncryptZKBytes(zkKey, []byte("zk payload"))
+	if err != nil {
+		t.Fatalf("EncryptZKBytes: %v", err)
+	}
+	e2eeFlagCT := append([]byte(nil), validCT...)
+	binary.BigEndian.PutUint16(e2eeFlagCT[14:16], crypto.FlagE2EE)
+	if _, err := shareSvc.CreateZKShare(actorCtx, user.ID, makeMultipartFileHeader(t, "f.enc", e2eeFlagCT), "f.txt", "text/plain", 10, zkKey, models.CreateShareRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SEC-60: expected ErrInvalidInput for FlagE2EE on ZK share, got %v", err)
+	}
+
+	// 3. SEC-15: Duplicate ZKObjectKey rejected without deleting existing share's blob.
+	zkShare, err := shareSvc.CreateZKShare(actorCtx, user.ID, makeMultipartFileHeader(t, "ok.enc", validCT), "ok.txt", "text/plain", 10, zkKey, models.CreateShareRequest{})
+	if err != nil {
+		t.Fatalf("CreateZKShare(valid): %v", err)
+	}
+	if _, err := shareSvc.CreateZKShare(actorCtx, user.ID, makeMultipartFileHeader(t, "dup.enc", validCT), "dup.txt", "text/plain", 10, zkKey, models.CreateShareRequest{}); err == nil {
+		t.Fatalf("SEC-15: expected error on duplicate ZKObjectKey")
+	}
+	mustObjectExists(t, backend, zkKey, true)
+	if err := shareSvc.RevokeShareWithContext(actorCtx, user.ID, zkShare.Token); err != nil {
+		t.Fatalf("RevokeShareWithContext: %v", err)
+	}
+	if !audit.hasAction("share.revoke") {
+		t.Fatalf("SEC-28: expected share.revoke audit event")
+	}
+
+	// 4. SEC-38 + SEC-59: Password-protected folder share hides metadata WITHOUT calling FindAllRecursively;
+	// deleting /secrets/, emptying trash, and recreating /secrets/ with new-private.txt returns 404 on old token!
+	if _, err := fileSvc.CreateFolder(user.ID, "/", "secrets"); err != nil {
+		t.Fatalf("CreateFolder(/secrets): %v", err)
+	}
+	if _, err := fileSvc.StoreFromReader(ctx, user.ID, "old.txt", "/secrets/", "", 8, "text/plain", bytes.NewReader([]byte("old data"))); err != nil {
+		t.Fatalf("store old.txt: %v", err)
+	}
+	folderShare, err := shareSvc.CreateFolderShareWithContext(actorCtx, user.ID, models.CreateFolderShareRequest{
+		Path:     "/secrets/",
+		Password: "FolderPassword1!",
+	})
+	if err != nil {
+		t.Fatalf("CreateFolderShare: %v", err)
+	}
+
+	countingFiles.recursiveCalls = 0
+	lockedFolderInfo, err := shareSvc.GetPublicShareInfo(folderShare.Token, false)
+	if err != nil {
+		t.Fatalf("GetPublicShareInfo(locked folder): %v", err)
+	}
+	if countingFiles.recursiveCalls != 0 {
+		t.Fatalf("SEC-38: locked folder share called FindAllRecursively %d times, want 0", countingFiles.recursiveCalls)
+	}
+	if !lockedFolderInfo.Locked || !lockedFolderInfo.HasPassword || lockedFolderInfo.Name != "" || lockedFolderInfo.Size != 0 {
+		t.Fatalf("SEC-38: locked folder info leaked metadata: %+v", lockedFolderInfo)
+	}
+
+	// Delete /secrets/, empty trash, recreate /secrets/ with new-private.txt -> old token MUST be 404 (SEC-59)!
+	if err := fileSvc.DeleteFolder("/secrets/", user.ID); err != nil {
+		t.Fatalf("DeleteFolder(/secrets/): %v", err)
+	}
+	if _, err := fileSvc.EmptyTrash(ctx, user.ID); err != nil {
+		t.Fatalf("EmptyTrash: %v", err)
+	}
+	if _, err := fileSvc.CreateFolder(user.ID, "/", "secrets"); err != nil {
+		t.Fatalf("recreate /secrets/: %v", err)
+	}
+	if _, err := fileSvc.StoreFromReader(ctx, user.ID, "new-private.txt", "/secrets/", "", 15, "text/plain", bytes.NewReader([]byte("top secret new!"))); err != nil {
+		t.Fatalf("store new-private.txt: %v", err)
+	}
+	if _, err := shareSvc.GetPublicShareInfo(folderShare.Token, true); !errors.Is(err, ErrShareNotFound) {
+		t.Fatalf("SEC-59: expected ErrShareNotFound after deleting and recreating shared folder, got %v", err)
+	}
+	if _, err := shareSvc.ResolvePublicShareTarget(folderShare.Token, nil, true, true); !errors.Is(err, ErrShareNotFound) {
+		t.Fatalf("SEC-59: expected ErrShareNotFound on download target for revoked folder share, got %v", err)
 	}
 }

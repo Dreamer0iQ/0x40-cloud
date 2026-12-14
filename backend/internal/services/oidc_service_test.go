@@ -14,12 +14,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -685,5 +688,189 @@ func TestOIDCSecurityHardening(t *testing.T) {
 	}
 	if resp.User.Email == "spoofed@example.com" {
 		t.Fatalf("UserInfo response with empty sub must be ignored, got email %q", resp.User.Email)
+	}
+}
+
+func TestOIDC_SQLiteMigrationAndSec06Sec33Sec61Hardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Real SQLite integration test using config.InitDatabase (PRAGMA foreign_keys=ON)
+	// including legacy o_id_c_issuer / o_id_c_subject column rename -> oidc_issuer / oidc_subject (SEC-23).
+	dbPath := filepath.Join(t.TempDir(), "oidc_sec23.db")
+	dbCfg := &config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	}
+
+	// First create a DB with GORM, then downgrade users.oidc_* columns to legacy v2.6.0/v2.6.1
+	// GORM names (o_id_c_issuer / o_id_c_subject) to test the real upgrade path end-to-end.
+	db0, err := config.InitDatabase(dbCfg)
+	if err != nil {
+		t.Fatalf("InitDatabase(#1): %v", err)
+	}
+	if err := db0.Exec("DROP INDEX IF EXISTS idx_users_oidc_issuer").Error; err != nil {
+		t.Fatalf("drop idx_users_oidc_issuer: %v", err)
+	}
+	if err := db0.Exec("DROP INDEX IF EXISTS idx_users_oidc_subject").Error; err != nil {
+		t.Fatalf("drop idx_users_oidc_subject: %v", err)
+	}
+	if err := db0.Exec("ALTER TABLE users RENAME COLUMN oidc_issuer TO o_id_c_issuer").Error; err != nil {
+		t.Fatalf("downgrade oidc_issuer -> o_id_c_issuer: %v", err)
+	}
+	if err := db0.Exec("ALTER TABLE users RENAME COLUMN oidc_subject TO o_id_c_subject").Error; err != nil {
+		t.Fatalf("downgrade oidc_subject -> o_id_c_subject: %v", err)
+	}
+	if err := db0.Exec(
+		`INSERT INTO users (username, email, password, role, is_active, o_id_c_issuer, o_id_c_subject) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"legacyoidc", "legacy@example.com", "hash", models.RoleUser, true, "https://idp.legacy.test", "sub-legacy-1",
+	).Error; err != nil {
+		t.Fatalf("INSERT legacy oidc user: %v", err)
+	}
+	sqlDB0, _ := db0.DB()
+	_ = sqlDB0.Close()
+
+	// Re-open through config.InitDatabase -> must rename o_id_c_* -> oidc_* and enable foreign_keys=ON.
+	db, err := config.InitDatabase(dbCfg)
+	if err != nil {
+		t.Fatalf("InitDatabase(#2 after legacy table): %v", err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
+
+	var fkEnabled int
+	if err := db.Raw("PRAGMA foreign_keys").Scan(&fkEnabled).Error; err != nil || fkEnabled != 1 {
+		t.Fatalf("expected PRAGMA foreign_keys=1, got %d (err=%v)", fkEnabled, err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	foundLegacy, err := userRepo.FindByOIDC("https://idp.legacy.test", "sub-legacy-1")
+	if err != nil || foundLegacy == nil || foundLegacy.Email != "legacy@example.com" {
+		t.Fatalf("FindByOIDC after legacy rename failed: user=%+v err=%v", foundLegacy, err)
+	}
+
+	// 2. SEC-06: Disabled local user must NOT be mutated/linked on OIDC login;
+	// passkey-protected user and admin user must be blocked from verified-email auto-linking.
+	disabledUser := &models.User{
+		Username: "disabledlocal",
+		Email:    "disabled@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(disabledUser); err != nil {
+		t.Fatalf("create disabledUser: %v", err)
+	}
+	disabledUser.IsActive = false
+	if err := userRepo.Update(disabledUser); err != nil {
+		t.Fatalf("deactivate disabledUser: %v", err)
+	}
+
+	passkeyUser := &models.User{
+		Username: "pkuser",
+		Email:    "pkuser@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(passkeyUser); err != nil {
+		t.Fatalf("create passkeyUser: %v", err)
+	}
+
+	adminUser := &models.User{
+		Username: "localadmin",
+		Email:    "admin@example.com",
+		Password: "hash",
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	if err := userRepo.Create(adminUser); err != nil {
+		t.Fatalf("create adminUser: %v", err)
+	}
+
+	idp := newMockOIDCProvider(t)
+	issuer := &mockSessionIssuer{}
+	svc := NewOIDCService(
+		userRepo,
+		issuer,
+		nil,
+		"super-secret-oidc-jwt-key-for-hkdf-test",
+		OIDCConfig{
+			DisplayName:  "SQLiteIdP",
+			IssuerURL:    idp.server.URL,
+			ClientID:     "client-sqlite",
+			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister: false,
+			HTTPClient:   idp.server.Client(),
+		},
+		ForwardAuthConfig{},
+	)
+	svc.SetPasskeyChecker(func(userID uint) (bool, error) {
+		return userID == passkeyUser.ID, nil
+	})
+
+	// SEC-61: HKDF-derived state HMAC key must not equal raw jwtSecret bytes.
+	if string(svc.stateHMACKey) == "super-secret-oidc-jwt-key-for-hkdf-test" || len(svc.stateHMACKey) != 32 {
+		t.Fatalf("expected 32-byte HKDF-derived stateHMACKey distinct from raw jwtSecret")
+	}
+
+	// Disabled local account -> ErrAccountDeactivated AND OIDCIssuer/OIDCSubject remain empty in DB!
+	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(disabled): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-disabled", "sub-disabled-attacker", disabledUser.Email, true, "disabledlocal")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state, "code-disabled", "UA", "10.0.0.1"); !errors.Is(err, ErrAccountDeactivated) {
+		t.Fatalf("expected ErrAccountDeactivated for disabled local user, got %v", err)
+	}
+	reloadedDisabled, _ := userRepo.FindByID(disabledUser.ID)
+	if reloadedDisabled.OIDCIssuer != "" || reloadedDisabled.OIDCSubject != "" {
+		t.Fatalf("disabled account was mutated with OIDC link! issuer=%q sub=%q", reloadedDisabled.OIDCIssuer, reloadedDisabled.OIDCSubject)
+	}
+
+	// Passkey-protected account -> ErrOIDCIdentityConflict!
+	authURL, state, _ = svc.BeginOIDCLogin(ctx, "")
+	idp.issueCodeFromAuthURL(t, authURL, "code-pk-bypass", "sub-pk-attacker", passkeyUser.Email, true, "pkuser")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state, "code-pk-bypass", "UA", "10.0.0.2"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict for passkey-protected user, got %v", err)
+	}
+
+	// Admin account -> ErrOIDCIdentityConflict!
+	authURL, state, _ = svc.BeginOIDCLogin(ctx, "")
+	idp.issueCodeFromAuthURL(t, authURL, "code-admin-bypass", "sub-admin-attacker", adminUser.Email, true, "localadmin")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state, "code-admin-bypass", "UA", "10.0.0.3"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict for local admin account, got %v", err)
+	}
+
+	// 3. SEC-33: ForwardAuth rejects 0.0.0.0/0 and ::/0 wildcards AND blocks email-header fallback onto admin or mismatched username.
+	wildcardSvc := NewOIDCService(userRepo, issuer, nil, "secret", OIDCConfig{}, ForwardAuthConfig{
+		Header:       "Remote-User",
+		TrustedCIDRs: []string{"0.0.0.0/0", "::/0", "::ffff:0:0/96"},
+		AutoRegister: false,
+	})
+	if wildcardSvc.IsForwardAuthEnabled() {
+		t.Fatalf("expected ForwardAuth to reject 0.0.0.0/0 and ::/0 and stay disabled")
+	}
+
+	faSvc := NewOIDCService(userRepo, issuer, nil, "secret", OIDCConfig{}, ForwardAuthConfig{
+		Header:       "Remote-User",
+		EmailHeader:  "Remote-Email",
+		TrustedCIDRs: []string{"127.0.0.1/32"},
+		AutoRegister: false,
+	})
+	// Attempt to bind unknown Remote-User onto local admin via Remote-Email fallback -> rejected!
+	hdrAdminFallback := http.Header{}
+	hdrAdminFallback.Set("Remote-User", "attacker-user")
+	hdrAdminFallback.Set("Remote-Email", adminUser.Email)
+	if _, _, err := faSvc.LoginWithForwardAuth(ctx, "127.0.0.1:1234", hdrAdminFallback, "UA", "127.0.0.1"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict for email-header fallback onto admin, got %v", err)
+	}
+	// Attempt to bind mismatched Remote-User onto regular user via Remote-Email fallback -> rejected!
+	hdrMismatch := http.Header{}
+	hdrMismatch.Set("Remote-User", "completely-different-user")
+	hdrMismatch.Set("Remote-Email", passkeyUser.Email)
+	if _, _, err := faSvc.LoginWithForwardAuth(ctx, "127.0.0.1:1234", hdrMismatch, "UA", "127.0.0.1"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict for email-header fallback with mismatched username, got %v", err)
 	}
 }

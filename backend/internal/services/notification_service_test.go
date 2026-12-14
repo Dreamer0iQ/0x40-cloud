@@ -14,6 +14,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 )
 
 type staticNotificationConfigProvider struct {
@@ -95,6 +100,11 @@ func TestNotificationService_WebhookHMACAndNtfyAndTelegram(t *testing.T) {
 	svc.AllowPrivateTargets = true
 	svc.telegramAPIBaseURL = tgSrv.URL
 
+	// Verify shared HTTP client is reused across calls (SEC-29).
+	if svc.getSafeHTTPClient() == nil || svc.getSafeHTTPClient() != svc.httpClient {
+		t.Fatalf("expected shared SSRF-safe HTTP client to be initialized and reused")
+	}
+
 	if err := svc.SendTest(context.Background()); err != nil {
 		t.Fatalf("SendTest failed: %v", err)
 	}
@@ -150,6 +160,22 @@ func TestNotificationService_SSRFBlocking(t *testing.T) {
 		"http://172.16.0.1/hook",
 		"http://192.168.1.1/hook",
 		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		// SEC-29 expanded IPv6/IPv4 special-purpose & translation ranges:
+		"http://[::1.1.1.1]/hook",
+		"http://[::ffff:1.1.1.1]/hook",
+		"http://[::ffff:0:1.1.1.1]/hook",
+		"http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+		"http://[64:ff9b:1::1]/hook",
+		"http://[2002:a00:1::1]/hook",
+		"http://[2001:0:4136:e378::1]/hook",
+		"http://[100::1]/hook",
+		"http://[2001:db8::1]/hook",
+		"http://198.18.0.1/hook",
+		"http://240.0.0.1/hook",
+		"http://192.0.0.1/hook",
+		"http://192.0.2.1/hook",
+		"http://198.51.100.1/hook",
+		"http://203.0.113.1/hook",
 	}
 
 	for _, target := range blockedTargets {
@@ -169,6 +195,102 @@ func TestNotificationService_SSRFBlocking(t *testing.T) {
 		if !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("expected ErrSSRFBlocked for %q, got: %v", target, err)
 		}
+	}
+}
+
+func TestSettingsService_NotificationSecretsEncryptedAtRestAndSSRFValidated(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	settingsRepo := repositories.NewSettingsRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	keyRepo := repositories.NewEncryptionKeyRepository(db)
+
+	key1 := makeTestMasterKey(0x55)
+	key2 := makeTestMasterKey(0x66)
+	cfg1 := &config.Config{
+		Storage: config.StorageConfig{EncryptionKeyBytes: key1},
+	}
+	settingsSvc1 := NewSettingsService(settingsRepo, userRepo, cfg1)
+
+	// 1. SSRF URLs must be rejected on save (not only at dispatch time).
+	ssrfWebhook := "http://169.254.169.254/latest/meta-data/"
+	if _, err := settingsSvc1.UpdateSettings(&models.UpdateSystemSettingsRequest{
+		WebhookURL: &ssrfWebhook,
+	}); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked when saving metadata webhook URL, got %v", err)
+	}
+	ssrfNtfy := "http://[64:ff9b::169.254.169.254]/topic"
+	if _, err := settingsSvc1.UpdateSettings(&models.UpdateSystemSettingsRequest{
+		NtfyURL: &ssrfNtfy,
+	}); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("expected ErrSSRFBlocked when saving NAT64 ntfy URL, got %v", err)
+	}
+
+	// 2. Notification secrets are encrypted at rest with enc:v1: prefix and decrypted transparently.
+	whURL := "https://hooks.example.com/0x40"
+	whSecret := "whsec_live_super_secret_value"
+	tgToken := "123456:telegram_bot_secret_token"
+	dto, err := settingsSvc1.UpdateSettings(&models.UpdateSystemSettingsRequest{
+		WebhookURL:       &whURL,
+		WebhookSecret:    &whSecret,
+		TelegramBotToken: &tgToken,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings(valid): %v", err)
+	}
+	if !dto.WebhookSecretConfigured || !dto.TelegramBotConfigured {
+		t.Fatalf("expected secret configured flags true, got %+v", dto)
+	}
+
+	rawWH, _ := settingsRepo.Get(models.SettingWebhookSecret)
+	rawTG, _ := settingsRepo.Get(models.SettingTelegramBotToken)
+	if rawWH == nil || !strings.HasPrefix(rawWH.Value, encryptedSettingPrefix) || strings.Contains(rawWH.Value, whSecret) {
+		t.Fatalf("webhook secret must be encrypted at rest with %q prefix, got %+v", encryptedSettingPrefix, rawWH)
+	}
+	if rawTG == nil || !strings.HasPrefix(rawTG.Value, encryptedSettingPrefix) || strings.Contains(rawTG.Value, tgToken) {
+		t.Fatalf("telegram bot token must be encrypted at rest with %q prefix, got %+v", encryptedSettingPrefix, rawTG)
+	}
+
+	resolved := settingsSvc1.GetNotificationConfig()
+	if resolved.WebhookSecret != whSecret || resolved.TelegramBotToken != tgToken {
+		t.Fatalf("decrypted notification secrets mismatch: got wh=%q tg=%q", resolved.WebhookSecret, resolved.TelegramBotToken)
+	}
+
+	// 3. Key rotation via CryptoService.BootstrapKeyRing re-encrypts notification secrets under key2.
+	crypto1 := NewCryptoService(keyRepo, settingsRepo, userRepo, nil, nil, nil)
+	if _, _, err := crypto1.BootstrapKeyRing(ctx, key1, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(key1): %v", err)
+	}
+	crypto2 := NewCryptoService(keyRepo, settingsRepo, userRepo, nil, nil, nil)
+	if _, rewrapped, err := crypto2.BootstrapKeyRing(ctx, key2, key1); err != nil || !rewrapped {
+		t.Fatalf("BootstrapKeyRing(key1->key2): rewrapped=%v err=%v", rewrapped, err)
+	}
+
+	// After removing ENCRYPTION_KEY_PREVIOUS, SettingsService with ONLY key2 still decrypts cleanly.
+	settingsSvc2 := NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{EncryptionKeyBytes: key2},
+	})
+	resolvedAfterRotate := settingsSvc2.GetNotificationConfig()
+	if resolvedAfterRotate.WebhookSecret != whSecret || resolvedAfterRotate.TelegramBotToken != tgToken {
+		t.Fatalf("notification secrets after rotation mismatch: got wh=%q tg=%q", resolvedAfterRotate.WebhookSecret, resolvedAfterRotate.TelegramBotToken)
+	}
+
+	// 4. Legacy plaintext values stored before v2.6.2 remain transparently readable.
+	if err := settingsRepo.Set(models.SettingWebhookSecret, "legacy_plaintext_secret"); err != nil {
+		t.Fatalf("seed legacy plaintext: %v", err)
+	}
+	settingsSvc2.invalidateCache()
+	if got := settingsSvc2.GetNotificationConfig().WebhookSecret; got != "legacy_plaintext_secret" {
+		t.Fatalf("legacy plaintext webhook secret = %q, want legacy_plaintext_secret", got)
 	}
 }
 

@@ -173,34 +173,72 @@ type rescueSource interface {
 	Kind() string
 	ReadManifest(ctx context.Context) ([]byte, error)
 	OpenObject(ctx context.Context, objectKey string) (io.ReadCloser, bool, error)
+	Close() error
 }
 
 type localRescueSource struct {
 	sourceAbs string
+	root      *os.Root
+}
+
+func newLocalRescueSource(sourceAbs string) (*localRescueSource, error) {
+	root, err := os.OpenRoot(sourceAbs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open source directory %s: %w", sourceAbs, err)
+	}
+	return &localRescueSource{
+		sourceAbs: sourceAbs,
+		root:      root,
+	}, nil
 }
 
 func (s *localRescueSource) Kind() string { return "local" }
 
+func (s *localRescueSource) Close() error {
+	if s.root != nil {
+		return s.root.Close()
+	}
+	return nil
+}
+
 func (s *localRescueSource) ReadManifest(_ context.Context) ([]byte, error) {
-	manifestPath := filepath.Join(s.sourceAbs, "_0x40", "manifest.enc")
-	raw, err := os.ReadFile(manifestPath)
+	manifestRel := filepath.Join("_0x40", "manifest.enc")
+	f, err := s.root.Open(manifestRel)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read encrypted manifest %s: %w", manifestPath, err)
+		return nil, fmt.Errorf("failed to read encrypted manifest %s: %w", filepath.Join(s.sourceAbs, manifestRel), err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxDecompressedManifestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read encrypted manifest %s: %w", filepath.Join(s.sourceAbs, manifestRel), err)
+	}
+	if int64(len(raw)) > maxDecompressedManifestBytes {
+		return nil, fmt.Errorf("encrypted manifest exceeds safety limit of %d bytes", maxDecompressedManifestBytes)
 	}
 	return raw, nil
 }
 
 func (s *localRescueSource) OpenObject(_ context.Context, objectKey string) (io.ReadCloser, bool, error) {
-	srcPath, err := safeResolveSourceObject(s.sourceAbs, objectKey)
+	cleanKey, err := validateRescueObjectKey(objectKey)
 	if err != nil {
 		return nil, false, fmt.Errorf("unsafe object key %q: %w", objectKey, err)
 	}
-	f, err := os.Open(srcPath)
+	relOS := filepath.FromSlash(cleanKey)
+	f, err := s.root.Open(relOS)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
-		return nil, false, fmt.Errorf("open %s: %w", srcPath, err)
+		return nil, false, fmt.Errorf("open %s: %w", cleanKey, err)
+	}
+	st, stErr := f.Stat()
+	if stErr != nil || !st.Mode().IsRegular() {
+		_ = f.Close()
+		if stErr != nil {
+			return nil, false, fmt.Errorf("stat %s: %w", cleanKey, stErr)
+		}
+		return nil, false, fmt.Errorf("source object %s is not a regular file", cleanKey)
 	}
 	return f, true, nil
 }
@@ -220,6 +258,8 @@ func newS3RescueSource(_ context.Context, client *S3Client) (*s3RescueSource, er
 }
 
 func (s *s3RescueSource) Kind() string { return "s3" }
+
+func (s *s3RescueSource) Close() error { return nil }
 
 func (s *s3RescueSource) ReadManifest(ctx context.Context) ([]byte, error) {
 	rc, _, err := s.client.GetObject(ctx, RescueManifestObjectKey)
@@ -387,25 +427,47 @@ func (a *App) cmdRescue(args []string) error {
 		if !srcInfo.IsDir() {
 			return fmt.Errorf("source path %s is not a directory", sourceDir)
 		}
-		src = &localRescueSource{sourceAbs: sourceAbs}
+		sourceAbs, err = filepath.EvalSymlinks(sourceAbs)
+		if err != nil {
+			return fmt.Errorf("failed to resolve source symlinks %s: %w", sourceDir, err)
+		}
+		localSrc, err := newLocalRescueSource(sourceAbs)
+		if err != nil {
+			return err
+		}
+		src = localSrc
 	}
+	defer src.Close()
 
-	var outAbs string
+	var (
+		outAbs  string
+		outRoot *os.Root
+	)
 	if !verifyOnly {
 		var err error
 		outAbs, err = filepath.Abs(outDir)
 		if err != nil {
 			return fmt.Errorf("failed to resolve output path %s: %w", outDir, err)
 		}
-		if err := os.MkdirAll(outAbs, 0o755); err != nil {
+		if err := os.MkdirAll(outAbs, 0o700); err != nil {
 			return fmt.Errorf("failed to create output directory %s: %w", outDir, err)
 		}
+		outAbs, err = filepath.EvalSymlinks(outAbs)
+		if err != nil {
+			return fmt.Errorf("failed to resolve output symlinks %s: %w", outDir, err)
+		}
+		outRoot, err = os.OpenRoot(outAbs)
+		if err != nil {
+			return fmt.Errorf("failed to open output root %s: %w", outDir, err)
+		}
+		defer outRoot.Close()
 	}
 
-	priv, err := LoadPrivateKeyArg(*keyFlag)
+	priv, err := LoadPrivateKeyArgWithWarn(*keyFlag, a.Stderr)
 	if err != nil {
 		return err
 	}
+	defer priv.Zeroize()
 
 	manifestRaw, err := src.ReadManifest(ctx)
 	if err != nil {
@@ -453,6 +515,7 @@ func (a *App) cmdRescue(args []string) error {
 	}
 
 	userFilter := strings.TrimSpace(*userFlag)
+	seenDest := make(map[string]string)
 
 	var (
 		restoredCount int
@@ -466,12 +529,22 @@ func (a *App) cmdRescue(args []string) error {
 		if ctx.Err() != nil {
 			return
 		}
-		relDisplay, dstPath, pathErr := safeResolveRescueDest(outAbs, prefixSegments, username, virtualPath, filename)
+		relDisplay, relOS, pathErr := safeResolveRescueDestRel(prefixSegments, username, virtualPath, filename)
 		if pathErr != nil {
 			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: unsafe destination path: %v\n", objectKey, pathErr)
+			fmt.Fprintf(a.Stderr, "FAILED  %s: unsafe destination path: %v\n", sanitizeTerminalString(objectKey), pathErr)
 			return
 		}
+
+		// Prevent silent overwrites from duplicate manifest paths, case collisions,
+		// or a user named "_versions" colliding with historical version paths (SEC-72).
+		destKey := strings.ToLower(relDisplay)
+		if prevObj, dup := seenDest[destKey]; dup {
+			failedCount++
+			fmt.Fprintf(a.Stderr, "FAILED  %s: destination path collision with object %s\n", sanitizeTerminalString(relDisplay), sanitizeTerminalString(prevObj))
+			return
+		}
+		seenDest[destKey] = objectKey
 
 		objReader, exists, openErr := src.OpenObject(ctx, objectKey)
 		if openErr != nil {
@@ -479,12 +552,12 @@ func (a *App) cmdRescue(args []string) error {
 				return
 			}
 			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: %v\n", relDisplay, openErr)
+			fmt.Fprintf(a.Stderr, "FAILED  %s: %v\n", sanitizeTerminalString(relDisplay), openErr)
 			return
 		}
 		if !exists {
 			skippedCount++
-			fmt.Fprintf(a.Stderr, "Warning: skipping missing object %s (%s)\n", objectKey, relDisplay)
+			fmt.Fprintf(a.Stderr, "Warning: skipping missing object %s (%s)\n", sanitizeTerminalString(objectKey), sanitizeTerminalString(relDisplay))
 			return
 		}
 		defer objReader.Close()
@@ -492,16 +565,16 @@ func (a *App) cmdRescue(args []string) error {
 		var (
 			dst     io.Writer
 			tmpFile *os.File
-			tmpPath string
+			tmpRel  string
 		)
 		cleanupTemp := func() {
 			if tmpFile != nil {
 				_ = tmpFile.Close()
 				tmpFile = nil
 			}
-			if tmpPath != "" {
-				_ = os.Remove(tmpPath)
-				tmpPath = ""
+			if tmpRel != "" && outRoot != nil {
+				_ = outRoot.Remove(tmpRel)
+				tmpRel = ""
 			}
 		}
 		defer cleanupTemp()
@@ -509,18 +582,26 @@ func (a *App) cmdRescue(args []string) error {
 		if verifyOnly {
 			dst = io.Discard
 		} else {
-			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-				failedCount++
-				fmt.Fprintf(a.Stderr, "FAILED  %s: create directory: %v\n", relDisplay, err)
-				return
+			parentRel := filepath.Dir(relOS)
+			if parentRel != "" && parentRel != "." {
+				if err := outRoot.MkdirAll(parentRel, 0o700); err != nil {
+					failedCount++
+					fmt.Fprintf(a.Stderr, "FAILED  %s: create directory: %v\n", sanitizeTerminalString(relDisplay), err)
+					return
+				}
 			}
-			tmpFile, err = os.CreateTemp(filepath.Dir(dstPath), ".0x40-rescue-*.tmp")
+			tmpFile, tmpRel, err = rootCreateTemp(outRoot, parentRel, ".0x40-rescue-", ".tmp", 0o600)
 			if err != nil {
 				failedCount++
-				fmt.Fprintf(a.Stderr, "FAILED  %s: create temp file: %v\n", relDisplay, err)
+				fmt.Fprintf(a.Stderr, "FAILED  %s: create temp file: %v\n", sanitizeTerminalString(relDisplay), err)
 				return
 			}
-			tmpPath = tmpFile.Name()
+			if err := tmpFile.Chmod(0o600); err != nil {
+				cleanupTemp()
+				failedCount++
+				fmt.Fprintf(a.Stderr, "FAILED  %s: secure temp file: %v\n", sanitizeTerminalString(relDisplay), err)
+				return
+			}
 			dst = tmpFile
 		}
 
@@ -532,36 +613,41 @@ func (a *App) cmdRescue(args []string) error {
 				return
 			}
 			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: decryption failed: %v\n", relDisplay, decErr)
+			fmt.Fprintf(a.Stderr, "FAILED  %s: decryption failed: %v\n", sanitizeTerminalString(relDisplay), decErr)
 			return
 		}
 
 		if expectedSHA256 != "" && !strings.EqualFold(actualSHA, expectedSHA256) {
 			cleanupTemp()
 			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: SHA-256 mismatch (got %s, expected %s)\n", relDisplay, actualSHA, expectedSHA256)
+			fmt.Fprintf(a.Stderr, "FAILED  %s: SHA-256 mismatch (got %s, expected %s)\n", sanitizeTerminalString(relDisplay), actualSHA, sanitizeTerminalString(expectedSHA256))
 			return
 		}
 
 		if !verifyOnly {
+			if err := tmpFile.Sync(); err != nil {
+				cleanupTemp()
+				failedCount++
+				fmt.Fprintf(a.Stderr, "FAILED  %s: sync temp file: %v\n", sanitizeTerminalString(relDisplay), err)
+				return
+			}
 			if err := tmpFile.Close(); err != nil {
 				tmpFile = nil
 				cleanupTemp()
 				failedCount++
-				fmt.Fprintf(a.Stderr, "FAILED  %s: close temp file: %v\n", relDisplay, err)
+				fmt.Fprintf(a.Stderr, "FAILED  %s: close temp file: %v\n", sanitizeTerminalString(relDisplay), err)
 				return
 			}
 			tmpFile = nil
-			_ = os.Chmod(tmpPath, 0o644)
-			if err := os.Rename(tmpPath, dstPath); err != nil {
+			if err := outRoot.Rename(tmpRel, relOS); err != nil {
 				cleanupTemp()
 				failedCount++
-				fmt.Fprintf(a.Stderr, "FAILED  %s: finalize file: %v\n", relDisplay, err)
+				fmt.Fprintf(a.Stderr, "FAILED  %s: finalize file: %v\n", sanitizeTerminalString(relDisplay), err)
 				return
 			}
-			tmpPath = ""
+			tmpRel = ""
 			if !mtime.IsZero() {
-				_ = os.Chtimes(dstPath, mtime, mtime)
+				_ = outRoot.Chtimes(relOS, mtime, mtime)
 			}
 			restoredCount++
 		}
@@ -635,14 +721,14 @@ func (a *App) cmdRescue(args []string) error {
 		return nil
 	}
 
-	modeDesc := "restore -> " + outDir
+	modeDesc := "restore -> " + sanitizeTerminalString(outDir)
 	if verifyOnly {
 		modeDesc = "verify-only"
 	}
 
-	fmt.Fprintf(a.Stdout, "Manifest generated_at: %s (version=%s, backend=%s)\n", genAt, manifest.InstanceVersion, manifest.StorageBackend)
+	fmt.Fprintf(a.Stdout, "Manifest generated_at: %s (version=%s, backend=%s)\n", genAt, sanitizeTerminalString(manifest.InstanceVersion), sanitizeTerminalString(manifest.StorageBackend))
 	if useS3 {
-		fmt.Fprintf(a.Stdout, "Source:                s3://%s\n", s3Bucket)
+		fmt.Fprintf(a.Stdout, "Source:                s3://%s\n", sanitizeTerminalString(s3Bucket))
 	}
 	fmt.Fprintf(a.Stdout, "Mode:                  %s\n", modeDesc)
 	fmt.Fprintf(a.Stdout, "Restored:              %d\n", restoredCount)
@@ -697,43 +783,12 @@ func decodeBase64Key(s string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(trimmed)
 }
 
-func validateSafePathSegment(seg string) error {
-	if !utf8.ValidString(seg) {
-		return errors.New("segment is not valid UTF-8")
-	}
-	if seg == "" || seg == "." || seg == ".." {
-		return fmt.Errorf("forbidden path segment %q", seg)
-	}
-	for _, r := range seg {
-		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
-			return fmt.Errorf("forbidden character in path segment %q", seg)
-		}
-	}
-	return nil
-}
-
 func safeResolveSourceObject(sourceAbs, objectKey string) (string, error) {
-	if strings.TrimSpace(objectKey) == "" {
-		return "", errors.New("object key is empty")
+	cleanKey, err := validateRescueObjectKey(objectKey)
+	if err != nil {
+		return "", err
 	}
-	if !utf8.ValidString(objectKey) || strings.ContainsRune(objectKey, '\\') {
-		return "", fmt.Errorf("invalid object key %q", objectKey)
-	}
-	var parts []string
-	for _, seg := range strings.Split(objectKey, "/") {
-		if seg == "" {
-			continue
-		}
-		if err := validateSafePathSegment(seg); err != nil {
-			return "", err
-		}
-		parts = append(parts, seg)
-	}
-	if len(parts) == 0 {
-		return "", fmt.Errorf("object key %q has no path segments", objectKey)
-	}
-
-	full := filepath.Join(append([]string{sourceAbs}, parts...)...)
+	full := filepath.Join(sourceAbs, filepath.FromSlash(cleanKey))
 	rel, err := filepath.Rel(sourceAbs, full)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("object key %q escapes source directory", objectKey)
@@ -741,7 +796,7 @@ func safeResolveSourceObject(sourceAbs, objectKey string) (string, error) {
 	return full, nil
 }
 
-func safeResolveRescueDest(outAbs string, prefixSegments []string, username, virtualPath, filename string) (relDisplay string, absDest string, err error) {
+func safeResolveRescueDestRel(prefixSegments []string, username, virtualPath, filename string) (relDisplay string, relOS string, err error) {
 	if err := validateSafePathSegment(username); err != nil {
 		return "", "", fmt.Errorf("invalid username %q: %w", username, err)
 	}
@@ -773,11 +828,23 @@ func safeResolveRescueDest(outAbs string, prefixSegments []string, username, vir
 	parts = append(parts, filename)
 
 	relDisplay = strings.Join(parts, "/")
+	relOS = filepath.Join(parts...)
+	if relOS == "" || relOS == "." || relOS == ".." || filepath.IsAbs(relOS) {
+		return "", "", fmt.Errorf("invalid resolved path %q", relDisplay)
+	}
+	return relDisplay, relOS, nil
+}
+
+func safeResolveRescueDest(outAbs string, prefixSegments []string, username, virtualPath, filename string) (relDisplay string, absDest string, err error) {
+	relDisplay, relOS, err := safeResolveRescueDestRel(prefixSegments, username, virtualPath, filename)
+	if err != nil {
+		return "", "", err
+	}
 	if outAbs == "" {
 		return relDisplay, "", nil
 	}
 
-	absDest = filepath.Join(append([]string{outAbs}, parts...)...)
+	absDest = filepath.Join(outAbs, relOS)
 	rel, err := filepath.Rel(outAbs, absDest)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", "", fmt.Errorf("resolved path %q escapes output directory", relDisplay)

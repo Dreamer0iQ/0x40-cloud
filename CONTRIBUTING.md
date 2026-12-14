@@ -56,7 +56,7 @@ For breaking changes, append `!` after the type/scope (e.g., `feat(api)!: ...`) 
 
 ### Prerequisites
 - **Docker** & **Docker Compose v2**
-- **Go 1.26+** (matching `backend/go.mod`, `cli/go.mod`, and `management/go.mod`)
+- **Go 1.26.12+** (matching `backend/go.mod`, `cli/go.mod`, and `management/go.mod`)
 - **Node.js 22+** & `npm`
 
 ### 1. Configure Environment
@@ -89,7 +89,8 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
 To test the single-container SQLite WAL All-in-One (`Dockerfile.aio`) build locally:
 
 ```bash
-docker compose -f docker-compose.aio.yml up --build -d
+docker build -f Dockerfile.aio -t ghcr.io/dreamer0iq/0x40-cloud/aio:dev .
+IMAGE_TAG=dev docker compose -f docker-compose.aio.yml up -d
 ```
 
 To run the Vite frontend with hot reload against the local backend:
@@ -117,22 +118,26 @@ Run the checks for every component you touch before pushing your branch.
 ### Backend, Embedded SPA & WASM (`backend/`)
 ```bash
 cd backend
+OUT_DIR="$(mktemp -d)"
+trap 'rm -rf "$OUT_DIR"' EXIT
 go vet ./...
 go test -race -coverprofile=coverage.out ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-go build -trimpath -o /tmp/0x40-server ./cmd/server
-go build -trimpath -tags embedspa -o /tmp/0x40-server-aio ./cmd/server
-go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
-GOOS=js GOARCH=wasm go build -trimpath -o /tmp/0x40-crypto.wasm ./cmd/wasm-crypto
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server" ./cmd/server
+go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-aio" ./cmd/server
+go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-migrate" ./cmd/migrate
+GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-crypto.wasm" ./cmd/wasm-crypto
 ```
 
 ### CLI (`cli/`)
 ```bash
 cd cli
+OUT_DIR="$(mktemp -d)"
+trap 'rm -rf "$OUT_DIR"' EXIT
 go vet ./...
 go test -race ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-go build -trimpath -o /tmp/0x40 .
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40" .
 ```
 
 ### Management TUI (`management/`)
@@ -140,8 +145,8 @@ go build -trimpath -o /tmp/0x40 .
 cd management
 go vet ./...
 go test -race ./...
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-go build -trimpath ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
 ```
 
 ### Frontend (`frontend/vite-project/`)
@@ -149,7 +154,7 @@ go build -trimpath ./...
 cd frontend/vite-project
 npm ci
 npm audit --omit=dev --audit-level=high
-npx eslint .
+npx eslint . --max-warnings 0
 npm test
 npx tsc -b
 npm run build
@@ -179,7 +184,7 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint .`), type checks (`npx tsc -b`), `govulncheck`, and builds (including `-tags embedspa` and `cmd/wasm-crypto`) succeed locally.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint . --max-warnings 0`), type checks (`npx tsc -b`), `govulncheck`, and builds (including `-tags embedspa` and `cmd/wasm-crypto`) succeed locally.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
 - [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, or `CHANGELOG.md` as appropriate.

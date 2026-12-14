@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/glebarez/sqlite"
@@ -356,23 +357,29 @@ func TestFileRepository_SQLiteEndToEnd(t *testing.T) {
 		t.Fatalf("expected 2 items in /Work/, got %d", len(inWork))
 	}
 
-	// 2. GetStorageStats
+	// 2. GetStorageStats (bills MAX(size, encrypted_size) per SEC-36)
 	stats, err := fileRepo.GetStorageStats(user.ID)
 	if err != nil {
 		t.Fatalf("GetStorageStats: %v", err)
 	}
-	wantTotal := pdf1.Size + pdf2.Size + img.Size
+	billed := func(f *models.File) int64 {
+		if f.EncryptedSize > f.Size {
+			return f.EncryptedSize
+		}
+		return f.Size
+	}
+	wantTotal := billed(pdf1) + billed(pdf2) + billed(img)
 	if stats.TotalUsed != wantTotal {
 		t.Fatalf("TotalUsed = %d, want %d", stats.TotalUsed, wantTotal)
 	}
-	if stats.DocSize != pdf1.Size+pdf2.Size {
-		t.Fatalf("DocSize = %d, want %d", stats.DocSize, pdf1.Size+pdf2.Size)
+	if stats.DocSize != billed(pdf1)+billed(pdf2) {
+		t.Fatalf("DocSize = %d, want %d", stats.DocSize, billed(pdf1)+billed(pdf2))
 	}
-	if stats.ImageSize != img.Size {
-		t.Fatalf("ImageSize = %d, want %d", stats.ImageSize, img.Size)
+	if stats.ImageSize != billed(img) {
+		t.Fatalf("ImageSize = %d, want %d", stats.ImageSize, billed(img))
 	}
-	if stats.TrashSize != trashed.Size {
-		t.Fatalf("TrashSize = %d, want %d", stats.TrashSize, trashed.Size)
+	if stats.TrashSize != billed(trashed) {
+		t.Fatalf("TrashSize = %d, want %d", stats.TrashSize, billed(trashed))
 	}
 
 	// 3. FindDuplicateFiles
@@ -551,3 +558,312 @@ func TestFileRepository_HardeningFixes(t *testing.T) {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestWherePathPrefix_PostgresUsesCollateC(t *testing.T) {
+	db := newDryRunPostgresDB(t)
+	var files []models.File
+	stmt := wherePathPrefix(db.Where("user_id = ?", 1), "virtual_path", "/Docs/").Find(&files).Statement
+	sqlStr := stmt.SQL.String()
+	if !strings.Contains(sqlStr, `virtual_path COLLATE "C" >=`) || !strings.Contains(sqlStr, `virtual_path COLLATE "C" <`) {
+		t.Fatalf("expected PostgreSQL COLLATE \"C\" range filter, got SQL: %s", sqlStr)
+	}
+}
+
+func TestDeleteAllUserDataAndAccountUnscoped_WithForeignKeysAndPasskey(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.Exec("PRAGMA foreign_keys = ON;").Error; err != nil {
+		t.Fatalf("PRAGMA foreign_keys = ON: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.Session{},
+		&models.APIToken{},
+		&models.PasskeyCredential{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+		&models.DropBox{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{
+		Username: "passkey_user",
+		Email:    "passkey@example.com",
+		Password: "hash",
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	pk := &models.PasskeyCredential{
+		ID:             uuid.New(),
+		UserID:         user.ID,
+		CredentialID:   "cred-123",
+		Name:           "YubiKey",
+		CredentialJSON: `{"id":"cred-123"}`,
+	}
+	if err := db.Create(pk).Error; err != nil {
+		t.Fatalf("create passkey: %v", err)
+	}
+
+	fileID := uuid.New()
+	file := &models.File{
+		ID:           fileID,
+		UserID:       user.ID,
+		Filename:     "secret.bin",
+		OriginalName: "secret.bin",
+		ObjectKey:    "users/1/file.enc",
+		ThumbnailKey: "thumbs/1/file.webp",
+		VirtualPath:  "/",
+		MimeType:     "application/octet-stream",
+		Size:         100,
+	}
+	if err := db.Create(file).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+
+	ver := &models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        fileID,
+		UserID:        user.ID,
+		VersionNumber: 1,
+		ObjectKey:     "users/1/ver1.enc",
+		ThumbnailKey:  "thumbs/1/ver1.webp",
+		SHA256:        strings.Repeat("a", 64),
+		Size:          100,
+	}
+	if err := db.Create(ver).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+
+	zkShare := &models.SharedFile{
+		Token:       "zk-del-user-tok",
+		UserID:      user.ID,
+		ShareType:   models.ShareTypeFile,
+		IsZK:        true,
+		ZKObjectKey: "users/1/zk/share.enc",
+		ZKFileName:  "zk.bin",
+		ZKSize:      256,
+	}
+	if err := db.Create(zkShare).Error; err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+
+	fileRepo := NewFileRepository(db)
+	keys, err := fileRepo.DeleteAllUserDataAndAccountUnscoped(user.ID)
+	if err != nil {
+		t.Fatalf("DeleteAllUserDataAndAccountUnscoped failed under PRAGMA foreign_keys=ON: %v", err)
+	}
+
+	wantKeys := []string{
+		"thumbs/1/file.webp",
+		"thumbs/1/ver1.webp",
+		"users/1/file.enc",
+		"users/1/ver1.enc",
+		"users/1/zk/share.enc",
+	}
+	if !slices.Equal(keys, wantKeys) {
+		t.Fatalf("collected keys = %v, want %v", keys, wantKeys)
+	}
+
+	var userCount, pkCount, fileCount, verCount, shareCount int64
+	db.Unscoped().Model(&models.User{}).Where("id = ?", user.ID).Count(&userCount)
+	db.Model(&models.PasskeyCredential{}).Where("user_id = ?", user.ID).Count(&pkCount)
+	db.Unscoped().Model(&models.File{}).Where("user_id = ?", user.ID).Count(&fileCount)
+	db.Model(&models.FileVersion{}).Where("user_id = ?", user.ID).Count(&verCount)
+	db.Model(&models.SharedFile{}).Where("user_id = ?", user.ID).Count(&shareCount)
+	if userCount != 0 || pkCount != 0 || fileCount != 0 || verCount != 0 || shareCount != 0 {
+		t.Fatalf("expected 0 remaining rows, got user=%d pk=%d file=%d ver=%d share=%d",
+			userCount, pkCount, fileCount, verCount, shareCount)
+	}
+}
+
+func TestFolderOperations_RevokeSharesAndSyncDropBoxes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+		&models.DropBox{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{Username: "folder_ops", Email: "folder@example.com", Password: "h"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	fileRepo := NewFileRepository(db)
+	shareRepo := NewSharedFileRepository(db)
+	dropRepo := NewDropBoxRepository(db)
+
+	// 1. SEC-41: RenameFolderPaths & MoveFolderPaths update drop_boxes.folder_path
+	box := &models.DropBox{
+		Token:      "db-tok-1",
+		UserID:     user.ID,
+		Title:      "Incoming",
+		FolderPath: "/Clients/Acme/",
+		IsActive:   true,
+	}
+	if err := dropRepo.Create(box); err != nil {
+		t.Fatalf("create dropbox: %v", err)
+	}
+	if err := fileRepo.RenameFolderPaths(user.ID, "/Clients/", "/Partners/", "/", "Clients", "Partners"); err != nil {
+		t.Fatalf("RenameFolderPaths: %v", err)
+	}
+	reloaded, err := dropRepo.GetByToken("db-tok-1")
+	if err != nil || reloaded.FolderPath != "/Partners/Acme/" {
+		t.Fatalf("expected dropbox folder_path '/Partners/Acme/', got %q (err=%v)", reloaded.FolderPath, err)
+	}
+	if err := fileRepo.MoveFolderPaths(user.ID, "/Partners/", "/Archive/Partners/", "/", "/Archive/", "Partners"); err != nil {
+		t.Fatalf("MoveFolderPaths: %v", err)
+	}
+	reloaded, err = dropRepo.GetByToken("db-tok-1")
+	if err != nil || reloaded.FolderPath != "/Archive/Partners/Acme/" {
+		t.Fatalf("expected dropbox folder_path '/Archive/Partners/Acme/', got %q (err=%v)", reloaded.FolderPath, err)
+	}
+
+	// 2. SEC-59: SoftDeleteFolderRecursively revokes exact & nested folder shares (not sibling folders).
+	exactShare := &models.SharedFile{Token: "sh-exact", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/Secrets/", FolderName: "Secrets"}
+	nestedShare := &models.SharedFile{Token: "sh-nested", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/Secrets/Sub/", FolderName: "Sub"}
+	siblingShare := &models.SharedFile{Token: "sh-sibling", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/Secrets2/", FolderName: "Secrets2"}
+	for _, s := range []*models.SharedFile{exactShare, nestedShare, siblingShare} {
+		if err := shareRepo.Create(s); err != nil {
+			t.Fatalf("create share %s: %v", s.Token, err)
+		}
+	}
+
+	if _, err := fileRepo.SoftDeleteFolderRecursively(user.ID, "/Secrets/", "/", "Secrets"); err != nil {
+		t.Fatalf("SoftDeleteFolderRecursively: %v", err)
+	}
+	if _, err := shareRepo.GetByToken("sh-exact"); err == nil {
+		t.Fatal("expected exact folder share to be revoked on SoftDeleteFolderRecursively")
+	}
+	if _, err := shareRepo.GetByToken("sh-nested"); err == nil {
+		t.Fatal("expected nested folder share to be revoked on SoftDeleteFolderRecursively")
+	}
+	if _, err := shareRepo.GetByToken("sh-sibling"); err != nil {
+		t.Fatalf("sibling folder share should NOT have been revoked: %v", err)
+	}
+
+	// 3. SEC-59: EmptyTrash also revokes any folder share matching a trashed folder marker.
+	trashFolder := &models.File{
+		UserID:       user.ID,
+		Filename:     "OldDir",
+		OriginalName: "OldDir",
+		VirtualPath:  "/",
+		FolderName:   "OldDir",
+		MimeType:     "inode/directory",
+	}
+	if err := fileRepo.Create(trashFolder); err != nil {
+		t.Fatalf("create trashFolder: %v", err)
+	}
+	if err := fileRepo.Delete(trashFolder.ID); err != nil {
+		t.Fatalf("soft delete trashFolder: %v", err)
+	}
+	trashShare := &models.SharedFile{Token: "sh-trash-folder", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/OldDir/", FolderName: "OldDir"}
+	if err := shareRepo.Create(trashShare); err != nil {
+		t.Fatalf("create trashShare: %v", err)
+	}
+	if _, err := fileRepo.EmptyTrash(user.ID); err != nil {
+		t.Fatalf("EmptyTrash: %v", err)
+	}
+	if _, err := shareRepo.GetByToken("sh-trash-folder"); err == nil {
+		t.Fatal("expected folder share to be revoked by EmptyTrash")
+	}
+}
+
+func TestSharedFileRepository_PartialUniqueZKKeyAndExpiredPurge(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.SharedFile{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "zk_repo", Email: "zk@example.com", Password: "h"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	shareRepo := NewSharedFileRepository(db)
+
+	// Multiple non-ZK shares with empty zk_object_key must coexist.
+	if err := shareRepo.Create(&models.SharedFile{Token: "plain-1", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/A/"}); err != nil {
+		t.Fatalf("plain-1: %v", err)
+	}
+	if err := shareRepo.Create(&models.SharedFile{Token: "plain-2", UserID: user.ID, ShareType: models.ShareTypeFolder, FolderPath: "/B/"}); err != nil {
+		t.Fatalf("plain-2: %v", err)
+	}
+
+	// Duplicate non-empty zk_object_key MUST fail (SEC-15).
+	past := time.Now().Add(-time.Hour)
+	future := time.Now().Add(time.Hour)
+	limitOne := 1
+	if err := shareRepo.Create(&models.SharedFile{
+		Token: "zk-1", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true,
+		ZKObjectKey: "users/1/zk/same.enc", ZKFileName: "a.bin", ZKSize: 1024, ExpiresAt: &past,
+	}); err != nil {
+		t.Fatalf("zk-1: %v", err)
+	}
+	if err := shareRepo.Create(&models.SharedFile{
+		Token: "zk-dup", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true,
+		ZKObjectKey: "users/1/zk/same.enc", ZKFileName: "b.bin", ZKSize: 1024,
+	}); err == nil {
+		t.Fatal("expected partial unique index error on duplicate zk_object_key")
+	}
+
+	// Exhausted ZK share + active ZK share (SEC-39).
+	if err := shareRepo.Create(&models.SharedFile{
+		Token: "zk-exhausted", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true,
+		ZKObjectKey: "users/1/zk/ex.enc", ZKFileName: "ex.bin", ZKSize: 2048, Downloads: 1, Limit: &limitOne,
+	}); err != nil {
+		t.Fatalf("zk-exhausted: %v", err)
+	}
+	if err := shareRepo.Create(&models.SharedFile{
+		Token: "zk-active", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true,
+		ZKObjectKey: "users/1/zk/live.enc", ZKFileName: "live.bin", ZKSize: 4096, ExpiresAt: &future,
+	}); err != nil {
+		t.Fatalf("zk-active: %v", err)
+	}
+
+	deleted, zkKeys, err := shareRepo.DeleteExpiredOrExhaustedZKShares(time.Now())
+	if err != nil {
+		t.Fatalf("DeleteExpiredOrExhaustedZKShares: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted=%d, want 2", deleted)
+	}
+	slices.Sort(zkKeys)
+	if !slices.Equal(zkKeys, []string{"users/1/zk/ex.enc", "users/1/zk/same.enc"}) {
+		t.Fatalf("zkKeys=%v, want [users/1/zk/ex.enc users/1/zk/same.enc]", zkKeys)
+	}
+	if _, err := shareRepo.GetByToken("zk-active"); err != nil {
+		t.Fatalf("expected zk-active to survive purge: %v", err)
+	}
+}
+
+func TestSpotlightQuery_TermsCappedAt20(t *testing.T) {
+	words := make([]string, 35)
+	for i := range words {
+		words[i] = "word"
+	}
+	q := ParseSpotlightQuery(strings.Join(words, " "))
+	if len(q.Terms) != MaxSpotlightTerms {
+		t.Fatalf("len(q.Terms) = %d, want %d", len(q.Terms), MaxSpotlightTerms)
+	}
+}

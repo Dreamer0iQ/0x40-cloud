@@ -13,6 +13,8 @@ import (
 const (
 	DefaultSearchLimit = 50
 	MaxSearchLimit     = 200
+	MaxSpotlightTerms  = 20
+	MaxSpotlightTokens = 64
 )
 
 // SizeFilter represents a lower or upper file size bound parsed from a Spotlight query.
@@ -124,7 +126,9 @@ func ParseSpotlightQuery(raw string) SpotlightQuery {
 			continue
 		}
 
-		q.Terms = append(q.Terms, tok)
+		if len(q.Terms) < MaxSpotlightTerms {
+			q.Terms = append(q.Terms, tok)
+		}
 	}
 
 	return q
@@ -143,13 +147,18 @@ func tokenizeSpotlightQuery(raw string) []string {
 	)
 
 	flush := func() {
-		if cur.Len() > 0 {
+		if cur.Len() > 0 && len(tokens) < MaxSpotlightTokens {
 			tokens = append(tokens, cur.String())
+			cur.Reset()
+		} else {
 			cur.Reset()
 		}
 	}
 
 	for _, r := range raw {
+		if len(tokens) >= MaxSpotlightTokens {
+			break
+		}
 		switch {
 		case r == '"':
 			inQuote = !inQuote
@@ -350,7 +359,11 @@ func (q SpotlightQuery) ApplyToDB(db *gorm.DB) *gorm.DB {
 		db = db.Where("LOWER(virtual_path) LIKE LOWER(?) ESCAPE '\\'", escapeLikePattern(q.InFolder)+"%")
 	}
 
-	for _, term := range q.Terms {
+	terms := q.Terms
+	if len(terms) > MaxSpotlightTerms {
+		terms = terms[:MaxSpotlightTerms]
+	}
+	for _, term := range terms {
 		pattern := "%" + escapeLikePattern(term) + "%"
 		db = db.Where("LOWER(original_name) LIKE LOWER(?) ESCAPE '\\'", pattern)
 	}

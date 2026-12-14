@@ -91,7 +91,11 @@ func RegisterRoutesWithFS(r *gin.Engine, spaFS fs.FS) {
 }
 
 func serveIndexHTML(c *gin.Context, fsys fs.FS, reqPath string) bool {
-	if title, desc, ok := resolveOpenGraph(reqPath); ok {
+	clientIP := c.ClientIP()
+	if clientIP == "" {
+		clientIP = extractOGClientIP(c.Request)
+	}
+	if title, desc, ok := resolveOpenGraph(reqPath, clientIP); ok {
 		raw, err := fs.ReadFile(fsys, "index.html")
 		if err != nil {
 			return false

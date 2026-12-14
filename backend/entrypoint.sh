@@ -1,31 +1,83 @@
 #!/bin/sh
 set -e
 
-PUID="${PUID:-1000}"
-PGID="${PGID:-1000}"
+normalize_id() {
+	val="$1"
+	case "$val" in
+		''|0*|*[!0-9]*|??????*)
+			printf '1000'
+			return 0
+			;;
+	esac
+	if [ "$val" -lt 1 ] || [ "$val" -gt 65534 ]; then
+		printf '1000'
+		return 0
+	fi
+	printf '%s' "$val"
+}
 
-case "$PUID" in
-	''|*[!0-9]*) PUID=1000 ;;
-esac
-case "$PGID" in
-	''|*[!0-9]*) PGID=1000 ;;
-esac
+PUID="$(normalize_id "${PUID:-1000}")"
+PGID="$(normalize_id "${PGID:-1000}")"
 
 STORAGE_DIR="${STORAGE_PATH:-/app/storage}"
 UPLOAD_DIR="${TEMP_UPLOAD_DIR:-/tmp/0x40-uploads}"
 
-mkdir -p "$STORAGE_DIR" "$UPLOAD_DIR"
+safe_mkdir() {
+	dir="$1"
+	[ -n "$dir" ] && [ "$dir" != "." ] || return 0
+	if [ -L "$dir" ]; then
+		echo "ERROR: refusing to use symlink directory: ${dir}" >&2
+		exit 1
+	fi
+	mkdir -p "$dir"
+}
 
 ensure_ownership() {
 	dir="$1"
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	current_owner="$(stat -c '%u:%g' "$dir" 2>/dev/null || echo '')"
 	if [ "$current_owner" != "${PUID}:${PGID}" ]; then
-		chown -R "${PUID}:${PGID}" "$dir"
+		chown -Rh "${PUID}:${PGID}" "$dir"
 	fi
 }
 
-ensure_ownership "$STORAGE_DIR"
-ensure_ownership "$UPLOAD_DIR"
-chmod 700 "$STORAGE_DIR" "$UPLOAD_DIR" 2>/dev/null || true
+safe_chmod_dir() {
+	mode="$1"
+	dir="$2"
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+	chmod "$mode" "$dir" 2>/dev/null || true
+}
 
-exec su-exec "${PUID}:${PGID}" ./server
+# Phase 1: If started as root, prepare data directories safely and drop privileges via su-exec.
+if [ "$(id -u)" = "0" ]; then
+	if [ "${_0X40_DROPPED:-0}" = "1" ]; then
+		echo "ERROR: privilege drop failed (still running as uid 0)" >&2
+		exit 1
+	fi
+
+	safe_mkdir "$STORAGE_DIR"
+	safe_mkdir "$UPLOAD_DIR"
+
+	ensure_ownership "$STORAGE_DIR"
+	ensure_ownership "$UPLOAD_DIR"
+	safe_chmod_dir 700 "$STORAGE_DIR"
+	safe_chmod_dir 700 "$UPLOAD_DIR"
+
+	_0X40_DROPPED=1 exec su-exec "${PUID}:${PGID}" "$0" "$@"
+fi
+
+# Phase 2: Fail-closed verification that we are strictly non-root (uid != 0 and gid != 0).
+if [ "$(id -u)" = "0" ] || [ "$(id -g)" = "0" ]; then
+	echo "ERROR: refusing to run server as root (uid=$(id -u), gid=$(id -g))" >&2
+	exit 1
+fi
+unset _0X40_DROPPED
+
+umask 077
+
+safe_mkdir "$STORAGE_DIR"
+safe_mkdir "$UPLOAD_DIR"
+safe_chmod_dir 700 "$STORAGE_DIR"
+safe_chmod_dir 700 "$UPLOAD_DIR"
+
+exec /app/server "$@"

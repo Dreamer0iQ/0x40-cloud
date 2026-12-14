@@ -58,7 +58,7 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.6.1';
+export const WASM_ASSET_VERSION = '2.6.2';
 const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
 const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
 

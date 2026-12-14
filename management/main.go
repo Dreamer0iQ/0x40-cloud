@@ -2,21 +2,24 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/huh"
-	"github.com/joho/godotenv"
 )
 
 type containerSpec struct {
@@ -100,6 +103,13 @@ var s3Presets = []s3Preset{
 	},
 }
 
+// envValues holds the parsed .env key/value pairs strictly in memory without mutating
+// os.Environ(), so child `docker compose` processes always read .env as the single
+// source of truth with Docker Compose's own $$ unescaping semantics (SEC-20).
+var envValues = map[string]string{}
+
+var rfc1123HostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+
 func main() {
 	loadEnv()
 
@@ -118,6 +128,7 @@ func main() {
 						huh.NewOption("Generate / Rotate Secrets", "secrets"),
 						huh.NewOption("Edit Quotas", "quotas"),
 						huh.NewOption("Start / Stop Cloud", "toggle_cloud"),
+						huh.NewOption("Pull Latest Images", "pull_images"),
 						huh.NewOption("Exit", "exit"),
 					).
 					Value(&action),
@@ -144,6 +155,8 @@ func main() {
 			editQuotas()
 		case "toggle_cloud":
 			toggleCloud()
+		case "pull_images":
+			pullImages()
 		case "exit":
 			fmt.Println("Bye!")
 			os.Exit(0)
@@ -168,22 +181,215 @@ func envFilePath() string {
 	return filepath.Join(workdirPath(), ".env")
 }
 
+// loadEnv parses the .env file into the in-memory envValues map without ever mutating
+// the process environment (SEC-20).
 func loadEnv() {
 	path := envFilePath()
-	if err := godotenv.Overload(path); err != nil {
-		fmt.Printf("Warning: .env not found at %s\n", path)
+	parsed, err := parseEnvFile(path)
+	if err != nil {
+		envValues = map[string]string{}
+		fmt.Printf("Warning: could not load .env at %s: %v\n", path, err)
+		return
 	}
+	envValues = parsed
+}
+
+func getEnv(key string) string {
+	return envValues[key]
 }
 
 func getEnvOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+	if v := strings.TrimSpace(envValues[key]); v != "" {
 		return v
 	}
 	return fallback
 }
 
+// parseEnvFile reads a Docker Compose .env file into a standalone map without
+// modifying os.Environ() or expanding $VAR references (SEC-20).
+func parseEnvFile(path string) (map[string]string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseEnvContent(string(raw)), nil
+}
+
+// parseEnvContent implements Docker Compose-faithful .env parsing:
+//   - Single-quoted values ('...') are strictly literal (no escape processing or $$ unescaping).
+//   - Double-quoted values ("...") process \", \\, \n, \r, \t, \$ escapes and unescape $$ -> $.
+//   - Unquoted values strip inline comments preceded by horizontal whitespace ( #...) and unescape $$ -> $.
+//   - Never expands $VAR references against os.Environ().
+func parseEnvContent(content string) map[string]string {
+	result := make(map[string]string)
+	lines := strings.Split(content, "\n")
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
+			trimmed = strings.TrimLeft(trimmed[len("export"):], " \t")
+		}
+		eqIdx := strings.IndexByte(trimmed, '=')
+		if eqIdx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(trimmed[:eqIdx])
+		if key == "" {
+			continue
+		}
+		rawVal := trimmed[eqIdx+1:]
+		result[key] = parseComposeEnvValue(rawVal)
+	}
+	return result
+}
+
+func parseComposeEnvValue(raw string) string {
+	lead := strings.TrimLeft(raw, " \t")
+	if len(lead) >= 2 && lead[0] == '\'' {
+		if end := strings.IndexByte(lead[1:], '\''); end >= 0 {
+			// Single-quoted values in Docker Compose .env are completely literal.
+			return lead[1 : 1+end]
+		}
+	}
+	if len(lead) >= 2 && lead[0] == '"' {
+		var b strings.Builder
+		b.Grow(len(lead))
+		closed := false
+		for i := 1; i < len(lead); i++ {
+			c := lead[i]
+			if c == '\\' && i+1 < len(lead) {
+				next := lead[i+1]
+				switch next {
+				case '"', '\\', '$':
+					b.WriteByte(next)
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				default:
+					b.WriteByte('\\')
+					b.WriteByte(next)
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				closed = true
+				break
+			}
+			if c == '$' && i+1 < len(lead) && lead[i+1] == '$' {
+				b.WriteByte('$')
+				i++
+				continue
+			}
+			b.WriteByte(c)
+		}
+		if closed {
+			return b.String()
+		}
+	}
+
+	// Unquoted value: strip inline comment preceded by horizontal whitespace.
+	val := stripUnquotedInlineComment(raw)
+	val = strings.TrimSpace(val)
+	return unescapeComposeDollars(val)
+}
+
+func stripUnquotedInlineComment(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '#' && i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func unescapeComposeDollars(s string) string {
+	if !strings.Contains(s, "$$") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '$' {
+			b.WriteByte('$')
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// escapeComposeEnvValue formats value safely for a Docker Compose .env file:
+// strips CR/LF to prevent line injection, escapes literal '$' as '$$', and wraps
+// values containing quotes, '#', backslashes, or whitespace in double quotes so
+// Docker Compose and parseEnvFile both round-trip them identically (SEC-20).
+func escapeComposeEnvValue(value string) string {
+	cleaned := strings.ReplaceAll(value, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+
+	needsQuote := strings.ContainsAny(cleaned, " \t#\"'\\")
+	if !needsQuote {
+		return strings.ReplaceAll(cleaned, "$", "$$")
+	}
+
+	var b strings.Builder
+	b.Grow(len(cleaned) + 8)
+	b.WriteByte('"')
+	for i := 0; i < len(cleaned); i++ {
+		switch cleaned[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '$':
+			b.WriteString("$$")
+		default:
+			b.WriteByte(cleaned[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// cleanComposeEnv returns a minimal environment for `docker` / `docker compose`
+// subprocesses so no application secrets from the TUI process can shadow .env (SEC-20).
+func cleanComposeEnv() []string {
+	allow := []string{
+		"PATH",
+		"HOME",
+		"DOCKER_HOST",
+		"DOCKER_CONFIG",
+		"DOCKER_CERT_PATH",
+		"DOCKER_TLS_VERIFY",
+		"TERM",
+		"USER",
+	}
+	env := make([]string, 0, len(allow))
+	hasPath := false
+	for _, k := range allow {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+			if k == "PATH" {
+				hasPath = true
+			}
+		}
+	}
+	if !hasPath {
+		env = append(env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+	return env
+}
+
 func containerStatus(containerName string) string {
 	cmd := exec.Command("docker", "ps", "-a", "--filter", fmt.Sprintf("name=^/%s$", containerName), "--format", "{{.Status}}")
+	cmd.Env = cleanComposeEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "UNKNOWN (docker error)"
@@ -197,13 +403,35 @@ func containerStatus(containerName string) string {
 
 func isCloudRunning() bool {
 	cmd := exec.Command("docker", "ps", "--filter", "name=^/0x40-backend$", "--format", "{{.Status}}")
+	cmd.Env = cleanComposeEnv()
 	out, _ := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)) != ""
 }
 
-func detectPublicIP() string {
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get("https://api.ipify.org")
+// parsePublicIPResponse strictly validates an external IP lookup HTTP response
+// (must be HTTP 200 and a valid IPv4/IPv6 address), falling back safely to "localhost" (SEC-48).
+func parsePublicIPResponse(statusCode int, body []byte) string {
+	if statusCode != http.StatusOK {
+		return "localhost"
+	}
+	raw := strings.TrimSpace(string(body))
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || !addr.IsValid() {
+		return "localhost"
+	}
+	return addr.Unmap().String()
+}
+
+func detectPublicIPFrom(client *http.Client, endpoint string) string {
+	if client == nil {
+		client = &http.Client{
+			Timeout: 3 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	resp, err := client.Get(endpoint)
 	if err != nil {
 		return "localhost"
 	}
@@ -212,11 +440,40 @@ func detectPublicIP() string {
 	if err != nil {
 		return "localhost"
 	}
-	ip := strings.TrimSpace(string(body))
-	if ip == "" {
-		return "localhost"
+	return parsePublicIPResponse(resp.StatusCode, body)
+}
+
+func detectPublicIP() string {
+	return detectPublicIPFrom(nil, "https://api.ipify.org")
+}
+
+// formatURLHost wraps IPv6 addresses in square brackets for URL construction (SEC-48).
+func formatURLHost(host string) string {
+	trimmed := strings.TrimSpace(host)
+	if addr, err := netip.ParseAddr(trimmed); err == nil && addr.Is6() {
+		return "[" + addr.String() + "]"
 	}
-	return ip
+	return trimmed
+}
+
+// normalizeAndValidateDomain cleans optional http(s):// prefixes and trailing slashes
+// and strictly validates RFC 1123 hostnames (rejecting spaces, commas, braces, comments,
+// quotes, and Caddyfile injection metacharacters). Empty input or ":80" selects HTTP mode (SEC-48).
+func normalizeAndValidateDomain(raw string) (string, error) {
+	d := strings.TrimSpace(raw)
+	d = strings.TrimPrefix(d, "https://")
+	d = strings.TrimPrefix(d, "http://")
+	d = strings.TrimSuffix(d, "/")
+	if d == "" || d == ":80" {
+		return ":80", nil
+	}
+	if len(d) > 253 {
+		return "", errors.New("domain exceeds maximum length of 253 characters")
+	}
+	if !rfc1123HostnameRe.MatchString(d) {
+		return "", errors.New("invalid domain name: must be a valid RFC 1123 hostname (letters, digits, hyphens, and dots only)")
+	}
+	return d, nil
 }
 
 func isHTTPSDomain(domain string) bool {
@@ -226,12 +483,13 @@ func isHTTPSDomain(domain string) bool {
 
 func accessURL(domain, httpPort, httpsPort string) string {
 	if isHTTPSDomain(domain) {
+		host := formatURLHost(domain)
 		if httpsPort != "" && httpsPort != "443" {
-			return fmt.Sprintf("https://%s:%s", domain, httpsPort)
+			return fmt.Sprintf("https://%s:%s", host, httpsPort)
 		}
-		return fmt.Sprintf("https://%s", domain)
+		return fmt.Sprintf("https://%s", host)
 	}
-	publicIP := detectPublicIP()
+	publicIP := formatURLHost(detectPublicIP())
 	if httpPort != "" && httpPort != "80" {
 		return fmt.Sprintf("http://%s:%s", publicIP, httpPort)
 	}
@@ -262,6 +520,23 @@ func formatBytes(raw string, fallback int64) string {
 	}
 }
 
+// validateEncryptionKey verifies that encKey decodes to a true 256-bit (32-byte) key
+// via either 64 valid hex characters or 32-byte standard base64 (SEC-73).
+func validateEncryptionKey(encKey string) (string, bool) {
+	key := strings.TrimSpace(encKey)
+	if len(key) == 64 {
+		if raw, err := hex.DecodeString(key); err == nil && len(raw) == 32 {
+			clear(raw)
+			return "64 hex chars / 256-bit", true
+		}
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(key); err == nil && len(decoded) == 32 {
+		clear(decoded)
+		return "32-byte base64 / 256-bit", true
+	}
+	return "", false
+}
+
 func showStatus() {
 	loadEnv()
 
@@ -272,8 +547,8 @@ func showStatus() {
 	allowedOrigins := getEnvOr("ALLOWED_ORIGINS", "http://localhost")
 	storageBackend := strings.ToLower(getEnvOr("STORAGE_BACKEND", "local"))
 	regDisabled := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "false"))
-	diskLimit := os.Getenv("STORAGE_LIMIT_BYTES")
-	maxUpload := os.Getenv("MAX_UPLOAD_SIZE")
+	diskLimit := getEnv("STORAGE_LIMIT_BYTES")
+	maxUpload := getEnv("MAX_UPLOAD_SIZE")
 
 	fmt.Println("\n=== CONTAINERS ===")
 	for _, c := range managedContainers {
@@ -320,17 +595,19 @@ func showStatus() {
 	fmt.Printf("  Max Upload Size: %s\n", formatBytes(maxUpload, 5*1024*1024*1024))
 
 	fmt.Println("\n=== SECRETS HEALTH ===")
-	encKey := strings.TrimSpace(os.Getenv("ENCRYPTION_KEY"))
-	jwtSecret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
-	dbPass := strings.TrimSpace(os.Getenv("DB_PASSWORD"))
-	redisPass := strings.TrimSpace(os.Getenv("REDIS_PASSWORD"))
+	encKey := strings.TrimSpace(getEnv("ENCRYPTION_KEY"))
+	encPrev := strings.TrimSpace(getEnv("ENCRYPTION_KEY_PREVIOUS"))
+	jwtSecret := strings.TrimSpace(getEnv("JWT_SECRET"))
+	dbPass := strings.TrimSpace(getEnv("DB_PASSWORD"))
+	redisPass := strings.TrimSpace(getEnv("REDIS_PASSWORD"))
 
-	if len(encKey) == 64 {
-		fmt.Printf("  ENCRYPTION_KEY:  OK (64 hex chars / 256-bit, %s)\n", maskSecret(encKey))
-	} else if decoded, err := base64.StdEncoding.DecodeString(encKey); err == nil && len(decoded) == 32 {
-		fmt.Printf("  ENCRYPTION_KEY:  OK (32-byte base64 / 256-bit, %s)\n", maskSecret(encKey))
+	if format, ok := validateEncryptionKey(encKey); ok {
+		fmt.Printf("  ENCRYPTION_KEY:  OK (%s, %s)\n", format, maskSecret(encKey))
 	} else {
-		fmt.Printf("  ENCRYPTION_KEY:  WARNING — missing or not 256-bit!\n")
+		fmt.Printf("  ENCRYPTION_KEY:  WARNING — missing or not valid 256-bit hex/base64!\n")
+	}
+	if encPrev != "" {
+		fmt.Printf("  ENCRYPTION_KEY_PREVIOUS: SET (%s) — clear after verifying backend /readyz completed KEK re-wrap\n", maskSecret(encPrev))
 	}
 
 	if len(jwtSecret) >= 32 {
@@ -388,7 +665,10 @@ func configureStorage() {
 	}
 
 	if choice == "local" {
-		updateEnv("STORAGE_BACKEND", "local")
+		if err := updateEnv("STORAGE_BACKEND", "local"); err != nil {
+			fmt.Printf("❌ Failed to update .env: %v\n", err)
+			return
+		}
 		fmt.Println("✓ Switched STORAGE_BACKEND to local disk.")
 		fmt.Println("🔄 Restarting containers to apply changes...")
 		restartContainer()
@@ -407,16 +687,16 @@ func configureStorage() {
 	region := preset.region
 	usePathStyle := preset.usePathStyle
 	if preset.id == "custom" {
-		endpoint = os.Getenv("S3_ENDPOINT")
+		endpoint = getEnv("S3_ENDPOINT")
 		region = getEnvOr("S3_REGION", "us-east-1")
-		usePathStyle = strings.EqualFold(os.Getenv("S3_USE_PATH_STYLE"), "true")
+		usePathStyle = strings.EqualFold(getEnv("S3_USE_PATH_STYLE"), "true")
 	}
 
-	bucket := os.Getenv("S3_BUCKET")
-	accessKey := os.Getenv("S3_ACCESS_KEY")
-	existingSecret := os.Getenv("S3_SECRET_KEY")
+	bucket := getEnv("S3_BUCKET")
+	accessKey := getEnv("S3_ACCESS_KEY")
+	existingSecret := getEnv("S3_SECRET_KEY")
 	secretKey := ""
-	prefix := os.Getenv("S3_PREFIX")
+	prefix := getEnv("S3_PREFIX")
 
 	fmt.Printf("\nPreset: %s\n", preset.label)
 	fmt.Printf("Tip: %s\n\n", preset.hint)
@@ -491,17 +771,23 @@ func configureStorage() {
 	}
 
 	finalSecret := strings.TrimSpace(secretKey)
-
-	updateEnv("STORAGE_BACKEND", "s3")
-	updateEnv("S3_ENDPOINT", strings.TrimSpace(endpoint))
-	updateEnv("S3_REGION", strings.TrimSpace(region))
-	updateEnv("S3_BUCKET", strings.TrimSpace(bucket))
-	updateEnv("S3_ACCESS_KEY", strings.TrimSpace(accessKey))
-	if finalSecret != "" {
-		updateEnv("S3_SECRET_KEY", finalSecret)
+	updates := map[string]string{
+		"STORAGE_BACKEND":   "s3",
+		"S3_ENDPOINT":       strings.TrimSpace(endpoint),
+		"S3_REGION":         strings.TrimSpace(region),
+		"S3_BUCKET":         strings.TrimSpace(bucket),
+		"S3_ACCESS_KEY":     strings.TrimSpace(accessKey),
+		"S3_USE_PATH_STYLE": strconv.FormatBool(usePathStyle),
+		"S3_PREFIX":         strings.Trim(strings.TrimSpace(prefix), "/"),
 	}
-	updateEnv("S3_USE_PATH_STYLE", strconv.FormatBool(usePathStyle))
-	updateEnv("S3_PREFIX", strings.Trim(strings.TrimSpace(prefix), "/"))
+	if finalSecret != "" {
+		updates["S3_SECRET_KEY"] = finalSecret
+	}
+
+	if err := updateEnvBatch(updates); err != nil {
+		fmt.Printf("❌ Failed to save S3 configuration to .env: %v\n", err)
+		return
+	}
 
 	fmt.Printf("\n✓ S3 storage configured (%s, bucket: %s).\n", preset.label, strings.TrimSpace(bucket))
 	fmt.Println("🔄 Restarting containers to apply changes...")
@@ -535,12 +821,18 @@ func configureDomain() {
 		return nil
 	}
 
+	validateDomainInput := func(s string) error {
+		_, err := normalizeAndValidateDomain(s)
+		return err
+	}
+
 	form := huh.NewForm(
 		huh.NewGroup(
 			huh.NewInput().
 				Title("Domain Name").
 				Description("Enter your domain (e.g. cloud.example.com) for automatic Let's Encrypt HTTPS, or leave blank for HTTP mode (:80).").
-				Value(&domainInput),
+				Value(&domainInput).
+				Validate(validateDomainInput),
 			huh.NewInput().
 				Title("HTTP Port").
 				Description("Host port mapped to Caddy port 80 (must be 80 for Let's Encrypt HTTP-01 challenge).").
@@ -559,33 +851,32 @@ func configureDomain() {
 		return
 	}
 
-	cleanDomain := strings.TrimSpace(domainInput)
-	cleanDomain = strings.TrimPrefix(cleanDomain, "https://")
-	cleanDomain = strings.TrimPrefix(cleanDomain, "http://")
-	cleanDomain = strings.TrimSuffix(cleanDomain, "/")
+	finalDomain, err := normalizeAndValidateDomain(domainInput)
+	if err != nil {
+		fmt.Printf("❌ Invalid domain: %v\n", err)
+		return
+	}
 
 	httpPort := strings.TrimSpace(httpPortInput)
 	httpsPort := strings.TrimSpace(httpsPortInput)
 
-	var finalDomain string
 	var allowedOrigins string
-
-	if cleanDomain != "" && cleanDomain != ":80" {
-		finalDomain = cleanDomain
+	if isHTTPSDomain(finalDomain) {
+		host := formatURLHost(finalDomain)
 		if httpsPort != "443" {
-			allowedOrigins = fmt.Sprintf("https://%s:%s", cleanDomain, httpsPort)
+			allowedOrigins = fmt.Sprintf("https://%s:%s", host, httpsPort)
 		} else {
-			allowedOrigins = fmt.Sprintf("https://%s", cleanDomain)
+			allowedOrigins = fmt.Sprintf("https://%s", host)
 		}
 	} else {
-		finalDomain = ":80"
 		publicIP := detectPublicIP()
 		origins := []string{}
 		addOrigin := func(host string) {
+			formatted := formatURLHost(host)
 			if httpPort != "80" {
-				origins = append(origins, fmt.Sprintf("http://%s:%s", host, httpPort))
+				origins = append(origins, fmt.Sprintf("http://%s:%s", formatted, httpPort))
 			} else {
-				origins = append(origins, fmt.Sprintf("http://%s", host))
+				origins = append(origins, fmt.Sprintf("http://%s", formatted))
 			}
 		}
 		addOrigin("localhost")
@@ -596,11 +887,16 @@ func configureDomain() {
 		allowedOrigins = strings.Join(origins, ",")
 	}
 
-	updateEnv("DOMAIN", finalDomain)
-	updateEnv("HTTP_PORT", httpPort)
-	updateEnv("HTTPS_PORT", httpsPort)
-	updateEnv("COOKIE_SECURE", "auto")
-	updateEnv("ALLOWED_ORIGINS", allowedOrigins)
+	if err := updateEnvBatch(map[string]string{
+		"DOMAIN":          finalDomain,
+		"HTTP_PORT":       httpPort,
+		"HTTPS_PORT":      httpsPort,
+		"COOKIE_SECURE":   "auto",
+		"ALLOWED_ORIGINS": allowedOrigins,
+	}); err != nil {
+		fmt.Printf("❌ Failed to update domain configuration in .env: %v\n", err)
+		return
+	}
 
 	fmt.Printf("\n✓ Updated DOMAIN=%s\n", finalDomain)
 	fmt.Printf("✓ Updated ALLOWED_ORIGINS=%s\n", allowedOrigins)
@@ -616,7 +912,10 @@ func toggleRegistration() {
 	if current == "true" {
 		newVal = "false"
 	}
-	updateEnv("DISABLE_REGISTRATION", newVal)
+	if err := updateEnv("DISABLE_REGISTRATION", newVal); err != nil {
+		fmt.Printf("❌ Failed to update DISABLE_REGISTRATION in .env: %v\n", err)
+		return
+	}
 	fmt.Printf("DISABLE_REGISTRATION set to %s. Restarting backend...\n", newVal)
 	restartServices("backend")
 }
@@ -624,8 +923,9 @@ func toggleRegistration() {
 func generateSecrets() {
 	loadEnv()
 
-	currentJWT := os.Getenv("JWT_SECRET")
-	currentEnc := strings.TrimSpace(os.Getenv("ENCRYPTION_KEY"))
+	currentJWT := getEnv("JWT_SECRET")
+	currentEnc := strings.TrimSpace(getEnv("ENCRYPTION_KEY"))
+	currentEncPrev := strings.TrimSpace(getEnv("ENCRYPTION_KEY_PREVIOUS"))
 
 	fmt.Println("\n=== Secret Rotation ===")
 	if currentJWT != "" {
@@ -633,6 +933,9 @@ func generateSecrets() {
 	}
 	if currentEnc != "" {
 		fmt.Printf("  Current ENCRYPTION_KEY: %s (%d chars)\n", maskSecret(currentEnc), len(currentEnc))
+	}
+	if currentEncPrev != "" {
+		fmt.Printf("  ENCRYPTION_KEY_PREVIOUS: %s (SET — previous rotation pending cleanup)\n", maskSecret(currentEncPrev))
 	}
 	fmt.Println()
 
@@ -680,7 +983,10 @@ func generateSecrets() {
 			fmt.Printf("❌ Error generating JWT secret: %v\n", err)
 			return
 		}
-		updateEnv("JWT_SECRET", newJWT)
+		if err := updateEnv("JWT_SECRET", newJWT); err != nil {
+			fmt.Printf("❌ Failed to update JWT_SECRET in .env: %v\n", err)
+			return
+		}
 		fmt.Printf("\n✅ New JWT_SECRET generated: %s\n", maskSecret(newJWT))
 		fmt.Println("💾 Saved to .env (chmod 600)")
 		fmt.Println("🔄 Restarting backend...")
@@ -689,12 +995,24 @@ func generateSecrets() {
 		return
 	}
 
+	// Refuse a second ENCRYPTION_KEY rotation while ENCRYPTION_KEY_PREVIOUS is still set (SEC-21).
+	if currentEncPrev != "" {
+		fmt.Println("\n❌ Refusing ENCRYPTION_KEY rotation: ENCRYPTION_KEY_PREVIOUS is already set in .env!")
+		fmt.Println("   Rotating again before the backend completes KEK re-wrap would permanently overwrite the previous master key and lock out encrypted data.")
+		fmt.Println("   Steps required before rotating again:")
+		fmt.Println("     1. Ensure the backend started cleanly and verify GET /readyz reports healthy re-wrap completion.")
+		fmt.Println("     2. Back up your .env file securely offline.")
+		fmt.Println("     3. Clear ENCRYPTION_KEY_PREVIOUS in .env and re-run rotation.")
+		return
+	}
+
 	rotateJWT := mode == "all"
 	fmt.Println("\nℹ️  Zero-Downtime O(1) Master Key Rotation:")
 	if currentEnc != "" {
-		fmt.Println("   • Your existing ENCRYPTION_KEY will be preserved in ENCRYPTION_KEY_PREVIOUS.")
+		fmt.Println("   • A 0600 backup (.env.bak.<timestamp>) will be created before modifying .env.")
+		fmt.Println("   • Your existing ENCRYPTION_KEY will be preserved in ENCRYPTION_KEY_PREVIOUS in a single atomic rewrite.")
 		fmt.Println("   • On startup, the backend will re-wrap storage KEKs, TOTP secrets, PAT peppers, and backup codes in O(1) without re-uploading S3 objects.")
-		fmt.Println("   • After verifying healthy startup, back up .env and clear ENCRYPTION_KEY_PREVIOUS.")
+		fmt.Println("   • After verifying healthy startup via /readyz, back up .env and clear ENCRYPTION_KEY_PREVIOUS.")
 	} else {
 		fmt.Println("   • A fresh 256-bit ENCRYPTION_KEY (64 hex chars) will be generated.")
 	}
@@ -741,23 +1059,17 @@ func generateSecrets() {
 	}
 
 	envPath := envFilePath()
-	if rotateJWT {
-		if err := updateEnvFile(envPath, "JWT_SECRET", newJWT); err != nil {
-			fmt.Printf("❌ Failed to update JWT_SECRET in %s: %v\n", envPath, err)
-			return
-		}
-		_ = os.Setenv("JWT_SECRET", newJWT)
-	}
-	if err := rotateEncryptionKeyInEnv(envPath, currentEnc, newEnc); err != nil {
-		fmt.Printf("❌ Failed to rotate ENCRYPTION_KEY in %s: %v\n", envPath, err)
+	backupPath, err := rotateSecretsInEnv(envPath, currentEnc, newEnc, newJWT, time.Now())
+	if err != nil {
+		fmt.Printf("❌ Failed to rotate secrets in %s: %v\n", envPath, err)
 		return
 	}
-	if currentEnc != "" {
-		_ = os.Setenv("ENCRYPTION_KEY_PREVIOUS", currentEnc)
-	}
-	_ = os.Setenv("ENCRYPTION_KEY", newEnc)
+	loadEnv()
 
 	fmt.Println("\n✅ Secrets rotated:")
+	if backupPath != "" {
+		fmt.Printf("   Backup created:          %s (chmod 600)\n", backupPath)
+	}
 	if rotateJWT {
 		fmt.Printf("   JWT_SECRET:              %s (48 random bytes, base64)\n", maskSecret(newJWT))
 	}
@@ -768,7 +1080,7 @@ func generateSecrets() {
 	fmt.Println("💾 Secrets saved atomically to .env (chmod 600)")
 	fmt.Println("🔄 Restarting backend to apply O(1) KEK re-wrap...")
 	restartServices("backend")
-	fmt.Println("✓ Done! Verify healthy startup, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
+	fmt.Println("✓ Done! Verify healthy startup via /readyz, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
 }
 
 func generateJWTSecret() (string, error) {
@@ -788,11 +1100,14 @@ func generateEncryptionKey() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// maskSecret redacts secrets without exposing any plaintext characters, returning
+// a constant mask plus a short non-reversible SHA-256 fingerprint for operator comparison (SEC-73).
 func maskSecret(secret string) string {
-	if len(secret) <= 8 {
-		return "****"
+	if secret == "" {
+		return "********"
 	}
-	return secret[:4] + "..." + secret[len(secret)-4:]
+	sum := sha256.Sum256([]byte(secret))
+	return fmt.Sprintf("******** (sha256:%x)", sum[:4])
 }
 
 func editQuotas() {
@@ -838,19 +1153,24 @@ func editQuotas() {
 	storageLimit = strings.TrimSpace(storageLimit)
 	maxUpload = strings.TrimSpace(maxUpload)
 
+	updates := make(map[string]string)
 	if storageLimit != "" {
-		updateEnv("STORAGE_LIMIT_BYTES", storageLimit)
+		updates["STORAGE_LIMIT_BYTES"] = storageLimit
 	}
 	if maxUpload != "" {
-		updateEnv("MAX_UPLOAD_SIZE", maxUpload)
+		updates["MAX_UPLOAD_SIZE"] = maxUpload
 	}
 
-	if storageLimit != "" || maxUpload != "" {
-		fmt.Println("✓ Quotas updated. Restarting backend...")
-		restartServices("backend")
-	} else {
+	if len(updates) == 0 {
 		fmt.Println("No changes made.")
+		return
 	}
+	if err := updateEnvBatch(updates); err != nil {
+		fmt.Printf("❌ Failed to update quotas in .env: %v\n", err)
+		return
+	}
+	fmt.Println("✓ Quotas updated. Restarting backend...")
+	restartServices("backend")
 }
 
 func toggleCloud() {
@@ -859,13 +1179,13 @@ func toggleCloud() {
 
 	if isCloudRunning() {
 		fmt.Println("Stopping 0x40 Cloud services...")
-		runCompose(dir, "down")
+		if err := runCompose(dir, "down"); err != nil {
+			fmt.Printf("❌ Error stopping cloud: %v\n", err)
+			return
+		}
 		fmt.Println("✓ Cloud stopped.")
 		return
 	}
-
-	fmt.Println("Pulling latest images (if available)...")
-	_ = runCompose(dir, "pull", "--ignore-pull-failures")
 
 	fmt.Println("Starting 0x40 Cloud services...")
 	if err := runCompose(dir, "up", "-d", "--remove-orphans"); err != nil {
@@ -880,64 +1200,207 @@ func toggleCloud() {
 	fmt.Printf("  Access URL: %s\n", accessURL(domain, httpPort, httpsPort))
 }
 
-func escapeComposeEnvValue(value string) string {
-	cleaned := strings.ReplaceAll(value, "\r", "")
-	cleaned = strings.ReplaceAll(cleaned, "\n", "")
-	return strings.ReplaceAll(cleaned, "$", "$$")
+// pullImages performs an explicit operator-triggered `docker compose pull` instead of
+// silently pulling mutable image tags during Start/Stop (SEC-58).
+func pullImages() {
+	loadEnv()
+	dir := workdirPath()
+
+	confirm := false
+	err := huh.NewForm(
+		huh.NewGroup(
+			huh.NewConfirm().
+				Title("Pull latest container images for 0x40 Cloud?").
+				Description("Downloads updated images configured in docker-compose.yml. Restart services afterward to apply.").
+				Affirmative("Yes, pull images").
+				Negative("Cancel").
+				Value(&confirm),
+		),
+	).WithTheme(huh.ThemeCatppuccin()).Run()
+	if err != nil || !confirm {
+		fmt.Println("Cancelled. No images pulled.")
+		return
+	}
+
+	fmt.Println("Pulling configured Docker images...")
+	if err := runCompose(dir, "pull"); err != nil {
+		fmt.Printf("❌ Failed to pull images: %v\n", err)
+		return
+	}
+	fmt.Println("✓ Images pulled successfully.")
+	if isCloudRunning() {
+		fmt.Println("ℹ️  Run Start / Stop or recreate containers to switch running services to the newly pulled images.")
+	}
 }
 
-func updateEnv(key, value string) {
-	_ = os.Setenv(key, value)
+func updateEnv(key, value string) error {
+	return updateEnvBatch(map[string]string{key: value})
+}
+
+func updateEnvBatch(updates map[string]string) error {
 	envPath := envFilePath()
-	if err := updateEnvFile(envPath, key, value); err != nil {
-		fmt.Printf("❌ Failed to write %s: %v\n", envPath, err)
+	if err := updateEnvVars(envPath, updates); err != nil {
+		return err
 	}
+	if envValues == nil {
+		envValues = make(map[string]string)
+	}
+	for k, v := range updates {
+		envValues[k] = v
+	}
+	return nil
 }
 
-func rotateEncryptionKeyInEnv(envPath, currentEnc, newEnc string) error {
-	if trimmedOld := strings.TrimSpace(currentEnc); trimmedOld != "" {
-		if err := updateEnvFile(envPath, "ENCRYPTION_KEY_PREVIOUS", trimmedOld); err != nil {
-			return err
+// backupEnvFileAtomic creates a 0600 atomic snapshot of envPath at <envPath>.bak.<timestamp>
+// before destructive/critical operations like master key rotation (SEC-21).
+func backupEnvFileAtomic(envPath string, now time.Time) (string, error) {
+	raw, err := os.ReadFile(envPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
 		}
+		return "", fmt.Errorf("read %s for backup: %w", envPath, err)
 	}
-	return updateEnvFile(envPath, "ENCRYPTION_KEY", strings.TrimSpace(newEnc))
+
+	ts := now.UTC().Format("20060102T150405Z")
+	baseBackup := fmt.Sprintf("%s.bak.%s", envPath, ts)
+	backupPath := baseBackup
+	for i := 1; i <= 100; i++ {
+		if _, stErr := os.Lstat(backupPath); errors.Is(stErr, os.ErrNotExist) {
+			break
+		}
+		backupPath = fmt.Sprintf("%s.%d", baseBackup, i)
+	}
+
+	if err := writeFileAtomic0600(backupPath, raw); err != nil {
+		return "", fmt.Errorf("write backup %s: %w", backupPath, err)
+	}
+	return backupPath, nil
+}
+
+var errPreviousEncryptionKeySet = errors.New("ENCRYPTION_KEY_PREVIOUS is already set in .env; verify backend /readyz completed KEK re-wrap, back up .env, and clear ENCRYPTION_KEY_PREVIOUS before rotating again")
+
+// rotateEncryptionKeyInEnv safely rotates ENCRYPTION_KEY by refusing if ENCRYPTION_KEY_PREVIOUS
+// is already non-empty, writing a 0600 backup .env.bak.<timestamp>, and atomically updating
+// both ENCRYPTION_KEY_PREVIOUS and ENCRYPTION_KEY in a single .env rewrite (SEC-21).
+func rotateEncryptionKeyInEnv(envPath, currentEnc, newEnc string) error {
+	_, err := rotateSecretsInEnv(envPath, currentEnc, newEnc, "", time.Now())
+	return err
+}
+
+func rotateSecretsInEnv(envPath, currentEnc, newEnc, newJWT string, now time.Time) (string, error) {
+	existing, err := parseEnvFile(envPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read existing .env: %w", err)
+	}
+	if existing != nil && strings.TrimSpace(existing["ENCRYPTION_KEY_PREVIOUS"]) != "" {
+		return "", errPreviousEncryptionKeySet
+	}
+
+	backupPath, err := backupEnvFileAtomic(envPath, now)
+	if err != nil {
+		return "", err
+	}
+
+	updates := map[string]string{
+		"ENCRYPTION_KEY": strings.TrimSpace(newEnc),
+	}
+	if trimmedOld := strings.TrimSpace(currentEnc); trimmedOld != "" {
+		updates["ENCRYPTION_KEY_PREVIOUS"] = trimmedOld
+	}
+	if strings.TrimSpace(newJWT) != "" {
+		updates["JWT_SECRET"] = strings.TrimSpace(newJWT)
+	}
+
+	if err := updateEnvVars(envPath, updates); err != nil {
+		return backupPath, err
+	}
+	return backupPath, nil
 }
 
 // updateEnvFile atomically updates or appends key=value in envPath using a same-directory
-// temporary file (chmod 0600, Sync, Close, os.Rename) and escapes literal '$' as '$$' for
-// Docker Compose .env interpolation safety.
+// temporary file (chmod 0600, Sync, Close, os.Rename) and escapes values safely for Docker Compose.
 func updateEnvFile(envPath, key, value string) error {
-	escaped := escapeComposeEnvValue(value)
+	return updateEnvVars(envPath, map[string]string{key: value})
+}
 
+// updateEnvVars atomically updates or appends multiple key=value pairs in envPath
+// in a single temp-file write + Sync + Close + os.Rename (SEC-20, SEC-21).
+func updateEnvVars(envPath string, updates map[string]string) error {
+	if len(updates) == 0 {
+		return nil
+	}
+
+	escaped := make(map[string]string, len(updates))
+	for k, v := range updates {
+		escaped[k] = escapeComposeEnvValue(v)
+	}
+
+	seen := make(map[string]bool, len(updates))
 	var newLines []string
+
 	content, err := os.ReadFile(envPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		newLines = []string{fmt.Sprintf("%s=%s", key, escaped)}
 	} else {
 		trimmed := strings.TrimRight(string(content), "\r\n")
 		var rawLines []string
 		if trimmed != "" {
 			rawLines = strings.Split(trimmed, "\n")
 		}
-		found := false
-		newLines = make([]string, 0, len(rawLines)+1)
-		for _, line := range rawLines {
-			if strings.HasPrefix(line, key+"=") {
-				newLines = append(newLines, fmt.Sprintf("%s=%s", key, escaped))
-				found = true
-			} else {
-				newLines = append(newLines, line)
+		newLines = make([]string, 0, len(rawLines)+len(updates))
+		for _, rawLine := range rawLines {
+			line := strings.TrimSuffix(rawLine, "\r")
+			if k, ok := envLineKey(line); ok {
+				if val, wantUpdate := escaped[k]; wantUpdate {
+					if !seen[k] {
+						newLines = append(newLines, fmt.Sprintf("%s=%s", k, val))
+						seen[k] = true
+					}
+					continue
+				}
 			}
-		}
-		if !found {
-			newLines = append(newLines, fmt.Sprintf("%s=%s", key, escaped))
+			newLines = append(newLines, line)
 		}
 	}
 
-	dir := filepath.Dir(envPath)
+	missingKeys := make([]string, 0, len(updates))
+	for k := range escaped {
+		if !seen[k] {
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	sort.Strings(missingKeys)
+	for _, k := range missingKeys {
+		newLines = append(newLines, fmt.Sprintf("%s=%s", k, escaped[k]))
+	}
+
+	return writeFileAtomic0600(envPath, []byte(strings.Join(newLines, "\n")+"\n"))
+}
+
+func envLineKey(line string) (string, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
+		trimmed = strings.TrimLeft(trimmed[len("export"):], " \t")
+	}
+	eqIdx := strings.IndexByte(trimmed, '=')
+	if eqIdx <= 0 {
+		return "", false
+	}
+	key := strings.TrimSpace(trimmed[:eqIdx])
+	if key == "" {
+		return "", false
+	}
+	return key, true
+}
+
+func writeFileAtomic0600(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
 		return err
@@ -954,11 +1417,11 @@ func updateEnvFile(envPath, key, value string) error {
 		}
 	}
 
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		cleanup()
 		return err
 	}
-	if _, err := tmp.Write([]byte(strings.Join(newLines, "\n") + "\n")); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		cleanup()
 		return err
 	}
@@ -972,7 +1435,7 @@ func updateEnvFile(envPath, key, value string) error {
 		return err
 	}
 	tmp = nil
-	if err := os.Rename(tmpPath, envPath); err != nil {
+	if err := os.Rename(tmpPath, targetPath); err != nil {
 		cleanup()
 		return err
 	}
@@ -984,6 +1447,7 @@ func runCompose(dir string, args ...string) error {
 	fullArgs := append([]string{"compose"}, args...)
 	cmd := exec.Command("docker", fullArgs...)
 	cmd.Dir = dir
+	cmd.Env = cleanComposeEnv()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

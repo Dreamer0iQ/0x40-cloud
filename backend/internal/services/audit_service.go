@@ -1,8 +1,8 @@
 package services
 
 import (
+	"bytes"
 	"context"
-	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 )
@@ -20,10 +21,10 @@ import (
 // AuditGenesisHash is the fixed 64-hex-zero PrevHash anchor for the very first audit entry.
 const (
 	AuditGenesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
-
-	auditChainHKDFSalt = "0x40-cloud-v2-hkdf-salt"
-	auditChainHKDFInfo = "audit-chain-v1"
 )
+
+// auditVerifyBatchSize controls how many rows VerifyChain fetches per SQL query.
+var auditVerifyBatchSize = 1000
 
 // AuditActor carries optional actor/IP attribution via context for audit logging.
 type AuditActor struct {
@@ -65,15 +66,32 @@ type AuditVerifyResult struct {
 }
 
 type AuditService struct {
-	repo     *repositories.AuditRepository
-	mu       sync.Mutex
-	chainKey []byte
+	repo *repositories.AuditRepository
+	mu   sync.Mutex // serializes local writes only (never held by VerifyChain)
+
+	keyMu             sync.RWMutex
+	chainKey          []byte
+	fallbackChainKeys [][]byte // historical audit-chain-v1 keys in oldest -> newest order
 }
 
 var _ AuditRecorder = (*AuditService)(nil)
 
 func NewAuditService(repo *repositories.AuditRepository) *AuditService {
 	return &AuditService{repo: repo}
+}
+
+func deriveAuditChainKey(secret []byte) []byte {
+	if len(secret) == 0 {
+		return nil
+	}
+	derived, err := appcrypto.DeriveSubkeyFromSecret(secret, appcrypto.PurposeAuditChain)
+	if err != nil {
+		sum := sha256.Sum256(append([]byte(appcrypto.PurposeAuditChain+":"), secret...))
+		out := make([]byte, len(sum))
+		copy(out, sum[:])
+		return out
+	}
+	return derived
 }
 
 // SetChainKey installs an optional secret key used to derive an HKDF-SHA256 HMAC key
@@ -83,8 +101,8 @@ func (s *AuditService) SetChainKey(secret []byte) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	if len(s.chainKey) > 0 {
 		clear(s.chainKey)
 		s.chainKey = nil
@@ -92,14 +110,73 @@ func (s *AuditService) SetChainKey(secret []byte) {
 	if len(secret) == 0 {
 		return
 	}
-	derived, err := hkdf.Key(sha256.New, secret, []byte(auditChainHKDFSalt), auditChainHKDFInfo, 32)
-	if err != nil {
-		sum := sha256.Sum256(append([]byte(auditChainHKDFInfo+":"), secret...))
-		derived = sum[:]
+	s.chainKey = deriveAuditChainKey(secret)
+	// Ensure the active chain key is not duplicated inside fallbackChainKeys.
+	if len(s.fallbackChainKeys) > 0 {
+		filtered := make([][]byte, 0, len(s.fallbackChainKeys))
+		for _, k := range s.fallbackChainKeys {
+			if bytes.Equal(k, s.chainKey) {
+				clear(k)
+				continue
+			}
+			filtered = append(filtered, k)
+		}
+		s.fallbackChainKeys = filtered
 	}
-	s.chainKey = make([]byte, len(derived))
-	copy(s.chainKey, derived)
-	clear(derived)
+}
+
+// SetFallbackChainKeys registers derived 32-byte historical audit-chain-v1 HMAC keys
+// (oldest to newest, e.g. from CryptoService.FallbackAuditChainKeys) so rotating
+// ENCRYPTION_KEY preserves chain verification across key epochs (SEC-27).
+func (s *AuditService) SetFallbackChainKeys(keys [][]byte) {
+	if s == nil {
+		return
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	clearKeySlice(s.fallbackChainKeys)
+	s.fallbackChainKeys = nil
+	for _, k := range keys {
+		s.fallbackChainKeys = appendUniqueKey(s.fallbackChainKeys, s.chainKey, k)
+	}
+}
+
+// AddFallbackChainKeys appends additional derived 32-byte historical audit-chain-v1 keys
+// while preserving chronological order and avoiding duplicates.
+func (s *AuditService) AddFallbackChainKeys(keys [][]byte) {
+	if s == nil || len(keys) == 0 {
+		return
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	for _, k := range keys {
+		s.fallbackChainKeys = appendUniqueKey(s.fallbackChainKeys, s.chainKey, k)
+	}
+}
+
+// SetPreviousMasterKey derives and registers the historical audit-chain-v1 HMAC key
+// from ENCRYPTION_KEY_PREVIOUS so entries written before key rotation remain verifiable.
+func (s *AuditService) SetPreviousMasterKey(prevMasterKey []byte) error {
+	if s == nil || len(prevMasterKey) == 0 {
+		return nil
+	}
+	prevKey := deriveAuditChainKey(prevMasterKey)
+	defer clear(prevKey)
+	s.AddFallbackChainKeys([][]byte{prevKey})
+	return nil
+}
+
+func (s *AuditService) snapshotKeys() (active []byte, fallbacks [][]byte) {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	if len(s.chainKey) > 0 {
+		active = make([]byte, len(s.chainKey))
+		copy(active, s.chainKey)
+	}
+	if len(s.fallbackChainKeys) > 0 {
+		fallbacks = cloneKeySlice(s.fallbackChainKeys)
+	}
+	return active, fallbacks
 }
 
 type canonicalAuditEntry struct {
@@ -198,6 +275,9 @@ func (s *AuditService) RecordWithError(actorID uint, actorUsername, action, targ
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	activeKey, _ := s.snapshotKeys()
+	defer clear(activeKey)
+
 	// Truncate to microsecond precision in UTC so timestamps round-trip identically
 	// across both PostgreSQL (6-digit timestamptz) and SQLite.
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -214,7 +294,7 @@ func (s *AuditService) RecordWithError(actorID uint, actorUsername, action, targ
 
 	err := s.repo.AppendChained(entry, AuditGenesisHash, func(id uint64, prevHash string) string {
 		return ComputeAuditEntryHashWithKey(
-			s.chainKey,
+			activeKey,
 			id,
 			prevHash,
 			now,
@@ -240,81 +320,115 @@ func (s *AuditService) List(limit, offset int, action string, actorID *uint) ([]
 	return s.repo.List(limit, offset, action, actorID)
 }
 
-// VerifyChain walks every audit log row in ascending ID order, verifying both
-// chain linkage (PrevHash == previous EntryHash) and each recomputed EntryHash.
+// VerifyChain streams every audit log row in ascending ID order in 1000-row batches without
+// holding the write mutex, verifying chain linkage (PrevHash == previous EntryHash),
+// each recomputed EntryHash, and monotonic key-epoch progression across rotated keys (SEC-27).
 func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 	if s == nil || s.repo == nil {
 		return &AuditVerifyResult{Valid: true, VerifiedCount: 0, CheckedEntries: 0}, nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	activeKey, fallbackKeys := s.snapshotKeys()
+	defer clear(activeKey)
+	defer clearKeySlice(fallbackKeys)
 
-	entries, err := s.repo.ListAllOrdered()
-	if err != nil {
-		return nil, fmt.Errorf("failed to list audit logs for verification: %w", err)
+	var epochs [][]byte
+	if len(activeKey) > 0 {
+		epochs = make([][]byte, 0, len(fallbackKeys)+1)
+		epochs = append(epochs, fallbackKeys...)
+		epochs = append(epochs, activeKey)
+	} else {
+		epochs = [][]byte{nil}
 	}
 
-	if len(entries) == 0 {
-		return &AuditVerifyResult{
-			Valid:          true,
-			VerifiedCount:  0,
-			CheckedEntries: 0,
-			HeadHash:       AuditGenesisHash,
-		}, nil
+	batchSize := auditVerifyBatchSize
+	if batchSize <= 0 {
+		batchSize = 1000
 	}
 
-	expectedPrev := AuditGenesisHash
-	for i, entry := range entries {
-		if entry.PrevHash != expectedPrev {
-			brokenID := entry.ID
-			reason := fmt.Sprintf("entry %d prev_hash mismatch: chain broken or prior row deleted", entry.ID)
-			return &AuditVerifyResult{
-				Valid:            false,
-				VerifiedCount:    i,
-				CheckedEntries:   i + 1,
-				BrokenAtID:       &brokenID,
-				FirstBrokenID:    entry.ID,
-				FirstBrokenIndex: i,
-				Reason:           reason,
-				Error:            reason,
-			}, nil
+	var (
+		lastID       uint64
+		checked      int
+		epochIdx     int
+		expectedPrev = AuditGenesisHash
+	)
+
+	for {
+		batch, err := s.repo.ListAfterID(lastID, batchSize)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list audit logs for verification: %w", err)
+		}
+		if len(batch) == 0 {
+			break
 		}
 
-		recomputed := ComputeAuditEntryHashWithKey(
-			s.chainKey,
-			entry.ID,
-			entry.PrevHash,
-			entry.CreatedAt,
-			entry.ActorID,
-			entry.ActorUsername,
-			entry.Action,
-			entry.Target,
-			entry.IPAddress,
-			entry.MetadataJSON,
-		)
-		if !hmac.Equal([]byte(entry.EntryHash), []byte(recomputed)) {
-			brokenID := entry.ID
-			reason := fmt.Sprintf("entry %d hash mismatch: record contents were tampered", entry.ID)
-			return &AuditVerifyResult{
-				Valid:            false,
-				VerifiedCount:    i,
-				CheckedEntries:   i + 1,
-				BrokenAtID:       &brokenID,
-				FirstBrokenID:    entry.ID,
-				FirstBrokenIndex: i,
-				Reason:           reason,
-				Error:            reason,
-			}, nil
+		for _, entry := range batch {
+			if entry.PrevHash != expectedPrev {
+				brokenID := entry.ID
+				reason := fmt.Sprintf("entry %d prev_hash mismatch: chain broken or prior row deleted", entry.ID)
+				return &AuditVerifyResult{
+					Valid:            false,
+					VerifiedCount:    checked,
+					CheckedEntries:   checked + 1,
+					BrokenAtID:       &brokenID,
+					FirstBrokenID:    entry.ID,
+					FirstBrokenIndex: checked,
+					Reason:           reason,
+					Error:            reason,
+				}, nil
+			}
+
+			// Enforce monotonic epoch progression: an entry may authenticate under the
+			// current epoch or advance forward to a newer rotated key epoch, never regress.
+			matched := false
+			for candidateEpoch := epochIdx; candidateEpoch < len(epochs); candidateEpoch++ {
+				recomputed := ComputeAuditEntryHashWithKey(
+					epochs[candidateEpoch],
+					entry.ID,
+					entry.PrevHash,
+					entry.CreatedAt,
+					entry.ActorID,
+					entry.ActorUsername,
+					entry.Action,
+					entry.Target,
+					entry.IPAddress,
+					entry.MetadataJSON,
+				)
+				if hmac.Equal([]byte(entry.EntryHash), []byte(recomputed)) {
+					epochIdx = candidateEpoch
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				brokenID := entry.ID
+				reason := fmt.Sprintf("entry %d hash mismatch: record contents were tampered", entry.ID)
+				return &AuditVerifyResult{
+					Valid:            false,
+					VerifiedCount:    checked,
+					CheckedEntries:   checked + 1,
+					BrokenAtID:       &brokenID,
+					FirstBrokenID:    entry.ID,
+					FirstBrokenIndex: checked,
+					Reason:           reason,
+					Error:            reason,
+				}, nil
+			}
+
+			expectedPrev = entry.EntryHash
+			lastID = entry.ID
+			checked++
 		}
 
-		expectedPrev = entry.EntryHash
+		if len(batch) < batchSize {
+			break
+		}
 	}
 
 	return &AuditVerifyResult{
 		Valid:          true,
-		VerifiedCount:  len(entries),
-		CheckedEntries: len(entries),
+		VerifiedCount:  checked,
+		CheckedEntries: checked,
 		HeadHash:       expectedPrev,
 	}, nil
 }

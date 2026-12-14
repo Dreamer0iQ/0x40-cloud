@@ -1,11 +1,8 @@
 module github.com/Dreamer0iQ/0x40-cloud/management
 
-go 1.26.0
+go 1.26.12
 
-require (
-	github.com/charmbracelet/huh v1.0.1
-	github.com/joho/godotenv v1.5.1
-)
+require github.com/charmbracelet/huh v1.0.1
 
 require (
 	github.com/atotto/clipboard v0.1.4 // indirect

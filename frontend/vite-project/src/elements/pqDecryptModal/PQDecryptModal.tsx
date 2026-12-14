@@ -3,6 +3,11 @@ import api from '../../api/axios';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { wasmCrypto } from '../../utils/wasmCrypto';
+import { posixShellQuote } from '../../utils/shellQuote';
+import {
+    classifyDecryptedPreview,
+    type DecryptedPreviewKind,
+} from '../../utils/previewSafety';
 import { useToast } from '../../contexts/useToast';
 import styles from './pqDecryptModal.module.scss';
 
@@ -10,8 +15,6 @@ export interface PQDecryptModalProps {
     file: FileMetadata;
     onClose: () => void;
 }
-
-type PreviewKind = 'image' | 'pdf' | 'text' | 'binary';
 
 interface DecryptedResult {
     blob: Blob;
@@ -21,72 +24,17 @@ interface DecryptedResult {
     filename: string;
     mimeType: string;
     size: number;
-    previewKind: PreviewKind;
+    previewKind: DecryptedPreviewKind;
     textPreview?: string;
 }
 
 const PQ_SECRET_REGEX = /0x40_pqsec_[A-Za-z0-9_-]+/;
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB text preview limit
 const MAX_BROWSER_DECRYPT_BYTES = 100 * 1024 * 1024; // 100 MiB hard cap for in-browser WASM decryption
-
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
-const TEXT_EXTS = new Set([
-    'txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'toml', 'xml',
-    'ini', 'conf', 'env', 'sh', 'bash', 'zsh', 'js', 'jsx', 'ts', 'tsx', 'css',
-    'scss', 'html', 'htm', 'go', 'py', 'rs', 'c', 'h', 'cpp', 'hpp', 'java',
-    'rb', 'php', 'sql', 'dockerfile', 'makefile',
-]);
+const MAX_KEY_FILE_BYTES = 64 * 1024; // 64 KiB cap for uploaded recovery key files
 
 function stripEncSuffix(name: string): string {
     return name.endsWith('.0x40enc') ? name.slice(0, -'.0x40enc'.length) : name;
-}
-
-function getFileExt(name: string): string {
-    const clean = name.toLowerCase();
-    const dot = clean.lastIndexOf('.');
-    return dot >= 0 ? clean.slice(dot + 1) : '';
-}
-
-function detectDecryptedPreviewKind(filename: string, mimeType: string): PreviewKind {
-    const mime = (mimeType || '').toLowerCase();
-    const ext = getFileExt(filename);
-
-    if (mime.startsWith('image/') || IMAGE_EXTS.has(ext)) {
-        return 'image';
-    }
-    if (mime === 'application/pdf' || ext === 'pdf') {
-        return 'pdf';
-    }
-    if (
-        mime.startsWith('text/') ||
-        mime === 'application/json' ||
-        mime === 'application/xml' ||
-        mime === 'application/javascript' ||
-        TEXT_EXTS.has(ext)
-    ) {
-        return 'text';
-    }
-    return 'binary';
-}
-
-function resolveMimeType(filename: string, rawMime?: string): string {
-    if (rawMime && rawMime !== 'application/octet-stream') {
-        return rawMime;
-    }
-    const ext = getFileExt(filename);
-    const map: Record<string, string> = {
-        png: 'image/png',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        gif: 'image/gif',
-        webp: 'image/webp',
-        svg: 'image/svg+xml',
-        pdf: 'application/pdf',
-        txt: 'text/plain',
-        md: 'text/markdown',
-        json: 'application/json',
-    };
-    return map[ext] || rawMime || 'application/octet-stream';
 }
 
 export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
@@ -111,9 +59,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         ? file.original_name
         : `${file.original_name}.0x40enc`;
     const isTooLargeForBrowser = file.size > MAX_BROWSER_DECRYPT_BYTES;
-    const cliDecryptCommand = `0x40 decrypt --key recovery-kit.txt ${
-        file.object_key ? `--object-key ${file.object_key} ` : ''
-    }"${encryptedFilename}"`;
+    const cliDecryptCommand = `0x40 decrypt --key ${posixShellQuote('recovery-kit.txt')} ${
+        file.object_key ? `--object-key ${posixShellQuote(file.object_key)} ` : ''
+    }${posixShellQuote(encryptedFilename)}`;
 
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
@@ -164,6 +112,10 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
     };
 
     const loadKeyFile = async (keyFile: File) => {
+        if (keyFile.size > MAX_KEY_FILE_BYTES) {
+            setError('Recovery key file exceeds the 64 KiB size limit. Please select recovery-kit.txt.');
+            return;
+        }
         try {
             const text = await keyFile.text();
             const match = text.match(PQ_SECRET_REGEX);
@@ -215,6 +167,10 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         setError(null);
         setStage('Downloading encrypted ciphertext...');
 
+        let ctBytes: Uint8Array | null = null;
+        let decryptedPlain: Uint8Array | null = null;
+        let plainCopy: Uint8Array<ArrayBuffer> | null = null;
+
         try {
             const resp = await api.get<ArrayBuffer>(
                 `/files/${encodeURIComponent(file.id)}/download`,
@@ -237,8 +193,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             }
 
             setStage('Decrypting locally via WebAssembly (X25519 + ML-KEM-768)...');
-            const ctBytes = new Uint8Array(resp.data);
+            ctBytes = new Uint8Array(resp.data);
             const result = await wasmCrypto.decryptPQFile(ctBytes, extracted, objectKey);
+            decryptedPlain = result.plaintext;
 
             // Verify SHA-256 against stored plaintext hash if present.
             const expectedSha = (file.sha256 || '').trim().toLowerCase();
@@ -250,13 +207,17 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 );
             }
 
-            const mimeType = resolveMimeType(cleanName, file.mime_type);
-            const plainCopy = new Uint8Array(result.plaintext);
-            const blob = new Blob([plainCopy], { type: mimeType });
-            const previewKind = detectDecryptedPreviewKind(cleanName, mimeType);
+            plainCopy = new Uint8Array(result.plaintext);
+            const plainSize = plainCopy.byteLength;
+            const { kind: previewKind, blobMime } = classifyDecryptedPreview(
+                cleanName,
+                file.mime_type,
+                plainCopy
+            );
+            const blob = new Blob([plainCopy], { type: blobMime });
 
             let textPreview: string | undefined;
-            if (previewKind === 'text' && plainCopy.byteLength <= MAX_TEXT_PREVIEW_BYTES) {
+            if (previewKind === 'text' && plainSize <= MAX_TEXT_PREVIEW_BYTES) {
                 textPreview = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
             }
 
@@ -276,8 +237,8 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 sha256: actualSha,
                 shaVerified,
                 filename: cleanName,
-                mimeType,
-                size: plainCopy.byteLength,
+                mimeType: blobMime,
+                size: plainSize,
                 previewKind,
                 textPreview,
             });
@@ -289,6 +250,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 'Decryption failed. Verify that you supplied the matching offline private key.';
             setError(msg);
         } finally {
+            ctBytes?.fill(0);
+            decryptedPlain?.fill(0);
+            plainCopy?.fill(0);
             setStage(null);
         }
     };
@@ -554,11 +518,24 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                     />
                                 )}
                                 {decrypted.previewKind === 'pdf' && (
-                                    <iframe
-                                        src={decrypted.blobUrl}
-                                        title={decrypted.filename}
-                                        className={styles.previewPdf}
-                                    />
+                                    <div className={styles.previewPdfWrap}>
+                                        <div className={styles.pdfFallbackBar}>
+                                            <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download the file directly.</span>
+                                            <button
+                                                type="button"
+                                                className={styles.pickFileBtn}
+                                                onClick={handleSaveDecrypted}
+                                            >
+                                                Download PDF
+                                            </button>
+                                        </div>
+                                        <iframe
+                                            sandbox=""
+                                            src={decrypted.blobUrl}
+                                            title={decrypted.filename}
+                                            className={styles.previewPdf}
+                                        />
+                                    </div>
                                 )}
                                 {decrypted.previewKind === 'text' && decrypted.textPreview !== undefined && (
                                     <pre className={styles.previewText}>{decrypted.textPreview}</pre>

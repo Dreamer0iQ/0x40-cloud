@@ -1,9 +1,12 @@
 package repositories
 
 import (
+	"errors"
+
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type FileVersionRepository struct {
@@ -53,6 +56,50 @@ func (r *FileVersionRepository) FindByID(id uuid.UUID) (*models.FileVersion, err
 
 func (r *FileVersionRepository) Delete(id uuid.UUID) error {
 	return r.db.Where("id = ?", id).Delete(&models.FileVersion{}).Error
+}
+
+// DeleteVersionForFile atomically locks the parent file row (FOR UPDATE on PostgreSQL),
+// fetches the target version row scoped to (versionID, fileID, userID), and deletes it.
+// Returns (deletedVersion, true, nil) ONLY when exactly 1 row was removed so callers
+// never unlink physical objects transferred to an active file by a concurrent restore (SEC-16).
+func (r *FileVersionRepository) DeleteVersionForFile(fileID, versionID uuid.UUID, userID uint) (*models.FileVersion, bool, error) {
+	var deleted models.FileVersion
+	var removed bool
+
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			var parent models.File
+			if err := tx.Unscoped().
+				Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("id = ? AND user_id = ?", fileID, userID).
+				First(&parent).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+
+		if err := tx.Where("id = ? AND file_id = ? AND user_id = ?", versionID, fileID, userID).
+			First(&deleted).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		res := tx.Where("id = ? AND file_id = ? AND user_id = ?", versionID, fileID, userID).
+			Delete(&models.FileVersion{})
+		if res.Error != nil {
+			return res.Error
+		}
+		removed = res.RowsAffected == 1
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !removed {
+		return nil, false, nil
+	}
+	return &deleted, true, nil
 }
 
 // DeleteByFileID removes all version records for fileID in a transaction and

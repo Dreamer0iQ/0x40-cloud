@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"mime/multipart"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -474,20 +476,27 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 			t.Fatalf("expected nested folders created, got %v", uploader.createdFolders)
 		}
 
-		// Public info must NOT leak folder_path or password_hash
+		// Public info when locked must NOT leak title, description, quotas, folder_path, or password_hash (SEC-38)
 		pubInfo, err := svc.GetPublicDropBoxInfo(box.Token, false)
 		if err != nil {
 			t.Fatalf("GetPublicDropBoxInfo: %v", err)
 		}
-		if !pubInfo.Locked || !pubInfo.HasPassword || pubInfo.RemainingBytes != box.MaxTotalSize {
-			t.Fatalf("unexpected public info: %+v", pubInfo)
+		if !pubInfo.Locked || !pubInfo.HasPassword || pubInfo.Title != "" || pubInfo.Description != "" || pubInfo.RemainingBytes != 0 || pubInfo.MaxTotalSize != 0 || pubInfo.MaxFileSize != 0 || pubInfo.UploadCount != 0 {
+			t.Fatalf("locked public info leaked metadata: %+v", pubInfo)
 		}
 		rawJSON, err := json.Marshal(pubInfo)
 		if err != nil {
 			t.Fatalf("json.Marshal: %v", err)
 		}
-		if strings.Contains(string(rawJSON), "Clients") || strings.Contains(string(rawJSON), "folder_path") || strings.Contains(string(rawJSON), "password_hash") {
+		if strings.Contains(string(rawJSON), "Clients") || strings.Contains(string(rawJSON), "folder_path") || strings.Contains(string(rawJSON), "password_hash") || strings.Contains(string(rawJSON), "Client Deliverables") {
 			t.Fatalf("public info leaked sensitive fields: %s", string(rawJSON))
+		}
+		unlockedInfo, err := svc.GetPublicDropBoxInfo(box.Token, true)
+		if err != nil {
+			t.Fatalf("GetPublicDropBoxInfo(unlocked): %v", err)
+		}
+		if unlockedInfo.Locked || !unlockedInfo.HasPassword || unlockedInfo.RemainingBytes != box.MaxTotalSize || unlockedInfo.Title != box.Title {
+			t.Fatalf("unexpected unlocked public info: %+v", unlockedInfo)
 		}
 
 		// Password verification
@@ -1083,5 +1092,131 @@ func TestDropBoxService_CryptographicReceiptAndNotification(t *testing.T) {
 	}
 	if strings.Contains(ogTitle, "M&A") || strings.Contains(ogDesc, "Confidential") {
 		t.Fatalf("locked drop-box OG leaked private metadata: title=%q desc=%q", ogTitle, ogDesc)
+	}
+}
+
+func TestDropBoxService_SecurityHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SEC-02: Shell metacharacters stripped from both sender and filename.
+	gotName, err := FormatDropBoxFilename("pay$(id)`ls`;rm&|file'(1)!.pdf", "Bob$(whoami);`id`&'!")
+	if err != nil {
+		t.Fatalf("FormatDropBoxFilename: %v", err)
+	}
+	for _, forbidden := range []string{"$", "`", ";", "&", "|", "'", "(", ")", "!", "<", ">", ":"} {
+		if strings.Contains(gotName, forbidden) {
+			t.Fatalf("FormatDropBoxFilename leaked metacharacter %q in %q", forbidden, gotName)
+		}
+	}
+	if !strings.HasSuffix(gotName, ".pdf") {
+		t.Fatalf("expected .pdf suffix preserved, got %q", gotName)
+	}
+
+	// 2. SEC-15 + SEC-28 + SEC-36 + SEC-61 with real FileService + LocalBackend.
+	fileSvc, backend, _, _, _, _ := newTestFileServiceWithVersioning(t, 0)
+	store := newMemDropBoxStore()
+	quota := &mockQuotaProvider{maxUploadSize: 50 << 20}
+	svc := NewDropBoxService(store, fileSvc, quota, "sec-dropbox-jwt-secret")
+	audit := &mockAuditRecorder{}
+	svc.SetAuditRecorder(audit)
+
+	_, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+
+	actorCtx := WithAuditActor(ctx, AuditActor{UserID: 77, Username: "alice", IP: "10.0.0.1"})
+	box, err := svc.CreateDropBoxWithContext(actorCtx, 77, models.CreateDropBoxRequest{
+		Title:       "Secure Drop",
+		FolderPath:  "/DropSec",
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBoxWithContext: %v", err)
+	}
+	if !audit.hasAction("dropbox.create") {
+		t.Fatalf("expected dropbox.create audit event")
+	}
+
+	// SEC-15: Single-use upload_token resists concurrent replay AND never deletes the winner's object.
+	initResp, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload: %v", err)
+	}
+	plaintext := []byte("confidential whistleblower document")
+	ct, shaHex, err := crypto.EncryptPQBytes(pub.String(), initResp.ObjectKey, plaintext)
+	if err != nil {
+		t.Fatalf("EncryptPQBytes: %v", err)
+	}
+
+	const racers = 8
+	var (
+		wg        sync.WaitGroup
+		succeeded atomic.Int32
+		rejected  atomic.Int32
+	)
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fh := makeMultipartFileHeader(t, "leak.pdf.enc", ct)
+			<-start
+			_, upErr := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initResp.UploadToken, fh, "leak.pdf", "application/pdf", shaHex, "Source")
+			if upErr == nil {
+				succeeded.Add(1)
+			} else if errors.Is(upErr, ErrInvalidInput) {
+				rejected.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || rejected.Load() != racers-1 {
+		t.Fatalf("single-use upload_token race: succeeded=%d rejected=%d, want 1 and %d", succeeded.Load(), rejected.Load(), racers-1)
+	}
+	// Winner's physical object MUST remain intact!
+	mustObjectExists(t, backend, initResp.ObjectKey, true)
+
+	// SEC-36: Extra/padded unknown TLV in PQ extended header MUST be rejected (must be exact 1138 bytes).
+	initPad, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(pad): %v", err)
+	}
+	validCT, _, err := crypto.EncryptPQBytes(pub.String(), initPad.ObjectKey, []byte("abc"))
+	if err != nil {
+		t.Fatalf("EncryptPQBytes(pad): %v", err)
+	}
+	// Append a 12-byte unknown TLV (type=0x00FF, len=8, value=8 zeroes) into ExtHeaderBytes and update header ExtHeaderLen.
+	extraTLV := make([]byte, 12)
+	binary.BigEndian.PutUint16(extraTLV[0:2], 0x00FF)
+	binary.BigEndian.PutUint16(extraTLV[2:4], 8)
+	origExtLen := int(binary.BigEndian.Uint32(validCT[100:104]))
+	paddedCT := make([]byte, 0, len(validCT)+len(extraTLV))
+	paddedCT = append(paddedCT, validCT[:crypto.HeaderSize+origExtLen]...)
+	paddedCT = append(paddedCT, extraTLV...)
+	paddedCT = append(paddedCT, validCT[crypto.HeaderSize+origExtLen:]...)
+	binary.BigEndian.PutUint32(paddedCT[100:104], uint32(origExtLen+len(extraTLV)))
+
+	padFH := makeMultipartFileHeader(t, "padded.bin.enc", paddedCT)
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initPad.UploadToken, padFH, "padded.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-1138B PQ ExtHeaderLen, got %v", err)
+	}
+
+	// SEC-61: Domain-separated HKDF subkeys differ from each other and raw jwtSecret.
+	kAccess := svc.deriveDropBoxSubkey(dropBoxAccessHKDFInfo)
+	kPreEnc := svc.deriveDropBoxSubkey(dropBoxPreEncryptHKDFInfo)
+	kReceipt := svc.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+	if bytes.Equal(kAccess, kPreEnc) || bytes.Equal(kPreEnc, kReceipt) || bytes.Equal(kAccess, kReceipt) {
+		t.Fatalf("HKDF DropBox subkeys must be domain-separated")
+	}
+
+	// SEC-28: DeleteDropBoxWithContext records dropbox.delete.
+	if err := svc.DeleteDropBoxWithContext(actorCtx, 77, box.Token); err != nil {
+		t.Fatalf("DeleteDropBoxWithContext: %v", err)
+	}
+	if !audit.hasAction("dropbox.delete") {
+		t.Fatalf("expected dropbox.delete audit event")
 	}
 }

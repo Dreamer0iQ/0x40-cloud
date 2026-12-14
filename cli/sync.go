@@ -81,6 +81,15 @@ func buildRemoteSyncIndex(allRemote []FileItem, remotePrefix string, ignorer *Ig
 }
 
 func walkLocalSyncFiles(localDir string, ignorer *IgnoreMatcher, statCache *StatCache) ([]localSyncFile, map[string]localSyncFile, error) {
+	root, err := os.OpenRoot(localDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	return walkLocalSyncFilesInRoot(localDir, root, ignorer, statCache)
+}
+
+func walkLocalSyncFilesInRoot(localDir string, root *os.Root, ignorer *IgnoreMatcher, statCache *StatCache) ([]localSyncFile, map[string]localSyncFile, error) {
 	var localFiles []localSyncFile
 	localMap := make(map[string]localSyncFile)
 
@@ -98,6 +107,12 @@ func walkLocalSyncFiles(localDir string, ignorer *IgnoreMatcher, statCache *Stat
 			return nil
 		}
 
+		// Skip symlinks (both directory and file symlinks) by default to prevent
+		// exfiltrating arbitrary files outside the sync root (SEC-18).
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+
 		if d.IsDir() {
 			if ignorer != nil && ignorer.Match(relSlash, true) {
 				return fs.SkipDir
@@ -109,27 +124,37 @@ func walkLocalSyncFiles(localDir string, ignorer *IgnoreMatcher, statCache *Stat
 			return nil
 		}
 
+		// Skip non-regular files (pipes, sockets, devices, symlinks).
 		if !d.Type().IsRegular() {
-			// Follow symlinks only if they resolve to regular files; skip pipes/sockets/devices.
-			st, statErr := os.Stat(p)
-			if statErr != nil || !st.Mode().IsRegular() {
-				return nil
-			}
+			return nil
 		}
 
-		st, err := os.Stat(p)
+		st, err := root.Lstat(relOS)
 		if err != nil {
 			return err
+		}
+		if !st.Mode().IsRegular() {
+			return nil
 		}
 
 		var sum string
 		if statCache != nil {
-			sum, err = statCache.HashFile(relSlash, p, st)
+			if cached, ok := statCache.Lookup(relSlash, st.Size(), st.ModTime().UnixNano()); ok {
+				statCache.Hits++
+				sum = cached
+			} else {
+				sum, err = hashFileSHA256InRoot(root, relOS)
+				if err != nil {
+					return fmt.Errorf("failed to hash %s: %w", p, err)
+				}
+				statCache.Misses++
+				statCache.Put(relSlash, st.Size(), st.ModTime().UnixNano(), sum)
+			}
 		} else {
-			sum, err = hashFileSHA256(p)
-		}
-		if err != nil {
-			return fmt.Errorf("failed to hash %s: %w", p, err)
+			sum, err = hashFileSHA256InRoot(root, relOS)
+			if err != nil {
+				return fmt.Errorf("failed to hash %s: %w", p, err)
+			}
 		}
 
 		lf := localSyncFile{
@@ -179,6 +204,15 @@ func makeRemoteDirEnsurer(client *Client, existingDirs map[string]bool) func(str
 	}
 }
 
+func hasE2EEItem(items []FileItem) bool {
+	for _, item := range items {
+		if item.IsE2EE {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) cmdSync(args []string) error {
 	fsFlags := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fsFlags.SetOutput(a.Stderr)
@@ -207,6 +241,18 @@ func (a *App) cmdSync(args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve local directory %s: %w", localDir, err)
 	}
+	// Resolve symlinks on localDir itself so filepath.WalkDir never returns 0 files
+	// when localDir is a symlink to a real directory (SEC-17).
+	localAbs, err = filepath.EvalSymlinks(localAbs)
+	if err != nil {
+		return fmt.Errorf("failed to resolve symlinks for local directory %s: %w", localDir, err)
+	}
+
+	localRoot, err := os.OpenRoot(localAbs)
+	if err != nil {
+		return fmt.Errorf("failed to open sync root %s: %w", localDir, err)
+	}
+	defer localRoot.Close()
 
 	cleanRemote, err := sanitizeVirtualPath(remoteDirArg)
 	if err != nil {
@@ -214,7 +260,7 @@ func (a *App) cmdSync(args []string) error {
 	}
 	remotePrefix := normalizeDirPath(cleanRemote)
 
-	ignorer, err := LoadIgnoreFile(localAbs)
+	ignorer, err := LoadIgnoreFileFromRoot(localRoot)
 	if err != nil {
 		return fmt.Errorf("failed to load %s: %w", IgnoreFilename, err)
 	}
@@ -236,7 +282,7 @@ func (a *App) cmdSync(args []string) error {
 
 	existingDirs, remoteFiles := buildRemoteSyncIndex(allRemote, remotePrefix, ignorer)
 
-	localFiles, localMap, err := walkLocalSyncFiles(localAbs, ignorer, statCache)
+	localFiles, localMap, err := walkLocalSyncFilesInRoot(localAbs, localRoot, ignorer, statCache)
 	if err != nil {
 		return fmt.Errorf("failed to walk %s: %w", localDir, err)
 	}
@@ -263,6 +309,17 @@ func (a *App) cmdSync(args []string) error {
 
 	for _, lf := range localFiles {
 		remotes, exists := remoteFiles[lf.relPath]
+		if exists && hasE2EEItem(remotes) {
+			summary.Skipped++
+			summary.Actions = append(summary.Actions, syncActionRecord{
+				Action: "skip_e2ee",
+				Path:   lf.relPath,
+				Size:   lf.size,
+				FileID: remotes[0].ID,
+			})
+			fmt.Fprintf(a.Stderr, "Warning: skipping remote E2EE file %s (sync protects client-side encrypted files)\n", sanitizeTerminalString(lf.relPath))
+			continue
+		}
 		if exists && len(remotes) > 0 && strings.EqualFold(remotes[0].SHA256, lf.sha256) {
 			summary.Skipped++
 			summary.Actions = append(summary.Actions, syncActionRecord{
@@ -271,7 +328,7 @@ func (a *App) cmdSync(args []string) error {
 				Size:   lf.size,
 			})
 			if !*jsonFlag {
-				fmt.Fprintf(a.Stdout, "%sSKIP    %s\n", prefixTag, lf.relPath)
+				fmt.Fprintf(a.Stdout, "%sSKIP    %s\n", prefixTag, sanitizeTerminalString(lf.relPath))
 			}
 			continue
 		}
@@ -287,7 +344,7 @@ func (a *App) cmdSync(args []string) error {
 				Size:   lf.size,
 			})
 			if !*jsonFlag {
-				fmt.Fprintf(a.Stdout, "%sUPLOAD  %s -> %s%s (%s)\n", prefixTag, lf.relPath, targetVirtualDir, baseName, humanBytes(lf.size))
+				fmt.Fprintf(a.Stdout, "%sUPLOAD  %s -> %s%s (%s)\n", prefixTag, sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
 			}
 			continue
 		}
@@ -296,9 +353,17 @@ func (a *App) cmdSync(args []string) error {
 			return err
 		}
 
-		f, err := os.Open(lf.absPath)
+		relOS := filepath.FromSlash(lf.relPath)
+		f, err := localRoot.Open(relOS)
 		if err != nil {
 			return fmt.Errorf("failed to open %s: %w", lf.absPath, err)
+		}
+		if st, stErr := f.Stat(); stErr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
+			if stErr != nil {
+				return fmt.Errorf("failed to stat %s: %w", lf.absPath, stErr)
+			}
+			return fmt.Errorf("refusing to upload non-regular file %s", lf.relPath)
 		}
 
 		var pb *progressBar
@@ -327,7 +392,7 @@ func (a *App) cmdSync(args []string) error {
 			for _, old := range remotes {
 				if old.ID != "" && old.ID != uploaded.ID {
 					if delErr := client.DeleteFile(old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
-						fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", old.ID, lf.relPath, delErr)
+						fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
 					}
 				}
 			}
@@ -341,7 +406,7 @@ func (a *App) cmdSync(args []string) error {
 			FileID: uploaded.ID,
 		})
 		if !*jsonFlag {
-			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", lf.relPath, targetVirtualDir, baseName, humanBytes(lf.size))
+			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
 		}
 	}
 
@@ -356,6 +421,18 @@ func (a *App) cmdSync(args []string) error {
 
 		for _, relPath := range toDelete {
 			for _, rf := range remoteFiles[relPath] {
+				// Protect client-side E2EE files from deletion by one-way sync --delete (SEC-72).
+				if rf.IsE2EE {
+					summary.Skipped++
+					summary.Actions = append(summary.Actions, syncActionRecord{
+						Action: "skip_e2ee",
+						Path:   relPath,
+						Size:   rf.Size,
+						FileID: rf.ID,
+					})
+					fmt.Fprintf(a.Stderr, "Warning: skipping deletion of E2EE file %s (sync --delete protects client-side encrypted files)\n", sanitizeTerminalString(relPath))
+					continue
+				}
 				if *dryRunFlag {
 					summary.Deleted++
 					summary.Actions = append(summary.Actions, syncActionRecord{
@@ -364,7 +441,7 @@ func (a *App) cmdSync(args []string) error {
 						FileID: rf.ID,
 					})
 					if !*jsonFlag {
-						fmt.Fprintf(a.Stdout, "%sDELETE  %s (id=%s)\n", prefixTag, relPath, rf.ID)
+						fmt.Fprintf(a.Stdout, "%sDELETE  %s (id=%s)\n", prefixTag, sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
 					}
 					continue
 				}
@@ -378,7 +455,7 @@ func (a *App) cmdSync(args []string) error {
 					FileID: rf.ID,
 				})
 				if !*jsonFlag {
-					fmt.Fprintf(a.Stdout, "DELETE  %s (id=%s)\n", relPath, rf.ID)
+					fmt.Fprintf(a.Stdout, "DELETE  %s (id=%s)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
 				}
 			}
 		}
@@ -406,6 +483,20 @@ func (a *App) cmdSync(args []string) error {
 			summary.Uploaded, summary.Skipped, summary.Deleted)
 	}
 	return nil
+}
+
+func hashFileSHA256InRoot(root *os.Root, relOS string) (string, error) {
+	f, err := root.Open(relOS)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func hashFileSHA256(filePath string) (string, error) {

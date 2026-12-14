@@ -17,6 +17,7 @@ describe('wasmCrypto script cleanup and retry', () => {
 
   it('removes failed wasm_exec.js script tag on error so a retry succeeds cleanly', async () => {
     const { loadOx40Crypto, WASM_ASSET_VERSION } = await import('../wasmCrypto');
+    expect(WASM_ASSET_VERSION).toBe('2.6.2');
 
     // First attempt: simulate transient network failure while loading wasm_exec.js
     const firstPromise = loadOx40Crypto();

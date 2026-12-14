@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -10,7 +12,10 @@ import (
 	"strings"
 )
 
-const IgnoreFilename = ".0x40ignore"
+const (
+	IgnoreFilename     = ".0x40ignore"
+	maxIgnoreFileBytes = 1 << 20 // 1 MiB safety cap for .0x40ignore
+)
 
 type ignoreRule struct {
 	pattern  string
@@ -42,7 +47,34 @@ func LoadIgnoreFile(dir string) (*IgnoreMatcher, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return ParseIgnore(f)
+	return parseIgnoreBounded(f)
+}
+
+// LoadIgnoreFileFromRoot loads .0x40ignore strictly within root (preventing symlink escapes).
+func LoadIgnoreFileFromRoot(root *os.Root) (*IgnoreMatcher, error) {
+	if root == nil {
+		return DefaultIgnoreMatcher(), nil
+	}
+	f, err := root.Open(IgnoreFilename)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultIgnoreMatcher(), nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	return parseIgnoreBounded(f)
+}
+
+func parseIgnoreBounded(r io.Reader) (*IgnoreMatcher, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxIgnoreFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxIgnoreFileBytes {
+		return nil, fmt.Errorf("%s exceeds safety limit of %d bytes", IgnoreFilename, maxIgnoreFileBytes)
+	}
+	return ParseIgnore(bytes.NewReader(data))
 }
 
 // ParseIgnore parses gitignore-style rules from r.
@@ -122,7 +154,7 @@ func trimTrailingUnescapedSpaces(s string) string {
 
 func isBuiltinIgnoredName(base string) bool {
 	switch base {
-	case BisyncStateFilename, BisyncLockFilename, StatCacheFilename, ".DS_Store":
+	case BisyncStateFilename, BisyncLockFilename, StatCacheFilename, IgnoreFilename, ".DS_Store":
 		return true
 	}
 	if strings.HasPrefix(base, ".0x40-bisync-state-") && strings.HasSuffix(base, ".tmp") {

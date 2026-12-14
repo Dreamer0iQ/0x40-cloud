@@ -365,16 +365,17 @@ func TestPasskeyRegisterLoginDiscoverableAndLifecycle(t *testing.T) {
 	issuer := &mockSessionIssuer{}
 	audit := &mockAuditRecorder{}
 
-	// Dynamic RPID fallback (self-hosted setup: RPID empty, derived from Origin).
-	svc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{
-		RPDisplayName: "0x40 Cloud Test",
-	})
-	svc.SetAuditRecorder(audit)
-
 	const (
 		origin = "https://cloud.local.test"
 		rpID   = "cloud.local.test"
 	)
+
+	// Dynamic RPID fallback (self-hosted setup: RPID empty, derived from Origin validated against AllowedOrigins).
+	svc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{
+		RPDisplayName:  "0x40 Cloud Test",
+		AllowedOrigins: []string{origin},
+	})
+	svc.SetAuditRecorder(audit)
 
 	// 1. BeginRegistration derives RPID dynamically from Origin.
 	creation, regCeremonyID, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
@@ -628,4 +629,148 @@ func TestPasskeySecurityHardening(t *testing.T) {
 			t.Fatalf("FinishLogin(dummy %q) expected ErrPasskeyVerifyFailed, got %v", probeEmail, err)
 		}
 	}
+
+	// 4. SEC-31: Deterministic synthetic fakeID across repeated probes for the same unknown email.
+	svc.SetDummyIDSecret([]byte("passkey-dummy-test-secret-32-bytes-long!"))
+	probe1, _, err := svc.BeginLogin(ctx, "unknown@example.com", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(probe1): %v", err)
+	}
+	probe2, _, err := svc.BeginLogin(ctx, "UNKNOWN@example.com", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(probe2): %v", err)
+	}
+	probeOther, _, err := svc.BeginLogin(ctx, "other@example.com", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(probeOther): %v", err)
+	}
+	if !bytes.Equal(probe1.Response.AllowedCredentials[0].CredentialID, probe2.Response.AllowedCredentials[0].CredentialID) {
+		t.Fatalf("expected deterministic dummy credential ID across repeated probes for the same email")
+	}
+	if bytes.Equal(probe1.Response.AllowedCredentials[0].CredentialID, probeOther.Response.AllowedCredentials[0].CredentialID) {
+		t.Fatalf("expected distinct dummy credential IDs for different emails")
+	}
+
+	// 5. SEC-32: Registration MUST reject UV=0 attestation (UP=1, UV=0, AT=1 -> flags=0x41).
+	reg2Opts, reg2Ceremony, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration(uv0): %v", err)
+	}
+	authUV0 := newVirtualAuthenticator(t, reg2Opts.Response.User.ID)
+	attUV0 := authUV0.makeAttestationJSONWithFlags(t, rpID, origin, reg2Opts.Response.Challenge.String(), 0x41)
+	if _, err := svc.FinishRegistration(ctx, alice.ID, reg2Ceremony, "NoUVKey", attUV0, "10.0.0.4"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected ErrPasskeyVerifyFailed on UV=0 registration, got %v", err)
+	}
+
+	// 6. SEC-32: Legacy credential whose stored CredentialJSON has Flags.UserVerified=false
+	// MUST still succeed login when the CURRENT assertion sets UV=1 (0x05).
+	aliceCreds, _ := pkStore.ListByUserID(alice.ID)
+	if len(aliceCreds) != 1 {
+		t.Fatalf("expected 1 stored passkey for alice, got %d", len(aliceCreds))
+	}
+	var credObj map[string]any
+	if err := json.Unmarshal([]byte(aliceCreds[0].CredentialJSON), &credObj); err != nil {
+		t.Fatalf("unmarshal stored cred: %v", err)
+	}
+	credObj["flags"] = map[string]any{"userPresent": true, "userVerified": false}
+	mutatedJSON, _ := json.Marshal(credObj)
+	_ = pkStore.UpdateCredentialJSON(aliceCreds[0].ID, string(mutatedJSON), aliceCreds[0].SignCount, time.Now().UTC())
+
+	legOpts, legCeremony, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(legacy UV=false): %v", err)
+	}
+	legAssert := auth.makeAssertionJSONWithFlags(t, rpID, origin, legOpts.Response.Challenge.String(), 5, 0x05, false)
+	if _, _, err := svc.FinishLogin(ctx, legCeremony, legAssert, "TestUA", "10.0.0.5"); err != nil {
+		t.Fatalf("expected fresh UV=1 assertion to succeed on legacy UV=false stored credential, got %v", err)
+	}
+
+	// 7. SEC-31: Deactivated user status checked strictly AFTER cryptographic verification.
+	// Deactivate alice AFTER registration; forged signature must fail with ErrPasskeyVerifyFailed (NOT ErrAccountDeactivated),
+	// whereas a valid cryptographic signature fails with ErrAccountDeactivated.
+	alice.IsActive = false
+	_ = userStore.Update(alice)
+
+	discBadOpts, discBadCeremony, err := svc.BeginLogin(ctx, "", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(discoverable deactivated bad sig): %v", err)
+	}
+	// Wrong challenge -> invalid signature!
+	badSigAssert := auth.makeAssertionJSON(t, rpID, origin, "wrong-challenge-for-sig-check", 6, true)
+	if _, _, err := svc.FinishLogin(ctx, discBadCeremony, badSigAssert, "TestUA", "10.0.0.6"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected invalid signature on deactivated user to return ErrPasskeyVerifyFailed (not ErrAccountDeactivated), got %v", err)
+	}
+	_ = discBadOpts
+
+	discGoodOpts, discGoodCeremony, err := svc.BeginLogin(ctx, "", origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(discoverable deactivated good sig): %v", err)
+	}
+	goodSigAssert := auth.makeAssertionJSON(t, rpID, origin, discGoodOpts.Response.Challenge.String(), 7, true)
+	if _, _, err := svc.FinishLogin(ctx, discGoodCeremony, goodSigAssert, "TestUA", "10.0.0.7"); !errors.Is(err, ErrAccountDeactivated) {
+		t.Fatalf("expected valid signature on deactivated user to return ErrAccountDeactivated, got %v", err)
+	}
+
+	// 8. SEC-64: buildWebAuthn fails closed when RPID is empty and AllowedOrigins/RPOrigins are empty or wildcard.
+	for _, cfg := range []PasskeyConfig{
+		{RPDisplayName: "Empty"},
+		{RPDisplayName: "Wildcard", AllowedOrigins: []string{"*"}},
+	} {
+		unconfiguredSvc := NewPasskeyService(pkStore, userStore, issuer, nil, cfg)
+		if _, _, err := unconfiguredSvc.BeginLogin(ctx, "", origin, rpID, "https"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+			t.Fatalf("expected fail-closed ErrPasskeyVerifyFailed for config %+v, got %v", cfg, err)
+		}
+	}
+}
+
+func (a *virtualAuthenticator) makeAttestationJSONWithFlags(t *testing.T, rpID, origin, challengeB64 string, flags byte) []byte {
+	t.Helper()
+	clientData, err := json.Marshal(map[string]any{
+		"type":      "webauthn.create",
+		"challenge": challengeB64,
+		"origin":    origin,
+	})
+	if err != nil {
+		t.Fatalf("marshal clientData: %v", err)
+	}
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	coseKey := a.encodeCOSEPublicKey()
+
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(flags)
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], a.signCount)
+	authData.Write(cnt[:])
+	authData.Write(make([]byte, 16))
+	var idLen [2]byte
+	binary.BigEndian.PutUint16(idLen[:], uint16(len(a.credID)))
+	authData.Write(idLen[:])
+	authData.Write(a.credID)
+	authData.Write(coseKey)
+
+	var attObj bytes.Buffer
+	attObj.Write(cborUint(5, 3))
+	attObj.Write(cborText("fmt"))
+	attObj.Write(cborText("none"))
+	attObj.Write(cborText("attStmt"))
+	attObj.Write(cborUint(5, 0))
+	attObj.Write(cborText("authData"))
+	attObj.Write(cborBytes(authData.Bytes()))
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(a.credID)
+	payload, err := json.Marshal(map[string]any{
+		"id":    credIDB64,
+		"rawId": credIDB64,
+		"type":  "public-key",
+		"response": map[string]any{
+			"attestationObject": base64.RawURLEncoding.EncodeToString(attObj.Bytes()),
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal attestation response: %v", err)
+	}
+	return payload
 }

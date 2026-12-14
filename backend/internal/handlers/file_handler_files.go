@@ -20,14 +20,36 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	uploadMultipartOverheadBytes int64 = 4 << 20 // 4 MiB for multipart headers & form metadata (SEC-10)
+	maxFileListLimit             int   = 200     // upper cap for ?limit= query parameters (SEC-68)
+	svgSandboxCSP                      = "default-src 'none'; frame-ancestors 'none'; sandbox"
+)
+
 func (h *FileHandler) Upload(c *gin.Context) {
 	userID, ok := extractUserID(c)
 	if !ok {
 		return
 	}
 
+	// SEC-10: Bound raw multipart body BEFORE parsing c.FormFile so oversized uploads are
+	// rejected cleanly with 413 Request Entity Too Large instead of buffering gigabytes in RAM/tmp.
+	if maxUpload := h.fileService.GetMaxUploadSize(); maxUpload > 0 {
+		maxBody := maxUpload + uploadMultipartOverheadBytes
+		if c.Request.ContentLength > maxBody {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": services.ErrFileTooLarge.Error()})
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBody)
+	}
+
 	file, err := c.FormFile("file")
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": services.ErrFileTooLarge.Error()})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "no file provided"})
 		return
 	}
@@ -76,6 +98,9 @@ func (h *FileHandler) GetRecentFiles(c *gin.Context) {
 		if parsedLimit, err := strconv.Atoi(limitParam); err == nil && parsedLimit > 0 {
 			limit = parsedLimit
 		}
+	}
+	if limit > maxFileListLimit {
+		limit = maxFileListLimit
 	}
 
 	files, err := h.fileService.GetRecentFiles(userID, limit)
@@ -193,10 +218,16 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 	// Set ALL response headers and HTTP status BEFORE writing a single byte to c.Writer.
 	c.Header("Content-Type", mimeType)
 	c.Header("Content-Disposition", utils.FormatContentDisposition(inline, file.OriginalName))
-	c.Header("Accept-Ranges", "bytes")
+	if file.IsCompressed || prepared.IsCompressed() {
+		// SEC-63: Avoid advertising byte-range support on Zstd-compressed streams.
+		c.Header("Accept-Ranges", "none")
+	} else {
+		c.Header("Accept-Ranges", "bytes")
+	}
 	c.Header("X-Content-Type-Options", "nosniff")
-	if mimeType == "image/svg+xml" {
-		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
+		// SEC-45: Prevent SVG framing & script execution.
+		c.Header("Content-Security-Policy", svgSandboxCSP)
 	}
 
 	if hasRange && byteRange != nil {
@@ -303,6 +334,9 @@ func (h *FileHandler) GetSuggestedFiles(c *gin.Context) {
 		if parsedLimit, err := strconv.Atoi(limitParam); err == nil && parsedLimit > 0 {
 			limit = parsedLimit
 		}
+	}
+	if limit > maxFileListLimit {
+		limit = maxFileListLimit
 	}
 
 	if h.activityService == nil {
@@ -671,6 +705,10 @@ func (h *FileHandler) CopyFiles(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "file_ids is required"})
 		return
 	}
+	if len(req.FileIDs) > services.MaxBatchFileIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("cannot copy more than %d items at once", services.MaxBatchFileIDs)})
+		return
+	}
 
 	copied, err := h.fileService.CopyFiles(c.Request.Context(), userID, req.FileIDs, req.TargetPath)
 	if err != nil {
@@ -702,6 +740,10 @@ func (h *FileHandler) BatchAction(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "action and file_ids are required"})
 		return
 	}
+	if len(req.FileIDs) > services.MaxBatchFileIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("cannot process more than %d items at once", services.MaxBatchFileIDs)})
+		return
+	}
 
 	ids, err := parseUUIDList(req.FileIDs)
 	if err != nil {
@@ -731,6 +773,10 @@ func (h *FileHandler) BatchDownload(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "file_ids is required"})
 		return
 	}
+	if len(req.FileIDs) > services.MaxBatchFileIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("cannot download more than %d items at once", services.MaxBatchFileIDs)})
+		return
+	}
 
 	ids, err := parseUUIDList(req.FileIDs)
 	if err != nil {
@@ -738,8 +784,9 @@ func (h *FileHandler) BatchDownload(c *gin.Context) {
 		return
 	}
 
-	// Validate before writing headers so missing/empty selections return proper HTTP errors.
-	if err := h.fileService.HasBatchDownloadFiles(userID, ids); err != nil {
+	// SEC-35: Resolve, deduplicate, and limit-check ZIP entries ONCE before writing headers.
+	preparedZip, err := h.fileService.PrepareBatchZip(userID, ids)
+	if err != nil {
 		writeFileServiceError(c, err)
 		return
 	}
@@ -749,7 +796,7 @@ func (h *FileHandler) BatchDownload(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Status(http.StatusOK)
 
-	if err := h.fileService.DownloadBatchAsZip(c.Request.Context(), userID, ids, c.Writer); err != nil {
+	if err := preparedZip.WriteTo(c.Request.Context(), c.Writer); err != nil {
 		log.Printf("Warning: batch download failed: %v", err)
 	}
 }
@@ -845,8 +892,8 @@ func (h *FileHandler) DownloadVersion(c *gin.Context) {
 	c.Header("Content-Disposition", utils.FormatContentDisposition(false, downloadName))
 	c.Header("Content-Length", strconv.FormatInt(version.Size, 10))
 	c.Header("X-Content-Type-Options", "nosniff")
-	if mimeType == "image/svg+xml" {
-		c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+	if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
+		c.Header("Content-Security-Policy", svgSandboxCSP)
 	}
 	c.Status(http.StatusOK)
 

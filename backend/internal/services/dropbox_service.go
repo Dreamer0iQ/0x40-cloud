@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -34,6 +36,8 @@ const (
 	dropBoxMaxCombinedRunes    = 200
 	dropBoxPreEncryptTokenTTL  = 15 * time.Minute
 	dropBoxPreEncryptMACPrefix = "dropbox-preenc-v1:"
+	maxDropBoxPreEncryptNonces = 50_000
+	dropBoxShellUnsafeRunes    = "<>:\"|?*$`;&()'!"
 )
 
 var (
@@ -95,6 +99,11 @@ type DropBoxService struct {
 	quotaProvider QuotaProvider
 	jwtSecret     string
 	notifier      Notifier
+	auditRecorder AuditRecorder
+	redis         *redis.Client
+
+	preEncMu     sync.Mutex
+	preEncNonces map[string]time.Time
 }
 
 func NewDropBoxService(
@@ -108,12 +117,124 @@ func NewDropBoxService(
 		fileService:   fileService,
 		quotaProvider: quotaProvider,
 		jwtSecret:     jwtSecret,
+		preEncNonces:  make(map[string]time.Time),
 	}
 }
 
 // SetNotifier attaches an optional non-blocking notifier for drop-box upload alerts.
 func (s *DropBoxService) SetNotifier(notifier Notifier) {
 	s.notifier = notifier
+}
+
+// SetAuditRecorder attaches an optional tamper-evident audit recorder (SEC-28).
+func (s *DropBoxService) SetAuditRecorder(recorder AuditRecorder) {
+	s.auditRecorder = recorder
+}
+
+// SetRedisClient attaches an optional Redis client so single-use Drop-Box pre-encrypt
+// nonces are enforced atomically across multiple backend replicas (SEC-15).
+func (s *DropBoxService) SetRedisClient(client *redis.Client) {
+	s.preEncMu.Lock()
+	s.redis = client
+	s.preEncMu.Unlock()
+}
+
+func (s *DropBoxService) recordAudit(ctx context.Context, fallbackUserID uint, action, target string, metadata map[string]any) {
+	if s.auditRecorder == nil {
+		return
+	}
+	actor := auditActorFromContext(ctx)
+	actorID := actor.UserID
+	if actorID == 0 {
+		actorID = fallbackUserID
+	}
+	s.auditRecorder.Record(actorID, actor.Username, action, target, actor.IP, metadata)
+}
+
+func dropBoxPreEncNonceKey(nonceID string) string {
+	return "dropbox:preenc_nonce:" + nonceID
+}
+
+func (s *DropBoxService) registerPreEncryptNonce(ctx context.Context, nonceID string) error {
+	s.preEncMu.Lock()
+	rdb := s.redis
+	s.preEncMu.Unlock()
+
+	if rdb != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := rdb.Set(ctx, dropBoxPreEncNonceKey(nonceID), "1", dropBoxPreEncryptTokenTTL).Err(); err != nil {
+			return fmt.Errorf("failed to register drop-box upload token: %w", err)
+		}
+		return nil
+	}
+
+	now := time.Now()
+	s.preEncMu.Lock()
+	defer s.preEncMu.Unlock()
+	if s.preEncNonces == nil {
+		s.preEncNonces = make(map[string]time.Time)
+	}
+	if len(s.preEncNonces) >= maxDropBoxPreEncryptNonces {
+		for k, exp := range s.preEncNonces {
+			if !now.Before(exp) {
+				delete(s.preEncNonces, k)
+			}
+		}
+		if len(s.preEncNonces) >= maxDropBoxPreEncryptNonces {
+			// Evict oldest entry to keep map strictly bounded.
+			var oldestKey string
+			var oldestExp time.Time
+			for k, exp := range s.preEncNonces {
+				if oldestKey == "" || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+				}
+			}
+			if oldestKey != "" {
+				delete(s.preEncNonces, oldestKey)
+			}
+		}
+	}
+	s.preEncNonces[nonceID] = now.Add(dropBoxPreEncryptTokenTTL)
+	return nil
+}
+
+func (s *DropBoxService) consumePreEncryptNonce(ctx context.Context, nonceID string) error {
+	s.preEncMu.Lock()
+	rdb := s.redis
+	s.preEncMu.Unlock()
+
+	if rdb != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		val, err := rdb.GetDel(ctx, dropBoxPreEncNonceKey(nonceID)).Result()
+		if err != nil {
+			if errors.Is(err, redis.Nil) {
+				return fmt.Errorf("%w: upload_token has already been used or expired", ErrInvalidInput)
+			}
+			return fmt.Errorf("failed to consume drop-box upload token: %w", err)
+		}
+		if val == "" {
+			return fmt.Errorf("%w: upload_token has already been used or expired", ErrInvalidInput)
+		}
+		return nil
+	}
+
+	now := time.Now()
+	s.preEncMu.Lock()
+	defer s.preEncMu.Unlock()
+	if s.preEncNonces == nil {
+		return fmt.Errorf("%w: upload_token has already been used or expired", ErrInvalidInput)
+	}
+	exp, ok := s.preEncNonces[nonceID]
+	delete(s.preEncNonces, nonceID)
+	if !ok || !now.Before(exp) {
+		return fmt.Errorf("%w: upload_token has already been used or expired", ErrInvalidInput)
+	}
+	return nil
 }
 
 // ResolveOGMetadata returns safe OpenGraph title/description for a public drop-box token.
@@ -138,6 +259,10 @@ func (s *DropBoxService) ResolveOGMetadata(token string) (title, description str
 }
 
 func (s *DropBoxService) CreateDropBox(userID uint, req models.CreateDropBoxRequest) (*models.DropBox, error) {
+	return s.CreateDropBoxWithContext(context.Background(), userID, req)
+}
+
+func (s *DropBoxService) CreateDropBoxWithContext(ctx context.Context, userID uint, req models.CreateDropBoxRequest) (*models.DropBox, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		return nil, fmt.Errorf("%w: title is required", ErrInvalidInput)
@@ -249,6 +374,13 @@ func (s *DropBoxService) CreateDropBox(userID uint, req models.CreateDropBoxRequ
 	}
 	enrichDropBoxPQFields(box)
 
+	s.recordAudit(ctx, userID, "dropbox.create", box.FolderPath, map[string]any{
+		"has_password":    box.HasPassword,
+		"is_pq_encrypted": box.IsPQEncrypted,
+		"max_file_size":   box.MaxFileSize,
+		"max_total_size":  box.MaxTotalSize,
+	})
+
 	return box, nil
 }
 
@@ -324,6 +456,10 @@ func (s *DropBoxService) ToggleDropBox(userID uint, token string) (*models.DropB
 }
 
 func (s *DropBoxService) DeleteDropBox(userID uint, token string) error {
+	return s.DeleteDropBoxWithContext(context.Background(), userID, token)
+}
+
+func (s *DropBoxService) DeleteDropBoxWithContext(ctx context.Context, userID uint, token string) error {
 	box, err := s.repo.GetByToken(token)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -334,22 +470,36 @@ func (s *DropBoxService) DeleteDropBox(userID uint, token string) error {
 	if box.UserID != userID {
 		return ErrAccessDenied
 	}
-	return s.repo.Delete(token)
+	if err := s.repo.Delete(token); err != nil {
+		return err
+	}
+	s.recordAudit(ctx, userID, "dropbox.delete", box.FolderPath, map[string]any{
+		"dropbox_id": box.ID,
+		"title":      box.Title,
+	})
+	return nil
 }
 
 const (
-	dropBoxAccessCookieTTL = 24 * time.Hour
-	dropBoxAccessHKDFSalt  = "0x40-cloud-v2-hkdf-salt"
-	dropBoxAccessHKDFInfo  = "dropbox-access-v1"
+	dropBoxAccessCookieTTL    = 24 * time.Hour
+	dropBoxAccessHKDFSalt     = "0x40-cloud-v2-hkdf-salt"
+	dropBoxAccessHKDFInfo     = "dropbox-access-v1"
+	dropBoxPreEncryptHKDFInfo = "dropbox-preenc-v1"
+	dropBoxReceiptHKDFInfo    = "dropbox-receipt-v1"
 )
 
-func (s *DropBoxService) dropBoxAccessSubkey() []byte {
-	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(dropBoxAccessHKDFSalt), dropBoxAccessHKDFInfo, 32)
+// deriveDropBoxSubkey derives a domain-separated 32-byte HKDF-SHA256 subkey from jwtSecret (SEC-61).
+func (s *DropBoxService) deriveDropBoxSubkey(info string) []byte {
+	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(dropBoxAccessHKDFSalt), info, 32)
 	if err != nil {
-		sum := sha256.Sum256([]byte(dropBoxAccessHKDFInfo + ":" + s.jwtSecret))
+		sum := sha256.Sum256([]byte(info + ":" + s.jwtSecret))
 		return sum[:]
 	}
 	return key
+}
+
+func (s *DropBoxService) dropBoxAccessSubkey() []byte {
+	return s.deriveDropBoxSubkey(dropBoxAccessHKDFInfo)
 }
 
 func (s *DropBoxService) signDropBoxAccessAt(token string, expUnix int64) string {
@@ -409,6 +559,8 @@ func (s *DropBoxService) loadActiveDropBox(token string) (*models.DropBox, error
 
 // GetPublicDropBoxInfo returns sanitized metadata safe for unauthenticated public clients.
 // It never exposes FolderPath, PasswordHash, UserID, or owner details.
+// When locked == true, all private metadata (title, description, PQ key, quotas, counts)
+// is withheld until the caller unlocks the Drop-Box (SEC-38).
 func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*models.PublicDropBoxInfo, error) {
 	box, err := s.loadActiveDropBox(token)
 	if err != nil {
@@ -418,6 +570,13 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 
 	hasPassword := box.PasswordHash != ""
 	locked := hasPassword && !unlocked
+	if locked {
+		return &models.PublicDropBoxInfo{
+			Token:       box.Token,
+			HasPassword: true,
+			Locked:      true,
+		}, nil
+	}
 
 	var remainingBytes int64
 	if box.MaxTotalSize > 0 {
@@ -437,7 +596,7 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 		Title:          box.Title,
 		Description:    box.Description,
 		HasPassword:    hasPassword,
-		Locked:         locked,
+		Locked:         false,
 		IsPQEncrypted:  box.IsPQEncrypted,
 		PQPublicKey:    pqPublicKey,
 		PQFingerprint:  box.PQFingerprint,
@@ -481,8 +640,8 @@ func (s *DropBoxService) PreflightUpload(token string, unlocked bool) (*models.D
 }
 
 // InitPreEncryptedUpload pre-allocates a file UUID and objectKey for true client-side
-// browser WASM post-quantum encryption, returning an HMAC-SHA256 upload_token binding
-// (token | fileUUID | objectKey | exp) with a 15-minute TTL.
+// browser WASM post-quantum encryption, returning a single-use HKDF-HMAC-SHA256 upload_token
+// binding (token | fileUUID | objectKey | exp) with a 15-minute TTL (SEC-15, SEC-61).
 func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*models.DropBoxPreEncryptInit, error) {
 	box, err := s.PreflightUpload(token, unlocked)
 	if err != nil {
@@ -495,6 +654,10 @@ func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*m
 
 	fileUUID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", box.UserID, fileUUID.String())
+	if err := s.registerPreEncryptNonce(context.Background(), fileUUID.String()); err != nil {
+		return nil, err
+	}
+
 	exp := time.Now().Add(dropBoxPreEncryptTokenTTL).Unix()
 	uploadToken := s.signPreEncryptToken(box.Token, fileUUID, objectKey, exp)
 
@@ -508,7 +671,7 @@ func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*m
 
 func (s *DropBoxService) signPreEncryptToken(token string, fileUUID uuid.UUID, objectKey string, expUnix int64) string {
 	payload := fmt.Sprintf("%s|%s|%s|%d", token, fileUUID.String(), objectKey, expUnix)
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac := hmac.New(sha256.New, s.deriveDropBoxSubkey(dropBoxPreEncryptHKDFInfo))
 	mac.Write([]byte(dropBoxPreEncryptMACPrefix + payload))
 	sig := hex.EncodeToString(mac.Sum(nil))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
@@ -530,7 +693,7 @@ func (s *DropBoxService) verifyPreEncryptToken(expectedToken string, userID uint
 	}
 	payload := string(payloadBytes)
 
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac := hmac.New(sha256.New, s.deriveDropBoxSubkey(dropBoxPreEncryptHKDFInfo))
 	mac.Write([]byte(dropBoxPreEncryptMACPrefix + payload))
 	expectedSig := hex.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(expectedSig), []byte(parts[1])) {
@@ -561,9 +724,10 @@ func (s *DropBoxService) verifyPreEncryptToken(expectedToken string, userID uint
 }
 
 // UploadPreEncryptedToDropBox validates a client-side PQ-encrypted 0X40V2 ciphertext upload
-// without ever seeing plaintext, verifies the HMAC upload_token, header flags, Hybrid KEM &
-// recipient fingerprint TLV entries, and exact ciphertext byte length, enforces Drop-Box &
-// owner storage quotas against hdr.PlaintextSize, and persists the raw ciphertext untouched.
+// without ever seeing plaintext, verifies the single-use HMAC upload_token, header flags, exact
+// 1138-byte Hybrid KEM + recipient fingerprint TLV entries, and exact ciphertext byte length,
+// enforces Drop-Box & owner storage quotas against MAX(plaintextSize, encryptedSize), and persists
+// the raw ciphertext untouched.
 func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	ctx context.Context,
 	token string,
@@ -618,8 +782,15 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	if hdr.Flags&crypto.FlagCompressed != 0 {
 		return nil, fmt.Errorf("%w: FlagCompressed is not permitted on pre-encrypted drop-box uploads", ErrInvalidInput)
 	}
+	if hdr.Flags&^(crypto.FlagE2EE|crypto.FlagExtHeader) != 0 {
+		return nil, fmt.Errorf("%w: unsupported header flags on pre-encrypted drop-box upload", ErrInvalidInput)
+	}
 	if hdr.ChunkSize != crypto.DefaultChunkSize {
 		return nil, fmt.Errorf("%w: pre-encrypted drop-box upload chunk size must be %d bytes", ErrInvalidInput, crypto.DefaultChunkSize)
+	}
+	// SEC-36: Enforce exact canonical PQ TLV header length (1138 bytes: 1 HybridKEM + 1 8-byte RecipientFP, zero padding/unknown TLVs).
+	if hdr.ExtHeaderLen != pqStreamExtHeaderLen || len(inspected.TLVEntries) != 2 {
+		return nil, fmt.Errorf("%w: invalid PQ extended header length %d (expected exact %d bytes with 2 TLV entries)", ErrInvalidInput, hdr.ExtHeaderLen, pqStreamExtHeaderLen)
 	}
 	if !inspected.HasHybridKEM {
 		return nil, fmt.Errorf("%w: missing hybrid PQ KEM TLV entry in extended header", ErrInvalidInput)
@@ -648,6 +819,11 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	}
 	finalName, err := FormatDropBoxFilename(rawName, senderName)
 	if err != nil {
+		return nil, err
+	}
+
+	// SEC-15: Atomically consume the single-use upload_token nonce BEFORE reserving quota or writing storage.
+	if err := s.consumePreEncryptNonce(ctx, fileUUID.String()); err != nil {
 		return nil, err
 	}
 
@@ -776,7 +952,7 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *models.DropBoxUpl
 		r.IsPQEncrypted,
 		r.PQFingerprint,
 	)
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	mac := hmac.New(sha256.New, s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo))
 	mac.Write([]byte(dropBoxReceiptMACPrefix + payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -880,22 +1056,26 @@ func (s *DropBoxService) classifyReservationFailure(token string, fileSize int64
 	return ErrDropBoxLimitReached
 }
 
-// SanitizeDropBoxSender strips control characters, path separators, and unsafe filename characters,
-// returning a trimmed sender name of at most 40 runes (or "" if nothing safe remains).
-func SanitizeDropBoxSender(sender string) string {
-	valid := strings.ToValidUTF8(sender, "")
+func stripDropBoxShellUnsafeRunes(input string) string {
+	valid := strings.ToValidUTF8(input, "")
 	var b strings.Builder
 	b.Grow(len(valid))
 	for _, r := range valid {
 		if r < 0x20 || r == 0x7f {
 			continue
 		}
-		if r == '/' || r == '\\' || strings.ContainsRune(`<>:"|?*`, r) {
+		if r == '/' || r == '\\' || strings.ContainsRune(dropBoxShellUnsafeRunes, r) {
 			continue
 		}
 		b.WriteRune(r)
 	}
-	cleaned := strings.TrimSpace(b.String())
+	return b.String()
+}
+
+// SanitizeDropBoxSender strips control characters, path separators, and shell/filename
+// metacharacters (SEC-02), returning a trimmed sender name of at most 40 runes (or "" if empty).
+func SanitizeDropBoxSender(sender string) string {
+	cleaned := strings.TrimSpace(stripDropBoxShellUnsafeRunes(sender))
 	if cleaned == "" || cleaned == "." || cleaned == ".." {
 		return ""
 	}
@@ -907,10 +1087,16 @@ func SanitizeDropBoxSender(sender string) string {
 	return cleaned
 }
 
-// FormatDropBoxFilename sanitizes originalName and optionally prefixes a sanitized senderName
-// ("<Sender> - <filename>"), safely truncating prefixed names to 200 runes while preserving extension.
+// FormatDropBoxFilename sanitizes originalName (stripping shell metacharacters per SEC-02)
+// and optionally prefixes a sanitized senderName ("<Sender> - <filename>"), safely truncating
+// prefixed names to 200 runes while preserving extension.
 func FormatDropBoxFilename(originalName, senderName string) (string, error) {
 	cleanFilename, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanFilename = strings.TrimSpace(stripDropBoxShellUnsafeRunes(cleanFilename))
+	cleanFilename, err = utils.SanitizeFilename(cleanFilename)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}

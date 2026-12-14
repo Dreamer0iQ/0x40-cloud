@@ -64,7 +64,9 @@ func writeShareError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrInvalidInput):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// SEC-68: Log internal error server-side and never leak raw details to clients.
+		log.Printf("Internal share service error (%s %s): %v", c.Request.Method, c.FullPath(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 	}
 }
 
@@ -96,11 +98,11 @@ func (h *ShareHandler) CreateShare(c *gin.Context) {
 
 	var req models.CreateShareRequest
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
-	share, err := h.service.CreateShare(userID, fileID, req)
+	share, err := h.service.CreateShareWithContext(auditContext(c, userID), userID, fileID, req)
 	if err != nil {
 		writeShareError(c, err)
 		return
@@ -122,7 +124,7 @@ func (h *ShareHandler) CreateFolderShare(c *gin.Context) {
 		return
 	}
 
-	share, err := h.service.CreateFolderShare(userID, req)
+	share, err := h.service.CreateFolderShareWithContext(auditContext(c, userID), userID, req)
 	if err != nil {
 		writeShareError(c, err)
 		return
@@ -225,7 +227,7 @@ func (h *ShareHandler) CreateZKShare(c *gin.Context) {
 	}
 
 	share, err := h.service.CreateZKShare(
-		c.Request.Context(),
+		auditContext(c, userID),
 		userID,
 		fileHeader,
 		originalName,
@@ -266,7 +268,7 @@ func (h *ShareHandler) RevokeShare(c *gin.Context) {
 	}
 
 	token := c.Param("token")
-	if err := h.service.RevokeShare(userID, token); err != nil {
+	if err := h.service.RevokeShareWithContext(auditContext(c, userID), userID, token); err != nil {
 		writeShareError(c, err)
 		return
 	}
@@ -275,6 +277,7 @@ func (h *ShareHandler) RevokeShare(c *gin.Context) {
 }
 
 // GetSharedFile returns safe public share metadata without leaking internal keys or emails.
+// When locked == true, returns ONLY minimal branding & lock state (SEC-38).
 func (h *ShareHandler) GetSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	unlocked := h.isShareUnlocked(c, token)
@@ -282,6 +285,18 @@ func (h *ShareHandler) GetSharedFile(c *gin.Context) {
 	info, err := h.service.GetPublicShareInfo(token, unlocked)
 	if err != nil {
 		writeShareError(c, err)
+		return
+	}
+
+	if info.Locked {
+		c.JSON(http.StatusOK, gin.H{
+			"token":            info.Token,
+			"share_type":       info.ShareType,
+			"has_password":     true,
+			"locked":           true,
+			"instance_name":    info.InstanceName,
+			"instance_tagline": info.InstanceTagline,
+		})
 		return
 	}
 
@@ -364,10 +379,15 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		}
 		c.Header("Content-Type", mimeType)
 		c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.File.OriginalName))
-		c.Header("Accept-Ranges", "bytes")
+		if target.File.IsCompressed {
+			// SEC-63: Do not advertise byte-range support on compressed streams.
+			c.Header("Accept-Ranges", "none")
+		} else {
+			c.Header("Accept-Ranges", "bytes")
+		}
 		c.Header("X-Content-Type-Options", "nosniff")
-		if mimeType == "image/svg+xml" {
-			c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+		if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
+			c.Header("Content-Security-Policy", svgSandboxCSP)
 		}
 	}
 
@@ -478,9 +498,12 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 		c.Header("Content-Type", mimeType)
 		c.Header("Content-Disposition", utils.FormatContentDisposition(false, target.File.OriginalName))
+		if strings.HasPrefix(strings.ToLower(mimeType), "image/svg") {
+			c.Header("Content-Security-Policy", svgSandboxCSP)
+		}
 	}
 
-	if target.Share != nil && target.Share.BurnAfterRead {
+	if (target.Share != nil && target.Share.BurnAfterRead) || (!target.IsZK && target.File != nil && target.File.IsCompressed) {
 		c.Header("Accept-Ranges", "none")
 	} else {
 		c.Header("Accept-Ranges", "bytes")

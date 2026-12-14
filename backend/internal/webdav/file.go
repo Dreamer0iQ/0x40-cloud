@@ -391,14 +391,15 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 // davWriteFile buffers a WebDAV PUT/COPY payload to a 0600 temporary file while
 // enforcing maxUploadSize, then encrypts and stores it atomically on Close().
 type davWriteFile struct {
-	ctx           context.Context
-	files         FileBackend
-	userID        uint
-	virtualDir    string
-	filename      string
-	tmpFile       *os.File
-	tmpPath       string
-	maxUploadSize int64
+	ctx              context.Context
+	files            FileBackend
+	userID           uint
+	virtualDir       string
+	filename         string
+	tmpFile          *os.File
+	tmpPath          string
+	maxUploadSize    int64
+	hasMaxUploadSize bool
 
 	written     int64
 	modTime     time.Time
@@ -417,9 +418,10 @@ func newDavWriteFile(
 	filename string,
 	tempDir string,
 	maxUploadSize int64,
+	hasMaxUploadSize bool,
 ) (*davWriteFile, error) {
 	if tempDir != "" {
-		if err := os.MkdirAll(tempDir, 0750); err != nil {
+		if err := os.MkdirAll(tempDir, 0700); err != nil {
 			return nil, fmt.Errorf("webdav: create temp dir: %w", err)
 		}
 	}
@@ -435,16 +437,17 @@ func newDavWriteFile(
 	}
 
 	return &davWriteFile{
-		ctx:           ctx,
-		files:         files,
-		userID:        userID,
-		virtualDir:    virtualDir,
-		filename:      filename,
-		tmpFile:       tmpFile,
-		tmpPath:       tmpPath,
-		maxUploadSize: maxUploadSize,
-		modTime:       time.Now().UTC(),
-		hasher:        sha256.New(),
+		ctx:              ctx,
+		files:            files,
+		userID:           userID,
+		virtualDir:       virtualDir,
+		filename:         filename,
+		tmpFile:          tmpFile,
+		tmpPath:          tmpPath,
+		maxUploadSize:    maxUploadSize,
+		hasMaxUploadSize: hasMaxUploadSize,
+		modTime:          time.Now().UTC(),
+		hasher:           sha256.New(),
 	}, nil
 }
 
@@ -452,7 +455,7 @@ func (w *davWriteFile) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
-	if w.maxUploadSize > 0 && w.written+int64(len(p)) > w.maxUploadSize {
+	if w.hasMaxUploadSize && w.written+int64(len(p)) > w.maxUploadSize {
 		w.writeFailed = true
 		return 0, services.ErrFileTooLarge
 	}
@@ -525,7 +528,7 @@ func (w *davWriteFile) Close() error {
 		return fmt.Errorf("webdav: stat temp upload file: %w", err)
 	}
 	size := fi.Size()
-	if w.maxUploadSize > 0 && size > w.maxUploadSize {
+	if w.hasMaxUploadSize && size > w.maxUploadSize {
 		return services.ErrFileTooLarge
 	}
 

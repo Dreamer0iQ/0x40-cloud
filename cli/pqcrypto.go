@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -23,7 +24,8 @@ const (
 	PQPublicKeyPrefix  = "0x40_pqpub_"
 	PQPrivateKeyPrefix = "0x40_pqsec_"
 
-	pqFormatVersion uint16 = 1
+	pqFormatVersion        uint16 = 1
+	maxPrivateKeyFileBytes int64  = 1 << 20 // 1 MiB safety cap for key/recovery-kit file reads
 
 	pqX25519KeySize     = 32
 	pqPublicKeyRawSize  = 8 + 2 + pqX25519KeySize + mlkem.EncapsulationKeySize768 // 1226 bytes
@@ -91,6 +93,15 @@ func (k *HybridPrivateKey) PublicKey() *HybridPublicKey {
 		x25519: k.x25519.PublicKey(),
 		mlkem:  k.mlkem.EncapsulationKey(),
 	}
+}
+
+// Zeroize drops references to internal key material so the private key can no longer be used.
+func (k *HybridPrivateKey) Zeroize() {
+	if k == nil {
+		return
+	}
+	k.x25519 = nil
+	k.mlkem = nil
 }
 
 // Bytes returns the canonical 1226-byte wire representation of the hybrid public key:
@@ -263,6 +274,12 @@ func ParseHybridPrivateKey(encoded string) (*HybridPrivateKey, error) {
 //   - "@/path/to/file"
 //   - an existing file path (extracting "0x40_pqsec_..." even from a multi-line Recovery Kit text file)
 func LoadPrivateKeyArg(arg string) (*HybridPrivateKey, error) {
+	return LoadPrivateKeyArgWithWarn(arg, os.Stderr)
+}
+
+// LoadPrivateKeyArgWithWarn loads a hybrid PQ private key and writes any file-permission
+// warnings to warnOut (if non-nil).
+func LoadPrivateKeyArgWithWarn(arg string, warnOut io.Writer) (*HybridPrivateKey, error) {
 	s := strings.TrimSpace(arg)
 	if s == "" {
 		return nil, errors.New("pq private key is required")
@@ -281,22 +298,34 @@ func LoadPrivateKeyArg(arg string) (*HybridPrivateKey, error) {
 		}
 	}
 
-	info, err := os.Stat(filePath)
+	f, err := os.Open(filePath)
 	if err != nil {
 		if explicitFile {
 			return nil, fmt.Errorf("failed to read pq private key file %s: %w", filePath, err)
 		}
 		return nil, fmt.Errorf("invalid pq private key (expected %q token or readable key file %q)", PQPrivateKeyPrefix+"...", s)
 	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat pq private key file %s: %w", filePath, err)
+	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("pq private key path %s is a directory", filePath)
 	}
+	if runtime.GOOS != "windows" && warnOut != nil && info.Mode().Perm()&0o077 != 0 {
+		fmt.Fprintf(warnOut, "Warning: private key file %s has overly permissive permissions (%04o); recommend chmod 600\n", sanitizeTerminalString(filePath), info.Mode().Perm())
+	}
 
-	data, err := os.ReadFile(filePath)
+	data, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read pq private key file %s: %w", filePath, err)
 	}
 	defer clear(data)
+	if int64(len(data)) > maxPrivateKeyFileBytes {
+		return nil, fmt.Errorf("pq private key file %s exceeds safety limit of %d bytes", filePath, maxPrivateKeyFileBytes)
+	}
 
 	return extractPrivateKeyFromText(string(data))
 }
