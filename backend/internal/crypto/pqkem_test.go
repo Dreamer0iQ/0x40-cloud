@@ -455,3 +455,32 @@ func TestHybridWireFormatSpecConformance(t *testing.T) {
 		t.Fatalf("independent plaintext=%q, want %q", gotPlain, plaintext)
 	}
 }
+
+func TestParseHybridPublicKey_RejectsLowOrderX25519Points(t *testing.T) {
+	priv, pub, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	lowOrderPoints := [][]byte{
+		make([]byte, 32), // all-zero point
+		func() []byte {
+			b := make([]byte, 32)
+			b[0] = 1
+			return b
+		}(),
+	}
+
+	for i, badX := range lowOrderPoints {
+		raw := pub.Bytes()
+		copy(raw[10:42], badX)
+		if _, err := ParseHybridPublicKeyBytes(raw); !errors.Is(err, ErrInvalidPQKey) {
+			t.Fatalf("low-order point #%d: expected ErrInvalidPQKey, got %v", i, err)
+		}
+		encoded := HybridPubPrefix + base64.RawURLEncoding.EncodeToString(raw)
+		if _, err := ParseHybridPublicKey(encoded); !errors.Is(err, ErrInvalidPQKey) {
+			t.Fatalf("encoded low-order point #%d: expected ErrInvalidPQKey, got %v", i, err)
+		}
+	}
+}

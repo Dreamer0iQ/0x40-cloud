@@ -217,3 +217,91 @@ func TestAuditService_DetectsIPAndActorUsernameTamperingAndChainKey(t *testing.T
 		}
 	})
 }
+
+func TestAuditService_KeyRotationEpochVerificationAndBatchedStreaming(t *testing.T) {
+	ctx := t.Context()
+	db := openAuditTestDB(t)
+	if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	auditRepo := repositories.NewAuditRepository(db)
+	keyRepo := repositories.NewEncryptionKeyRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	k1 := makeTestMasterKey(0x11)
+	k2 := makeTestMasterKey(0x22)
+	k3 := makeTestMasterKey(0x33)
+
+	// Epoch 1 (k1): bootstrap keyring and write audit entries.
+	crypto1 := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, nil)
+	if _, _, err := crypto1.BootstrapKeyRing(ctx, k1, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(k1): %v", err)
+	}
+	audit1 := NewAuditService(auditRepo)
+	audit1.SetChainKey(k1)
+	for i := 0; i < 6; i++ {
+		if err := audit1.RecordWithError(1, "admin", "epoch1.event", fmt.Sprintf("e1-%d", i), "10.0.0.1", nil); err != nil {
+			t.Fatalf("RecordWithError(k1 #%d): %v", i, err)
+		}
+	}
+
+	// Epoch 2 (k1 -> k2): rotate master key, pass persisted fallbacks, write more entries.
+	crypto2 := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, nil)
+	if _, rewrapped, err := crypto2.BootstrapKeyRing(ctx, k2, k1); err != nil || !rewrapped {
+		t.Fatalf("BootstrapKeyRing(k1->k2): rewrapped=%v err=%v", rewrapped, err)
+	}
+	audit2 := NewAuditService(auditRepo)
+	audit2.SetChainKey(k2)
+	audit2.SetFallbackChainKeys(crypto2.FallbackAuditChainKeys())
+	for i := 0; i < 6; i++ {
+		if err := audit2.RecordWithError(1, "admin", "epoch2.event", fmt.Sprintf("e2-%d", i), "10.0.0.2", nil); err != nil {
+			t.Fatalf("RecordWithError(k2 #%d): %v", i, err)
+		}
+	}
+
+	// Epoch 3 (k2 -> k3), then restart WITHOUT ENCRYPTION_KEY_PREVIOUS:
+	// all 3 epochs (k1, k2, k3) MUST verify cleanly via persisted fallback audit keys!
+	crypto3 := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, nil)
+	if _, rewrapped, err := crypto3.BootstrapKeyRing(ctx, k3, k2); err != nil || !rewrapped {
+		t.Fatalf("BootstrapKeyRing(k2->k3): rewrapped=%v err=%v", rewrapped, err)
+	}
+	crypto3Restart := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, nil)
+	if _, rewrapped, err := crypto3Restart.BootstrapKeyRing(ctx, k3, nil); err != nil || rewrapped {
+		t.Fatalf("BootstrapKeyRing(k3 restart): rewrapped=%v err=%v", rewrapped, err)
+	}
+
+	audit3 := NewAuditService(auditRepo)
+	audit3.SetChainKey(k3)
+	audit3.SetFallbackChainKeys(crypto3Restart.FallbackAuditChainKeys())
+	for i := 0; i < 13; i++ {
+		if err := audit3.RecordWithError(1, "admin", "epoch3.event", fmt.Sprintf("e3-%d", i), "10.0.0.3", nil); err != nil {
+			t.Fatalf("RecordWithError(k3 #%d): %v", i, err)
+		}
+	}
+
+	// Force small batch size to exercise multi-page batched streaming (25 entries / batch 5 = 5+ queries).
+	origBatch := auditVerifyBatchSize
+	auditVerifyBatchSize = 5
+	defer func() { auditVerifyBatchSize = origBatch }()
+
+	res, err := audit3.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(k1->k2->k3): %v", err)
+	}
+	if !res.Valid || res.CheckedEntries != 25 || res.VerifiedCount != 25 {
+		t.Fatalf("expected valid 25-entry multi-epoch chain, got %+v", res)
+	}
+
+	// Monotonic epoch check: appending a stale k1-signed entry AFTER k3 MUST fail VerifyChain!
+	if err := audit1.RecordWithError(1, "admin", "epoch.regression", "bad-old-key", "10.0.0.9", nil); err != nil {
+		t.Fatalf("RecordWithError(regressed k1): %v", err)
+	}
+	regressed, err := audit3.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(regression): %v", err)
+	}
+	if regressed.Valid || regressed.FirstBrokenID == 0 {
+		t.Fatalf("expected epoch regression to fail VerifyChain, got %+v", regressed)
+	}
+}

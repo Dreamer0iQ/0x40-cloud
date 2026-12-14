@@ -88,9 +88,17 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 	if encryptedSize > billedSize {
 		billedSize = encryptedSize
 	}
-	if err := s.CheckUploadQuota(userID, billedSize); err != nil {
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && plaintextSize > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, billedSize, 0, false)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseQuota()
+
+	unlockKey := s.lockObjectKey(objectKey)
+	defer unlockKey()
 
 	if _, statErr := s.storageBackend.Stat(ctx, objectKey); statErr == nil {
 		return nil, fmt.Errorf("%w: pre-allocated object key already exists", ErrInvalidInput)
@@ -143,7 +151,11 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 	}
 
 	if err := s.fileRepo.Create(fileModel); err != nil {
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		// SEC-15: Never delete objectKey when DB rejected the insert due to a unique key
+		// conflict, because another winner may own the object at objectKey.
+		if !isUniqueConstraintError(err) {
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+		}
 		return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
 	}
 	return fileModel, nil
@@ -151,7 +163,7 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 
 // StoreRawCiphertext persists a client-encrypted ciphertext blob (such as a Zero-Knowledge
 // `#key=` share payload) directly to storage at objectKey without inspecting plaintext,
-// enforcing user quota against plaintextSize and verifying exact ciphertext byte length.
+// enforcing user quota against MAX(plaintextSize, encryptedSize) and verifying exact ciphertext byte length.
 func (s *FileService) StoreRawCiphertext(
 	ctx context.Context,
 	userID uint,
@@ -171,9 +183,17 @@ func (s *FileService) StoreRawCiphertext(
 	if encryptedSize > billedSize {
 		billedSize = encryptedSize
 	}
-	if err := s.CheckUploadQuota(userID, billedSize); err != nil {
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && plaintextSize > maxUpload {
+		return fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, billedSize, 0, false)
+	if err != nil {
 		return err
 	}
+	defer releaseQuota()
+
+	unlockKey := s.lockObjectKey(objectKey)
+	defer unlockKey()
 
 	if _, statErr := s.storageBackend.Stat(ctx, objectKey); statErr == nil {
 		return fmt.Errorf("%w: object key already exists", ErrInvalidInput)

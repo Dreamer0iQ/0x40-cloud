@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -25,7 +26,6 @@ const (
 	BisyncLockFilename  = ".0x40-bisync.lock"
 	bisyncStateVersion  = 1
 	maxConflictAttempts = 1000
-	staleLockGraceAge   = 5 * time.Minute
 )
 
 var errLocalModifiedConcurrently = errors.New("local file modified concurrently during bisync")
@@ -35,54 +35,55 @@ type bisyncLockRecord struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// acquireBisyncLock creates an exclusive .0x40-bisync.lock file using O_CREATE|O_EXCL,
-// cleaning up stale lockfiles left by terminated processes.
+// acquireBisyncLock acquires an OS kernel exclusive non-blocking advisory lock
+// (flock(2) on Unix, LockFileEx on Windows) on <localAbs>/.0x40-bisync.lock and
+// holds the open descriptor for the process lifetime. Because the OS kernel
+// automatically releases the lock on process termination or crash, stale lockfiles
+// and PID-reuse lockouts cannot occur (SEC-53).
 func acquireBisyncLock(localAbs string, now time.Time) (func(), error) {
+	root, err := os.OpenRoot(localAbs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open bisync directory %s for lock: %w", localAbs, err)
+	}
 	lockPath := filepath.Join(localAbs, BisyncLockFilename)
-	for attempt := 0; attempt < 2; attempt++ {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			payload, _ := json.Marshal(bisyncLockRecord{
-				PID:       os.Getpid(),
-				CreatedAt: now.UTC(),
-			})
-			_, _ = f.Write(append(payload, '\n'))
-			_ = f.Close()
-			return func() {
-				_ = os.Remove(lockPath)
-			}, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("failed to acquire bisync lock %s: %w", lockPath, err)
-		}
+	f, err := root.OpenFile(BisyncLockFilename, os.O_CREATE|os.O_RDWR, 0o600)
+	_ = root.Close()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open bisync lock %s: %w", lockPath, err)
+	}
 
-		// Inspect existing lockfile to determine whether the holder is still alive.
+	if err := lockFileNonBlocking(f); err != nil {
 		var existing bisyncLockRecord
-		raw, readErr := os.ReadFile(lockPath)
-		if readErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if raw, readErr := io.ReadAll(io.LimitReader(f, 4096)); readErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
 			_ = json.Unmarshal(raw, &existing)
 		}
-
-		stale := false
-		if existing.PID > 0 && existing.PID != os.Getpid() && !isProcessAlive(existing.PID) {
-			stale = true
-		} else if existing.PID <= 0 {
-			if st, stErr := os.Stat(lockPath); stErr == nil && now.Sub(st.ModTime()) > staleLockGraceAge {
-				stale = true
+		_ = f.Close()
+		if errors.Is(err, errLockBusy) {
+			if existing.PID > 0 {
+				return nil, fmt.Errorf("another bisync process (pid %d) holds %s — wait for it to finish", existing.PID, lockPath)
 			}
+			return nil, fmt.Errorf("another bisync process holds %s — wait for it to finish", lockPath)
 		}
-
-		if stale && attempt == 0 {
-			_ = os.Remove(lockPath)
-			continue
-		}
-
-		if existing.PID > 0 {
-			return nil, fmt.Errorf("another bisync process (pid %d) holds %s — wait for it to finish or remove the stale lockfile", existing.PID, lockPath)
-		}
-		return nil, fmt.Errorf("bisync lockfile %s already exists — wait for the other process to finish or remove the stale lockfile", lockPath)
+		return nil, fmt.Errorf("failed to acquire kernel lock on %s: %w", lockPath, err)
 	}
-	return nil, fmt.Errorf("failed to acquire bisync lock %s", lockPath)
+
+	_ = f.Chmod(0o600)
+	payload, _ := json.Marshal(bisyncLockRecord{
+		PID:       os.Getpid(),
+		CreatedAt: now.UTC(),
+	})
+	_ = f.Truncate(0)
+	_, _ = f.Seek(0, io.SeekStart)
+	_, _ = f.Write(append(payload, '\n'))
+	_ = f.Sync()
+
+	var releaseOnce sync.Once
+	return func() {
+		releaseOnce.Do(func() {
+			_ = unlockFile(f)
+			_ = f.Close()
+		})
+	}, nil
 }
 
 // BisyncStateEntry records the last-known synchronized state for one relative file path.
@@ -94,6 +95,7 @@ type BisyncStateEntry struct {
 // BisyncState is persisted atomically to <local-dir>/.0x40-bisync-state.json.
 type BisyncState struct {
 	Version   int                         `json:"version"`
+	ServerURL string                      `json:"server_url,omitempty"`
 	RemoteDir string                      `json:"remote_dir"`
 	UpdatedAt time.Time                   `json:"updated_at"`
 	Files     map[string]BisyncStateEntry `json:"files"`
@@ -124,22 +126,46 @@ type bisyncSummary struct {
 }
 
 func loadBisyncState(statePath string) (*BisyncState, error) {
+	root, err := os.OpenRoot(filepath.Dir(statePath))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &BisyncState{
+				Version: bisyncStateVersion,
+				Files:   make(map[string]BisyncStateEntry),
+			}, nil
+		}
+		return nil, fmt.Errorf("failed to open bisync state directory: %w", err)
+	}
+	defer root.Close()
+	return loadBisyncStateFromRoot(root, filepath.Base(statePath))
+}
+
+func loadBisyncStateFromRoot(root *os.Root, filename string) (*BisyncState, error) {
 	st := &BisyncState{
 		Version: bisyncStateVersion,
 		Files:   make(map[string]BisyncStateEntry),
 	}
-	raw, err := os.ReadFile(statePath)
+	f, err := root.Open(filename)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return st, nil
 		}
-		return nil, fmt.Errorf("failed to read bisync state %s: %w", statePath, err)
+		return nil, fmt.Errorf("failed to read bisync state %s: %w", filename, err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxJSONResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read bisync state %s: %w", filename, err)
+	}
+	if int64(len(raw)) > maxJSONResponseBytes {
+		return nil, fmt.Errorf("bisync state %s exceeds safety limit of %d bytes", filename, maxJSONResponseBytes)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return st, nil
 	}
 	if err := json.Unmarshal(raw, st); err != nil {
-		return nil, fmt.Errorf("failed to parse bisync state %s: %w", statePath, err)
+		return nil, fmt.Errorf("failed to parse bisync state %s: %w", filename, err)
 	}
 	if st.Files == nil {
 		st.Files = make(map[string]BisyncStateEntry)
@@ -147,14 +173,54 @@ func loadBisyncState(statePath string) (*BisyncState, error) {
 	return st, nil
 }
 
-func saveBisyncState(statePath string, st *BisyncState) error {
+func saveBisyncStateInRoot(root *os.Root, filename string, st *BisyncState) error {
 	if st.Files == nil {
 		st.Files = make(map[string]BisyncStateEntry)
 	}
 	st.Version = bisyncStateVersion
-	if err := writeJSONFileAtomic(statePath, ".0x40-bisync-state-*.tmp", 0o600, st); err != nil {
-		return fmt.Errorf("failed to save bisync state %s: %w", statePath, err)
+	payload, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to encode bisync state: %w", err)
 	}
+	payload = append(payload, '\n')
+
+	tmp, tmpRel, err := rootCreateTemp(root, ".", ".0x40-bisync-state-", ".tmp", 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create temp bisync state: %w", err)
+	}
+	cleanup := func() {
+		if tmp != nil {
+			_ = tmp.Close()
+			tmp = nil
+		}
+		if tmpRel != "" {
+			_ = root.Remove(tmpRel)
+			tmpRel = ""
+		}
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to chmod temp bisync state: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to write temp bisync state: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to sync temp bisync state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		tmp = nil
+		cleanup()
+		return fmt.Errorf("failed to close temp bisync state: %w", err)
+	}
+	tmp = nil
+	if err := root.Rename(tmpRel, filename); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to save bisync state %s: %w", filename, err)
+	}
+	tmpRel = ""
 	return nil
 }
 
@@ -165,7 +231,7 @@ func (a *App) cmdBisync(args []string) error {
 	intervalFlag := fsFlags.String("interval", "5s", "Polling interval when --watch is enabled (e.g. 5s, 30s, 1m)")
 	dryRunFlag := fsFlags.Bool("dry-run", false, "Preview two-way sync actions without modifying files")
 	conflictFlag := fsFlags.String("conflict", "keep-both", "Conflict resolution strategy: keep-both, local, or remote")
-	resetStateFlag := fsFlags.Bool("reset-state", false, "Reset saved bisync state when switching to a different remote-dir")
+	resetStateFlag := fsFlags.Bool("reset-state", false, "Reset saved bisync state when switching to a different remote-dir or server")
 	jsonFlag := a.registerJSONFlag(fsFlags)
 
 	if err := parseFlagsInterspersed(fsFlags, args); err != nil {
@@ -201,6 +267,12 @@ func (a *App) cmdBisync(args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to resolve local directory %s: %w", localDir, err)
 	}
+	// Resolve symlinks on localDir itself so filepath.WalkDir never sees 0 local files
+	// and deletes every remote file (SEC-17).
+	localAbs, err = filepath.EvalSymlinks(localAbs)
+	if err != nil {
+		return fmt.Errorf("failed to resolve symlinks for local directory %s: %w", localDir, err)
+	}
 
 	cleanRemote, err := sanitizeVirtualPath(remoteDirArg)
 	if err != nil {
@@ -213,6 +285,15 @@ func (a *App) cmdBisync(args []string) error {
 		return err
 	}
 
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	// Register SIGINT/SIGTERM handling for BOTH single-run and --watch modes so
+	// deferred lock release and temp-file cleanups always execute cleanly (SEC-53).
+	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if !*dryRunFlag {
 		releaseLock, lockErr := acquireBisyncLock(localAbs, a.now())
 		if lockErr != nil {
@@ -223,7 +304,7 @@ func (a *App) cmdBisync(args []string) error {
 
 	resetState := *resetStateFlag
 	runOnce := func() error {
-		summary, err := a.runBisyncPass(client, localDir, localAbs, remotePrefix, *dryRunFlag, conflictStrategy, resetState, *jsonFlag)
+		summary, err := a.runBisyncPass(ctx, client, localDir, localAbs, remotePrefix, *dryRunFlag, conflictStrategy, resetState, *jsonFlag)
 		if err != nil {
 			return err
 		}
@@ -250,15 +331,8 @@ func (a *App) cmdBisync(args []string) error {
 		return runOnce()
 	}
 
-	baseCtx := a.WatchCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	ctx, stop := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	if !*jsonFlag {
-		fmt.Fprintf(a.Stderr, "Watching %s <-> %s every %s (Ctrl+C to stop)...\n", localDir, remotePrefix, interval)
+		fmt.Fprintf(a.Stderr, "Watching %s <-> %s every %s (Ctrl+C to stop)...\n", sanitizeTerminalString(localDir), sanitizeTerminalString(remotePrefix), interval)
 	}
 
 	if err := runOnce(); err != nil {
@@ -289,7 +363,19 @@ func (a *App) cmdBisync(args []string) error {
 	}
 }
 
+func normalizeStateServerURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if norm, err := normalizeServerURL(trimmed, nil); err == nil {
+		return norm
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
 func (a *App) runBisyncPass(
+	ctx context.Context,
 	client *Client,
 	localDir string,
 	localAbs string,
@@ -299,7 +385,20 @@ func (a *App) runBisyncPass(
 	resetState bool,
 	jsonOut bool,
 ) (*bisyncSummary, error) {
-	ignorer, err := LoadIgnoreFile(localAbs)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("bisync interrupted: %w", err)
+	}
+
+	localRoot, err := os.OpenRoot(localAbs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open bisync root %s: %w", localDir, err)
+	}
+	defer localRoot.Close()
+
+	ignorer, err := LoadIgnoreFileFromRoot(localRoot)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load %s: %w", IgnoreFilename, err)
 	}
@@ -310,24 +409,46 @@ func (a *App) runBisyncPass(
 		return nil, err
 	}
 
-	statePath := filepath.Join(localAbs, BisyncStateFilename)
-	prevState, err := loadBisyncState(statePath)
+	prevState, err := loadBisyncStateFromRoot(localRoot, BisyncStateFilename)
 	if err != nil {
 		return nil, err
 	}
 
-	// Safety guard: refuse to reconcile against a different remote directory unless --reset-state is passed,
-	// preventing previously synced local files from being misinterpreted as remote deletions.
-	if prevState.RemoteDir != "" && normalizeDirPath(prevState.RemoteDir) != remotePrefix {
+	currentServerURL := normalizeStateServerURL(client.BaseURL)
+	prevRemoteDir := strings.TrimSpace(prevState.RemoteDir)
+	prevServerURL := normalizeStateServerURL(prevState.ServerURL)
+
+	// Safety guard (SEC-17): refuse to reconcile against a different RemoteDir or ServerURL,
+	// or against a non-empty state missing RemoteDir/ServerURL bindings, unless --reset-state is passed.
+	remoteMismatch := prevRemoteDir != "" && normalizeDirPath(prevRemoteDir) != remotePrefix
+	serverMismatch := prevServerURL != "" && !strings.EqualFold(prevServerURL, currentServerURL)
+	missingBinding := len(prevState.Files) > 0 && (prevRemoteDir == "" || prevServerURL == "")
+
+	if remoteMismatch || serverMismatch || missingBinding {
 		if !resetState {
-			return nil, fmt.Errorf(
-				"bisync safety abort: %s is bound to remote directory %q, but target is %q (continuing could treat missing remote files as deletions and remove local files). Re-run with %q or pass --reset-state to start a fresh baseline without deleting local files",
-				BisyncStateFilename, prevState.RemoteDir, remotePrefix, prevState.RemoteDir,
-			)
+			switch {
+			case serverMismatch:
+				return nil, fmt.Errorf(
+					"bisync safety abort: %s is bound to server %q, but current server is %q (continuing could treat missing remote files as deletions and remove local files). Switch back to %q or pass --reset-state to start a fresh baseline without deleting local files",
+					BisyncStateFilename, prevServerURL, currentServerURL, prevServerURL,
+				)
+			case remoteMismatch:
+				return nil, fmt.Errorf(
+					"bisync safety abort: %s is bound to remote directory %q, but target is %q (continuing could treat missing remote files as deletions and remove local files). Re-run with %q or pass --reset-state to start a fresh baseline without deleting local files",
+					BisyncStateFilename, prevRemoteDir, remotePrefix, prevRemoteDir,
+				)
+			default:
+				return nil, fmt.Errorf(
+					"bisync safety abort: %s has %d tracked file(s) but is missing server_url or remote_dir binding (continuing could cause unintended deletions). Pass --reset-state to start a fresh baseline without deleting local files",
+					BisyncStateFilename, len(prevState.Files),
+				)
+			}
 		}
 		prevState = &BisyncState{
-			Version: bisyncStateVersion,
-			Files:   make(map[string]BisyncStateEntry),
+			Version:   bisyncStateVersion,
+			ServerURL: currentServerURL,
+			RemoteDir: remotePrefix,
+			Files:     make(map[string]BisyncStateEntry),
 		}
 	}
 
@@ -337,7 +458,7 @@ func (a *App) runBisyncPass(
 	}
 
 	existingDirs, remoteFiles := buildRemoteSyncIndex(allRemote, remotePrefix, ignorer)
-	localFiles, localMap, err := walkLocalSyncFiles(localAbs, ignorer, statCache)
+	localFiles, localMap, err := walkLocalSyncFilesInRoot(localAbs, localRoot, ignorer, statCache)
 	if err != nil {
 		return nil, fmt.Errorf("failed to walk %s: %w", localDir, err)
 	}
@@ -392,7 +513,7 @@ func (a *App) runBisyncPass(
 				Size:   lf.size,
 			})
 			if !jsonOut {
-				fmt.Fprintf(a.Stdout, "%sUPLOAD  %s -> %s%s (%s)\n", prefixTag, lf.relPath, targetVirtualDir, baseName, humanBytes(lf.size))
+				fmt.Fprintf(a.Stdout, "%sUPLOAD  %s -> %s%s (%s)\n", prefixTag, sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
 			}
 			return nil
 		}
@@ -401,9 +522,20 @@ func (a *App) runBisyncPass(
 			return err
 		}
 
-		f, err := os.Open(lf.absPath)
+		relOS, err := safeLocalRelPath(lf.relPath)
+		if err != nil {
+			return fmt.Errorf("unsafe local path %q: %w", lf.relPath, err)
+		}
+		f, err := localRoot.Open(relOS)
 		if err != nil {
 			return fmt.Errorf("failed to open %s: %w", lf.absPath, err)
+		}
+		if st, stErr := f.Stat(); stErr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
+			if stErr != nil {
+				return fmt.Errorf("failed to stat %s: %w", lf.absPath, stErr)
+			}
+			return fmt.Errorf("refusing to upload non-regular file %s", lf.relPath)
 		}
 
 		var pb *progressBar
@@ -429,7 +561,7 @@ func (a *App) runBisyncPass(
 		for _, old := range existingRemotes {
 			if old.ID != "" && old.ID != res.File.ID {
 				if delErr := client.DeleteFile(old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
-					fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", old.ID, lf.relPath, delErr)
+					fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
 				}
 			}
 		}
@@ -444,13 +576,13 @@ func (a *App) runBisyncPass(
 			FileID: res.File.ID,
 		})
 		if !jsonOut {
-			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", lf.relPath, targetVirtualDir, baseName, humanBytes(lf.size))
+			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
 		}
 		return nil
 	}
 
 	downloadRemote := func(relPath string, rf FileItem, recordState bool, expectedLocal *localSyncFile, prevEntry BisyncStateEntry, inPrev bool) (string, bool, error) {
-		absDest, err := safeJoinLocalRel(localAbs, relPath)
+		relOS, err := safeLocalRelPath(relPath)
 		if err != nil {
 			return "", false, fmt.Errorf("unsafe remote path %q: %w", relPath, err)
 		}
@@ -464,13 +596,20 @@ func (a *App) runBisyncPass(
 				FileID: rf.ID,
 			})
 			if !jsonOut {
-				fmt.Fprintf(a.Stdout, "%sDOWNLOAD %s (%s)\n", prefixTag, relPath, humanBytes(rf.Size))
+				fmt.Fprintf(a.Stdout, "%sDOWNLOAD %s (%s)\n", prefixTag, sanitizeTerminalString(relPath), humanBytes(rf.Size))
 			}
 			return rf.SHA256, false, nil
 		}
 
+		var (
+			hasExistingMode bool
+			existingMode    os.FileMode
+		)
 		verifyDestUnchanged := func() error {
-			st, stErr := os.Stat(absDest)
+			st, stErr := localRoot.Lstat(relOS)
+			if stErr == nil && st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to overwrite symlink at %s", relPath)
+			}
 			if expectedLocal != nil {
 				if errors.Is(stErr, os.ErrNotExist) {
 					return errLocalModifiedConcurrently
@@ -478,9 +617,14 @@ func (a *App) runBisyncPass(
 				if stErr != nil {
 					return stErr
 				}
+				if !st.Mode().IsRegular() {
+					return fmt.Errorf("refusing to overwrite non-regular file at %s", relPath)
+				}
 				if st.Size() != expectedLocal.size || st.ModTime().UnixNano() != expectedLocal.modTimeUnixNano {
 					return errLocalModifiedConcurrently
 				}
+				hasExistingMode = true
+				existingMode = st.Mode().Perm()
 				return nil
 			}
 			if stErr == nil {
@@ -495,7 +639,7 @@ func (a *App) runBisyncPass(
 		// Pre-download TOCTOU check before transferring bytes.
 		if err := verifyDestUnchanged(); err != nil {
 			if errors.Is(err, errLocalModifiedConcurrently) {
-				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", relPath)
+				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", sanitizeTerminalString(relPath))
 				if inPrev {
 					nextFiles[relPath] = prevEntry
 				}
@@ -508,10 +652,10 @@ func (a *App) runBisyncPass(
 			return "", false, fmt.Errorf("failed to stat %s before download: %w", relPath, err)
 		}
 
-		written, actualSHA, err := downloadFileAtomicChecked(client, rf.ID, absDest, verifyDestUnchanged)
+		written, actualSHA, err := downloadFileAtomicInRoot(client, rf.ID, localRoot, relOS, hasExistingMode, existingMode, verifyDestUnchanged)
 		if err != nil {
 			if errors.Is(err, errLocalModifiedConcurrently) {
-				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", relPath)
+				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", sanitizeTerminalString(relPath))
 				if inPrev {
 					nextFiles[relPath] = prevEntry
 				}
@@ -523,7 +667,7 @@ func (a *App) runBisyncPass(
 			}
 			return "", false, fmt.Errorf("failed to download %s: %w", relPath, err)
 		}
-		if st, stErr := os.Stat(absDest); stErr == nil {
+		if st, stErr := localRoot.Lstat(relOS); stErr == nil {
 			statCache.Put(relPath, st.Size(), st.ModTime().UnixNano(), actualSHA)
 		}
 		keepStatKeys[relPath] = true
@@ -542,7 +686,7 @@ func (a *App) runBisyncPass(
 			FileID: rf.ID,
 		})
 		if !jsonOut {
-			fmt.Fprintf(a.Stdout, "DOWNLOAD %s (%s)\n", relPath, humanBytes(written))
+			fmt.Fprintf(a.Stdout, "DOWNLOAD %s (%s)\n", sanitizeTerminalString(relPath), humanBytes(written))
 		}
 		return actualSHA, false, nil
 	}
@@ -557,7 +701,7 @@ func (a *App) runBisyncPass(
 					FileID: rf.ID,
 				})
 				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "%sDEL-REM %s (id=%s)\n", prefixTag, relPath, rf.ID)
+					fmt.Fprintf(a.Stdout, "%sDEL-REM %s (id=%s)\n", prefixTag, sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
 				}
 				continue
 			}
@@ -571,13 +715,17 @@ func (a *App) runBisyncPass(
 				FileID: rf.ID,
 			})
 			if !jsonOut {
-				fmt.Fprintf(a.Stdout, "DEL-REM %s (id=%s)\n", relPath, rf.ID)
+				fmt.Fprintf(a.Stdout, "DEL-REM %s (id=%s)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
 			}
 		}
 		return nil
 	}
 
 	deleteLocal := func(lf localSyncFile, prevEntry BisyncStateEntry, inPrev bool) error {
+		relOS, err := safeLocalRelPath(lf.relPath)
+		if err != nil {
+			return fmt.Errorf("unsafe local path %q: %w", lf.relPath, err)
+		}
 		if dryRun {
 			summary.DeletedLocal++
 			summary.Actions = append(summary.Actions, bisyncActionRecord{
@@ -586,13 +734,13 @@ func (a *App) runBisyncPass(
 				Size:   lf.size,
 			})
 			if !jsonOut {
-				fmt.Fprintf(a.Stdout, "%sDEL-LOC %s\n", prefixTag, lf.relPath)
+				fmt.Fprintf(a.Stdout, "%sDEL-LOC %s\n", prefixTag, sanitizeTerminalString(lf.relPath))
 			}
 			return nil
 		}
 
-		// TOCTOU guard: re-verify (size, mtime) immediately before removing local file.
-		curSt, stErr := os.Stat(lf.absPath)
+		// TOCTOU guard: re-verify regular file + (size, mtime) strictly within localRoot.
+		curSt, stErr := localRoot.Lstat(relOS)
 		if stErr != nil {
 			if errors.Is(stErr, os.ErrNotExist) {
 				statCache.Delete(lf.relPath)
@@ -600,8 +748,8 @@ func (a *App) runBisyncPass(
 			}
 			return fmt.Errorf("failed to stat local file %s before delete: %w", lf.relPath, stErr)
 		}
-		if curSt.Size() != lf.size || curSt.ModTime().UnixNano() != lf.modTimeUnixNano {
-			fmt.Fprintf(a.Stderr, "Warning: skipping local delete of %s (file modified concurrently during bisync)\n", lf.relPath)
+		if !curSt.Mode().IsRegular() || curSt.Size() != lf.size || curSt.ModTime().UnixNano() != lf.modTimeUnixNano {
+			fmt.Fprintf(a.Stderr, "Warning: skipping local delete of %s (file modified concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
 			if inPrev {
 				nextFiles[lf.relPath] = prevEntry
 			}
@@ -610,7 +758,7 @@ func (a *App) runBisyncPass(
 			return nil
 		}
 
-		if err := os.Remove(lf.absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := localRoot.Remove(relOS); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("failed to delete local file %s: %w", lf.relPath, err)
 		}
 		statCache.Delete(lf.relPath)
@@ -621,12 +769,15 @@ func (a *App) runBisyncPass(
 			Size:   lf.size,
 		})
 		if !jsonOut {
-			fmt.Fprintf(a.Stdout, "DEL-LOC %s\n", lf.relPath)
+			fmt.Fprintf(a.Stdout, "DEL-LOC %s\n", sanitizeTerminalString(lf.relPath))
 		}
 		return nil
 	}
 
 	for _, relPath := range allPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("bisync interrupted: %w", err)
+		}
 		prevEntry, inPrev := prevState.Files[relPath]
 		lf, inLocal := localMap[relPath]
 		remotes, inRemote := remoteFiles[relPath]
@@ -639,31 +790,22 @@ func (a *App) runBisyncPass(
 
 		// Skip client-side E2EE remote files: server stores ciphertext rather than plaintext,
 		// so comparing plaintext vs ciphertext SHA-256 would cause an endless re-download loop.
-		if inRemote {
-			isE2EE := rf.IsE2EE
-			for _, item := range remotes {
-				if item.IsE2EE {
-					isE2EE = true
-					break
-				}
+		if inRemote && hasE2EEItem(remotes) {
+			if inPrev {
+				nextFiles[relPath] = prevEntry
 			}
-			if isE2EE {
-				if inPrev {
-					nextFiles[relPath] = prevEntry
-				}
-				if inLocal {
-					keepStatKeys[relPath] = true
-				}
-				summary.Skipped++
-				summary.Actions = append(summary.Actions, bisyncActionRecord{
-					Action: "skip_e2ee",
-					Path:   relPath,
-					Size:   rf.Size,
-					FileID: rf.ID,
-				})
-				fmt.Fprintf(a.Stderr, "Warning: skipping E2EE file %s (bisync skips client-side encrypted files; use '0x40 get --pq-key')\n", relPath)
-				continue
+			if inLocal {
+				keepStatKeys[relPath] = true
 			}
+			summary.Skipped++
+			summary.Actions = append(summary.Actions, bisyncActionRecord{
+				Action: "skip_e2ee",
+				Path:   relPath,
+				Size:   rf.Size,
+				FileID: rf.ID,
+			})
+			fmt.Fprintf(a.Stderr, "Warning: skipping E2EE file %s (bisync skips client-side encrypted files; use '0x40 get --pq-key')\n", sanitizeTerminalString(relPath))
+			continue
 		}
 
 		switch {
@@ -673,7 +815,7 @@ func (a *App) runBisyncPass(
 				keepStatKeys[relPath] = true
 				summary.Skipped++
 				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "%sSKIP    %s\n", prefixTag, relPath)
+					fmt.Fprintf(a.Stdout, "%sSKIP    %s\n", prefixTag, sanitizeTerminalString(relPath))
 				}
 				continue
 			}
@@ -700,21 +842,21 @@ func (a *App) runBisyncPass(
 			switch conflictStrategy {
 			case "local":
 				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=local: keeping local)\n", prefixTag, relPath)
+					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=local: keeping local)\n", prefixTag, sanitizeTerminalString(relPath))
 				}
 				if err := uploadLocal(lf, remotes); err != nil {
 					return nil, err
 				}
 			case "remote":
 				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=remote: keeping remote)\n", prefixTag, relPath)
+					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=remote: keeping remote)\n", prefixTag, sanitizeTerminalString(relPath))
 				}
 				lfCopy := lf
 				if _, _, err := downloadRemote(relPath, rf, true, &lfCopy, prevEntry, inPrev); err != nil {
 					return nil, err
 				}
 			case "keep-both":
-				conflictRel, conflictErr := makeConflictRelPath(localAbs, relPath, a.now())
+				conflictRel, conflictErr := makeConflictRelPathInRoot(localRoot, relPath, a.now())
 				if conflictErr != nil {
 					return nil, fmt.Errorf("failed to allocate conflict path for %s: %w", relPath, conflictErr)
 				}
@@ -729,7 +871,7 @@ func (a *App) runBisyncPass(
 						FileID:       rf.ID,
 					})
 					if !jsonOut {
-						fmt.Fprintf(a.Stdout, "%sCONFLICT %s -> save remote as %s and upload local\n", prefixTag, relPath, conflictRel)
+						fmt.Fprintf(a.Stdout, "%sCONFLICT %s -> save remote as %s and upload local\n", prefixTag, sanitizeTerminalString(relPath), sanitizeTerminalString(conflictRel))
 					}
 					continue
 				}
@@ -758,7 +900,7 @@ func (a *App) runBisyncPass(
 					FileID:       rf.ID,
 				})
 				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "CONFLICT %s -> preserved remote at %s and uploaded local\n", relPath, conflictRel)
+					fmt.Fprintf(a.Stdout, "CONFLICT %s -> preserved remote at %s and uploaded local\n", sanitizeTerminalString(relPath), sanitizeTerminalString(conflictRel))
 				}
 			}
 
@@ -801,8 +943,9 @@ func (a *App) runBisyncPass(
 		if err := statCache.Save(); err != nil {
 			return nil, err
 		}
-		if err := saveBisyncState(statePath, &BisyncState{
+		if err := saveBisyncStateInRoot(localRoot, BisyncStateFilename, &BisyncState{
 			Version:   bisyncStateVersion,
+			ServerURL: currentServerURL,
 			RemoteDir: remotePrefix,
 			UpdatedAt: a.now().UTC(),
 			Files:     nextFiles,
@@ -819,6 +962,18 @@ func equalSHA256(a, b string) bool {
 }
 
 func makeConflictRelPath(localAbs, relPath string, now time.Time) (string, error) {
+	root, err := os.OpenRoot(localAbs)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return makeConflictRelPathInRoot(root, relPath, now)
+}
+
+func makeConflictRelPathInRoot(root *os.Root, relPath string, now time.Time) (string, error) {
+	if _, err := safeLocalRelPath(relPath); err != nil {
+		return "", err
+	}
 	dir, base := path.Split(relPath)
 	ext := path.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
@@ -835,8 +990,11 @@ func makeConflictRelPath(localAbs, relPath string, now time.Time) (string, error
 		} else {
 			candidate = fmt.Sprintf("%s%s.conflict-%s-%d%s", dir, stem, ts, attempt+1, ext)
 		}
-		absCandidate := filepath.Join(localAbs, filepath.FromSlash(candidate))
-		_, err := os.Stat(absCandidate)
+		candOS, err := safeLocalRelPath(candidate)
+		if err != nil {
+			return "", err
+		}
+		_, err = root.Lstat(candOS)
 		if errors.Is(err, os.ErrNotExist) {
 			return candidate, nil
 		}
@@ -847,17 +1005,32 @@ func makeConflictRelPath(localAbs, relPath string, now time.Time) (string, error
 	return "", fmt.Errorf("exceeded %d conflict filename attempts for %s", maxConflictAttempts, relPath)
 }
 
-func safeJoinLocalRel(localAbs, relPath string) (string, error) {
+// safeLocalRelPath validates a slash-separated relative path (rejecting traversal,
+// Windows forbidden chars, and Windows reserved device names) and returns the OS-native
+// relative path suitable for use with os.Root.
+func safeLocalRelPath(relPath string) (string, error) {
 	if strings.TrimSpace(relPath) == "" || strings.ContainsRune(relPath, '\\') {
 		return "", fmt.Errorf("invalid relative path %q", relPath)
 	}
 	parts := strings.Split(relPath, "/")
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
-			return "", fmt.Errorf("unsafe path segment %q", seg)
+		if err := validateSafePathSegment(seg); err != nil {
+			return "", fmt.Errorf("unsafe path segment %q: %w", seg, err)
 		}
 	}
-	full := filepath.Join(append([]string{localAbs}, parts...)...)
+	relOS := filepath.Join(parts...)
+	if relOS == "" || relOS == "." || relOS == ".." || filepath.IsAbs(relOS) {
+		return "", fmt.Errorf("invalid relative path %q", relPath)
+	}
+	return relOS, nil
+}
+
+func safeJoinLocalRel(localAbs, relPath string) (string, error) {
+	relOS, err := safeLocalRelPath(relPath)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(localAbs, relOS)
 	rel, err := filepath.Rel(localAbs, full)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path %q escapes sync root", relPath)
@@ -871,23 +1044,65 @@ func downloadFileAtomic(client *Client, fileID, dstPath string) (int64, string, 
 
 func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRename func() error) (int64, string, error) {
 	parentDir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+	if err := os.MkdirAll(parentDir, 0o777); err != nil {
 		return 0, "", fmt.Errorf("create directory %s: %w", parentDir, err)
 	}
+	root, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return 0, "", fmt.Errorf("open directory %s: %w", parentDir, err)
+	}
+	defer root.Close()
 
-	tmp, err := os.CreateTemp(parentDir, ".0x40-dl-*.tmp")
+	baseName := filepath.Base(dstPath)
+	var (
+		hasExisting bool
+		existing    os.FileMode
+	)
+	if st, stErr := root.Lstat(baseName); stErr == nil && st.Mode().IsRegular() {
+		hasExisting = true
+		existing = st.Mode().Perm()
+	}
+	return downloadFileAtomicInRoot(client, fileID, root, baseName, hasExisting, existing, beforeRename)
+}
+
+// downloadFileAtomicInRoot downloads fileID strictly inside root to relOS atomically,
+// preserving existingMode when overwriting an existing file or respecting the process
+// umask (0o666 &^ umask) for newly created files instead of forcing 0o644 (SEC-18, SEC-49).
+func downloadFileAtomicInRoot(
+	client *Client,
+	fileID string,
+	root *os.Root,
+	relOS string,
+	hasExistingMode bool,
+	existingMode os.FileMode,
+	beforeRename func() error,
+) (int64, string, error) {
+	parentRel := filepath.Dir(relOS)
+	if parentRel != "" && parentRel != "." {
+		if err := root.MkdirAll(parentRel, 0o777); err != nil {
+			return 0, "", fmt.Errorf("create directory %s: %w", parentRel, err)
+		}
+	}
+
+	createPerm := os.FileMode(0o666)
+	if hasExistingMode {
+		// Create privately first when preserving an existing file's mode so permissions
+		// are never momentarily looser than the existing file.
+		createPerm = 0o600
+	}
+
+	tmp, tmpRel, err := rootCreateTemp(root, parentRel, ".0x40-dl-", ".tmp", createPerm)
 	if err != nil {
 		return 0, "", fmt.Errorf("create temp file: %w", err)
 	}
-	tmpPath := tmp.Name()
 	cleanup := func() {
 		if tmp != nil {
 			_ = tmp.Close()
 			tmp = nil
 		}
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
-			tmpPath = ""
+		if tmpRel != "" {
+			_ = root.Remove(tmpRel)
+			tmpRel = ""
 		}
 	}
 
@@ -896,6 +1111,12 @@ func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRen
 	if err := client.DownloadFile(fileID, cw); err != nil {
 		cleanup()
 		return 0, "", err
+	}
+	if hasExistingMode {
+		if err := tmp.Chmod(existingMode); err != nil {
+			cleanup()
+			return 0, "", fmt.Errorf("preserve file permissions: %w", err)
+		}
 	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
@@ -907,17 +1128,16 @@ func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRen
 		return 0, "", fmt.Errorf("close temp file: %w", err)
 	}
 	tmp = nil
-	_ = os.Chmod(tmpPath, 0o644)
 	if beforeRename != nil {
 		if err := beforeRename(); err != nil {
 			cleanup()
 			return 0, "", err
 		}
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := root.Rename(tmpRel, relOS); err != nil {
 		cleanup()
-		return 0, "", fmt.Errorf("finalize downloaded file %s: %w", dstPath, err)
+		return 0, "", fmt.Errorf("finalize downloaded file %s: %w", relOS, err)
 	}
-	tmpPath = ""
+	tmpRel = ""
 	return cw.n, hex.EncodeToString(hasher.Sum(nil)), nil
 }

@@ -1,0 +1,23 @@
+# Git metadata
+.git
+.gitignore
+.gitattributes
+
+# Environment files & secret backups
+.env
+.env.*
+*.env
+*.bak.*
+*.tmp.*
+
+# Local prebuilt binary & test files
+management
+*_test.go
+
+# Logs & editor/OS noise
+*.log
+.vscode
+.idea
+*.swp
+.DS_Store
+Thumbs.db

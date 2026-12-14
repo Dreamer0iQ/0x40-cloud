@@ -237,6 +237,42 @@ func (fs *userFileSystem) RemoveAll(_ context.Context, name string) error {
 	return nil
 }
 
+type quotaStatsBackend interface {
+	GetStorageStats(ctx context.Context, userID uint) (*models.StorageStats, error)
+}
+
+type restoreBackend interface {
+	RestoreFile(fileID uuid.UUID, userID uint) error
+}
+
+type atomicRenameBackend interface {
+	AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstParentDir, dstName string, overwriteID *uuid.UUID) error
+}
+
+func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context) (int64, bool) {
+	limit := fs.maxUploadSize()
+	hasLimit := limit > 0
+
+	if fs.quotaProvider != nil {
+		if userLimit := fs.quotaProvider.GetUserStorageLimit(fs.userID); userLimit > 0 {
+			if qs, ok := fs.files.(quotaStatsBackend); ok {
+				if stats, err := qs.GetStorageStats(ctx, fs.userID); err == nil && stats != nil {
+					used := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
+					remaining := userLimit - used
+					if remaining < 0 {
+						remaining = 0
+					}
+					if !hasLimit || remaining < limit {
+						limit = remaining
+						hasLimit = true
+					}
+				}
+			}
+		}
+	}
+	return limit, hasLimit
+}
+
 func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) error {
 	oldClean, err := cleanDAVPath(oldName)
 	if err != nil {
@@ -280,28 +316,57 @@ func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) err
 		return fs.renameOrMoveDir(oldClean, oldParent, oldBase, newParent, newBase)
 	}
 
-	// If overwriting an existing regular file at destination (e.g. direct Rename call),
-	// remove the old destination file first; reject overwriting a directory with a file.
+	// Reject overwriting a directory with a file; locate any existing destination file.
+	var overwriteID *uuid.UUID
 	if dstFile, dstIsDir, err := fs.files.FindByFullPath(fs.userID, newClean); err == nil {
 		if dstIsDir {
 			return os.ErrInvalid
 		}
 		if dstFile.ID != srcFile.ID {
-			if delErr := fs.files.DeleteFile(dstFile.ID, fs.userID); delErr != nil {
-				return mapServiceErr(delErr)
-			}
+			idCopy := dstFile.ID
+			overwriteID = &idCopy
 		}
 	} else if !errors.Is(err, services.ErrFileNotFound) {
 		return mapServiceErr(err)
 	}
 
-	if oldParent != newParent {
-		if _, err := fs.files.MoveFile(srcFile.ID, fs.userID, newParent); err != nil {
+	// Prefer single-transaction atomic move+rename+overwrite when supported (SEC-68).
+	if atomicMover, ok := fs.files.(atomicRenameBackend); ok {
+		if err := atomicMover.AtomicMoveRenameFile(fs.userID, srcFile.ID, newParent, newBase, overwriteID); err != nil {
 			return mapServiceErr(err)
 		}
+		return nil
+	}
+
+	// Fallback with compensating rollback if any step fails.
+	if overwriteID != nil {
+		if delErr := fs.files.DeleteFile(*overwriteID, fs.userID); delErr != nil {
+			return mapServiceErr(delErr)
+		}
+	}
+
+	moved := false
+	if oldParent != newParent {
+		if _, err := fs.files.MoveFile(srcFile.ID, fs.userID, newParent); err != nil {
+			if overwriteID != nil {
+				if rb, ok := fs.files.(restoreBackend); ok {
+					_ = rb.RestoreFile(*overwriteID, fs.userID)
+				}
+			}
+			return mapServiceErr(err)
+		}
+		moved = true
 	}
 	if oldBase != newBase {
 		if _, err := fs.files.RenameFile(srcFile.ID, fs.userID, newBase); err != nil {
+			if moved {
+				_, _ = fs.files.MoveFile(srcFile.ID, fs.userID, oldParent)
+			}
+			if overwriteID != nil {
+				if rb, ok := fs.files.(restoreBackend); ok {
+					_ = rb.RestoreFile(*overwriteID, fs.userID)
+				}
+			}
 			return mapServiceErr(err)
 		}
 	}
@@ -394,7 +459,8 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 			return nil, mapServiceErr(err)
 		}
 
-		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, fs.maxUploadSize())
+		maxSize, hasLimit := fs.effectiveMaxUploadSize(ctx)
+		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, maxSize, hasLimit)
 	}
 
 	// Read-only open (or O_RDWR without O_CREATE/O_TRUNC such as PROPPATCH probing DeadPropsHolder).

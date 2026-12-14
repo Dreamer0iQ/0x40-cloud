@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -72,14 +73,18 @@ func writeOIDCError(c *gin.Context, err error) {
 		errors.Is(err, services.ErrAccountDeactivated):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrOIDCInvalidState),
-		errors.Is(err, services.ErrOIDCInvalidIDToken),
 		errors.Is(err, services.ErrForwardAuthMissingUser):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrOIDCInvalidIDToken):
+		log.Printf("OIDC ID token verification failed: %v", err)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrOIDCInvalidIDToken.Error()})
 	case errors.Is(err, services.ErrOIDCIdentityConflict):
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		c.JSON(http.StatusConflict, gin.H{"error": services.ErrOIDCIdentityConflict.Error()})
 	case errors.Is(err, services.ErrOIDCExchangeFailed):
-		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		log.Printf("OIDC authorization code exchange failed: %v", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": services.ErrOIDCExchangeFailed.Error()})
 	default:
+		log.Printf("OIDC authentication provider error: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "authentication provider error"})
 	}
 }

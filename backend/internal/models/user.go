@@ -28,8 +28,8 @@ type User struct {
 	TOTPEnabled bool   `gorm:"not null;default:false" json:"totp_enabled"`
 	BackupCodes string `gorm:"type:text;default:''" json:"-"` // JSON array of HKDF-keyed HMAC-SHA256 hashed backup codes
 
-	OIDCIssuer  string `gorm:"size:255;index" json:"-"`
-	OIDCSubject string `gorm:"size:255;index" json:"-"`
+	OIDCIssuer  string `gorm:"column:oidc_issuer;size:255;index" json:"-"`
+	OIDCSubject string `gorm:"column:oidc_subject;size:255;index" json:"-"`
 }
 
 type RegisterRequest struct {
@@ -52,7 +52,15 @@ type Login2FARequest struct {
 type ChangePasswordRequest struct {
 	CurrentPassword     string `json:"current_password" binding:"required"`
 	NewPassword         string `json:"new_password" binding:"required,min=8,max=128"`
-	RevokeOtherSessions bool   `json:"revoke_other_sessions"`
+	RevokeOtherSessions *bool  `json:"revoke_other_sessions"`
+}
+
+// ShouldRevokeOtherSessions returns true by default when revoke_other_sessions is omitted.
+func (r *ChangePasswordRequest) ShouldRevokeOtherSessions() bool {
+	if r == nil || r.RevokeOtherSessions == nil {
+		return true
+	}
+	return *r.RevokeOtherSessions
 }
 
 type Verify2FARequest struct {

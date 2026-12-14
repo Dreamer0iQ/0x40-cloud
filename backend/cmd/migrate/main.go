@@ -156,9 +156,8 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 		versionQ := tx.Model(&models.FileVersion{}).Where("storage_backend != ?", targetBackendName)
 
 		if cleanPrefix != "" {
-			likePattern := escapeLikePattern(cleanPrefix) + "%"
-			fileQ = fileQ.Where("object_key LIKE ? ESCAPE '\\'", likePattern)
-			versionQ = versionQ.Where("object_key LIKE ? ESCAPE '\\'", likePattern)
+			fileQ = whereKeyPrefix(fileQ, "object_key", cleanPrefix)
+			versionQ = whereKeyPrefix(versionQ, "object_key", cleanPrefix)
 		}
 
 		resFiles := fileQ.Update("storage_backend", targetBackendName)
@@ -184,11 +183,29 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 	return nil
 }
 
-func escapeLikePattern(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	s = strings.ReplaceAll(s, `_`, `\_`)
-	return s
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+func whereKeyPrefix(q *gorm.DB, column, prefix string) *gorm.DB {
+	isPostgres := q != nil && q.Dialector != nil && q.Dialector.Name() == "postgres"
+	if isPostgres {
+		if upper, ok := prefixUpperBound(prefix); ok {
+			return q.Where(column+` COLLATE "C" >= ? AND `+column+` COLLATE "C" < ?`, prefix, upper)
+		}
+		return q.Where("starts_with("+column+", ?)", prefix)
+	}
+	if upper, ok := prefixUpperBound(prefix); ok {
+		return q.Where(column+" >= ? AND "+column+" < ?", prefix, upper)
+	}
+	return q.Where(column+" >= ?", prefix)
 }
 
 func getEnv(key, defaultValue string) string {

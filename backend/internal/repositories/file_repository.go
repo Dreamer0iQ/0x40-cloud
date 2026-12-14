@@ -1,9 +1,11 @@
 package repositories
 
 import (
+	"path"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
@@ -68,7 +70,17 @@ func prefixUpperBound(prefix string) (string, bool) {
 	return "", false
 }
 
+// wherePathPrefix performs a byte-exact, case-sensitive prefix filter.
+// On PostgreSQL (where default glibc en_US.UTF-8 collation breaks '/' < '0' range bounds),
+// it forces COLLATE "C" (or falls back to starts_with when upper bound is not valid UTF-8) (SEC-41).
 func wherePathPrefix(db *gorm.DB, column, prefix string) *gorm.DB {
+	isPostgres := db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres"
+	if isPostgres {
+		if upper, ok := prefixUpperBound(prefix); ok && utf8.ValidString(upper) {
+			return db.Where(column+` COLLATE "C" >= ? AND `+column+` COLLATE "C" < ?`, prefix, upper)
+		}
+		return db.Where("starts_with("+column+", ?)", prefix)
+	}
 	if upper, ok := prefixUpperBound(prefix); ok {
 		return db.Where(column+" >= ? AND "+column+" < ?", prefix, upper)
 	}
@@ -362,8 +374,36 @@ func (r *FileRepository) Restore(id uuid.UUID) error {
 	return r.db.Unscoped().Model(&models.File{}).Where("id = ?", id).Update("deleted_at", nil).Error
 }
 
+func revokeFolderSharesInTx(tx *gorm.DB, userID uint, folderPrefix string) error {
+	folderPrefix = normalizeDirPath(folderPrefix)
+	if err := wherePathPrefix(
+		tx.Where("user_id = ? AND share_type = ?", userID, models.ShareTypeFolder),
+		"folder_path",
+		folderPrefix,
+	).Delete(&models.SharedFile{}).Error; err != nil {
+		return err
+	}
+	if trimmed := strings.TrimSuffix(folderPrefix, "/"); trimmed != "" {
+		if err := tx.Where("user_id = ? AND share_type = ? AND folder_path = ?",
+			userID, models.ShareTypeFolder, trimmed).
+			Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		var target models.File
+		if err := tx.Unscoped().Where("id = ?", id).First(&target).Error; err == nil {
+			if target.MimeType == "inode/directory" && target.OriginalName != "" {
+				folderPrefix := normalizeDirPath(path.Join(target.VirtualPath, target.OriginalName))
+				if err := revokeFolderSharesInTx(tx, target.UserID, folderPrefix); err != nil {
+					return err
+				}
+			}
+		}
 		if err := tx.Where("file_id = ?", id).Delete(&models.FileVersion{}).Error; err != nil {
 			return err
 		}
@@ -390,8 +430,18 @@ func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 		}
 
 		ids := make([]uuid.UUID, len(deleted))
+		seenFolders := make(map[string]struct{})
 		for i, f := range deleted {
 			ids[i] = f.ID
+			if f.MimeType == "inode/directory" && f.OriginalName != "" {
+				folderPrefix := normalizeDirPath(path.Join(f.VirtualPath, f.OriginalName))
+				if _, ok := seenFolders[folderPrefix]; !ok {
+					seenFolders[folderPrefix] = struct{}{}
+					if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		for start := 0; start < len(ids); start += sqlInBatchSize {
 			end := start + sqlInBatchSize
@@ -421,6 +471,11 @@ func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 
 func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Migrator().HasTable(&models.PasskeyCredential{}) {
+			if err := tx.Where("user_id = ?", userID).Delete(&models.PasskeyCredential{}).Error; err != nil {
+				return err
+			}
+		}
 		if err := tx.Where("user_id = ?", userID).Delete(&models.APIToken{}).Error; err != nil {
 			return err
 		}
@@ -444,6 +499,105 @@ func (r *FileRepository) DeleteAllByUserIDUnscoped(userID uint) error {
 		}
 		return tx.Unscoped().Where("user_id = ?", userID).Delete(&models.File{}).Error
 	})
+}
+
+// DeleteAllUserDataAndAccountUnscoped atomically collects every physical object key owned by
+// userID (files, file versions, thumbnails, and ZK shares) and deletes all dependent records
+// including PasskeyCredentials and the User row itself in ONE transaction (SEC-05).
+// Returned keys MUST only be deleted from physical storage after this transaction commits.
+func (r *FileRepository) DeleteAllUserDataAndAccountUnscoped(userID uint) ([]string, error) {
+	type keyRow struct {
+		ObjectKey    string
+		ThumbnailKey string
+	}
+
+	keySet := make(map[string]struct{})
+	addKey := func(k string) {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			keySet[k] = struct{}{}
+		}
+	}
+
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var fileRows []keyRow
+		if err := tx.Unscoped().Model(&models.File{}).
+			Select("object_key, thumbnail_key").
+			Where("user_id = ?", userID).
+			Find(&fileRows).Error; err != nil {
+			return err
+		}
+		for _, row := range fileRows {
+			addKey(row.ObjectKey)
+			addKey(row.ThumbnailKey)
+		}
+
+		var versionRows []keyRow
+		if err := tx.Model(&models.FileVersion{}).
+			Select("object_key, thumbnail_key").
+			Where("user_id = ?", userID).
+			Find(&versionRows).Error; err != nil {
+			return err
+		}
+		for _, row := range versionRows {
+			addKey(row.ObjectKey)
+			addKey(row.ThumbnailKey)
+		}
+
+		var zkRows []struct {
+			ZKObjectKey string `gorm:"column:zk_object_key"`
+		}
+		if err := tx.Model(&models.SharedFile{}).
+			Select("zk_object_key").
+			Where("user_id = ? AND zk_object_key != ''", userID).
+			Find(&zkRows).Error; err != nil {
+			return err
+		}
+		for _, row := range zkRows {
+			addKey(row.ZKObjectKey)
+		}
+
+		if tx.Migrator().HasTable(&models.PasskeyCredential{}) {
+			if err := tx.Where("user_id = ?", userID).Delete(&models.PasskeyCredential{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.APIToken{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.Session{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.DropBox{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFile{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.StarredFolder{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("user_id = ?", userID).Delete(&models.FileVersion{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Unscoped().Where("user_id = ?", userID).Delete(&models.File{}).Error; err != nil {
+			return err
+		}
+		return tx.Unscoped().Delete(&models.User{}, userID).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	keys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, nil
 }
 
 func (r *FileRepository) FindImagesByUserID(userID uint, limit int) ([]models.File, error) {
@@ -507,7 +661,8 @@ func (r *FileRepository) FindAllRecursively(userID uint, virtualPathPrefix strin
 }
 
 // SoftDeleteFolderRecursively soft-deletes all files and subfolders inside
-// virtualPathPrefix as well as the explicit folder marker (if present) in one transaction.
+// virtualPathPrefix as well as the explicit folder marker (if present) and revokes
+// any matching folder share links (both exact folder and nested subfolders) in one transaction (SEC-59).
 func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error) {
 	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
 	parentPath = normalizeDirPath(parentPath)
@@ -529,6 +684,10 @@ func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPre
 		}
 		totalAffected += res2.RowsAffected
 
+		if err := revokeFolderSharesInTx(tx, userID, virtualPathPrefix); err != nil {
+			return err
+		}
+
 		return nil
 	})
 	return totalAffected, err
@@ -542,7 +701,8 @@ func replacePathPrefixExpr(tx *gorm.DB, column, newPrefix, oldPrefix string) cla
 }
 
 // RenameFolderPaths atomically updates an explicit folder marker, all descendant
-// virtual_path values, starred folder paths, and folder shares inside a DB transaction.
+// virtual_path values, starred folder paths, folder shares, and drop_boxes folder paths
+// inside a DB transaction (SEC-41).
 func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, parentPath, oldFolderName, newFolderName string) error {
 	oldPrefix = normalizeDirPath(oldPrefix)
 	newPrefix = normalizeDirPath(newPrefix)
@@ -586,12 +746,23 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 			return err
 		}
 
+		if tx.Migrator().HasTable(&models.DropBox{}) {
+			if err := wherePathPrefix(
+				tx.Model(&models.DropBox{}).Where("user_id = ?", userID),
+				"folder_path",
+				oldPrefix,
+			).Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
+				return err
+			}
+		}
+
 		return nil
 	})
 }
 
 // MoveFolderPaths atomically moves an explicit folder marker and all descendants
-// from oldPrefix to newPrefix inside a DB transaction.
+// (including starred folders, folder shares, and drop_boxes) from oldPrefix to newPrefix
+// inside a DB transaction (SEC-41).
 func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldParentPath, newParentPath, folderName string) error {
 	oldPrefix = normalizeDirPath(oldPrefix)
 	newPrefix = normalizeDirPath(newPrefix)
@@ -624,6 +795,16 @@ func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldP
 			return err
 		}
 
+		if tx.Migrator().HasTable(&models.DropBox{}) {
+			if err := wherePathPrefix(
+				tx.Model(&models.DropBox{}).Where("user_id = ?", userID),
+				"folder_path",
+				oldPrefix,
+			).Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
+				return err
+			}
+		}
+
 		return nil
 	})
 }
@@ -641,12 +822,15 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 	}
 
 	const activeRegularCond = "deleted_at IS NULL AND COALESCE(mime_type, '') != 'inode/directory'"
+	// Bill MAX(size, encrypted_size) portably across SQLite and PostgreSQL so headers/TLV
+	// or small encrypted files cannot bypass storage quota (SEC-36).
+	const billedSizeExpr = "CASE WHEN encrypted_size > size THEN encrypted_size ELSE size END"
 	err := r.db.Unscoped().Model(&models.File{}).
 		Select(`
-			COALESCE(SUM(CASE WHEN `+activeRegularCond+` THEN size ELSE 0 END), 0) AS total_used,
-			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'image/%' THEN size ELSE 0 END), 0) AS image_size,
-			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'video/%' THEN size ELSE 0 END), 0) AS video_size,
-			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%' THEN size ELSE 0 END), 0) AS audio_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` THEN `+billedSizeExpr+` ELSE 0 END), 0) AS total_used,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'image/%' THEN `+billedSizeExpr+` ELSE 0 END), 0) AS image_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'video/%' THEN `+billedSizeExpr+` ELSE 0 END), 0) AS video_size,
+			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND LOWER(COALESCE(mime_type, '')) LIKE 'audio/%' THEN `+billedSizeExpr+` ELSE 0 END), 0) AS audio_size,
 			COALESCE(SUM(CASE WHEN `+activeRegularCond+` AND (
 				LOWER(COALESCE(mime_type, '')) LIKE 'application/pdf%' OR
 				LOWER(COALESCE(mime_type, '')) LIKE 'application/msword%' OR
@@ -654,8 +838,8 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 				LOWER(COALESCE(mime_type, '')) LIKE 'application/vnd.ms-%' OR
 				LOWER(COALESCE(mime_type, '')) LIKE 'application/vnd.oasis.opendocument.%' OR
 				LOWER(COALESCE(mime_type, '')) LIKE 'text/%'
-			) THEN size ELSE 0 END), 0) AS doc_size,
-			COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN size ELSE 0 END), 0) AS trash_size
+			) THEN `+billedSizeExpr+` ELSE 0 END), 0) AS doc_size,
+			COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN `+billedSizeExpr+` ELSE 0 END), 0) AS trash_size
 		`).
 		Where("user_id = ?", userID).
 		Scan(&agg).Error
@@ -678,7 +862,7 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 		TotalSize int64 `gorm:"column:total_size"`
 	}
 	err = r.db.Model(&models.FileVersion{}).
-		Select("COALESCE(SUM(size), 0) AS total_size").
+		Select("COALESCE(SUM("+billedSizeExpr+"), 0) AS total_size").
 		Where("user_id = ?", userID).
 		Scan(&versionsResult).Error
 	if err != nil {

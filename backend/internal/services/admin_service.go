@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -19,6 +20,13 @@ var (
 	ErrCannotDeleteSelf      = errors.New("cannot delete your own account")
 	ErrCannotDeleteLastAdmin = errors.New("cannot delete the last active admin")
 )
+
+// atomicUserDeleter is optionally implemented by FileAdminProvider (FileService) to atomically
+// delete all user-owned database rows (including passkeys, files, versions, shares, tokens,
+// sessions, and the user row) in a single transaction before removing object-storage blobs (SEC-05).
+type atomicUserDeleter interface {
+	DeleteAllUserDataAndAccount(ctx context.Context, userID uint) error
+}
 
 type SystemStats struct {
 	TotalUsers     int64          `json:"total_users"`
@@ -59,6 +67,7 @@ type AdminService struct {
 	storageBackend  storage.Backend
 	redisClient     *redis.Client
 	audit           AuditRecorder
+	adminOpMu       sync.Mutex
 }
 
 func NewAdminService(
@@ -171,60 +180,51 @@ func (s *AdminService) UpdateUser(ctx context.Context, adminID, targetUserID uin
 	if req == nil {
 		return nil, fmt.Errorf("%w: request body is required", ErrInvalidInput)
 	}
+	if req.StorageLimit != nil && *req.StorageLimit < 0 {
+		return nil, fmt.Errorf("%w: storage_limit cannot be negative", ErrInvalidInput)
+	}
+	var normalizedRole string
+	if req.Role != nil {
+		normalizedRole = strings.ToLower(strings.TrimSpace(*req.Role))
+		if normalizedRole != models.RoleUser && normalizedRole != models.RoleAdmin {
+			return nil, fmt.Errorf("%w: role must be '%s' or '%s'", ErrInvalidInput, models.RoleUser, models.RoleAdmin)
+		}
+	}
+	if req.IsActive != nil && targetUserID == adminID && !*req.IsActive {
+		return nil, ErrCannotDeactivateSelf
+	}
 
-	user, err := s.userRepo.FindByID(targetUserID)
+	s.adminOpMu.Lock()
+	defer s.adminOpMu.Unlock()
+
+	user, err := s.userRepo.UpdateUserGuardingLastAdmin(targetUserID, func(u *models.User, activeAdmins int64) error {
+		wasAdmin := u.Role == models.RoleAdmin
+		wasActive := u.IsActive
+
+		if req.StorageLimit != nil {
+			u.StorageLimit = *req.StorageLimit
+		}
+		if req.Role != nil {
+			u.Role = normalizedRole
+		}
+		if req.IsActive != nil {
+			u.IsActive = *req.IsActive
+		}
+
+		removesActiveAdmin := wasAdmin && wasActive && (u.Role != models.RoleAdmin || !u.IsActive)
+		if removesActiveAdmin && activeAdmins <= 1 {
+			return ErrCannotDemoteLastAdmin
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, err
+		if errors.Is(err, ErrCannotDemoteLastAdmin) {
+			return nil, ErrCannotDemoteLastAdmin
+		}
+		return nil, fmt.Errorf("failed to update user: %w", err)
 	}
 	if user == nil {
 		return nil, ErrUserNotFound
-	}
-
-	wasAdmin := user.Role == models.RoleAdmin
-	wasActive := user.IsActive
-
-	if req.StorageLimit != nil {
-		if *req.StorageLimit < 0 {
-			return nil, fmt.Errorf("%w: storage_limit cannot be negative", ErrInvalidInput)
-		}
-		user.StorageLimit = *req.StorageLimit
-	}
-
-	if req.Role != nil {
-		newRole := strings.ToLower(strings.TrimSpace(*req.Role))
-		if newRole != models.RoleUser && newRole != models.RoleAdmin {
-			return nil, fmt.Errorf("%w: role must be '%s' or '%s'", ErrInvalidInput, models.RoleUser, models.RoleAdmin)
-		}
-		if wasAdmin && wasActive && newRole != models.RoleAdmin {
-			adminCount, err := s.userRepo.CountActiveAdmins()
-			if err != nil {
-				return nil, err
-			}
-			if adminCount <= 1 {
-				return nil, ErrCannotDemoteLastAdmin
-			}
-		}
-		user.Role = newRole
-	}
-
-	if req.IsActive != nil {
-		if targetUserID == adminID && !*req.IsActive {
-			return nil, ErrCannotDeactivateSelf
-		}
-		if wasAdmin && wasActive && !*req.IsActive {
-			adminCount, err := s.userRepo.CountActiveAdmins()
-			if err != nil {
-				return nil, err
-			}
-			if adminCount <= 1 {
-				return nil, ErrCannotDemoteLastAdmin
-			}
-		}
-		user.IsActive = *req.IsActive
-	}
-
-	if err := s.userRepo.Update(user); err != nil {
-		return nil, fmt.Errorf("failed to update user: %w", err)
 	}
 
 	// If the user is deactivated, revoke all active sessions immediately in DB and Redis.
@@ -258,6 +258,9 @@ func (s *AdminService) DeleteUser(ctx context.Context, adminID, targetUserID uin
 		return ErrCannotDeleteSelf
 	}
 
+	s.adminOpMu.Lock()
+	defer s.adminOpMu.Unlock()
+
 	user, err := s.userRepo.FindByID(targetUserID)
 	if err != nil {
 		return err
@@ -280,14 +283,23 @@ func (s *AdminService) DeleteUser(ctx context.Context, adminID, targetUserID uin
 		return fmt.Errorf("failed to revoke user sessions: %w", err)
 	}
 
-	if s.fileAdmin != nil {
-		if err := s.fileAdmin.DeleteAllUserFilesPermanently(ctx, targetUserID); err != nil {
-			return fmt.Errorf("failed to delete user files: %w", err)
+	if deleter, ok := s.fileAdmin.(atomicUserDeleter); ok {
+		if err := deleter.DeleteAllUserDataAndAccount(ctx, targetUserID); err != nil {
+			return fmt.Errorf("failed to delete user account and data: %w", err)
 		}
-	}
+	} else {
+		if s.fileAdmin != nil {
+			if err := s.fileAdmin.DeleteAllUserFilesPermanently(ctx, targetUserID); err != nil {
+				return fmt.Errorf("failed to delete user files: %w", err)
+			}
+		}
 
-	if err := s.userRepo.DeletePermanently(targetUserID); err != nil {
-		return fmt.Errorf("failed to delete user: %w", err)
+		if err := s.userRepo.DeletePermanentlyGuardingLastAdmin(targetUserID, ErrCannotDeleteLastAdmin); err != nil {
+			if errors.Is(err, ErrCannotDeleteLastAdmin) {
+				return ErrCannotDeleteLastAdmin
+			}
+			return fmt.Errorf("failed to delete user: %w", err)
+		}
 	}
 
 	s.recordAudit(ctx, adminID, "admin.user.delete", fmt.Sprintf("user:%d", targetUserID), map[string]any{
@@ -330,6 +342,35 @@ func (s *AdminService) UpdateSettingsWithContext(ctx context.Context, req *model
 		}
 		if req.InstanceName != nil {
 			meta["instance_name"] = *req.InstanceName
+		}
+		if req.InstanceTagline != nil {
+			meta["instance_tagline"] = *req.InstanceTagline
+		}
+		if req.WebhookURL != nil {
+			meta["webhook_url"] = strings.TrimSpace(*req.WebhookURL)
+		}
+		if req.WebhookSecret != nil {
+			if strings.TrimSpace(*req.WebhookSecret) == "" {
+				meta["webhook_secret_cleared"] = true
+			} else {
+				meta["webhook_secret_updated"] = true
+			}
+		}
+		if req.TelegramBotToken != nil {
+			if strings.TrimSpace(*req.TelegramBotToken) == "" {
+				meta["telegram_bot_token_cleared"] = true
+			} else {
+				meta["telegram_bot_token_updated"] = true
+			}
+		}
+		if req.TelegramChatID != nil {
+			meta["telegram_chat_id"] = strings.TrimSpace(*req.TelegramChatID)
+		}
+		if req.NtfyURL != nil {
+			meta["ntfy_url"] = strings.TrimSpace(*req.NtfyURL)
+		}
+		if req.NtfyTopic != nil {
+			meta["ntfy_topic"] = strings.TrimSpace(*req.NtfyTopic)
 		}
 	}
 	s.recordAudit(ctx, 0, "admin.settings.update", "system_settings", meta)

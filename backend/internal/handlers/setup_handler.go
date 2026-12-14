@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const AppVersion = "2.6.1"
+const AppVersion = "2.6.2"
 
 type SetupInitRequest struct {
 	Username            string `json:"username" binding:"required,min=3,max=50"`
@@ -51,16 +51,31 @@ func NewSetupHandler(
 	}
 }
 
+func (h *SetupHandler) isSetupLocked() (bool, error) {
+	completed, err := h.userRepo.IsSetupCompleted()
+	if err != nil {
+		return false, err
+	}
+	if completed {
+		return true, nil
+	}
+	count, err := h.userRepo.Count()
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // Status handles GET /api/setup/status and reports whether initial admin onboarding is required.
 func (h *SetupHandler) Status(c *gin.Context) {
-	count, err := h.userRepo.Count()
+	locked, err := h.isSetupLocked()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check setup status"})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"needs_setup":     count == 0,
+		"needs_setup":     !locked,
 		"storage_backend": h.storageBackendName(),
 		"db_driver":       h.dbDriverName(),
 		"version":         AppVersion,
@@ -68,18 +83,18 @@ func (h *SetupHandler) Status(c *gin.Context) {
 }
 
 // Init handles POST /api/setup/init for first-run administrator creation and initial instance configuration.
-// Rejects with 409 Conflict once any user exists in the database.
+// Rejects with 409 Conflict once any user exists or setup has ever been completed.
 func (h *SetupHandler) Init(c *gin.Context) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	// Fast-fail before password hashing so completed instances cannot be DoS'd via Argon2id.
-	existingCount, err := h.userRepo.Count()
+	locked, err := h.isSetupLocked()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check setup status"})
 		return
 	}
-	if existingCount > 0 {
+	if locked {
 		c.JSON(http.StatusConflict, gin.H{"error": "initial setup has already been completed"})
 		return
 	}

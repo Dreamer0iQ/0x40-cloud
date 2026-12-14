@@ -1,15 +1,13 @@
 package config
 
 import (
-	"bytes"
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"strconv"
 	"strings"
 
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/joho/godotenv"
 )
 
@@ -29,11 +27,12 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port         string
-	Env          string
-	CookieSecure string // "auto" | "true" | "false"
-	MetricsToken string
-	SPADir       string
+	Port           string
+	Env            string
+	CookieSecure   string // "auto" | "true" | "false"
+	MetricsToken   string
+	SPADir         string
+	TrustedProxies []string
 }
 
 type DatabaseConfig struct {
@@ -136,53 +135,64 @@ type SPAConfig struct {
 }
 
 // ParseEncryptionKey parses a 256-bit (32-byte) encryption key from either
-// a 64-character hex string or a base64-encoded 32-byte string.
+// a 64-character hex string or a base64-encoded 32-byte string, rejecting
+// known weak defaults, all-zero keys, and low-entropy values.
 func ParseEncryptionKey(raw string) ([]byte, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, fmt.Errorf("ENCRYPTION_KEY is empty")
+	decoded, err := appcrypto.ParseKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("ENCRYPTION_KEY invalid (%w); generate with: openssl rand -hex 32", err)
 	}
-
-	weakKeys := []string{
-		"12345678901234567890123456789012",
-		"a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
-		"0000000000000000000000000000000000000000000000000000000000000000",
-	}
-	for _, weak := range weakKeys {
-		if strings.EqualFold(raw, weak) {
-			return nil, fmt.Errorf("ENCRYPTION_KEY uses a forbidden default/weak value")
-		}
-	}
-
-	// 1. 64 hex chars -> 32 raw bytes
-	if len(raw) == 64 {
-		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == 32 {
-			if isAllZero(decoded) {
-				return nil, fmt.Errorf("ENCRYPTION_KEY must not be all zeros")
-			}
-			return decoded, nil
-		}
-	}
-
-	// 2. Base64 -> 32 raw bytes
-	if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && len(decoded) == 32 {
-		if isAllZero(decoded) {
-			return nil, fmt.Errorf("ENCRYPTION_KEY must not be all zeros")
-		}
-		return decoded, nil
-	}
-	if decoded, err := base64.RawStdEncoding.DecodeString(raw); err == nil && len(decoded) == 32 {
-		if isAllZero(decoded) {
-			return nil, fmt.Errorf("ENCRYPTION_KEY must not be all zeros")
-		}
-		return decoded, nil
-	}
-
-	return nil, fmt.Errorf("ENCRYPTION_KEY must be 64 hex characters (32 raw bytes) or base64 encoding of 32 bytes; generate with: openssl rand -hex 32")
+	return decoded, nil
 }
 
-func isAllZero(b []byte) bool {
-	return bytes.Equal(b, make([]byte, len(b)))
+// ValidateJWTSecret validates that JWT_SECRET meets minimum length, placeholder, and entropy rules.
+func ValidateJWTSecret(raw string) error {
+	secret := strings.TrimSpace(raw)
+	lower := strings.ToLower(secret)
+	if len(secret) < 32 ||
+		strings.Contains(lower, "change-this") ||
+		strings.Contains(lower, "must_change") ||
+		lower == "your-secret-key" {
+		return fmt.Errorf("JWT_SECRET must be at least 32 characters and not a default value")
+	}
+	var seen [256]bool
+	distinct := 0
+	for i := 0; i < len(secret); i++ {
+		b := secret[i]
+		if !seen[b] {
+			seen[b] = true
+			distinct++
+		}
+	}
+	if distinct < 4 {
+		return fmt.Errorf("JWT_SECRET has insufficient entropy (at least 4 distinct characters required)")
+	}
+	return nil
+}
+
+// ParseTrustedProxies parses GIN_TRUSTED_PROXIES.
+// Defaults to loopback only ("127.0.0.1/8", "::1/128") when empty/unset.
+// Passing "none" disables proxy header trust completely (returns nil).
+func ParseTrustedProxies(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []string{"127.0.0.1/8", "::1/128"}
+	}
+	if strings.EqualFold(trimmed, "none") {
+		return nil
+	}
+	items := splitCSV(trimmed)
+	filtered := make([]string, 0, len(items))
+	for _, item := range items {
+		if strings.EqualFold(item, "none") {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 func Load() *Config {
@@ -191,11 +201,8 @@ func Load() *Config {
 	}
 
 	jwtSecret := strings.TrimSpace(getEnv("JWT_SECRET", ""))
-	if len(jwtSecret) < 32 ||
-		strings.Contains(jwtSecret, "change-this") ||
-		strings.Contains(jwtSecret, "MUST_CHANGE") ||
-		jwtSecret == "your-secret-key" {
-		log.Fatal("CRITICAL: JWT_SECRET must be at least 32 characters and not a default value. Generate with: openssl rand -base64 48")
+	if err := ValidateJWTSecret(jwtSecret); err != nil {
+		log.Fatalf("CRITICAL: %v. Generate with: openssl rand -base64 48", err)
 	}
 
 	encKeyRaw := getEnv("ENCRYPTION_KEY", "")
@@ -264,14 +271,16 @@ func Load() *Config {
 
 	metricsToken := strings.TrimSpace(getEnv("METRICS_TOKEN", ""))
 	spaDir := strings.TrimSpace(getEnv("SPA_DIR", ""))
+	trustedProxies := ParseTrustedProxies(os.Getenv("GIN_TRUSTED_PROXIES"))
 
 	return &Config{
 		Server: ServerConfig{
-			Port:         getEnv("PORT", "8080"),
-			Env:          getEnv("ENV", "development"),
-			CookieSecure: strings.ToLower(getEnv("COOKIE_SECURE", "auto")),
-			MetricsToken: metricsToken,
-			SPADir:       spaDir,
+			Port:           getEnv("PORT", "8080"),
+			Env:            getEnv("ENV", "development"),
+			CookieSecure:   strings.ToLower(getEnv("COOKIE_SECURE", "auto")),
+			MetricsToken:   metricsToken,
+			SPADir:         spaDir,
+			TrustedProxies: trustedProxies,
 		},
 		Database: DatabaseConfig{
 			Driver:     dbDriver,
@@ -320,7 +329,7 @@ func Load() *Config {
 			ClientSecret: strings.TrimSpace(getEnv("OIDC_CLIENT_SECRET", "")),
 			RedirectURL:  strings.TrimSpace(getEnv("OIDC_REDIRECT_URL", "")),
 			DisplayName:  strings.TrimSpace(getEnv("OIDC_DISPLAY_NAME", "SSO")),
-			AutoRegister: getEnvAsBool("OIDC_AUTO_REGISTER", true),
+			AutoRegister: getEnvAsBool("OIDC_AUTO_REGISTER", false),
 		},
 		ForwardAuth: ForwardAuthConfig{
 			Header:       strings.TrimSpace(getEnv("TRUSTED_PROXY_AUTH_HEADER", "")),

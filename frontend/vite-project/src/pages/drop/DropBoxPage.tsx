@@ -124,6 +124,9 @@ export default function DropBoxPage() {
             setError(null);
             const data = await dropboxService.getPublicDropBox(dropToken);
             setDropBox(data);
+            if (data.instance_name?.trim()) {
+                setBrandName(data.instance_name.trim());
+            }
         } catch (err: unknown) {
             console.error('Failed to load drop-box:', err);
             const axiosErr = err as { response?: { status?: number; data?: { error?: string } } };
@@ -179,10 +182,11 @@ export default function DropBoxPage() {
         setQueue((prev) => [...batch.map((b) => b.item), ...prev]);
         setIsUploading(true);
 
-        let localRemaining = dropBox.remaining_bytes;
-        let localUploadCount = dropBox.upload_count;
-        const maxFileBytes = dropBox.max_file_size;
-        const maxFilesLimit = dropBox.max_files;
+        let localRemaining = dropBox.remaining_bytes ?? 0;
+        let localUploadCount = dropBox.upload_count ?? 0;
+        const maxFileBytes = dropBox.max_file_size ?? 0;
+        const maxTotalBytes = dropBox.max_total_size ?? 0;
+        const maxFilesLimit = dropBox.max_files ?? 0;
         const canClientPQ = Boolean(dropBox.is_pq_encrypted && dropBox.pq_public_key);
 
         for (const { item, file } of batch) {
@@ -213,7 +217,7 @@ export default function DropBoxPage() {
                 continue;
             }
 
-            if (dropBox.max_total_size > 0 && file.size > localRemaining) {
+            if (maxTotalBytes > 0 && file.size > localRemaining) {
                 setQueue((prev) =>
                     prev.map((q) =>
                         q.id === item.id
@@ -338,8 +342,8 @@ export default function DropBoxPage() {
                     prev
                         ? {
                               ...prev,
-                              remaining_bytes: Math.max(0, prev.remaining_bytes - uploadedSize),
-                              upload_count: prev.upload_count + 1,
+                              remaining_bytes: Math.max(0, (prev.remaining_bytes ?? 0) - uploadedSize),
+                              upload_count: (prev.upload_count ?? 0) + 1,
                           }
                         : prev
                 );
@@ -402,28 +406,34 @@ export default function DropBoxPage() {
     const quotaExhausted =
         !!dropBox &&
         !dropBox.locked &&
-        ((dropBox.max_files > 0 && dropBox.upload_count >= dropBox.max_files) ||
-            (dropBox.max_total_size > 0 && dropBox.remaining_bytes <= 0));
+        (((dropBox.max_files ?? 0) > 0 && (dropBox.upload_count ?? 0) >= (dropBox.max_files ?? 0)) ||
+            ((dropBox.max_total_size ?? 0) > 0 && (dropBox.remaining_bytes ?? 0) <= 0));
 
-    const isClientSidePQ = Boolean(dropBox?.is_pq_encrypted && dropBox?.pq_public_key);
+    const isClientSidePQ = Boolean(!dropBox?.locked && dropBox?.is_pq_encrypted && dropBox?.pq_public_key);
 
     const metaItems: string[] = [];
     if (dropBox && !dropBox.locked) {
-        metaItems.push(`Max ${fileService.formatFileSize(dropBox.max_file_size)}`);
-        metaItems.push(`${fileService.formatFileSize(Math.max(0, dropBox.remaining_bytes))} remaining`);
-        if (dropBox.max_files > 0) {
-            metaItems.push(`${dropBox.upload_count}/${dropBox.max_files} files`);
+        if (typeof dropBox.max_file_size === 'number') {
+            metaItems.push(`Max ${fileService.formatFileSize(dropBox.max_file_size)}`);
+        }
+        if (typeof dropBox.remaining_bytes === 'number') {
+            metaItems.push(`${fileService.formatFileSize(Math.max(0, dropBox.remaining_bytes))} remaining`);
+        }
+        if ((dropBox.max_files ?? 0) > 0) {
+            metaItems.push(`${dropBox.upload_count ?? 0}/${dropBox.max_files} files`);
         }
         if (dropBox.expires_at) {
             metaItems.push(`Expires ${new Date(dropBox.expires_at).toLocaleDateString()}`);
         }
     }
 
-    const techFooterText = isClientSidePQ
-        ? `WASM E2EE · X25519 + ML-KEM-768${dropBox?.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
-        : dropBox?.is_pq_encrypted
-          ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
-          : '0X40V2 · AES-256-GCM';
+    const techFooterText = dropBox?.locked
+        ? '0X40V2 · Encrypted File Request'
+        : isClientSidePQ
+          ? `WASM E2EE · X25519 + ML-KEM-768${dropBox?.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+          : dropBox?.is_pq_encrypted
+            ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+            : '0X40V2 · AES-256-GCM';
 
     return (
         <div className={styles.container}>
@@ -524,7 +534,7 @@ export default function DropBoxPage() {
                     <div className={styles.card}>
                         <div className={styles.uploadHeader}>
                             <span className={styles.eyebrow}>File Request</span>
-                            <h1>{dropBox.title}</h1>
+                            <h1>{dropBox.title || 'Drop-Box'}</h1>
                             {dropBox.description && (
                                 <p className={styles.description}>{dropBox.description}</p>
                             )}

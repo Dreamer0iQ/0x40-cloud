@@ -251,7 +251,7 @@ export default function SearchBar() {
             return;
         }
         const folderPath = normalizePath(file.virtual_path || '/');
-        navigate(`/storage?path=${encodeURIComponent(folderPath)}&preview=${file.id}`)
+        navigate(`/storage?path=${encodeURIComponent(folderPath)}&preview=${encodeURIComponent(file.id)}`)
         closePalette()
     }, [navigate, closePalette])
 

@@ -38,22 +38,23 @@ export interface SharedFile {
 export interface PublicShareInfo {
     token: string;
     share_type: 'file' | 'folder';
-    name: string;
-    size: number;
-    mime_type: string;
+    name?: string;
+    filename?: string;
+    size?: number;
+    mime_type?: string;
     has_password: boolean;
     locked: boolean;
-    allow_preview: boolean;
+    allow_preview?: boolean;
     burn_after_read?: boolean;
     sender_note?: string;
     instance_name?: string;
     instance_tagline?: string;
     is_zk?: boolean;
     zk_object_key?: string;
-    downloads: number;
+    downloads?: number;
     limit?: number | null;
     expires_at?: string | null;
-    created_at: string;
+    created_at?: string;
     file?: PublicFileMeta;
     files?: PublicFileMeta[];
 }

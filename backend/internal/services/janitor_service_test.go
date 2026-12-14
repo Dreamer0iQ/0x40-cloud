@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -220,14 +222,17 @@ func TestJanitorService_TrashAutoPurge_DryRunAndExecute(t *testing.T) {
 	}
 	assertObjectExists(t, backend, expiredObj, true)
 
-	// Re-enable 30-day retention and run dry-run first.
+	// Re-enable 30-day retention and run dry-run first (SEC-68: reports eligible count without deleting).
 	retention = 30
 	dryReport, err := janitor.Run(ctx, true)
 	if err != nil {
 		t.Fatalf("Run(dryRun=true): %v", err)
 	}
-	if !dryReport.DryRun || dryReport.TrashedPurged != 0 || dryReport.BytesReclaimed != 0 {
-		t.Fatalf("expected dry-run not to purge files, got %+v", dryReport)
+	if !dryReport.DryRun || dryReport.TrashedPurged != 1 || dryReport.BytesReclaimed != 0 {
+		t.Fatalf("expected dry-run to report 1 eligible trashed file with 0 bytes reclaimed, got %+v", dryReport)
+	}
+	if _, exists := store.files[expiredID]; !exists {
+		t.Fatalf("dry-run must NOT delete expired file from DB")
 	}
 	assertObjectExists(t, backend, expiredObj, true)
 	assertObjectExists(t, backend, v1Obj, true)
@@ -512,5 +517,97 @@ func TestJanitorService_SweepsStaleAbandonedUploads(t *testing.T) {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to be preserved, stat err=%v", kept, err)
 		}
+	}
+}
+
+func TestJanitorService_ExpiredZKSharesAndAuditHook(t *testing.T) {
+	ctx := WithAuditActor(context.Background(), AuditActor{UserID: 1, Username: "admin", IP: "127.0.0.1"})
+	baseDir := t.TempDir()
+	backend, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}, &models.SharedFile{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "j_admin", Email: "j_admin@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	past := now.Add(-2 * time.Hour)
+	future := now.Add(48 * time.Hour)
+	limit1 := 1
+	limit5 := 5
+
+	expiredKey := "users/1/zk/expired-zk.enc"
+	exhaustedKey := "users/1/zk/exhausted-zk.enc"
+	activeKey := "users/1/zk/active-zk.enc"
+	expiredBlob := bytes.Repeat([]byte("E"), 1024)
+	exhaustedBlob := bytes.Repeat([]byte("X"), 512)
+	activeBlob := bytes.Repeat([]byte("A"), 256)
+
+	// Put blobs with recent mtime (inside 24h orphan grace period) to prove Step 1b purges them directly!
+	putLocalObjectWithAge(t, baseDir, backend, expiredKey, expiredBlob, now.Add(-1*time.Hour))
+	putLocalObjectWithAge(t, baseDir, backend, exhaustedKey, exhaustedBlob, now.Add(-1*time.Hour))
+	putLocalObjectWithAge(t, baseDir, backend, activeKey, activeBlob, now.Add(-48*time.Hour))
+
+	for _, s := range []*models.SharedFile{
+		{Token: "tok-expired", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true, ZKObjectKey: expiredKey, ExpiresAt: &past},
+		{Token: "tok-exhausted", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true, ZKObjectKey: exhaustedKey, Limit: &limit1, Downloads: 1},
+		{Token: "tok-active", UserID: user.ID, ShareType: models.ShareTypeFile, IsZK: true, ZKObjectKey: activeKey, Limit: &limit5, Downloads: 1, ExpiresAt: &future},
+	} {
+		if err := shareRepo.Create(s); err != nil {
+			t.Fatalf("create share %s: %v", s.Token, err)
+		}
+	}
+
+	janitor := NewJanitorServiceWithStores(backend, fileRepo, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetShareStore(shareRepo)
+	audit := &mockAuditRecorder{}
+	janitor.SetAuditRecorder(audit)
+
+	// Dry-run reports 2 expired/exhausted shares without deleting blobs or rows.
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if dryReport.ExpiredSharesDeleted != 2 || dryReport.BytesReclaimed != 0 {
+		t.Fatalf("unexpected dry-run report: %+v", dryReport)
+	}
+	assertObjectExists(t, backend, expiredKey, true)
+	assertObjectExists(t, backend, exhaustedKey, true)
+	assertObjectExists(t, backend, activeKey, true)
+
+	// Live run deletes the 2 expired/exhausted share rows AND their ZK blobs, preserving active share & blob.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	if liveReport.ExpiredSharesDeleted != 2 {
+		t.Fatalf("expected ExpiredSharesDeleted=2, got %d", liveReport.ExpiredSharesDeleted)
+	}
+	wantBytes := int64(len(expiredBlob) + len(exhaustedBlob))
+	if liveReport.BytesReclaimed != wantBytes {
+		t.Fatalf("expected BytesReclaimed=%d, got %d", wantBytes, liveReport.BytesReclaimed)
+	}
+	assertObjectExists(t, backend, expiredKey, false)
+	assertObjectExists(t, backend, exhaustedKey, false)
+	assertObjectExists(t, backend, activeKey, true)
+	if _, err := shareRepo.GetByToken("tok-active"); err != nil {
+		t.Fatalf("expected active ZK share preserved, got err=%v", err)
+	}
+	if !audit.hasAction("admin.janitor.run") {
+		t.Fatalf("SEC-28: expected admin.janitor.run audit event")
 	}
 }

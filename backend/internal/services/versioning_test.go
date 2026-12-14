@@ -13,6 +13,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -99,6 +102,18 @@ func (r *memVersionRepo) Delete(id uuid.UUID) error {
 	defer r.mu.Unlock()
 	delete(r.versions, id)
 	return nil
+}
+
+func (r *memVersionRepo) DeleteVersionForFile(fileID, versionID uuid.UUID, userID uint) (*models.FileVersion, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	v, ok := r.versions[versionID]
+	if !ok || v.FileID != fileID || v.UserID != userID {
+		return nil, false, nil
+	}
+	cp := *v
+	delete(r.versions, versionID)
+	return &cp, true, nil
 }
 
 func (r *memVersionRepo) DeleteByFileID(fileID uuid.UUID) ([]models.FileVersion, error) {
@@ -1366,4 +1381,354 @@ func TestZipSkipsE2EEAndUsesStoreForCompressedExtensions(t *testing.T) {
 		t.Fatalf("DownloadBatchAsZip: %v", err)
 	}
 	verifyZip(t, batchZip.Bytes())
+}
+
+// TestDeleteFileVersion_ConcurrentRestoreRaceNeverDeletesActiveBlob verifies SEC-16:
+// racing RestoreFileVersion against DeleteFileVersion for the same version NEVER deletes
+// the physical ciphertext promoted to the active file.
+func TestDeleteFileVersion_ConcurrentRestoreRaceNeverDeletesActiveBlob(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "race_user", Email: "race@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	fileRepo := repositories.NewFileRepository(db)
+	verRepo := repositories.NewFileVersionRepository(db)
+	svc, err := NewFileService(fileRepo, nil, nil, backend, kek, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	svc.SetVersionRepository(verRepo)
+	svc.SetMaxVersionsProvider(func() int { return 10 })
+
+	for iter := 0; iter < 15; iter++ {
+		name := fmt.Sprintf("race-%d.txt", iter)
+		v1Data := []byte(fmt.Sprintf("v1-payload-iter-%d", iter))
+		v2Data := []byte(fmt.Sprintf("v2-payload-iter-%d", iter))
+
+		f1, err := svc.StoreFromReader(ctx, user.ID, name, "/", "", int64(len(v1Data)), "text/plain", bytes.NewReader(v1Data))
+		if err != nil {
+			t.Fatalf("iter %d store v1: %v", iter, err)
+		}
+		f2, err := svc.StoreFromReader(ctx, user.ID, name, "/", "", int64(len(v2Data)), "text/plain", bytes.NewReader(v2Data))
+		if err != nil {
+			t.Fatalf("iter %d store v2: %v", iter, err)
+		}
+		_, versions, err := svc.ListFileVersions(f2.ID, user.ID)
+		if err != nil || len(versions) != 1 {
+			t.Fatalf("iter %d ListFileVersions: len=%d err=%v", iter, len(versions), err)
+		}
+		targetVerID := versions[0].ID
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var restoreErr, deleteErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, restoreErr = svc.RestoreFileVersion(ctx, f1.ID, targetVerID, user.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			deleteErr = svc.DeleteFileVersion(ctx, f1.ID, targetVerID, user.ID)
+		}()
+		close(start)
+		wg.Wait()
+
+		// Exactly one of Restore or Delete MUST win; the other MUST fail with ErrVersionNotFound.
+		if restoreErr == nil && deleteErr == nil {
+			t.Fatalf("iter %d: BOTH RestoreFileVersion and DeleteFileVersion succeeded!", iter)
+		}
+		if restoreErr != nil && deleteErr != nil {
+			t.Fatalf("iter %d: BOTH failed: restore=%v delete=%v", iter, restoreErr, deleteErr)
+		}
+
+		// Active file MUST ALWAYS remain readable & decryptable!
+		active, err := svc.GetFile(f1.ID, user.ID)
+		if err != nil {
+			t.Fatalf("iter %d GetFile: %v", iter, err)
+		}
+		var out bytes.Buffer
+		if err := svc.StreamFile(ctx, active, nil, &out); err != nil {
+			t.Fatalf("iter %d active file corrupted/deleted after race (restoreErr=%v, deleteErr=%v): %v", iter, restoreErr, deleteErr, err)
+		}
+		if restoreErr == nil && !bytes.Equal(out.Bytes(), v1Data) {
+			t.Fatalf("iter %d restored content = %q, want %q", iter, out.String(), string(v1Data))
+		}
+		if deleteErr == nil && !bytes.Equal(out.Bytes(), v2Data) {
+			t.Fatalf("iter %d active content = %q, want %q", iter, out.String(), string(v2Data))
+		}
+	}
+}
+
+// TestFileService_DeleteAllUserDataAndAccount_WithPasskeyAndForeignKeys verifies SEC-05:
+// deleting a user who owns a Passkey, active files, historical versions, thumbnails, ZK shares,
+// Drop-Boxes, sessions, and API tokens succeeds atomically with PRAGMA foreign_keys=ON and
+// leaves zero orphaned DB rows or physical storage blobs.
+func TestFileService_DeleteAllUserDataAndAccount_WithPasskeyAndForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.Exec("PRAGMA foreign_keys = ON;").Error; err != nil {
+		t.Fatalf("PRAGMA foreign_keys = ON: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.PasskeyCredential{},
+		&models.APIToken{},
+		&models.Session{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+		&models.DropBox{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{Username: "pk_user", Email: "pk@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	verRepo := repositories.NewFileVersionRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+	svc, err := NewFileService(fileRepo, nil, nil, backend, kek, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	svc.SetVersionRepository(verRepo)
+	svc.SetMaxVersionsProvider(func() int { return 5 })
+
+	// Create Passkey, Session, APIToken, DropBox, active+versioned file, and ZK share.
+	if err := db.Create(&models.PasskeyCredential{
+		ID:             uuid.New(),
+		UserID:         user.ID,
+		CredentialID:   "cred-id-sec05-svc",
+		CredentialJSON: `{"id":"cred-id-sec05-svc"}`,
+		Name:           "YubiKey",
+	}).Error; err != nil {
+		t.Fatalf("create passkey: %v", err)
+	}
+	if err := db.Create(&models.Session{
+		ID:         uuid.New(),
+		UserID:     user.ID,
+		LastUsedAt: time.Now().UTC(),
+		ExpiresAt:  time.Now().UTC().Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := db.Create(&models.APIToken{
+		ID:          uuid.New(),
+		UserID:      user.ID,
+		Name:        "cli",
+		TokenPrefix: "0x40_pat_123456",
+		TokenHash:   "tok-hash-sec05",
+		Scopes:      `["files:read"]`,
+	}).Error; err != nil {
+		t.Fatalf("create api token: %v", err)
+	}
+	if err := db.Create(&models.DropBox{
+		Token:      "drop-sec05",
+		UserID:     user.ID,
+		Title:      "Inbox",
+		FolderPath: "/",
+		IsActive:   true,
+	}).Error; err != nil {
+		t.Fatalf("create dropbox: %v", err)
+	}
+
+	f1, err := svc.StoreFromReader(ctx, user.ID, "report.txt", "/", "", 6, "text/plain", bytes.NewReader([]byte("ver-01")))
+	if err != nil {
+		t.Fatalf("store v1: %v", err)
+	}
+	v1Key := f1.ObjectKey
+	f2, err := svc.StoreFromReader(ctx, user.ID, "report.txt", "/", "", 6, "text/plain", bytes.NewReader([]byte("ver-02")))
+	if err != nil {
+		t.Fatalf("store v2: %v", err)
+	}
+	v2Key := f2.ObjectKey
+
+	zkKey := fmt.Sprintf("users/%d/zk/%s.enc", user.ID, uuid.New().String())
+	if err := backend.Put(ctx, zkKey, bytes.NewReader([]byte("zk-ciphertext")), 13); err != nil {
+		t.Fatalf("put zk blob: %v", err)
+	}
+	if err := shareRepo.Create(&models.SharedFile{
+		Token:       "zk-share-sec05",
+		UserID:      user.ID,
+		ShareType:   models.ShareTypeFile,
+		IsZK:        true,
+		ZKObjectKey: zkKey,
+	}); err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+
+	// Execute atomic user + data + passkey deletion!
+	if err := svc.DeleteAllUserDataAndAccount(ctx, user.ID); err != nil {
+		t.Fatalf("DeleteAllUserDataAndAccount: %v", err)
+	}
+
+	// Zero rows left across ALL tables.
+	for _, tbl := range []any{
+		&models.User{},
+		&models.PasskeyCredential{},
+		&models.Session{},
+		&models.APIToken{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.SharedFile{},
+		&models.DropBox{},
+	} {
+		var count int64
+		if err := db.Unscoped().Model(tbl).Count(&count).Error; err != nil {
+			t.Fatalf("count %T: %v", tbl, err)
+		}
+		if count != 0 {
+			t.Fatalf("SEC-05: expected 0 orphaned rows in %T, got %d", tbl, count)
+		}
+	}
+
+	// Zero physical storage objects left.
+	for _, key := range []string{v1Key, v2Key, zkKey} {
+		mustObjectExists(t, backend, key, false)
+	}
+}
+
+// TestUploadService_SessionCapsQuotaReservationAndCompletionLock verifies SEC-12, SEC-40, and SEC-68.
+func TestUploadService_SessionCapsQuotaReservationAndCompletionLock(t *testing.T) {
+	ctx := context.Background()
+	fileSvc, _, _, _, _, quota := newTestFileServiceWithVersioning(t, 0)
+	quota.userLimit = 1000 // 1000-byte quota
+
+	tempDir := t.TempDir()
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, tempDir)
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+
+	// 1. SEC-12: Pending upload session bytes count against remaining quota.
+	s1, err := uploadSvc.InitUpload(ctx, 1, InitUploadRequest{Filename: "a.bin", Size: 600, VirtualPath: "/"})
+	if err != nil {
+		t.Fatalf("InitUpload #1 (600B): %v", err)
+	}
+	if _, err := uploadSvc.InitUpload(ctx, 1, InitUploadRequest{Filename: "b.bin", Size: 500, VirtualPath: "/"}); !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("SEC-12: expected ErrQuotaExceeded when pending(600)+new(500)>1000, got %v", err)
+	}
+
+	// SEC-68: Session temp dir created with 0700 permissions.
+	if info, statErr := os.Stat(filepath.Join(tempDir, s1.UploadID)); statErr != nil {
+		t.Fatalf("stat session dir: %v", statErr)
+	} else if info.Mode().Perm() != 0700 {
+		t.Fatalf("SEC-68: session dir mode = %o, want 0700", info.Mode().Perm())
+	}
+
+	// 2. SEC-40: UploadChunk and CancelUpload return ErrUploadInProgress (409) when completion lock is active.
+	if !uploadSvc.memStore.acquireLock(s1.UploadID, time.Minute) {
+		t.Fatalf("acquireLock failed")
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, 1, s1.UploadID, 0, bytes.NewReader(make([]byte, 600))); !errors.Is(err, ErrUploadInProgress) {
+		t.Fatalf("SEC-40: expected ErrUploadInProgress on UploadChunk while locked, got %v", err)
+	}
+	if err := uploadSvc.CancelUpload(ctx, 1, s1.UploadID); !errors.Is(err, ErrUploadInProgress) {
+		t.Fatalf("SEC-40: expected ErrUploadInProgress on CancelUpload while locked, got %v", err)
+	}
+	uploadSvc.memStore.releaseLock(s1.UploadID)
+	if err := uploadSvc.CancelUpload(ctx, 1, s1.UploadID); err != nil {
+		t.Fatalf("CancelUpload after unlock: %v", err)
+	}
+
+	// 3. SEC-12: MaxConcurrentUploadSessionsPerUser (16) enforced per user.
+	quota.userLimit = 0 // unlimited bytes so we specifically hit session count cap
+	for i := 0; i < MaxConcurrentUploadSessionsPerUser; i++ {
+		if _, err := uploadSvc.InitUpload(ctx, 2, InitUploadRequest{
+			Filename:    fmt.Sprintf("f-%d.bin", i),
+			Size:        10,
+			VirtualPath: "/",
+		}); err != nil {
+			t.Fatalf("InitUpload %d: %v", i, err)
+		}
+	}
+	if _, err := uploadSvc.InitUpload(ctx, 2, InitUploadRequest{
+		Filename:    "overflow.bin",
+		Size:        10,
+		VirtualPath: "/",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SEC-12: expected ErrInvalidInput on 17th concurrent upload session, got %v", err)
+	}
+}
+
+// TestBatchZip_DeduplicationAndLimits verifies SEC-35:
+// selecting both a folder and a file inside it includes the file only ONCE, and >500 IDs is rejected.
+func TestBatchZip_DeduplicationAndLimits(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, _ := newTestFileServiceWithVersioning(t, 0)
+
+	folder, err := svc.CreateFolder(1, "/", "Reports")
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	f1, err := svc.StoreFromReader(ctx, 1, "q1.txt", "/Reports/", "", 7, "text/plain", bytes.NewReader([]byte("q1 data")))
+	if err != nil {
+		t.Fatalf("store q1.txt: %v", err)
+	}
+
+	// Pass BOTH the folder ID AND f1's ID -> ZIP must contain q1.txt strictly ONCE.
+	prepared, err := svc.PrepareBatchZip(1, []uuid.UUID{folder.ID, f1.ID})
+	if err != nil {
+		t.Fatalf("PrepareBatchZip: %v", err)
+	}
+	var zipBuf bytes.Buffer
+	if err := prepared.WriteTo(ctx, &zipBuf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	if len(zr.File) != 1 {
+		t.Fatalf("SEC-35: expected deduplicated ZIP with 1 entry, got %d entries", len(zr.File))
+	}
+
+	// > 500 file_ids rejected.
+	tooMany := make([]uuid.UUID, MaxBatchFileIDs+1)
+	for i := range tooMany {
+		tooMany[i] = uuid.New()
+	}
+	if _, err := svc.PrepareBatchZip(1, tooMany); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SEC-35: expected ErrInvalidInput for 501 batch download IDs, got %v", err)
+	}
+	if _, err := svc.BatchAction(ctx, 1, "delete", tooMany, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SEC-35: expected ErrInvalidInput for 501 batch action IDs, got %v", err)
+	}
 }

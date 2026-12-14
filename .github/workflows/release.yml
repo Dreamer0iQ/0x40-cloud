@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
@@ -32,26 +34,33 @@ jobs:
       - name: Verify backend
         working-directory: ./backend
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
-          go build -trimpath -o /tmp/0x40-server ./cmd/server
-          go build -trimpath -tags embedspa -o /tmp/0x40-server-aio ./cmd/server
-          go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
-          GOOS=js GOARCH=wasm go build -trimpath -o /tmp/0x40-crypto.wasm ./cmd/wasm-crypto
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
+          go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
+          GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-crypto.wasm" ./cmd/wasm-crypto
 
       - name: Verify 0x40 CLI
         working-directory: ./cli
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
-          go build -trimpath -o /tmp/0x40 .
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40" .
 
       - name: Verify management
         working-directory: ./management
         run: |
           go vet ./...
           go test -race ./...
-          go build -trimpath ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -64,7 +73,8 @@ jobs:
         working-directory: ./frontend/vite-project
         run: |
           npm ci
-          npx eslint .
+          npm audit --omit=dev --audit-level=high
+          npx eslint . --max-warnings 0
           npm test
           npx tsc -b
           npm run build
@@ -118,6 +128,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -173,6 +185,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
@@ -190,23 +204,23 @@ jobs:
           VERSION="${GITHUB_REF_NAME}"
           (
             cd cli
-            CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-linux-amd64 .
-            CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-linux-arm64 .
-            CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-darwin-amd64 .
-            CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-darwin-arm64 .
-            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-windows-amd64.exe .
+            CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-linux-amd64 .
+            CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-linux-arm64 .
+            CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-darwin-amd64 .
+            CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-darwin-arm64 .
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-windows-amd64.exe .
           )
           (
             cd backend
-            CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-linux-amd64 ./cmd/migrate
-            CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-linux-arm64 ./cmd/migrate
-            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-darwin-amd64 ./cmd/migrate
-            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-darwin-arm64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-migrate-linux-amd64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-migrate-linux-arm64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-migrate-darwin-amd64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-migrate-darwin-arm64 ./cmd/migrate
           )
           (
             cd management
-            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-cloud-management-linux-amd64 .
-            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-cloud-management-linux-arm64 .
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-cloud-management-linux-amd64 .
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-cloud-management-linux-arm64 .
           )
           (
             cd dist

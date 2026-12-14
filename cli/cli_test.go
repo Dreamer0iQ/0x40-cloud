@@ -953,7 +953,7 @@ func TestPutFileAndStdinPipeWithShareAndChunked(t *testing.T) {
 	}
 
 	// 3. Chunked resumable upload (> threshold) with simulated transient 503 chunk retry.
-	largeData := bytes.Repeat([]byte("0x40-chunk-data!"), 100) // 1600 bytes
+	largeData := bytes.Repeat([]byte("0x40-chunk-data!"), 200) // 3200 bytes
 	largeFile := filepath.Join(t.TempDir(), "archive.bin")
 	if err := os.WriteFile(largeFile, largeData, 0o600); err != nil {
 		t.Fatalf("write large file: %v", err)
@@ -965,8 +965,8 @@ func TestPutFileAndStdinPipeWithShareAndChunked(t *testing.T) {
 	mock.mu.Unlock()
 
 	chunkApp, chunkOut, _ := newTestApp(srv.URL, token, nil, fixedNow)
-	chunkApp.ChunkThreshold = 1024
-	chunkApp.ChunkSize = 512
+	chunkApp.ChunkThreshold = 2048
+	chunkApp.ChunkSize = 1024
 	chunkApp.RetryBaseDelay = 1 * time.Millisecond
 
 	if err := chunkApp.Run([]string{"put", largeFile, "/archives/archive.bin"}); err != nil {
@@ -1745,7 +1745,7 @@ func TestDecryptCommandAndGetPQKey(t *testing.T) {
 		t.Fatal("saved ciphertext bytes mismatch")
 	}
 	hintOut := stdout.String()
-	for _, want := range []string{"0x40 decrypt", "--object-key " + objectKey, savedCipherPath, pub.Fingerprint()} {
+	for _, want := range []string{"0x40 decrypt", "--object-key " + posixShellQuote(objectKey), posixShellQuote(savedCipherPath), pub.Fingerprint()} {
 		if !strings.Contains(hintOut, want) {
 			t.Errorf("get without --pq-key hint missing %q:\n%s", want, hintOut)
 		}

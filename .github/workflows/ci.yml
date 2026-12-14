@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
@@ -31,17 +33,19 @@ jobs:
       - name: Vet, test (race) & build backend
         working-directory: ./backend
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
-          go build -trimpath -o /tmp/0x40-server ./cmd/server
-          go build -trimpath -tags embedspa -o /tmp/0x40-server-aio ./cmd/server
-          go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
-          GOOS=js GOARCH=wasm go build -trimpath -o /tmp/0x40-crypto.wasm ./cmd/wasm-crypto
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
+          go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
+          GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-crypto.wasm" ./cmd/wasm-crypto
 
       - name: Scan backend dependencies (govulncheck)
         working-directory: ./backend
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   cli-and-management:
     name: CLI & Management TUI (Go)
@@ -49,6 +53,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go 1.26 (latest patch)
         uses: actions/setup-go@v5
@@ -62,24 +68,26 @@ jobs:
       - name: Vet, test (race) & build 0x40 CLI
         working-directory: ./cli
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
-          go build -trimpath -o /tmp/0x40 .
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40" .
 
       - name: Scan CLI dependencies (govulncheck)
         working-directory: ./cli
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Vet, test (race) & build management TUI
         working-directory: ./management
         run: |
           go vet ./...
           go test -race ./...
-          go build -trimpath ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
 
       - name: Scan management dependencies (govulncheck)
         working-directory: ./management
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   frontend:
     name: Frontend (React / TypeScript)
@@ -87,6 +95,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -100,7 +110,7 @@ jobs:
         run: |
           npm ci
           npm audit --omit=dev --audit-level=high
-          npx eslint .
+          npx eslint . --max-warnings 0
           npm test
           npx tsc -b
           npm run build
@@ -111,6 +121,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Validate shell scripts & Docker Compose
         env:

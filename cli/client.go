@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -26,6 +28,9 @@ import (
 const (
 	ChunkUploadThreshold int64         = 5 * 1024 * 1024 // 5 MiB: files > 5 MiB use resumable chunked upload
 	DefaultChunkSize     int64         = 5 * 1024 * 1024 // 5 MiB chunks
+	minServerChunkSize   int64         = 1024            // 1 KiB lower bound for server-reported ChunkSize
+	maxServerChunkSize   int64         = 64 << 20        // 64 MiB upper bound for server-reported ChunkSize
+	maxJSONResponseBytes int64         = 32 << 20        // 32 MiB cap for JSON API responses
 	MaxChunkRetries                    = 3
 	MaxHTTPRetries                     = 3
 	MaxRetryBackoff                    = 30 * time.Second
@@ -33,6 +38,8 @@ const (
 	UploadSessionMaxAge                = 24 * time.Hour
 	ZeroUUID                           = "00000000-0000-0000-0000-000000000000"
 )
+
+var errRedirectBlocked = errors.New("redirect blocked by security policy")
 
 // ProgressFunc receives cumulative bytes transferred and total expected bytes (-1 if unknown).
 type ProgressFunc func(transferred, total int64)
@@ -46,8 +53,9 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	if e.Message != "" {
-		return fmt.Sprintf("API error (%d): %s", e.StatusCode, e.Message)
+	msg := sanitizeTerminalString(e.Message)
+	if msg != "" {
+		return fmt.Sprintf("API error (%d): %s", e.StatusCode, msg)
 	}
 	return fmt.Sprintf("API error (%d): %s", e.StatusCode, http.StatusText(e.StatusCode))
 }
@@ -59,6 +67,9 @@ func isAPIStatus(err error, status int) bool {
 
 func isRetryableError(err error) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, errRedirectBlocked) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var apiErr *APIError
@@ -300,7 +311,40 @@ type Client struct {
 	StatCachePath    string
 }
 
-// DefaultHTTPClient returns an http.Client suitable for streaming large uploads/downloads.
+func canonicalHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func strictAPIRedirectCheck(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("%w: stopped after 10 redirects", errRedirectBlocked)
+	}
+	if len(via) == 0 || via[0] == nil || via[0].URL == nil || req == nil || req.URL == nil {
+		return fmt.Errorf("%w: missing redirect URL", errRedirectBlocked)
+	}
+	orig := via[0].URL
+	next := req.URL
+	if !strings.EqualFold(orig.Scheme, next.Scheme) {
+		return fmt.Errorf("%w: refusing scheme change (%s -> %s)", errRedirectBlocked, orig.Scheme, next.Scheme)
+	}
+	if canonicalHostPort(orig) != canonicalHostPort(next) {
+		return fmt.Errorf("%w: refusing cross-origin redirect (%s -> %s)", errRedirectBlocked, orig.Host, next.Host)
+	}
+	return nil
+}
+
+// DefaultHTTPClient returns an http.Client suitable for streaming large uploads/downloads
+// with strict redirect enforcement to prevent Bearer token leakage across scheme or origin changes.
 func DefaultHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -315,12 +359,15 @@ func DefaultHTTPClient() *http.Client {
 		ExpectContinueTimeout: 2 * time.Second,
 		ResponseHeaderTimeout: 2 * time.Minute,
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: strictAPIRedirectCheck,
+	}
 }
 
 // NewClient constructs a validated 0x40 API client.
 func NewClient(baseURL, token string, httpClient *http.Client) (*Client, error) {
-	normURL, err := NormalizeServerURL(baseURL)
+	normURL, err := normalizeServerURL(baseURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -330,6 +377,19 @@ func NewClient(baseURL, token string, httpClient *http.Client) (*Client, error) 
 	}
 	if httpClient == nil {
 		httpClient = DefaultHTTPClient()
+	} else {
+		copied := *httpClient
+		origCheck := copied.CheckRedirect
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := strictAPIRedirectCheck(req, via); err != nil {
+				return err
+			}
+			if origCheck != nil {
+				return origCheck(req, via)
+			}
+			return nil
+		}
+		httpClient = &copied
 	}
 	return &Client{
 		BaseURL:        normURL,
@@ -414,8 +474,15 @@ func (c *Client) retryDelay(attempt int, retryAfter time.Duration, hasRetryAfter
 }
 
 func (c *Client) newRequest(method, apiPath string, body io.Reader) (*http.Request, error) {
+	return c.newRequestWithContext(context.Background(), method, apiPath, body)
+}
+
+func (c *Client) newRequestWithContext(ctx context.Context, method, apiPath string, body io.Reader) (*http.Request, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fullURL := c.BaseURL + apiPath
-	req, err := http.NewRequest(method, fullURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -424,6 +491,39 @@ func (c *Client) newRequest(method, apiPath string, body io.Reader) (*http.Reque
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
 	return req, nil
+}
+
+func decodeBoundedJSON(r io.Reader, limit int64, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("JSON response exceeds safety limit of %d bytes", limit)
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func validateUploadStatus(status *UploadStatusResponse, totalSize int64) error {
+	if status == nil {
+		return errors.New("server returned nil chunked upload session")
+	}
+	if err := validateAPIPathID("upload_id", status.UploadID); err != nil {
+		return fmt.Errorf("server returned invalid chunked upload session: %w", err)
+	}
+	if status.ChunkSize < minServerChunkSize || status.ChunkSize > maxServerChunkSize {
+		return fmt.Errorf("server returned out-of-bounds chunk_size %d (allowed %d..%d)", status.ChunkSize, minServerChunkSize, maxServerChunkSize)
+	}
+	var wantChunks int64
+	if totalSize == 0 {
+		wantChunks = 1
+	} else {
+		wantChunks = (totalSize + status.ChunkSize - 1) / status.ChunkSize
+	}
+	if status.TotalChunks <= 0 || int64(status.TotalChunks) != wantChunks {
+		return fmt.Errorf("server returned invalid total_chunks %d for size %d and chunk_size %d (expected %d)", status.TotalChunks, totalSize, status.ChunkSize, wantChunks)
+	}
+	return nil
 }
 
 func parseAPIError(resp *http.Response) error {
@@ -464,6 +564,13 @@ func parseAPIErrorAt(resp *http.Response, now time.Time) error {
 }
 
 func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
+	return c.doJSONContext(context.Background(), method, apiPath, reqBody, dst)
+}
+
+func (c *Client) doJSONContext(ctx context.Context, method, apiPath string, reqBody any, dst any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var encoded []byte
 	if reqBody != nil {
 		var err error
@@ -479,7 +586,13 @@ func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
 
 	for attempt := 0; attempt <= MaxHTTPRetries; attempt++ {
 		if attempt > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 		lastRetryAfter = 0
 		hasRetryAfter = false
@@ -489,7 +602,7 @@ func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
 			bodyReader = bytes.NewReader(encoded)
 		}
 
-		req, err := c.newRequest(method, apiPath, bodyReader)
+		req, err := c.newRequestWithContext(ctx, method, apiPath, bodyReader)
 		if err != nil {
 			return err
 		}
@@ -501,6 +614,9 @@ func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("request %s %s failed: %w", method, apiPath, err)
+			if !isRetryableError(err) {
+				return lastErr
+			}
 			if method == http.MethodGet || method == http.MethodHead || method == http.MethodPut || method == http.MethodDelete {
 				continue
 			}
@@ -509,14 +625,14 @@ func (c *Client) doJSON(method, apiPath string, reqBody any, dst any) error {
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if dst != nil {
-				decErr := json.NewDecoder(resp.Body).Decode(dst)
+				decErr := decodeBoundedJSON(resp.Body, maxJSONResponseBytes, dst)
 				_ = resp.Body.Close()
 				if decErr != nil {
 					return fmt.Errorf("failed to decode JSON response from %s %s: %w", method, apiPath, decErr)
 				}
 				return nil
 			}
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONResponseBytes))
 			_ = resp.Body.Close()
 			return nil
 		}
@@ -739,6 +855,9 @@ func deleteUploadSession(storePath, key string, now time.Time) {
 // GetUploadStatus calls GET /api/files/uploads/:upload_id/status to discover
 // which chunks have already been persisted on the server.
 func (c *Client) GetUploadStatus(uploadID string) (*UploadStatusResponse, error) {
+	if err := validateAPIPathID("upload_id", uploadID); err != nil {
+		return nil, err
+	}
 	statusPath := fmt.Sprintf("/api/files/uploads/%s/status", url.PathEscape(uploadID))
 	var status UploadStatusResponse
 	if err := c.doJSON(http.MethodGet, statusPath, nil, &status); err != nil {
@@ -777,6 +896,14 @@ func (c *Client) UploadFileWithOptions(file *os.File, filename, virtualPath stri
 // UploadFileDirect streams a multipart upload to POST /api/files/upload (used for files <= 5 MiB).
 // If r implements io.ReadSeeker, transient 429/503 responses are retried with Retry-After support.
 func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, error) {
+	return c.UploadFileDirectContext(context.Background(), filename, virtualPath, r, size, progress)
+}
+
+// UploadFileDirectContext streams a multipart upload to POST /api/files/upload with context cancellation.
+func (c *Client) UploadFileDirectContext(ctx context.Context, filename, virtualPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanName, err := sanitizeFilename(filename)
 	if err != nil {
 		return nil, err
@@ -809,7 +936,13 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if _, sErr := rs.Seek(startOffset, io.SeekStart); sErr != nil {
 				return nil, fmt.Errorf("failed to rewind upload stream for retry: %w", sErr)
 			}
@@ -817,12 +950,12 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 		lastRetryAfter = 0
 		hasRetryAfter = false
 
-		item, retryAfter, gotRetryAfter, retryable, upErr := c.uploadFileDirectOnce(cleanName, cleanPath, r, size, progress)
+		item, retryAfter, gotRetryAfter, retryable, upErr := c.uploadFileDirectOnce(ctx, cleanName, cleanPath, r, size, progress)
 		if upErr == nil {
 			return item, nil
 		}
 		lastErr = upErr
-		if seekable && retryable && attempt+1 < maxAttempts {
+		if seekable && retryable && isRetryableError(upErr) && attempt+1 < maxAttempts {
 			lastRetryAfter = retryAfter
 			hasRetryAfter = gotRetryAfter
 			continue
@@ -832,7 +965,7 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 	return nil, lastErr
 }
 
-func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, time.Duration, bool, bool, error) {
+func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, time.Duration, bool, bool, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
@@ -872,7 +1005,7 @@ func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, 
 		}
 	}()
 
-	req, err := c.newRequest(http.MethodPost, "/api/files/upload", pr)
+	req, err := c.newRequestWithContext(ctx, http.MethodPost, "/api/files/upload", pr)
 	if err != nil {
 		_ = pr.Close()
 		<-writeErrCh
@@ -888,7 +1021,7 @@ func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, 
 		if wErr != nil {
 			return nil, 0, false, false, fmt.Errorf("direct upload failed: %w", wErr)
 		}
-		return nil, 0, false, true, fmt.Errorf("direct upload request failed: %w", err)
+		return nil, 0, false, isRetryableError(err), fmt.Errorf("direct upload request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -910,7 +1043,7 @@ func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, 
 	}
 
 	var uploaded FileItem
-	if err := json.NewDecoder(resp.Body).Decode(&uploaded); err != nil {
+	if err := decodeBoundedJSON(resp.Body, maxJSONResponseBytes, &uploaded); err != nil {
 		return nil, 0, false, false, fmt.Errorf("failed to decode upload response: %w", err)
 	}
 	if progress != nil && size >= 0 {
@@ -926,6 +1059,15 @@ func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, 
 // stream ChunkSize (default 5 MiB) chunks via the resumable chunked upload API
 // (supporting pre-upload SHA-256 deduplication) and delete the temp file on exit.
 func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progress ProgressFunc) (*UploadResult, error) {
+	return c.UploadStreamContext(context.Background(), filename, virtualPath, r, progress)
+}
+
+// UploadStreamContext behaves like UploadStream while honoring ctx cancellation
+// (e.g. SIGINT/SIGTERM) so temporary spool files are always cleaned up cleanly.
+func (c *Client) UploadStreamContext(ctx context.Context, filename, virtualPath string, r io.Reader, progress ProgressFunc) (*UploadResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanName, err := sanitizeFilename(filename)
 	if err != nil {
 		return nil, err
@@ -939,11 +1081,16 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 	threshold := c.chunkThreshold()
 	chunkSize := c.chunkSize()
 
+	srcReader := &ctxReader{ctx: ctx, r: r}
+
 	// Probe up to threshold + 1 byte in memory: streams <= threshold never touch disk.
 	firstBuf := make([]byte, threshold+1)
-	n, readErr := io.ReadFull(r, firstBuf)
+	n, readErr := io.ReadFull(srcReader, firstBuf)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if int64(n) <= threshold && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
-		item, err := c.UploadFileDirect(cleanName, cleanPath, bytes.NewReader(firstBuf[:n]), int64(n), progress)
+		item, err := c.UploadFileDirectContext(ctx, cleanName, cleanPath, bytes.NewReader(firstBuf[:n]), int64(n), progress)
 		if err != nil {
 			return nil, err
 		}
@@ -966,11 +1113,28 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 		return nil, fmt.Errorf("failed to create stdin spool file: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer func() {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-	}()
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	var cleanupOnce sync.Once
+	cleanupSpool := func() {
+		cleanupOnce.Do(func() {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		})
+	}
+	defer cleanupSpool()
+
+	watchDone := make(chan struct{})
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				cleanupSpool()
+			case <-watchDone:
+			}
+		}()
+	}
+	defer close(watchDone)
+
+	if err := tmpFile.Chmod(0o600); err != nil {
 		return nil, fmt.Errorf("failed to secure stdin spool file: %w", err)
 	}
 
@@ -984,11 +1148,17 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 
 	if readErr == nil {
 		copyBuf := make([]byte, 32*1024)
-		copied, copyErr := io.CopyBuffer(io.MultiWriter(tmpFile, hasher), r, copyBuf)
+		copied, copyErr := io.CopyBuffer(io.MultiWriter(tmpFile, hasher), srcReader, copyBuf)
 		if copyErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("failed to spool input stream: %w", copyErr)
 		}
 		totalBytes += copied
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
 	initReq := InitUploadRequest{
@@ -1001,7 +1171,7 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 	}
 
 	var status UploadStatusResponse
-	if err := c.doJSON(http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
+	if err := c.doJSONContext(ctx, http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
 		return nil, fmt.Errorf("failed to initialize chunked stdin upload: %w", err)
 	}
 	if status.Deduplicated && status.File != nil {
@@ -1014,8 +1184,8 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 			Deduplicated: true,
 		}, nil
 	}
-	if status.UploadID == "" || status.TotalChunks <= 0 || status.ChunkSize <= 0 {
-		return nil, errors.New("server returned invalid chunked upload session")
+	if err := validateUploadStatus(&status, totalBytes); err != nil {
+		return nil, err
 	}
 
 	uploadedSet := make(map[int]bool, len(status.UploadedChunks))
@@ -1027,6 +1197,10 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 	chunkBuf := make([]byte, status.ChunkSize)
 	var uploadedBytes int64
 	for i := 0; i < status.TotalChunks; i++ {
+		if ctx.Err() != nil {
+			c.cancelUploadBestEffort(status.UploadID)
+			return nil, ctx.Err()
+		}
 		offset := int64(i) * status.ChunkSize
 		chunkLen := status.ChunkSize
 		if offset+chunkLen > totalBytes {
@@ -1050,7 +1224,7 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 			}
 		}
 
-		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, uploadedBytes, totalBytes, progress); err != nil {
+		if err := c.uploadChunkWithRetryContext(ctx, status.UploadID, i, chunkData, uploadedBytes, totalBytes, progress); err != nil {
 			c.cancelUploadBestEffort(status.UploadID)
 			return nil, fmt.Errorf("failed to upload stdin chunk %d/%d: %w", i+1, status.TotalChunks, err)
 		}
@@ -1059,7 +1233,7 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 
 	var completed FileItem
 	completePath := fmt.Sprintf("/api/files/uploads/%s/complete", url.PathEscape(status.UploadID))
-	if err := c.doJSON(http.MethodPost, completePath, nil, &completed); err != nil {
+	if err := c.doJSONContext(ctx, http.MethodPost, completePath, nil, &completed); err != nil {
 		return nil, fmt.Errorf("failed to complete chunked stdin upload: %w", err)
 	}
 	if progress != nil {
@@ -1143,7 +1317,7 @@ func (c *Client) UploadFileChunkedWithOptions(filename, virtualPath string, file
 		sessions := loadUploadSessions(uploadsPath, c.now())
 		if saved, ok := sessions[sessionKey]; ok && saved.UploadID != "" {
 			st, stErr := c.GetUploadStatus(saved.UploadID)
-			if stErr == nil && st != nil && st.UploadID != "" && st.TotalChunks > 0 && st.ChunkSize > 0 {
+			if stErr == nil && validateUploadStatus(st, size) == nil {
 				status = *st
 				resumed = true
 				resumedChunks = len(st.UploadedChunks)
@@ -1192,8 +1366,8 @@ func (c *Client) UploadFileChunkedWithOptions(filename, virtualPath string, file
 			}, nil
 		}
 
-		if status.UploadID == "" || status.TotalChunks <= 0 || status.ChunkSize <= 0 {
-			return nil, errors.New("server returned invalid chunked upload session")
+		if err := validateUploadStatus(&status, size); err != nil {
+			return nil, err
 		}
 
 		if sessionKey != "" {
@@ -1322,6 +1496,16 @@ func computeFileSHA256WithCache(file *os.File, absPath string, size, modTimeNS i
 }
 
 func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, baseOffset, totalSize int64, progress ProgressFunc) error {
+	return c.uploadChunkWithRetryContext(context.Background(), uploadID, index, data, baseOffset, totalSize, progress)
+}
+
+func (c *Client) uploadChunkWithRetryContext(ctx context.Context, uploadID string, index int, data []byte, baseOffset, totalSize int64, progress ProgressFunc) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateAPIPathID("upload_id", uploadID); err != nil {
+		return err
+	}
 	chunkPath := fmt.Sprintf("/api/files/uploads/%s/chunks/%d", url.PathEscape(uploadID), index)
 	var lastErr error
 	var lastRetryAfter time.Duration
@@ -1329,7 +1513,13 @@ func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, b
 
 	for attempt := 0; attempt <= MaxChunkRetries; attempt++ {
 		if attempt > 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			c.sleep(c.retryDelay(attempt, lastRetryAfter, hasRetryAfter))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 		}
 		lastRetryAfter = 0
 		hasRetryAfter = false
@@ -1344,7 +1534,7 @@ func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, b
 			}
 		}
 
-		req, err := c.newRequest(http.MethodPut, chunkPath, body)
+		req, err := c.newRequestWithContext(ctx, http.MethodPut, chunkPath, body)
 		if err != nil {
 			return err
 		}
@@ -1362,7 +1552,7 @@ func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, b
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			_, _ = io.Copy(io.Discard, resp.Body)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxJSONResponseBytes))
 			_ = resp.Body.Close()
 			return nil
 		}
@@ -1385,6 +1575,9 @@ func (c *Client) uploadChunkWithRetry(uploadID string, index int, data []byte, b
 }
 
 func (c *Client) cancelUploadBestEffort(uploadID string) {
+	if err := validateAPIPathID("upload_id", uploadID); err != nil {
+		return
+	}
 	cancelPath := fmt.Sprintf("/api/files/uploads/%s", url.PathEscape(uploadID))
 	_ = c.doJSON(http.MethodDelete, cancelPath, nil, nil)
 }
@@ -1419,6 +1612,9 @@ func detectMimeTypeFromSample(sample []byte, filename string) string {
 // OpenDownloadStream opens GET /api/files/:id/download and returns the body stream
 // together with Content-Disposition filename, Content-Length, and v2.3.0 E2EE headers.
 func (c *Client) OpenDownloadStream(fileID string) (*DownloadStream, error) {
+	if err := validateAPIPathID("file_id", fileID); err != nil {
+		return nil, err
+	}
 	dlPath := fmt.Sprintf("/api/files/%s/download", url.PathEscape(fileID))
 
 	var lastErr error
@@ -1440,6 +1636,9 @@ func (c *Client) OpenDownloadStream(fileID string) (*DownloadStream, error) {
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("download request failed: %w", err)
+			if !isRetryableError(err) {
+				return nil, lastErr
+			}
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -1505,6 +1704,9 @@ func (c *Client) DownloadFile(fileID string, dst io.Writer) error {
 
 // DeleteFile calls DELETE /api/files/:id.
 func (c *Client) DeleteFile(fileID string) error {
+	if err := validateAPIPathID("file_id", fileID); err != nil {
+		return err
+	}
 	delPath := fmt.Sprintf("/api/files/%s", url.PathEscape(fileID))
 	return c.doJSON(http.MethodDelete, delPath, nil, nil)
 }
@@ -1525,6 +1727,9 @@ func (c *Client) DeleteFolder(remotePath string) error {
 
 // CreateShare calls POST /api/files/:id/share.
 func (c *Client) CreateShare(fileID string, req CreateShareRequest) (*SharedFile, error) {
+	if err := validateAPIPathID("file_id", fileID); err != nil {
+		return nil, err
+	}
 	sharePath := fmt.Sprintf("/api/files/%s/share", url.PathEscape(fileID))
 	var share SharedFile
 	if err := c.doJSON(http.MethodPost, sharePath, req, &share); err != nil {
@@ -1544,6 +1749,9 @@ func (c *Client) CreateFolderShare(req CreateFolderShareRequest) (*SharedFile, e
 
 // ListFileVersions calls GET /api/files/:id/versions and returns historical CoW versions.
 func (c *Client) ListFileVersions(fileID string) (*FileVersionsResponse, error) {
+	if err := validateAPIPathID("file_id", fileID); err != nil {
+		return nil, err
+	}
 	verPath := fmt.Sprintf("/api/files/%s/versions", url.PathEscape(fileID))
 	var resp FileVersionsResponse
 	if err := c.doJSON(http.MethodGet, verPath, nil, &resp); err != nil {
@@ -1557,6 +1765,12 @@ func (c *Client) ListFileVersions(fileID string) (*FileVersionsResponse, error) 
 
 // RestoreFileVersion calls POST /api/files/:id/versions/:version_id/restore and returns the restored file.
 func (c *Client) RestoreFileVersion(fileID, versionID string) (*FileItem, error) {
+	if err := validateAPIPathID("file_id", fileID); err != nil {
+		return nil, err
+	}
+	if err := validateAPIPathID("version_id", versionID); err != nil {
+		return nil, err
+	}
 	restorePath := fmt.Sprintf("/api/files/%s/versions/%s/restore", url.PathEscape(fileID), url.PathEscape(versionID))
 	var restored FileItem
 	if err := c.doJSON(http.MethodPost, restorePath, nil, &restored); err != nil {

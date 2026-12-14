@@ -14,7 +14,7 @@ RUN go mod download
 COPY . .
 
 # Build statically linked binary
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o management .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o management .
 
 FROM alpine:3.21
 
@@ -23,6 +23,9 @@ WORKDIR /app
 # Install docker CLI, compose plugin, and CA certificates
 RUN apk add --no-cache docker-cli docker-cli-compose ca-certificates
 
-COPY --from=builder /app/management .
+COPY --from=builder /app/management /app/management
+RUN chown root:root /app /app/management \
+    && chmod 0755 /app \
+    && chmod 0555 /app/management
 
-CMD ["./management"]
+CMD ["/app/management"]

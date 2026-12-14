@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -53,10 +54,20 @@ func init() {
 	dummyArgon2Hash = hash
 }
 
-func deriveArgon2id(password, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) []byte {
-	argon2Sem <- struct{}{}
-	defer func() { <-argon2Sem }()
-	return argon2.IDKey(password, salt, timeCost, memoryKiB, threads, keyLen)
+func deriveArgon2idContext(ctx context.Context, password, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case argon2Sem <- struct{}{}:
+		defer func() { <-argon2Sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return argon2.IDKey(password, salt, timeCost, memoryKiB, threads, keyLen), nil
 }
 
 // HashPassword hashes password with Argon2id (RFC 9106) and returns a standard PHC string:
@@ -71,7 +82,10 @@ func HashPassword(password string) (string, error) {
 		return "", fmt.Errorf("crypto: generate argon2 salt: %w", err)
 	}
 
-	dk := deriveArgon2id([]byte(password), salt, Argon2Time, Argon2MemoryKiB, Argon2Threads, Argon2KeyLen)
+	dk, err := deriveArgon2idContext(context.Background(), []byte(password), salt, Argon2Time, Argon2MemoryKiB, Argon2Threads, Argon2KeyLen)
+	if err != nil {
+		return "", err
+	}
 	defer clear(dk)
 
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
@@ -92,16 +106,27 @@ func HashPassword(password string) (string, error) {
 // ($2a$/$2b$/$2y$). When valid, needsRehash is true if the stored hash uses legacy bcrypt
 // or weaker Argon2id parameters so callers can transparently upgrade it in place.
 func VerifyPassword(encodedHash, password string) (ok bool, needsRehash bool, err error) {
+	return VerifyPasswordContext(context.Background(), encodedHash, password)
+}
+
+// VerifyPasswordContext checks password against encodedHash while honoring ctx.Done()
+// if all concurrent Argon2id derivation slots are busy.
+func VerifyPasswordContext(ctx context.Context, encodedHash, password string) (ok bool, needsRehash bool, err error) {
 	if len(password) > MaxPasswordBytes {
 		return false, false, nil
 	}
 
 	switch {
 	case strings.HasPrefix(encodedHash, "$argon2id$"):
-		return verifyArgon2id(encodedHash, password)
+		return verifyArgon2idContext(ctx, encodedHash, password)
 	case strings.HasPrefix(encodedHash, "$2a$"),
 		strings.HasPrefix(encodedHash, "$2b$"),
 		strings.HasPrefix(encodedHash, "$2y$"):
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, false, err
+			}
+		}
 		if cmpErr := bcrypt.CompareHashAndPassword([]byte(encodedHash), []byte(password)); cmpErr != nil {
 			if errors.Is(cmpErr, bcrypt.ErrMismatchedHashAndPassword) {
 				return false, false, nil
@@ -116,14 +141,21 @@ func VerifyPassword(encodedHash, password string) (ok bool, needsRehash bool, er
 
 // DummyVerifyPassword runs a full Argon2id verification against a precomputed hash
 // to equalize login response timing when a submitted account does not exist.
+// Matches VerifyPassword by returning immediately when len(password) > MaxPasswordBytes.
 func DummyVerifyPassword(password string) {
-	if len(password) > MaxPasswordBytes {
-		password = password[:MaxPasswordBytes]
-	}
-	_, _, _ = verifyArgon2id(dummyArgon2Hash, password)
+	_ = DummyVerifyPasswordContext(context.Background(), password)
 }
 
-func verifyArgon2id(encodedHash, password string) (bool, bool, error) {
+// DummyVerifyPasswordContext is the context-aware counterpart to DummyVerifyPassword.
+func DummyVerifyPasswordContext(ctx context.Context, password string) error {
+	if len(password) > MaxPasswordBytes {
+		return nil
+	}
+	_, _, err := verifyArgon2idContext(ctx, dummyArgon2Hash, password)
+	return err
+}
+
+func verifyArgon2idContext(ctx context.Context, encodedHash, password string) (bool, bool, error) {
 	parts := strings.Split(encodedHash, "$")
 	// Expected: ["", "argon2id", "v=19", "m=...,t=...,p=...", "<salt>", "<hash>"]
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
@@ -186,7 +218,10 @@ func verifyArgon2id(encodedHash, password string) (bool, bool, error) {
 		return false, false, ErrInvalidHash
 	}
 
-	derived := deriveArgon2id([]byte(password), salt, timeCost, memoryKiB, threads, uint32(len(expectedKey)))
+	derived, err := deriveArgon2idContext(ctx, []byte(password), salt, timeCost, memoryKiB, threads, uint32(len(expectedKey)))
+	if err != nil {
+		return false, false, err
+	}
 	defer clear(derived)
 
 	if subtle.ConstantTimeCompare(derived, expectedKey) != 1 {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -16,9 +17,55 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"golang.org/x/term"
 )
+
+func readSecretFromInput(r io.Reader, br *bufio.Reader, promptOut io.Writer, prompt string) (string, error) {
+	if f, ok := r.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		if prompt != "" && promptOut != nil {
+			fmt.Fprint(promptOut, prompt)
+		}
+		raw, err := term.ReadPassword(int(f.Fd()))
+		if promptOut != nil {
+			fmt.Fprintln(promptOut)
+		}
+		defer clear(raw)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(raw), "\r\n"), nil
+	}
+	if prompt != "" && promptOut != nil {
+		fmt.Fprint(promptOut, prompt)
+	}
+	if br == nil {
+		br = bufio.NewReader(r)
+	}
+	line, err := br.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func readPasswordStdin(r io.Reader, promptOut io.Writer) (string, error) {
+	prompt := ""
+	if f, ok := r.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		prompt = "Share password: "
+	}
+	pw, err := readSecretFromInput(r, nil, promptOut, prompt)
+	if err != nil {
+		return "", fmt.Errorf("failed to read password from stdin: %w", err)
+	}
+	if pw == "" {
+		return "", errors.New("password read from stdin is empty")
+	}
+	return pw, nil
+}
 
 var errNoClipboardTool = errors.New("no clipboard utility found")
 
@@ -192,15 +239,14 @@ func (a *App) cmdLogin(args []string) error {
 		serverURL = strings.TrimSpace(line)
 	}
 	if token == "" {
-		fmt.Fprint(a.Stderr, "Personal Access Token (0x40_pat_...): ")
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		secret, err := readSecretFromInput(a.Stdin, reader, a.Stderr, "Personal Access Token (0x40_pat_...): ")
+		if err != nil {
 			return fmt.Errorf("failed to read token: %w", err)
 		}
-		token = strings.TrimSpace(line)
+		token = strings.TrimSpace(secret)
 	}
 
-	normURL, err := NormalizeServerURL(serverURL)
+	normURL, err := normalizeServerURL(serverURL, a.Stderr)
 	if err != nil {
 		return err
 	}
@@ -240,8 +286,9 @@ func (a *App) cmdLogin(args []string) error {
 		})
 	}
 
-	fmt.Fprintf(a.Stdout, "Logged in as %s (%s) [role: %s]\n", user.Username, user.Email, user.Role)
-	fmt.Fprintf(a.Stdout, "Config saved to %s\n", cfgPath)
+	fmt.Fprintf(a.Stdout, "Logged in as %s (%s) [role: %s]\n",
+		sanitizeTerminalString(user.Username), sanitizeTerminalString(user.Email), sanitizeTerminalString(user.Role))
+	fmt.Fprintf(a.Stdout, "Config saved to %s\n", sanitizeTerminalString(cfgPath))
 	return nil
 }
 
@@ -282,10 +329,10 @@ func (a *App) cmdWhoami(args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintf(tw, "Server:\t%s\n", cfg.URL)
-	fmt.Fprintf(tw, "User:\t%s\n", user.Username)
-	fmt.Fprintf(tw, "Email:\t%s\n", user.Email)
-	fmt.Fprintf(tw, "Role:\t%s\n", user.Role)
+	fmt.Fprintf(tw, "Server:\t%s\n", sanitizeTerminalString(cfg.URL))
+	fmt.Fprintf(tw, "User:\t%s\n", sanitizeTerminalString(user.Username))
+	fmt.Fprintf(tw, "Email:\t%s\n", sanitizeTerminalString(user.Email))
+	fmt.Fprintf(tw, "Role:\t%s\n", sanitizeTerminalString(user.Role))
 
 	if statsErr == nil && stats != nil {
 		used := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
@@ -305,7 +352,7 @@ func (a *App) cmdWhoami(args []string) error {
 		if backend == "" {
 			backend = "unknown"
 		}
-		fmt.Fprintf(tw, "Backend:\t%s\n", backend)
+		fmt.Fprintf(tw, "Backend:\t%s\n", sanitizeTerminalString(backend))
 	} else if statsErr != nil {
 		fmt.Fprintf(tw, "Storage:\tunavailable (%v)\n", statsErr)
 	}
@@ -367,7 +414,7 @@ func (a *App) cmdLs(args []string) error {
 	for _, item := range items {
 		kind := "FILE"
 		sizeStr := humanBytes(item.Size)
-		name := item.OriginalName
+		name := sanitizeTerminalString(item.OriginalName)
 		if item.IsDir() {
 			kind = "DIR"
 			sizeStr = "-"
@@ -385,7 +432,7 @@ func (a *App) cmdLs(args []string) error {
 			modStr = modTime.UTC().Format("2006-01-02 15:04")
 		}
 
-		idStr := item.ID
+		idStr := sanitizeTerminalString(item.ID)
 		if idStr == "" || idStr == ZeroUUID {
 			idStr = "-"
 		}
@@ -449,29 +496,46 @@ func (a *App) cmdPut(args []string) error {
 	burnFlag := fs.Bool("burn", false, "Burn share link after first download")
 	limitFlag := fs.Int("limit", 0, "Share download limit")
 	passwordFlag := fs.String("password", "", "Share link password")
+	passwordStdinFlag := fs.Bool("password-stdin", false, "Read share link password from stdin (requires --share)")
 	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: 0x40 put <local-file | -> [remote-path] [--name <filename>] [--share] [--copy] [--ttl 24h] [--burn] [--limit N] [--password <pw>] [--json]")
+		return errors.New("usage: 0x40 put <local-file | -> [remote-path] [--name <filename>] [--share] [--copy] [--ttl 24h] [--burn] [--limit N] [--password <pw> | --password-stdin] [--json]")
 	}
 
-	if !*shareFlag && (*ttlFlag != "" || *burnFlag || *limitFlag != 0 || *passwordFlag != "" || *copyFlag) {
-		return errors.New("--ttl, --burn, --limit, --password, and --copy require --share")
+	if !*shareFlag && (*ttlFlag != "" || *burnFlag || *limitFlag != 0 || *passwordFlag != "" || *passwordStdinFlag || *copyFlag) {
+		return errors.New("--ttl, --burn, --limit, --password, --password-stdin, and --copy require --share")
+	}
+	if *passwordFlag != "" && *passwordStdinFlag {
+		return errors.New("--password and --password-stdin cannot be used together")
+	}
+
+	localSource := fs.Arg(0)
+	if localSource == "-" && *passwordStdinFlag {
+		return errors.New("--password-stdin cannot be used when uploading file content from stdin ('-')")
+	}
+
+	sharePassword := *passwordFlag
+	if *passwordStdinFlag {
+		pw, err := readPasswordStdin(a.Stdin, a.Stderr)
+		if err != nil {
+			return err
+		}
+		sharePassword = pw
 	}
 
 	var shareReq CreateShareRequest
 	if *shareFlag {
 		var err error
-		shareReq, err = buildShareRequest(*ttlFlag, *limitFlag, *burnFlag, *passwordFlag, a.now())
+		shareReq, err = buildShareRequest(*ttlFlag, *limitFlag, *burnFlag, sharePassword, a.now())
 		if err != nil {
 			return err
 		}
 	}
 
-	localSource := fs.Arg(0)
 	remoteArg := ""
 	if fs.NArg() == 2 {
 		remoteArg = fs.Arg(1)
@@ -487,10 +551,17 @@ func (a *App) cmdPut(args []string) error {
 		return err
 	}
 
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	var res *UploadResult
 	if localSource == "-" {
 		// Streams <= 5 MiB stay in memory; larger streams spool via a 0600 temp file to maintain O(1) RAM.
-		res, err = client.UploadStream(filename, virtualDir, a.Stdin, nil)
+		res, err = client.UploadStreamContext(ctx, filename, virtualDir, a.Stdin, nil)
 		if err != nil {
 			return err
 		}
@@ -533,7 +604,7 @@ func (a *App) cmdPut(args []string) error {
 	if *shareFlag {
 		share, shareErr := client.CreateShare(uploaded.ID, shareReq)
 		if shareErr != nil {
-			return fmt.Errorf("file uploaded (id=%s), but failed to create share link: %w", uploaded.ID, shareErr)
+			return fmt.Errorf("file uploaded (id=%s), but failed to create share link: %w", sanitizeTerminalString(uploaded.ID), shareErr)
 		}
 		shareURL := fmt.Sprintf("%s/share/%s", client.BaseURL, share.Token)
 		copied := false
@@ -552,7 +623,7 @@ func (a *App) cmdPut(args []string) error {
 				"copied":         copied,
 			})
 		}
-		fmt.Fprintf(a.Stdout, "%s\n", shareURL)
+		fmt.Fprintf(a.Stdout, "%s\n", sanitizeTerminalString(shareURL))
 		return nil
 	}
 
@@ -566,13 +637,15 @@ func (a *App) cmdPut(args []string) error {
 		})
 	}
 
+	safeDisplayPath := sanitizeTerminalString(virtualDir + filename)
+	safeID := sanitizeTerminalString(uploaded.ID)
 	switch {
 	case res.Deduplicated:
-		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s, deduplicated — instant match)\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID)
+		fmt.Fprintf(a.Stdout, "Uploaded %s (%s, id=%s, deduplicated — instant match)\n", safeDisplayPath, humanBytes(res.Size), safeID)
 	case res.ResumedChunks > 0:
-		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s, resumed %d chunk(s))\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID, res.ResumedChunks)
+		fmt.Fprintf(a.Stdout, "Uploaded %s (%s, id=%s, resumed %d chunk(s))\n", safeDisplayPath, humanBytes(res.Size), safeID, res.ResumedChunks)
 	default:
-		fmt.Fprintf(a.Stdout, "Uploaded %s%s (%s, id=%s)\n", virtualDir, filename, humanBytes(res.Size), uploaded.ID)
+		fmt.Fprintf(a.Stdout, "Uploaded %s (%s, id=%s)\n", safeDisplayPath, humanBytes(res.Size), safeID)
 	}
 	return nil
 }
@@ -592,10 +665,11 @@ func (a *App) cmdGet(args []string) error {
 	var pqPriv *HybridPrivateKey
 	if strings.TrimSpace(*pqKeyFlag) != "" {
 		var err error
-		pqPriv, err = LoadPrivateKeyArg(*pqKeyFlag)
+		pqPriv, err = LoadPrivateKeyArgWithWarn(*pqKeyFlag, a.Stderr)
 		if err != nil {
 			return err
 		}
+		defer pqPriv.Zeroize()
 	}
 
 	target := fs.Arg(0)
@@ -639,7 +713,7 @@ func (a *App) cmdGet(args []string) error {
 			return fmt.Errorf("failed to stream file to stdout: %w", err)
 		}
 		if dl.IsE2EE {
-			fmt.Fprintf(a.Stderr, "Note: streamed raw Post-Quantum E2EE ciphertext (X-0x40-Object-Key: %s). Re-run with --pq-key or decrypt via '0x40 decrypt'.\n", dl.ObjectKey)
+			fmt.Fprintf(a.Stderr, "Note: streamed raw Post-Quantum E2EE ciphertext (X-0x40-Object-Key: %s). Re-run with --pq-key or decrypt via '0x40 decrypt'.\n", sanitizeTerminalString(dl.ObjectKey))
 		}
 		return nil
 	}
@@ -671,8 +745,15 @@ func (a *App) cmdGet(args []string) error {
 	}
 
 	safeName := filepath.Base(strings.ReplaceAll(fallbackName, "\\", "/"))
-	if safeName == "" || safeName == "." || safeName == "/" {
-		safeName = item.ID
+	if safeName == "" || safeName == "." || safeName == ".." || safeName == "/" || validateSafePathSegment(safeName) != nil {
+		if dl.IsE2EE && !decryptOnFly {
+			safeName = item.ID + ".0x40enc"
+		} else {
+			safeName = item.ID
+		}
+		if validateSafePathSegment(safeName) != nil {
+			return fmt.Errorf("server returned unsafe filename %q and invalid file ID %q", fallbackName, item.ID)
+		}
 	}
 
 	outPath := localDest
@@ -684,9 +765,29 @@ func (a *App) cmdGet(args []string) error {
 		outPath = filepath.Join(outPath, safeName)
 	}
 
-	outFile, err := os.Create(outPath)
+	outDir := filepath.Dir(outPath)
+	if outDir == "" {
+		outDir = "."
+	}
+	tmpFile, err := os.CreateTemp(outDir, ".0x40-get-*")
 	if err != nil {
-		return fmt.Errorf("failed to create %s: %w", outPath, err)
+		return fmt.Errorf("failed to create temp file in %s: %w", outDir, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTemp := func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+			tmpFile = nil
+		}
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+			tmpPath = ""
+		}
+	}
+	defer cleanupTemp()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return fmt.Errorf("failed to secure temp file for %s: %w", outPath, err)
 	}
 
 	var pb *progressBar
@@ -701,7 +802,7 @@ func (a *App) cmdGet(args []string) error {
 	}
 
 	if decryptOnFly {
-		cw := &countingWriter{w: outFile}
+		cw := &countingWriter{w: tmpFile}
 		shaHex, decErr := DecryptV2Stream(nil, pqPriv, dl.ObjectKey, reader, cw)
 		if pb != nil {
 			if decErr == nil {
@@ -709,14 +810,26 @@ func (a *App) cmdGet(args []string) error {
 			}
 			pb.Finish()
 		}
-		closeErr := outFile.Close()
 		if decErr != nil {
-			_ = os.Remove(outPath)
+			cleanupTemp()
 			return fmt.Errorf("failed to decrypt %s: %w", outPath, decErr)
 		}
-		if closeErr != nil {
-			return fmt.Errorf("failed to close %s: %w", outPath, closeErr)
+		if err := tmpFile.Sync(); err != nil {
+			cleanupTemp()
+			return fmt.Errorf("failed to sync %s: %w", outPath, err)
 		}
+		if err := tmpFile.Close(); err != nil {
+			tmpFile = nil
+			cleanupTemp()
+			return fmt.Errorf("failed to close %s: %w", outPath, err)
+		}
+		tmpFile = nil
+		if err := os.Rename(tmpPath, outPath); err != nil {
+			cleanupTemp()
+			return fmt.Errorf("failed to finalize %s: %w", outPath, err)
+		}
+		tmpPath = ""
+
 		if *jsonFlag {
 			return writeJSONOutput(a.Stdout, map[string]any{
 				"file_id":        item.ID,
@@ -729,25 +842,36 @@ func (a *App) cmdGet(args []string) error {
 				"pq_fingerprint": dl.PQFingerprint,
 			})
 		}
-		fmt.Fprintf(a.Stdout, "Downloaded & decrypted %s (%s, sha256=%s)\n", outPath, humanBytes(cw.n), shaHex)
+		fmt.Fprintf(a.Stdout, "Downloaded & decrypted %s (%s, sha256=%s)\n", sanitizeTerminalString(outPath), humanBytes(cw.n), shaHex)
 		return nil
 	}
 
-	written, copyErr := io.Copy(outFile, reader)
+	written, copyErr := io.Copy(tmpFile, reader)
 	if pb != nil {
 		if copyErr == nil {
 			pb.Update(written, dl.ContentLength)
 		}
 		pb.Finish()
 	}
-	closeErr := outFile.Close()
 	if copyErr != nil {
-		_ = os.Remove(outPath)
+		cleanupTemp()
 		return fmt.Errorf("failed to write %s: %w", outPath, copyErr)
 	}
-	if closeErr != nil {
-		return fmt.Errorf("failed to close %s: %w", outPath, closeErr)
+	if err := tmpFile.Sync(); err != nil {
+		cleanupTemp()
+		return fmt.Errorf("failed to sync %s: %w", outPath, err)
 	}
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		cleanupTemp()
+		return fmt.Errorf("failed to close %s: %w", outPath, err)
+	}
+	tmpFile = nil
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		cleanupTemp()
+		return fmt.Errorf("failed to finalize %s: %w", outPath, err)
+	}
+	tmpPath = ""
 
 	if *jsonFlag {
 		out := map[string]any{
@@ -766,18 +890,19 @@ func (a *App) cmdGet(args []string) error {
 		return writeJSONOutput(a.Stdout, out)
 	}
 
-	fmt.Fprintf(a.Stdout, "Downloaded %s (%s)\n", outPath, humanBytes(written))
+	fmt.Fprintf(a.Stdout, "Downloaded %s (%s)\n", sanitizeTerminalString(outPath), humanBytes(written))
 	if dl.IsE2EE {
 		plainOut := strings.TrimSuffix(outPath, ".0x40enc")
 		if plainOut == outPath {
 			plainOut = outPath + ".decrypted"
 		}
 		if dl.PQFingerprint != "" {
-			fmt.Fprintf(a.Stdout, "Note: file is Post-Quantum E2EE encrypted (fingerprint: %s). Decrypt locally with:\n", dl.PQFingerprint)
+			fmt.Fprintf(a.Stdout, "Note: file is Post-Quantum E2EE encrypted (fingerprint: %s). Decrypt locally with:\n", sanitizeTerminalString(dl.PQFingerprint))
 		} else {
 			fmt.Fprintf(a.Stdout, "Note: file is Post-Quantum E2EE encrypted. Decrypt locally with:\n")
 		}
-		fmt.Fprintf(a.Stdout, "  0x40 decrypt --key <0x40_pqsec_...|keyfile> --object-key %s %s %s\n", dl.ObjectKey, outPath, plainOut)
+		fmt.Fprintf(a.Stdout, "  0x40 decrypt --key <0x40_pqsec_...|keyfile> --object-key %s %s %s\n",
+			posixShellQuote(dl.ObjectKey), posixShellQuote(outPath), posixShellQuote(plainOut))
 	}
 	return nil
 }
@@ -866,6 +991,7 @@ func (a *App) cmdShare(args []string) error {
 	limitFlag := fs.Int("limit", 0, "Maximum download count")
 	burnFlag := fs.Bool("burn", false, "Burn share link after first download")
 	passwordFlag := fs.String("password", "", "Protect share link with a password")
+	passwordStdinFlag := fs.Bool("password-stdin", false, "Read share link password from stdin")
 	copyFlag := fs.Bool("copy", false, "Copy share URL to system clipboard")
 	jsonFlag := a.registerJSONFlag(fs)
 
@@ -873,10 +999,22 @@ func (a *App) cmdShare(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: 0x40 share <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw>] [--copy] [--json]")
+		return errors.New("usage: 0x40 share <remote-path-or-uuid> [--ttl 24h] [--limit N] [--burn] [--password <pw> | --password-stdin] [--copy] [--json]")
+	}
+	if *passwordFlag != "" && *passwordStdinFlag {
+		return errors.New("--password and --password-stdin cannot be used together")
 	}
 
-	shareReq, err := buildShareRequest(*ttlFlag, *limitFlag, *burnFlag, *passwordFlag, a.now())
+	sharePassword := *passwordFlag
+	if *passwordStdinFlag {
+		pw, err := readPasswordStdin(a.Stdin, a.Stderr)
+		if err != nil {
+			return err
+		}
+		sharePassword = pw
+	}
+
+	shareReq, err := buildShareRequest(*ttlFlag, *limitFlag, *burnFlag, sharePassword, a.now())
 	if err != nil {
 		return err
 	}
@@ -923,7 +1061,7 @@ func (a *App) cmdShare(args []string) error {
 		})
 	}
 
-	fmt.Fprintf(a.Stdout, "%s\n", shareURL)
+	fmt.Fprintf(a.Stdout, "%s\n", sanitizeTerminalString(shareURL))
 	return nil
 }
 
@@ -944,6 +1082,7 @@ func (a *App) cmdKeygen(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer priv.Zeroize()
 
 	pubStr := pub.Encode()
 	privStr := priv.Encode()
@@ -981,7 +1120,7 @@ Private Key (KEEP SECRET & OFFLINE — NEVER upload to server):
 		fmt.Fprintf(a.Stdout, "Algorithm:    X25519 + ML-KEM-768 (FIPS 203)\n")
 		fmt.Fprintf(a.Stdout, "Fingerprint:  %s\n", fp)
 		fmt.Fprintf(a.Stdout, "Public Key:   %s\n", pubStr)
-		fmt.Fprintf(a.Stdout, "Recovery kit saved to %s (mode 0600)\n", outPath)
+		fmt.Fprintf(a.Stdout, "Recovery kit saved to %s (mode 0600)\n", sanitizeTerminalString(outPath))
 		return nil
 	}
 
@@ -1067,10 +1206,11 @@ func (a *App) cmdDecrypt(args []string) error {
 		return errors.New("--object-key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
 	}
 
-	priv, err := LoadPrivateKeyArg(*keyFlag)
+	priv, err := LoadPrivateKeyArgWithWarn(*keyFlag, a.Stderr)
 	if err != nil {
 		return err
 	}
+	defer priv.Zeroize()
 
 	inputPath := fs.Arg(0)
 	outputPath := fs.Arg(1)
@@ -1104,7 +1244,7 @@ func (a *App) cmdDecrypt(args []string) error {
 
 	outDir := filepath.Dir(outputPath)
 	if outDir != "" && outDir != "." {
-		if err := os.MkdirAll(outDir, 0o755); err != nil {
+		if err := os.MkdirAll(outDir, 0o700); err != nil {
 			return fmt.Errorf("failed to create output directory %s: %w", outDir, err)
 		}
 	}
@@ -1124,6 +1264,11 @@ func (a *App) cmdDecrypt(args []string) error {
 			tmpPath = ""
 		}
 	}
+	defer cleanup()
+
+	if err := tmpFile.Chmod(0o600); err != nil {
+		return fmt.Errorf("failed to secure temp output file: %w", err)
+	}
 
 	cw := &countingWriter{w: tmpFile}
 	shaHex, decErr := DecryptV2Stream(nil, priv, objectKey, src, cw)
@@ -1132,13 +1277,16 @@ func (a *App) cmdDecrypt(args []string) error {
 		return fmt.Errorf("decryption failed: %w", decErr)
 	}
 
+	if err := tmpFile.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("failed to sync output file: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		tmpFile = nil
 		cleanup()
 		return fmt.Errorf("failed to close output file: %w", err)
 	}
 	tmpFile = nil
-	_ = os.Chmod(tmpPath, 0o644)
 	if err := os.Rename(tmpPath, outputPath); err != nil {
 		cleanup()
 		return fmt.Errorf("failed to finalize output file %s: %w", outputPath, err)
@@ -1154,7 +1302,7 @@ func (a *App) cmdDecrypt(args []string) error {
 		})
 	}
 
-	fmt.Fprintf(a.Stdout, "Decrypted %s (%s, sha256=%s)\n", outputPath, humanBytes(cw.n), shaHex)
+	fmt.Fprintf(a.Stdout, "Decrypted %s (%s, sha256=%s)\n", sanitizeTerminalString(outputPath), humanBytes(cw.n), shaHex)
 	return nil
 }
 
@@ -1219,11 +1367,11 @@ func (a *App) cmdVersions(args []string) error {
 		if !v.CreatedAt.IsZero() {
 			createdStr = v.CreatedAt.UTC().Format("2006-01-02 15:04")
 		}
-		shaStr := v.SHA256
+		shaStr := sanitizeTerminalString(v.SHA256)
 		if shaStr == "" {
 			shaStr = "-"
 		}
-		fmt.Fprintf(tw, "%s\tv%d\t%s\t%s\t%s\n", v.ID, v.VersionNumber, humanBytes(v.Size), shaStr, createdStr)
+		fmt.Fprintf(tw, "%s\tv%d\t%s\t%s\t%s\n", sanitizeTerminalString(v.ID), v.VersionNumber, humanBytes(v.Size), shaStr, createdStr)
 	}
 	return tw.Flush()
 }
@@ -1276,7 +1424,7 @@ func (a *App) cmdRestore(args []string) error {
 		displayPath = restored.FullPath()
 	}
 	fmt.Fprintf(a.Stdout, "Restored %s from version %s (id=%s, size=%s, sha256=%s)\n",
-		displayPath, versionID, restored.ID, humanBytes(restored.Size), restored.SHA256)
+		sanitizeTerminalString(displayPath), sanitizeTerminalString(versionID), sanitizeTerminalString(restored.ID), humanBytes(restored.Size), sanitizeTerminalString(restored.SHA256))
 	return nil
 }
 
@@ -1510,7 +1658,7 @@ func newProgressBar(w io.Writer, label, filename string, total int64) *progressB
 	return &progressBar{
 		w:        w,
 		label:    label,
-		filename: filename,
+		filename: sanitizeTerminalString(filename),
 		total:    total,
 		started:  time.Now(),
 	}

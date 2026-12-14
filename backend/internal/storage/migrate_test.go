@@ -275,3 +275,76 @@ func TestMigrateContextCancellation(t *testing.T) {
 		t.Fatal("expected non-nil MigrateReport even on error")
 	}
 }
+
+type failingKeyBackend struct {
+	Backend
+	failKey string
+}
+
+func (f *failingKeyBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if key == f.failKey {
+		return errors.New("simulated put failure")
+	}
+	return f.Backend.Put(ctx, key, r, size)
+}
+
+func TestMigrate_SHA256VerificationTwoPassDeleteAndDefaultPrefixes(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dst, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	// 1. Same-size corrupted destination object MUST NOT be skipped; must be repaired via SHA-256 check (SEC-42).
+	mustPut(t, src, "users/1/good.enc", []byte("GOOD-PAYLOAD-123"))
+	mustPut(t, dst, "users/1/good.enc", []byte("CORRUPTED---1234")) // identical 16-byte length!
+	// Stray file outside users/, thumbs/, _0x40/ MUST NOT be migrated when Prefix == "".
+	mustPut(t, src, "0x40.db", []byte("sqlite-db-secret"))
+	mustPut(t, src, "other/stray.txt", []byte("stray"))
+
+	rep, err := Migrate(ctx, src, dst, MigrateOptions{Concurrency: 2})
+	if err != nil {
+		t.Fatalf("Migrate repair: %v", err)
+	}
+	if rep.Scanned != 1 || rep.Copied != 1 || rep.Skipped != 0 {
+		t.Fatalf("expected 1 scanned/copied (ignoring stray & repairing same-size mismatch), got %+v", rep)
+	}
+	if !bytes.Equal(mustReadAll(t, dst, "users/1/good.enc"), []byte("GOOD-PAYLOAD-123")) {
+		t.Fatal("corrupted same-size destination was not repaired")
+	}
+	if _, err := dst.Stat(ctx, "0x40.db"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stray 0x40.db should not have been migrated, err=%v", err)
+	}
+	if _, err := dst.Stat(ctx, "other/stray.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stray other/stray.txt should not have been migrated, err=%v", err)
+	}
+
+	// 2. Two-pass DeleteSource MUST NOT delete ANY source object if ANY object fails in Pass 1 (SEC-42).
+	mustPut(t, src, "users/1/ok.enc", []byte("ok-data"))
+	mustPut(t, src, "users/1/fail.enc", []byte("fail-data"))
+	dst2, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst2): %v", err)
+	}
+	failingDst := &failingKeyBackend{Backend: dst2, failKey: "users/1/fail.enc"}
+
+	rep2, err2 := Migrate(ctx, src, failingDst, MigrateOptions{
+		Concurrency:  2,
+		DeleteSource: true,
+	})
+	if err2 == nil || rep2.Failed == 0 {
+		t.Fatalf("expected partial failure, rep=%+v err=%v", rep2, err2)
+	}
+	if rep2.Deleted != 0 {
+		t.Fatalf("expected 0 source deletions when Failed > 0, got Deleted=%d", rep2.Deleted)
+	}
+	for _, k := range []string{"users/1/good.enc", "users/1/ok.enc", "users/1/fail.enc"} {
+		if _, err := src.Stat(ctx, k); err != nil {
+			t.Fatalf("source object %q was prematurely deleted despite migration error: %v", k, err)
+		}
+	}
+}

@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
@@ -35,6 +37,20 @@ func extractUserID(c *gin.Context) (uint, bool) {
 	return userID, true
 }
 
+func auditContext(c *gin.Context, userID uint) context.Context {
+	username := ""
+	if raw, exists := c.Get("username"); exists {
+		if u, ok := raw.(string); ok {
+			username = u
+		}
+	}
+	return services.WithAuditActor(c.Request.Context(), services.AuditActor{
+		UserID:   userID,
+		Username: username,
+		IP:       c.ClientIP(),
+	})
+}
+
 func parseUUIDList(raw []string) ([]uuid.UUID, error) {
 	ids := make([]uuid.UUID, 0, len(raw))
 	for _, s := range raw {
@@ -63,6 +79,8 @@ func writeFileServiceError(c *gin.Context, err error) {
 		errors.Is(err, services.ErrQuotaExceeded):
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		// SEC-68: Log internal error server-side and never leak raw details to clients.
+		log.Printf("Internal file service error (%s %s): %v", c.Request.Method, c.FullPath(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
 	}
 }

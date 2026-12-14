@@ -12,7 +12,6 @@ import (
 	_ "image/png"
 	"io"
 	"math"
-	"runtime"
 	"strings"
 	"time"
 
@@ -23,37 +22,29 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	maxThumbnailDimension   = 480
-	thumbnailJPEGQuality    = 80
-	maxThumbnailSourceBytes = 64 * 1024 * 1024 // 64 MiB source cap
-	maxThumbnailHeaderPeek  = 1 << 20          // 1 MiB header peek for large EXIF/ICC blocks
-	maxThumbnailPixels      = 64_000_000       // 64 MP decompression bomb cap
-	maxThumbnailSide        = 20_000
-	minThumbnailWorkers     = 2
-	maxThumbnailWorkers     = 8
-	sharedThumbWorkTimeout  = 60 * time.Second
+	maxThumbnailDimension     = 480
+	thumbnailJPEGQuality      = 80
+	maxThumbnailSourceBytes   = 64 * 1024 * 1024  // 64 MiB source cap
+	maxThumbnailHeaderPeek    = 1 << 20           // 1 MiB header peek for large EXIF/ICC blocks
+	maxThumbnailPixels        = 64_000_000        // 64 MP decompression bomb cap
+	maxThumbnailSide          = 20_000
+	thumbnailRAMBudgetBytes   = 256 << 20         // 256 MiB total concurrent decoded image budget (SEC-14)
+	maxThumbnailDecodedBytes  = 192 << 20         // 192 MiB per-image decoded pixel buffer cap (SEC-14)
+	minThumbnailBudgetWeight  = 4 << 20           // 4 MiB floor weight per decode to bound tiny-image fan-out
+	approxBiLinearPixelCutoff = 16_000_000        // Switch >16 MP images from CatmullRom to ApproxBiLinear (SEC-14)
+	sharedThumbWorkTimeout    = 60 * time.Second
 )
 
 type ThumbnailService struct {
 	storageBackend storage.Backend
 	keyRing        *crypto.KeyRing
-	sem            chan struct{}
+	memSem         *semaphore.Weighted
 	sf             singleflight.Group
-}
-
-func defaultThumbnailWorkerCount() int {
-	n := runtime.NumCPU()
-	if n < minThumbnailWorkers {
-		return minThumbnailWorkers
-	}
-	if n > maxThumbnailWorkers {
-		return maxThumbnailWorkers
-	}
-	return n
 }
 
 func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*ThumbnailService, error) {
@@ -71,7 +62,7 @@ func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*Thumbnail
 }
 
 // NewThumbnailServiceWithKeyRing constructs a ThumbnailService backed by a multi-epoch KeyRing
-// with a bounded worker pool and singleflight request coalescing.
+// with a byte-weighted RAM semaphore and singleflight request coalescing.
 func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *crypto.KeyRing) (*ThumbnailService, error) {
 	if storageBackend == nil {
 		return nil, errors.New("thumbnail: storage backend is nil")
@@ -89,27 +80,75 @@ func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *cry
 	return &ThumbnailService{
 		storageBackend: storageBackend,
 		keyRing:        keyRing,
-		sem:            make(chan struct{}, defaultThumbnailWorkerCount()),
+		memSem:         semaphore.NewWeighted(thumbnailRAMBudgetBytes),
 	}, nil
 }
 
-func (s *ThumbnailService) acquireSlot(ctx context.Context) error {
-	if s.sem == nil {
-		return nil
-	}
-	select {
-	case s.sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+// bytesPerPixel estimates decoded pixel memory footprint from an image.Config ColorModel (SEC-14).
+func bytesPerPixel(m color.Model) int64 {
+	switch m {
+	case color.RGBA64Model, color.NRGBA64Model:
+		return 8
+	case color.Gray16Model, color.Alpha16Model:
+		return 2
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	case color.RGBAModel, color.NRGBAModel, color.YCbCrModel, color.NYCbCrAModel, color.CMYKModel:
+		return 4
+	default:
+		// Paletted and custom models: conservatively assume 4 bytes/pixel.
+		if _, isPalette := m.(color.Palette); isPalette {
+			return 1
+		}
+		return 4
 	}
 }
 
-func (s *ThumbnailService) releaseSlot() {
-	if s.sem == nil {
+func estimateDecodedBytes(cfg image.Config) (int64, error) {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, errors.New("thumbnail: invalid image dimensions")
+	}
+	if cfg.Width > maxThumbnailSide || cfg.Height > maxThumbnailSide {
+		return 0, fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+	}
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels <= 0 || pixels > maxThumbnailPixels {
+		return 0, fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+	}
+	bpp := bytesPerPixel(cfg.ColorModel)
+	if pixels > math.MaxInt64/bpp {
+		return 0, fmt.Errorf("thumbnail: decoded buffer for %dx%d overflows budget", cfg.Width, cfg.Height)
+	}
+	est := pixels * bpp
+	if est > maxThumbnailDecodedBytes {
+		return 0, fmt.Errorf("thumbnail: estimated decoded buffer %d bytes (%dx%d @ %d B/px) exceeds %d byte safety limit",
+			est, cfg.Width, cfg.Height, bpp, maxThumbnailDecodedBytes)
+	}
+	return est, nil
+}
+
+func (s *ThumbnailService) acquireMemoryBudget(ctx context.Context, estimatedBytes int64) (int64, error) {
+	if s.memSem == nil {
+		return 0, nil
+	}
+	weight := estimatedBytes
+	if weight < minThumbnailBudgetWeight {
+		weight = minThumbnailBudgetWeight
+	}
+	if weight > thumbnailRAMBudgetBytes {
+		return 0, fmt.Errorf("thumbnail: memory weight %d exceeds total budget %d", weight, thumbnailRAMBudgetBytes)
+	}
+	if err := s.memSem.Acquire(ctx, weight); err != nil {
+		return 0, err
+	}
+	return weight, nil
+}
+
+func (s *ThumbnailService) releaseMemoryBudget(weight int64) {
+	if s.memSem == nil || weight <= 0 {
 		return
 	}
-	<-s.sem
+	s.memSem.Release(weight)
 }
 
 // IsSupportedImageMime reports whether ThumbnailService can decode the MIME type.
@@ -124,25 +163,21 @@ func (s *ThumbnailService) IsSupportedImageMime(mimeType string) bool {
 
 // GenerateThumbnail decodes a JPEG/PNG/GIF/WebP image from src, auto-rotates according
 // to JPEG EXIF orientation (1-8), scales it proportionally to at most 480px on its longest
-// side using CatmullRom resampling, encodes as JPEG (q=80), encrypts it with
-// crypto.EncryptStreamWithKeyRing, and stores it at thumbs/<userID>/<fileID>.jpg.enc.
+// side, encodes as JPEG (q=80), encrypts it with crypto.EncryptStreamWithKeyRing,
+// and stores it at thumbs/<userID>/<fileID>.jpg.enc.
 func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
 	if src == nil {
 		return "", errors.New("thumbnail: source reader is nil")
 	}
-	if err := s.acquireSlot(ctx); err != nil {
-		return "", err
-	}
-	defer s.releaseSlot()
-	return s.generateThumbnailUnlocked(ctx, userID, fileID, src)
+	return s.generateThumbnailWithBudget(ctx, userID, fileID, src)
 }
 
-func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
+func (s *ThumbnailService) generateThumbnailWithBudget(ctx context.Context, userID uint, fileID uuid.UUID, src io.Reader) (string, error) {
 	if src == nil {
 		return "", errors.New("thumbnail: source reader is nil")
 	}
 
-	// Peek header bytes to validate dimensions and parse EXIF orientation before full decode.
+	// Peek header bytes to validate dimensions, color depth, and EXIF orientation before full decode.
 	headBuf := make([]byte, maxThumbnailHeaderPeek)
 	n, readErr := io.ReadFull(src, headBuf)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -157,12 +192,16 @@ func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID
 	if cfgErr != nil {
 		return "", fmt.Errorf("thumbnail: failed to decode image config within header peek budget: %w", cfgErr)
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return "", errors.New("thumbnail: invalid image dimensions")
+	estimatedBytes, estErr := estimateDecodedBytes(cfg)
+	if estErr != nil {
+		return "", estErr
 	}
-	if cfg.Width > maxThumbnailSide || cfg.Height > maxThumbnailSide || int64(cfg.Width)*int64(cfg.Height) > maxThumbnailPixels {
-		return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+
+	weight, acqErr := s.acquireMemoryBudget(ctx, estimatedBytes)
+	if acqErr != nil {
+		return "", acqErr
 	}
+	defer s.releaseMemoryBudget(weight)
 
 	orientation := 1
 	if meta, exifErr := exif.Parse(bytes.NewReader(head)); exifErr == nil && meta != nil && meta.Orientation >= 1 && meta.Orientation <= 8 {
@@ -192,7 +231,7 @@ func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID
 
 	// Compute final visual dimensions (orientations 5-8 transpose width & height),
 	// then downscale into a <=480px RGBA buffer BEFORE rotating to avoid allocating
-	// a full-resolution rotated image (~512 MiB for 64 MP portrait photos).
+	// a full-resolution rotated image.
 	swapsAxes := orientation >= 5 && orientation <= 8
 	visSrcW, visSrcH := rawW, rawH
 	if swapsAxes {
@@ -223,7 +262,11 @@ func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID
 
 	scaled := image.NewRGBA(image.Rect(0, 0, scaleW, scaleH))
 	draw.Draw(scaled, scaled.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, rawBounds, draw.Over, nil)
+	var scaler draw.Scaler = draw.CatmullRom
+	if int64(rawW)*int64(rawH) > approxBiLinearPixelCutoff {
+		scaler = draw.ApproxBiLinear
+	}
+	scaler.Scale(scaled, scaled.Bounds(), img, rawBounds, draw.Over, nil)
 
 	var finalImg image.Image = scaled
 	if orientation > 1 {
@@ -349,11 +392,6 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 		workCtx, cancel := context.WithTimeout(context.Background(), sharedThumbWorkTimeout)
 		defer cancel()
 
-		if err := s.acquireSlot(workCtx); err != nil {
-			return "", err
-		}
-		defer s.releaseSlot()
-
 		rc, _, err := s.storageBackend.Get(workCtx, file.ObjectKey)
 		if err != nil {
 			return "", fmt.Errorf("thumbnail: failed to read source object: %w", err)
@@ -368,7 +406,7 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 			decErrCh <- decErr
 		}()
 
-		thumbKey, genErr := s.generateThumbnailUnlocked(workCtx, file.UserID, uuid.New(), pr)
+		thumbKey, genErr := s.generateThumbnailWithBudget(workCtx, file.UserID, uuid.New(), pr)
 		if genErr == nil {
 			// Drain remaining bytes so DecryptStreamWithKeyRing verifies authentication tags through EOF.
 			_, _ = io.Copy(io.Discard, pr)

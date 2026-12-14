@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/useToast';
+import { posixShellQuote } from '../../utils/shellQuote';
 import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
 import styles from './fileInspector.module.scss';
 
@@ -257,9 +258,9 @@ export function FileInspector({
   const encryptedFilename = file.original_name.endsWith('.0x40enc')
     ? file.original_name
     : `${file.original_name}.0x40enc`;
-  const decryptCommand = `0x40 decrypt --key recovery-kit.txt ${
-    file.object_key ? `--object-key ${file.object_key} ` : ''
-  }"${encryptedFilename}"`;
+  const decryptCommand = `0x40 decrypt --key ${posixShellQuote('recovery-kit.txt')} ${
+    file.object_key ? `--object-key ${posixShellQuote(file.object_key)} ` : ''
+  }${posixShellQuote(encryptedFilename)}`;
 
   const modifiedText = new Date(file.updated_at || file.created_at).toLocaleString();
   const showQuickActions = Boolean(

@@ -203,10 +203,29 @@ func ParseHybridPublicKeyBytes(raw []byte) (*HybridPublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid ML-KEM-768 public key: %v", ErrInvalidPQKey, err)
 	}
-	return &HybridPublicKey{
+	pub := &HybridPublicKey{
 		x25519: xPub,
 		mlkem:  mlPub,
-	}, nil
+	}
+	if err := ValidateHybridPublicKey(pub); err != nil {
+		return nil, err
+	}
+	return pub, nil
+}
+
+// ValidateHybridPublicKey performs a trial hybrid encapsulation to verify the public key
+// is usable and rejects low-order X25519 points before registration or storage (SEC-62).
+func ValidateHybridPublicKey(pub *HybridPublicKey) error {
+	if pub == nil || pub.x25519 == nil || pub.mlkem == nil {
+		return ErrInvalidPQKey
+	}
+	trialShared, trialCT, err := EncapsulateHybrid(pub, "0x40-pq-validate-v1")
+	clear(trialShared)
+	clear(trialCT)
+	if err != nil {
+		return fmt.Errorf("%w: public key validation failed: %v", ErrInvalidPQKey, err)
+	}
+	return nil
 }
 
 // ParseHybridPrivateKey parses a text-encoded hybrid private key ("0x40_pqsec_...").

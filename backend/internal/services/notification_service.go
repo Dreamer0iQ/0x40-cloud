@@ -33,8 +33,28 @@ var (
 	// link-local, metadata, or private network address.
 	ErrSSRFBlocked = errors.New("outbound target blocked by SSRF protection")
 
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	zeroPrefix  = netip.MustParsePrefix("0.0.0.0/8")
+	restrictedIPPrefixes = []netip.Prefix{
+		// IPv4 special-purpose ranges (IANA IPv4 Special-Purpose Address Registry)
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space (CGNAT)
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved / Broadcast
+
+		// IPv6 special-purpose / translation / tunneling ranges (SEC-29)
+		netip.MustParsePrefix("::/96"),           // RFC 4291 deprecated IPv4-compatible IPv6
+		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
+		netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo
+		netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+		netip.MustParsePrefix("::ffff:0:0/96"),   // RFC 4291 IPv4-mapped IPv6
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated IPv6
+	}
 )
 
 // NotificationConfig holds resolved branding and outbound alert channel settings.
@@ -86,7 +106,7 @@ type NotificationPayload struct {
 }
 
 // NotificationService delivers async bounded and synchronous test alerts over Webhook, ntfy, and Telegram
-// using an SSRF-hardened HTTP client.
+// using a single shared SSRF-hardened HTTP client.
 type NotificationService struct {
 	configProvider NotificationConfigProvider
 	queue          chan NotificationPayload
@@ -94,6 +114,9 @@ type NotificationService struct {
 	// AllowPrivateTargets permits loopback/private targets exclusively for unit tests.
 	AllowPrivateTargets bool
 	telegramAPIBaseURL  string
+
+	httpTransport *http.Transport
+	httpClient    *http.Client
 
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -110,11 +133,13 @@ func NewNotificationService(configProvider NotificationConfigProvider) *Notifica
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
+	s.httpTransport, s.httpClient = s.buildSafeHTTPClient()
 	go s.worker()
 	return s
 }
 
-// Close stops the background dispatcher goroutine and waits for in-flight work to exit.
+// Close stops the background dispatcher goroutine, waits for in-flight work to exit,
+// and closes idle outbound HTTP connections.
 func (s *NotificationService) Close() {
 	if s == nil {
 		return
@@ -122,6 +147,9 @@ func (s *NotificationService) Close() {
 	s.closeOnce.Do(func() {
 		close(s.stopCh)
 		<-s.doneCh
+		if s.httpTransport != nil {
+			s.httpTransport.CloseIdleConnections()
+		}
 	})
 }
 
@@ -255,8 +283,7 @@ func (s *NotificationService) dispatchWithConfig(ctx context.Context, cfg Notifi
 	return errors.Join(errs...)
 }
 
-func (s *NotificationService) newSafeHTTPClient() *http.Client {
-	allowPrivate := s.AllowPrivateTargets
+func (s *NotificationService) buildSafeHTTPClient() (*http.Transport, *http.Client) {
 	baseDialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -265,6 +292,8 @@ func (s *NotificationService) newSafeHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: nil, // Never route SSRF-sensitive webhook calls through arbitrary proxy overrides
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			allowPrivate := s.AllowPrivateTargets
+
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, fmt.Errorf("invalid address %q: %w", addr, err)
@@ -295,6 +324,7 @@ func (s *NotificationService) newSafeHTTPClient() *http.Client {
 				if !ok {
 					continue
 				}
+				// Unmap Go's 16-byte IPv4-in-IPv6 DNS A-record representation before checking.
 				addrVal = addrVal.Unmap()
 				if !allowPrivate && isPrivateOrRestrictedAddr(addrVal) {
 					return nil, fmt.Errorf("%w: host %q resolved to disallowed IP %s", ErrSSRFBlocked, host, addrVal.String())
@@ -315,17 +345,29 @@ func (s *NotificationService) newSafeHTTPClient() *http.Client {
 			}
 			return nil, lastErr
 		},
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 8 * time.Second,
 	}
 
-	return &http.Client{
+	client := &http.Client{
 		Transport: transport,
 		Timeout:   notificationHTTPTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return errors.New("HTTP redirects are not permitted for outbound notifications")
 		},
 	}
+	return transport, client
+}
+
+func (s *NotificationService) getSafeHTTPClient() *http.Client {
+	if s.httpClient != nil {
+		return s.httpClient
+	}
+	_, client := s.buildSafeHTTPClient()
+	return client
 }
 
 func validateOutboundURL(rawURL string, allowPrivate bool) (*url.URL, error) {
@@ -351,7 +393,7 @@ func validateOutboundURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 			return nil, fmt.Errorf("%w: host %q is not allowed", ErrSSRFBlocked, host)
 		}
 		if ip, parseErr := netip.ParseAddr(host); parseErr == nil && isPrivateOrRestrictedAddr(ip) {
-			return nil, fmt.Errorf("%w: IP %s is not allowed", ErrSSRFBlocked, ip.Unmap().String())
+			return nil, fmt.Errorf("%w: IP %s is not allowed", ErrSSRFBlocked, ip.String())
 		}
 	}
 	return u, nil
@@ -363,7 +405,7 @@ func isBlockedHostname(host string) bool {
 }
 
 func isPrivateOrRestrictedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -375,8 +417,10 @@ func isPrivateOrRestrictedAddr(addr netip.Addr) bool {
 		addr.IsUnspecified() {
 		return true
 	}
-	if addr.Is4() && (cgnatPrefix.Contains(addr) || zeroPrefix.Contains(addr)) {
-		return true
+	for _, prefix := range restrictedIPPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
 	}
 	return false
 }
@@ -413,7 +457,7 @@ func (s *NotificationService) sendWebhook(ctx context.Context, targetURL, secret
 		req.Header.Set("X-0x40-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 
-	client := s.newSafeHTTPClient()
+	client := s.getSafeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -455,7 +499,7 @@ func (s *NotificationService) sendNtfy(ctx context.Context, baseURL, topic strin
 	}
 	req.Header.Set("Title", sanitizeHTTPHeaderValue(title))
 
-	client := s.newSafeHTTPClient()
+	client := s.getSafeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -515,7 +559,7 @@ func (s *NotificationService) sendTelegram(ctx context.Context, botToken, chatID
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "0x40-Cloud-Notifier/2.6")
 
-	client := s.newSafeHTTPClient()
+	client := s.getSafeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

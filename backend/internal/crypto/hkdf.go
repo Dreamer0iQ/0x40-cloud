@@ -10,12 +10,16 @@ import (
 
 const (
 	// HKDF-SHA256 domain separation purpose labels (info parameter).
-	PurposeFileKEK      = "file-kek"
-	PurposeTOTPSecret   = "totp-secret"
-	PurposeBackupPepper = "backup-pepper"
-	PurposePATPepper    = "pat-pepper"
-	PurposeManifest     = "manifest"
-	PurposeKEKWrap      = "kek-wrap"
+	PurposeFileKEK        = "file-kek"
+	PurposeTOTPSecret     = "totp-secret"
+	PurposeBackupPepper   = "backup-pepper"
+	PurposePATPepper      = "pat-pepper"
+	PurposeManifest       = "manifest"
+	PurposeKEKWrap        = "kek-wrap"
+	PurposeAuditChain     = "audit-chain-v1"
+	PurposeSettingsSecret = "settings-secret-v1"
+	PurposeOIDCState      = "oidc-state-v1"
+	PurposePasskeyDummyID = "passkey-dummy-id"
 
 	hkdfSalt = "0x40-cloud-v2-hkdf-salt"
 )
@@ -32,6 +36,22 @@ func DeriveSubkey(masterKey []byte, purpose string) ([]byte, error) {
 		return nil, ErrInvalidPurpose
 	}
 	subkey, err := hkdf.Key(sha256.New, masterKey, []byte(hkdfSalt), purpose, keySize)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: derive subkey for %q: %w", purpose, err)
+	}
+	return subkey, nil
+}
+
+// DeriveSubkeyFromSecret derives a domain-separated 32-byte subkey from an arbitrary-length
+// non-empty secret (such as JWT_SECRET) using HKDF-SHA256 with the protocol salt.
+func DeriveSubkeyFromSecret(secret []byte, purpose string) ([]byte, error) {
+	if len(secret) == 0 {
+		return nil, ErrInvalidKey
+	}
+	if strings.TrimSpace(purpose) == "" {
+		return nil, ErrInvalidPurpose
+	}
+	subkey, err := hkdf.Key(sha256.New, secret, []byte(hkdfSalt), purpose, keySize)
 	if err != nil {
 		return nil, fmt.Errorf("crypto: derive subkey for %q: %w", purpose, err)
 	}

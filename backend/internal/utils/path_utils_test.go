@@ -198,6 +198,8 @@ func TestParseRangeHeader(t *testing.T) {
 func TestDetectSafeMimeType(t *testing.T) {
 	zipHeader := []byte{'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00}
 	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0x0d}
+	pdfHeader := []byte("%PDF-1.7\n%test\n")
+	xmlBody := []byte(`<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><script>alert(1)</script></html>`)
 	binaryBlob := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 
 	cases := []struct {
@@ -212,9 +214,28 @@ func TestDetectSafeMimeType(t *testing.T) {
 		{"mp3 binary", binaryBlob, "track.mp3", "", "audio/mpeg"},
 		{"webp binary", binaryBlob, "pic.webp", "", "image/webp"},
 		{"heic binary", binaryBlob, "IMG_001.HEIC", "", "image/heic"},
-		{"clean svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>`), "icon.svg", "", "image/svg+xml"},
+		{"svg neutralized even without script tag", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>`), "icon.svg", "image/svg+xml", "text/plain; charset=utf-8"},
 		{"xss svg neutralized", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), "evil.svg", "image/svg+xml", "text/plain; charset=utf-8"},
+		{"svg empty sample neutralized", nil, "logo.svg", "image/svg+xml", "text/plain; charset=utf-8"},
+		{"svgz binary neutralized", binaryBlob, "logo.svgz", "image/svg+xml", "application/octet-stream"},
 		{"pdf empty", nil, "doc.pdf", "", "application/pdf"},
+		{"pdf valid magic", pdfHeader, "doc.pdf", "", "application/pdf"},
+		{"pdf with XML body neutralized", xmlBody, "evil.pdf", "application/pdf", "application/octet-stream"},
+		{"pdf with binary non-pdf body neutralized", binaryBlob, "fake.pdf", "application/pdf", "application/octet-stream"},
+		{"pdf.0x40enc with wap xhtml+xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/vnd.wap.xhtml+xml", "application/octet-stream"},
+		{"pdf.0x40enc with mathml+xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/mathml+xml", "application/octet-stream"},
+		{"pdf.0x40enc with rdf+xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/rdf+xml", "application/octet-stream"},
+		{"pdf.0x40enc with atom+xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/atom+xml", "application/octet-stream"},
+		{"pdf.0x40enc with rss+xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/rss+xml", "application/octet-stream"},
+		{"pdf.0x40enc with svg clientMime neutralized", nil, "doc.pdf.0x40enc", "image/svg+xml", "application/octet-stream"},
+		{"pdf.0x40enc with text/xml clientMime neutralized", nil, "doc.pdf.0x40enc", "text/xml", "application/octet-stream"},
+		{"pdf.0x40enc with application/xml clientMime neutralized", nil, "doc.pdf.0x40enc", "application/xml", "application/octet-stream"},
+		{"pdf.0x40enc with text/html clientMime neutralized", nil, "doc.pdf.0x40enc", "text/html; charset=utf-8", "application/octet-stream"},
+		{"pdf.0x40enc with multipart clientMime neutralized", nil, "doc.pdf.0x40enc", "multipart/related", "application/octet-stream"},
+		{"pdf.0x40enc with unknown non-allowlisted clientMime neutralized", nil, "doc.pdf.0x40enc", "application/x-custom-active", "application/octet-stream"},
+		{"pdf.0x40enc with allowlisted pdf clientMime preserved", nil, "doc.pdf.0x40enc", "application/pdf", "application/pdf"},
+		{"xml extension neutralized", xmlBody, "feed.xml", "application/xml", "text/plain; charset=utf-8"},
+		{"xml sniffed in txt neutralized to text/plain", xmlBody, "notes.txt", "text/xml", "text/plain; charset=utf-8"},
 		{"docx zip", zipHeader, "report.docx", "", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
 		{"xlsx zip", zipHeader, "budget.xlsx", "", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
 		{"markdown", []byte("# Title\nHello"), "README.md", "", "text/markdown; charset=utf-8"},
@@ -232,7 +253,7 @@ func TestDetectSafeMimeType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := DetectSafeMimeType(tc.sample, tc.filename, tc.clientMime)
 			if got != tc.want {
-				t.Fatalf("DetectSafeMimeType(%q) = %q, want %q", tc.filename, got, tc.want)
+				t.Fatalf("DetectSafeMimeType(%q, clientMime=%q) = %q, want %q", tc.filename, tc.clientMime, got, tc.want)
 			}
 		})
 	}

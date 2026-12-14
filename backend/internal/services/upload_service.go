@@ -21,11 +21,13 @@ import (
 )
 
 const (
-	DefaultUploadChunkSize int64 = 5 * 1024 * 1024  // 5 MiB
-	MinUploadChunkSize     int64 = 1 * 1024 * 1024  // 1 MiB
-	MaxUploadChunkSize     int64 = 20 * 1024 * 1024 // 20 MiB
-	UploadSessionTTL             = 24 * time.Hour
-	MaxUploadChunks              = 100_000
+	DefaultUploadChunkSize             int64 = 5 * 1024 * 1024  // 5 MiB
+	MinUploadChunkSize                 int64 = 1 * 1024 * 1024  // 1 MiB
+	MaxUploadChunkSize                 int64 = 20 * 1024 * 1024 // 20 MiB
+	UploadSessionTTL                         = 24 * time.Hour
+	MaxUploadChunks                          = 100_000
+	MaxConcurrentUploadSessionsPerUser       = 16
+	MaxMemUploadStoreEntries                 = 50_000
 )
 
 var (
@@ -73,6 +75,8 @@ type ChunkUploadResponse struct {
 }
 
 type memUploadSession struct {
+	userID    uint
+	size      int64
 	payload   []byte
 	chunks    map[int]struct{}
 	expiresAt time.Time
@@ -104,18 +108,43 @@ func (m *memUploadStore) gcLocked(now time.Time) {
 	}
 }
 
-func (m *memUploadStore) setSession(uploadID string, payload []byte, ttl time.Duration) {
+func (m *memUploadStore) userPendingStats(userID uint) (int, int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.gcLocked(time.Now())
+	var (
+		count int
+		bytes int64
+	)
+	for _, sess := range m.sessions {
+		if sess.userID == userID {
+			count++
+			if sess.size > 0 {
+				bytes += sess.size
+			}
+		}
+	}
+	return count, bytes
+}
+
+func (m *memUploadStore) setSession(uploadID string, userID uint, size int64, payload []byte, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
 	m.gcLocked(now)
+	if _, exists := m.sessions[uploadID]; !exists && len(m.sessions) >= MaxMemUploadStoreEntries {
+		return fmt.Errorf("%w: upload session capacity reached", ErrInvalidInput)
+	}
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
 	m.sessions[uploadID] = &memUploadSession{
+		userID:    userID,
+		size:      size,
 		payload:   cp,
 		chunks:    make(map[int]struct{}),
 		expiresAt: now.Add(ttl),
 	}
+	return nil
 }
 
 func (m *memUploadStore) getSession(uploadID string) ([]byte, bool) {
@@ -172,6 +201,20 @@ func (m *memUploadStore) acquireLock(uploadID string, ttl time.Duration) bool {
 	return true
 }
 
+func (m *memUploadStore) isLocked(uploadID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exp, ok := m.locks[uploadID]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(exp) {
+		delete(m.locks, uploadID)
+		return false
+	}
+	return true
+}
+
 func (m *memUploadStore) releaseLock(uploadID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -191,6 +234,9 @@ type UploadService struct {
 	fileService   *FileService
 	quotaProvider QuotaProvider
 	tempUploadDir string
+
+	userInitMu    sync.Mutex
+	userInitLocks map[uint]*fileLockEntry
 }
 
 func NewUploadService(
@@ -205,7 +251,7 @@ func NewUploadService(
 	if tempUploadDir == "" {
 		tempUploadDir = "/tmp/0x40-uploads"
 	}
-	if err := os.MkdirAll(tempUploadDir, 0750); err != nil {
+	if err := os.MkdirAll(tempUploadDir, 0700); err != nil {
 		return nil, fmt.Errorf("upload service: failed to create temp upload dir: %w", err)
 	}
 
@@ -223,9 +269,96 @@ func NewUploadService(
 	}, nil
 }
 
-func uploadSessionKey(uploadID string) string { return "upload:session:" + uploadID }
-func uploadChunksKey(uploadID string) string  { return "upload:chunks:" + uploadID }
-func uploadLockKey(uploadID string) string    { return "upload:lock:" + uploadID }
+func uploadSessionKey(uploadID string) string      { return "upload:session:" + uploadID }
+func uploadChunksKey(uploadID string) string       { return "upload:chunks:" + uploadID }
+func uploadLockKey(uploadID string) string         { return "upload:lock:" + uploadID }
+func uploadUserSessionsKey(userID uint) string     { return fmt.Sprintf("upload:user_sessions:%d", userID) }
+
+func (s *UploadService) lockUserInit(userID uint) func() {
+	s.userInitMu.Lock()
+	if s.userInitLocks == nil {
+		s.userInitLocks = make(map[uint]*fileLockEntry)
+	}
+	entry, ok := s.userInitLocks[userID]
+	if !ok {
+		entry = &fileLockEntry{}
+		s.userInitLocks[userID] = entry
+	}
+	entry.refs++
+	s.userInitMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.userInitMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.userInitLocks[userID] == entry {
+			delete(s.userInitLocks, userID)
+		}
+		s.userInitMu.Unlock()
+	}
+}
+
+func (s *UploadService) getUserPendingUploads(ctx context.Context, userID uint) (int, int64, error) {
+	if s.redis == nil {
+		cnt, pending := s.memStore.userPendingStats(userID)
+		return cnt, pending, nil
+	}
+
+	hashKey := uploadUserSessionsKey(userID)
+	entries, err := s.redis.HGetAll(ctx, hashKey).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("failed to inspect active upload sessions: %w", err)
+	}
+	if len(entries) == 0 {
+		return 0, 0, nil
+	}
+
+	ids := make([]string, 0, len(entries))
+	pipe := s.redis.Pipeline()
+	existsCmds := make([]*redis.IntCmd, 0, len(entries))
+	for id := range entries {
+		ids = append(ids, id)
+		existsCmds = append(existsCmds, pipe.Exists(ctx, uploadSessionKey(id)))
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return 0, 0, fmt.Errorf("failed to verify active upload sessions: %w", err)
+	}
+
+	var (
+		activeCount  int
+		pendingBytes int64
+		staleIDs     []string
+	)
+	for i, id := range ids {
+		if existsCmds[i].Val() == 0 {
+			staleIDs = append(staleIDs, id)
+			continue
+		}
+		activeCount++
+		if sz, parseErr := strconv.ParseInt(entries[id], 10, 64); parseErr == nil && sz > 0 {
+			pendingBytes += sz
+		}
+	}
+	if len(staleIDs) > 0 {
+		_ = s.redis.HDel(ctx, hashKey, staleIDs...).Err()
+	}
+	return activeCount, pendingBytes, nil
+}
+
+func (s *UploadService) isUploadLocked(ctx context.Context, uploadID string) (bool, error) {
+	if s.redis != nil {
+		n, err := s.redis.Exists(ctx, uploadLockKey(uploadID)).Result()
+		if err != nil {
+			return false, fmt.Errorf("failed to check upload completion lock: %w", err)
+		}
+		return n > 0, nil
+	}
+	return s.memStore.isLocked(uploadID), nil
+}
 
 func (s *UploadService) sessionDir(uploadID string) string {
 	return filepath.Join(s.tempUploadDir, uploadID)
@@ -288,7 +421,14 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
-	if err := s.fileService.CheckUploadQuota(userID, req.Size); err != nil {
+	unlockUser := s.lockUserInit(userID)
+	defer unlockUser()
+
+	activeSessions, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.fileService.CheckUploadQuotaWithPending(userID, req.Size, pendingBytes); err != nil {
 		return nil, err
 	}
 
@@ -313,6 +453,10 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 				File:           dedupFile,
 			}, nil
 		}
+	}
+
+	if activeSessions >= MaxConcurrentUploadSessionsPerUser {
+		return nil, fmt.Errorf("%w: maximum concurrent upload sessions (%d) reached", ErrInvalidInput, MaxConcurrentUploadSessionsPerUser)
 	}
 
 	chunkSize := req.ChunkSize
@@ -349,7 +493,7 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 
 	dir := s.sessionDir(uploadID)
-	if err := os.MkdirAll(dir, 0750); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create upload session directory: %w", err)
 	}
 
@@ -360,12 +504,19 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 
 	if s.redis != nil {
-		if err := s.redis.Set(ctx, uploadSessionKey(uploadID), payload, UploadSessionTTL).Err(); err != nil {
+		pipe := s.redis.Pipeline()
+		pipe.Set(ctx, uploadSessionKey(uploadID), payload, UploadSessionTTL)
+		pipe.HSet(ctx, uploadUserSessionsKey(userID), uploadID, strconv.FormatInt(req.Size, 10))
+		pipe.Expire(ctx, uploadUserSessionsKey(userID), UploadSessionTTL)
+		if _, err := pipe.Exec(ctx); err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, fmt.Errorf("failed to persist upload session: %w", err)
 		}
 	} else {
-		s.memStore.setSession(uploadID, payload, UploadSessionTTL)
+		if err := s.memStore.setSession(uploadID, userID, req.Size, payload, UploadSessionTTL); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
 	}
 
 	return &UploadStatusResponse{
@@ -376,11 +527,20 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}, nil
 }
 
-// UploadChunk validates ownership, index bounds, and size limit, then atomically writes the chunk to disk.
+// UploadChunk validates ownership, completion lock, index bounds, and size limit,
+// then atomically writes the chunk to disk via a unique temp file (SEC-40).
 func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID string, chunkIndex int, body io.Reader) (*ChunkUploadResponse, error) {
 	session, err := s.loadSession(ctx, userID, uploadID)
 	if err != nil {
 		return nil, err
+	}
+
+	locked, err := s.isUploadLocked(ctx, uploadID)
+	if err != nil {
+		return nil, err
+	}
+	if locked {
+		return nil, ErrUploadInProgress
 	}
 
 	if chunkIndex < 0 || chunkIndex >= session.TotalChunks {
@@ -397,17 +557,18 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 	}
 
 	dir := s.sessionDir(uploadID)
-	if err := os.MkdirAll(dir, 0750); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to ensure upload directory: %w", err)
 	}
 
-	partPath := filepath.Join(dir, fmt.Sprintf("chunk_%d.part", chunkIndex))
 	finalPath := filepath.Join(dir, fmt.Sprintf("chunk_%d", chunkIndex))
 
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	f, err := os.CreateTemp(dir, fmt.Sprintf("chunk_%d-*.part", chunkIndex))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create chunk file: %w", err)
 	}
+	partPath := f.Name()
+	_ = f.Chmod(0600)
 
 	var written int64
 	if body != nil {
@@ -428,6 +589,17 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 		return nil, fmt.Errorf("%w: chunk %d exceeds allowed size %d bytes", ErrInvalidInput, chunkIndex, maxAllowed)
 	}
 
+	// Re-verify completion has not started before committing chunk to final path (SEC-40).
+	locked, err = s.isUploadLocked(ctx, uploadID)
+	if err != nil {
+		_ = os.Remove(partPath)
+		return nil, err
+	}
+	if locked {
+		_ = os.Remove(partPath)
+		return nil, ErrUploadInProgress
+	}
+
 	if err := os.Rename(partPath, finalPath); err != nil {
 		_ = os.Remove(partPath)
 		return nil, fmt.Errorf("failed to finalize chunk %d: %w", chunkIndex, err)
@@ -440,6 +612,7 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 		pipe.SAdd(ctx, chunksKey, chunkIndex)
 		pipe.Expire(ctx, chunksKey, UploadSessionTTL)
 		pipe.Expire(ctx, uploadSessionKey(uploadID), UploadSessionTTL)
+		pipe.Expire(ctx, uploadUserSessionsKey(userID), UploadSessionTTL)
 		countCmd := pipe.SCard(ctx, chunksKey)
 		if _, err := pipe.Exec(ctx); err != nil {
 			return nil, fmt.Errorf("failed to record chunk %d in redis: %w", chunkIndex, err)
@@ -555,25 +728,38 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		return nil, err
 	}
 
-	s.cleanupSession(context.Background(), uploadID)
+	s.cleanupSession(context.Background(), session.UserID, uploadID)
 	return fileModel, nil
 }
 
-// CancelUpload removes the session's temporary chunks and session metadata.
+// CancelUpload removes the session's temporary chunks and session metadata unless completion is active (SEC-40).
 func (s *UploadService) CancelUpload(ctx context.Context, userID uint, uploadID string) error {
-	if _, err := s.loadSession(ctx, userID, uploadID); err != nil {
+	session, err := s.loadSession(ctx, userID, uploadID)
+	if err != nil {
 		return err
 	}
-	s.cleanupSession(ctx, uploadID)
+	locked, err := s.isUploadLocked(ctx, uploadID)
+	if err != nil {
+		return err
+	}
+	if locked {
+		return ErrUploadInProgress
+	}
+	s.cleanupSession(ctx, session.UserID, uploadID)
 	return nil
 }
 
-func (s *UploadService) cleanupSession(ctx context.Context, uploadID string) {
+func (s *UploadService) cleanupSession(ctx context.Context, userID uint, uploadID string) {
 	if err := os.RemoveAll(s.sessionDir(uploadID)); err != nil && !os.IsNotExist(err) {
 		log.Printf("Warning: failed to remove temp upload dir for %s: %v", uploadID, err)
 	}
 	if s.redis != nil {
-		if err := s.redis.Del(ctx, uploadSessionKey(uploadID), uploadChunksKey(uploadID), uploadLockKey(uploadID)).Err(); err != nil {
+		pipe := s.redis.Pipeline()
+		pipe.Del(ctx, uploadSessionKey(uploadID), uploadChunksKey(uploadID), uploadLockKey(uploadID))
+		if userID > 0 {
+			pipe.HDel(ctx, uploadUserSessionsKey(userID), uploadID)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
 			log.Printf("Warning: failed to clean up redis keys for upload %s: %v", uploadID, err)
 		}
 	} else if s.memStore != nil {

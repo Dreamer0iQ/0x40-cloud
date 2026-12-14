@@ -305,12 +305,12 @@ func TestStatCacheHitsMissesAndSyncIntegration(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &res1); err != nil {
 		t.Fatalf("unmarshal sync #1 json: %v\n%s", err, stdout.String())
 	}
-	// .0x40ignore + important.log + hello.txt = 3 files uploaded (ignored files skipped).
-	if res1.Uploaded != 3 || res1.StatCacheMisses != 3 || res1.StatCacheHits != 0 {
+	// important.log + hello.txt = 2 files uploaded (.0x40ignore and ignored files skipped).
+	if res1.Uploaded != 2 || res1.StatCacheMisses != 2 || res1.StatCacheHits != 0 {
 		t.Fatalf("sync #1 unexpected summary: %+v", res1)
 	}
 
-	// Second run: all 3 files hit stat-cache and are skipped!
+	// Second run: both files hit stat-cache and are skipped!
 	stdout.Reset()
 	if err := app.Run([]string{"--json", "sync", syncDir, "/proj"}); err != nil {
 		t.Fatalf("sync #2 failed: %v", err)
@@ -319,8 +319,8 @@ func TestStatCacheHitsMissesAndSyncIntegration(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &res2); err != nil {
 		t.Fatalf("unmarshal sync #2 json: %v", err)
 	}
-	if res2.Uploaded != 0 || res2.Skipped != 3 || res2.StatCacheHits != 3 || res2.StatCacheMisses != 0 {
-		t.Fatalf("sync #2 expected 3 stat-cache hits and 0 misses, got %+v", res2)
+	if res2.Uploaded != 0 || res2.Skipped != 2 || res2.StatCacheHits != 2 || res2.StatCacheMisses != 0 {
+		t.Fatalf("sync #2 expected 2 stat-cache hits and 0 misses, got %+v", res2)
 	}
 }
 
@@ -351,14 +351,14 @@ func TestBisyncAllDirectionsConflictsAndWatch(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &drySum); err != nil {
 		t.Fatalf("unmarshal dry-run: %v", err)
 	}
-	if drySum.Uploaded != 2 || drySum.Downloaded != 1 {
+	if drySum.Uploaded != 1 || drySum.Downloaded != 1 {
 		t.Fatalf("dry-run unexpected counts: %+v", drySum)
 	}
 	if _, err := os.Stat(filepath.Join(localDir, BisyncStateFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dry-run should not write %s", BisyncStateFilename)
 	}
 
-	// 2. Initial real bisync: uploads from-local.txt + .0x40ignore, downloads from-cloud.txt.
+	// 2. Initial real bisync: uploads from-local.txt (.0x40ignore stays local-only), downloads from-cloud.txt.
 	stdout.Reset()
 	if err := app.Run([]string{"bisync", localDir, "/work"}); err != nil {
 		t.Fatalf("bisync #1 failed: %v", err)
@@ -1271,11 +1271,11 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 	checkFile("_versions/alice/Docs/contract.pdf.v1", v1Plain)
 }
 
-// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.6.1 ---
+// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.6.2 ---
 
 func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
-	if Version != "2.6.1" {
-		t.Fatalf("Version = %q, want 2.6.1", Version)
+	if Version != "2.6.2" {
+		t.Fatalf("Version = %q, want 2.6.2", Version)
 	}
 
 	const token = "0x40_pat_ergonomics"
@@ -1445,16 +1445,16 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		t.Fatalf("--json version: %v", err)
 	}
 	m = assertValidJSON("version", stdout.Bytes())
-	if m["version"] != "2.6.1" {
+	if m["version"] != "2.6.2" {
 		t.Errorf("version json = %v", m)
 	}
 
-	// Help text includes all v2.6.1 features
+	// Help text includes all v2.6.2 features
 	stdout.Reset()
 	if err := app.Run([]string{"--help"}); err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, kw := range []string{"2.6.1", "--json", "bisync", "--reset-state", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
+	for _, kw := range []string{"2.6.2", "--json", "bisync", "--reset-state", "--password-stdin", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
 		if !strings.Contains(stdout.String(), kw) {
 			t.Errorf("help output missing %q", kw)
 		}
@@ -1599,8 +1599,8 @@ func TestMakeConflictRelPathErrorHandlingAndLockfile(t *testing.T) {
 		t.Fatal("expected makeConflictRelPath to return error when stat fails with non-ErrNotExist")
 	}
 
-	// 3. Exclusive .0x40-bisync.lock blocks concurrent runs, is ignored by IgnoreMatcher,
-	//    and automatically cleans up stale lockfiles left by dead PIDs.
+	// 3. Exclusive kernel advisory lock on .0x40-bisync.lock blocks concurrent runs, is ignored
+	//    by IgnoreMatcher, and cleanly acquires over any leftover/stale lockfile regardless of PID.
 	if !DefaultIgnoreMatcher().Match(BisyncLockFilename, false) {
 		t.Fatalf("expected %s to be ignored by DefaultIgnoreMatcher", BisyncLockFilename)
 	}
@@ -1613,19 +1613,17 @@ func TestMakeConflictRelPathErrorHandlingAndLockfile(t *testing.T) {
 	}
 	release()
 
-	// Seed a stale lockfile with a dead PID and verify automatic stale cleanup.
-	const deadPID = 99999999
-	if !isProcessAlive(deadPID) {
-		stalePayload, _ := json.Marshal(bisyncLockRecord{PID: deadPID, CreatedAt: fixedNow.Add(-time.Hour)})
-		if err := os.WriteFile(filepath.Join(dir, BisyncLockFilename), stalePayload, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		release2, err := acquireBisyncLock(dir, fixedNow)
-		if err != nil {
-			t.Fatalf("expected stale dead-PID lockfile to be replaced, got: %v", err)
-		}
-		release2()
+	// Even a leftover lockfile containing our own live PID (simulating PID reuse after crash)
+	// must be acquired cleanly because no kernel lock is held on it (SEC-53).
+	stalePayload, _ := json.Marshal(bisyncLockRecord{PID: os.Getpid(), CreatedAt: fixedNow.Add(-time.Hour)})
+	if err := os.WriteFile(filepath.Join(dir, BisyncLockFilename), stalePayload, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	release2, err := acquireBisyncLock(dir, fixedNow)
+	if err != nil {
+		t.Fatalf("expected unlocked leftover lockfile to be acquired cleanly, got: %v", err)
+	}
+	release2()
 
 	// 4. TOCTOU guard: downloadFileAtomicChecked aborts without overwriting destination
 	//    and removes temp files when beforeRename reports concurrent modification.

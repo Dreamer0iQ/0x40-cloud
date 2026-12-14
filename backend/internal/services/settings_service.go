@@ -2,6 +2,7 @@ package services
 
 import (
 	"fmt"
+	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 )
@@ -24,7 +26,12 @@ const (
 	maxSettingURLLen          = 512
 	maxSettingSecretLen       = 256
 	maxSettingTopicLen        = 128
+	encryptedSettingPrefix    = "enc:v1:"
 )
+
+func settingSecretAAD(settingKey string) string {
+	return "setting:" + settingKey
+}
 
 type settingsSnapshot struct {
 	dto    models.SystemSettingsDTO
@@ -35,9 +42,11 @@ type settingsSnapshot struct {
 // with fallback to static configuration, and implements QuotaProvider, VersionSettingsProvider,
 // BrandingProvider, and NotificationConfigProvider.
 type SettingsService struct {
-	settingsRepo *repositories.SettingsRepository
-	userRepo     *repositories.UserRepository
-	cfg          *config.Config
+	settingsRepo    *repositories.SettingsRepository
+	userRepo        *repositories.UserRepository
+	cfg             *config.Config
+	settingsKey     []byte
+	prevSettingsKey []byte
 
 	mu       sync.RWMutex
 	cached   *settingsSnapshot
@@ -56,11 +65,95 @@ func NewSettingsService(
 	userRepo *repositories.UserRepository,
 	cfg *config.Config,
 ) *SettingsService {
-	return &SettingsService{
-		settingsRepo: settingsRepo,
-		userRepo:     userRepo,
-		cfg:          cfg,
+	var (
+		settingsKey     []byte
+		prevSettingsKey []byte
+	)
+	if cfg != nil && len(cfg.Storage.EncryptionKeyBytes) == 32 {
+		if k, err := appcrypto.DeriveSubkey(cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeSettingsSecret); err == nil {
+			settingsKey = k
+		}
 	}
+	if cfg != nil && len(cfg.Storage.PreviousEncryptionKeyBytes) == 32 {
+		if k, err := appcrypto.DeriveSubkey(cfg.Storage.PreviousEncryptionKeyBytes, appcrypto.PurposeSettingsSecret); err == nil {
+			prevSettingsKey = k
+		}
+	}
+	return &SettingsService{
+		settingsRepo:    settingsRepo,
+		userRepo:        userRepo,
+		cfg:             cfg,
+		settingsKey:     settingsKey,
+		prevSettingsKey: prevSettingsKey,
+	}
+}
+
+func (s *SettingsService) encryptSettingSecret(settingKey, plaintext string) (string, error) {
+	trimmed := strings.TrimSpace(plaintext)
+	if trimmed == "" {
+		return "", nil
+	}
+	key := s.settingsKey
+	if len(key) != 32 && s.cfg != nil && len(s.cfg.Storage.EncryptionKeyBytes) == 32 {
+		if derived, err := appcrypto.DeriveSubkey(s.cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeSettingsSecret); err == nil {
+			key = derived
+			defer clear(derived)
+		}
+	}
+	if len(key) != 32 {
+		return "", fmt.Errorf("settings encryption key is not configured")
+	}
+	sealed, err := appcrypto.EncryptBytes(key, settingSecretAAD(settingKey), []byte(trimmed))
+	if err != nil {
+		return "", fmt.Errorf("failed to encrypt %s: %w", settingKey, err)
+	}
+	return encryptedSettingPrefix + sealed, nil
+}
+
+func (s *SettingsService) decryptSettingSecret(settingKey, stored string) string {
+	trimmed := strings.TrimSpace(stored)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, encryptedSettingPrefix) {
+		// Transparent backward compatibility for legacy plaintext values prior to v2.6.2.
+		return trimmed
+	}
+	encoded := strings.TrimPrefix(trimmed, encryptedSettingPrefix)
+	aad := settingSecretAAD(settingKey)
+
+	key := s.settingsKey
+	if len(key) != 32 && s.cfg != nil && len(s.cfg.Storage.EncryptionKeyBytes) == 32 {
+		if derived, err := appcrypto.DeriveSubkey(s.cfg.Storage.EncryptionKeyBytes, appcrypto.PurposeSettingsSecret); err == nil {
+			key = derived
+			defer clear(derived)
+		}
+	}
+	if len(key) == 32 {
+		if plain, err := appcrypto.DecryptBytes(key, aad, encoded); err == nil {
+			res := string(plain)
+			clear(plain)
+			return res
+		}
+	}
+
+	prevKey := s.prevSettingsKey
+	if len(prevKey) != 32 && s.cfg != nil && len(s.cfg.Storage.PreviousEncryptionKeyBytes) == 32 {
+		if derived, err := appcrypto.DeriveSubkey(s.cfg.Storage.PreviousEncryptionKeyBytes, appcrypto.PurposeSettingsSecret); err == nil {
+			prevKey = derived
+			defer clear(derived)
+		}
+	}
+	if len(prevKey) == 32 {
+		if plain, err := appcrypto.DecryptBytes(prevKey, aad, encoded); err == nil {
+			res := string(plain)
+			clear(plain)
+			return res
+		}
+	}
+
+	log.Printf("Warning: failed to decrypt system setting %q with active/previous encryption keys", settingKey)
+	return ""
 }
 
 func (s *SettingsService) defaults() settingsSnapshot {
@@ -147,11 +240,11 @@ func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 				snap.dto.WebhookURL = val
 				snap.notify.WebhookURL = val
 			case models.SettingWebhookSecret:
-				val := strings.TrimSpace(row.Value)
+				val := s.decryptSettingSecret(models.SettingWebhookSecret, row.Value)
 				snap.notify.WebhookSecret = val
 				snap.dto.WebhookSecretConfigured = val != ""
 			case models.SettingTelegramBotToken:
-				val := strings.TrimSpace(row.Value)
+				val := s.decryptSettingSecret(models.SettingTelegramBotToken, row.Value)
 				snap.notify.TelegramBotToken = val
 				snap.dto.TelegramBotConfigured = val != ""
 			case models.SettingTelegramChatID:
@@ -243,6 +336,10 @@ func validateOptionalHTTPURL(raw, fieldName string) (string, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("%w: %s must be a valid http:// or https:// URL", ErrInvalidInput, fieldName)
 	}
+	// SEC-29: Validate outbound URL against SSRF blocklist immediately on save.
+	if _, ssrfErr := validateOutboundURL(trimmed, false); ssrfErr != nil {
+		return "", fmt.Errorf("%w: %s: %w", ErrInvalidInput, fieldName, ssrfErr)
+	}
 	return trimmed, nil
 }
 
@@ -304,14 +401,22 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 		if len(v) > maxSettingSecretLen {
 			return nil, fmt.Errorf("%w: webhook_secret exceeds maximum length", ErrInvalidInput)
 		}
-		webhookSecret = &v
+		encVal, err := s.encryptSettingSecret(models.SettingWebhookSecret, v)
+		if err != nil {
+			return nil, err
+		}
+		webhookSecret = &encVal
 	}
 	if req.TelegramBotToken != nil {
 		v := strings.TrimSpace(*req.TelegramBotToken)
 		if len(v) > maxSettingSecretLen {
 			return nil, fmt.Errorf("%w: telegram_bot_token exceeds maximum length", ErrInvalidInput)
 		}
-		telegramToken = &v
+		encVal, err := s.encryptSettingSecret(models.SettingTelegramBotToken, v)
+		if err != nil {
+			return nil, err
+		}
+		telegramToken = &encVal
 	}
 	if req.TelegramChatID != nil {
 		v := strings.TrimSpace(*req.TelegramChatID)

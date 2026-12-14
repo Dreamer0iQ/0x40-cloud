@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState, useRef, useMemo } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
+import {
+    hasPdfMagicBytes,
+    inspectZipUncompressedSize,
+    sanitizeMarkdownHref,
+} from '../../utils/previewSafety';
 import { useToast } from '../../contexts/useToast';
 import styles from './filePreview.module.scss';
 import type { Sheet, CellValue } from 'read-excel-file/browser';
@@ -48,32 +53,13 @@ const TEXT_CODE_EXTS = new Set([
 ]);
 const EDITABLE_EXTS = new Set([...MARKDOWN_EXTS, ...TEXT_CODE_EXTS]);
 
-const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for in-browser text/spreadsheet parsing
+const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MiB safety cap for in-browser text/spreadsheet/HEIC/DOCX download
+const MAX_UNCOMPRESSED_PARSE_BYTES = 50 * 1024 * 1024; // 50 MiB uncompressed ZIP / rendered DOM safety cap
+const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024; // 50 MiB safety cap for in-browser fetch+Blob PDF preview
 const MAX_EDIT_BYTES = 5 * 1024 * 1024; // 5 MiB limit for inline text/code editing
 const MAX_PREVIEW_ROWS = 1000;
 const MAX_TABLE_LINES = 5000;
 const MAX_PLAIN_PREVIEW_CHARS = 512 * 1024; // 512 KB cap for plain <pre> fallback
-
-function sanitizeElementTree(root: HTMLElement): void {
-    const forbidden = root.querySelectorAll('script, iframe, object, embed, base, meta, link');
-    forbidden.forEach((node) => node.remove());
-
-    const all = root.querySelectorAll('*');
-    all.forEach((el) => {
-        for (const attr of Array.from(el.attributes)) {
-            const name = attr.name.toLowerCase();
-            const val = attr.value.trim().toLowerCase();
-            if (name.startsWith('on')) {
-                el.removeAttribute(attr.name);
-            } else if (
-                (name === 'href' || name === 'src' || name === 'xlink:href') &&
-                val.startsWith('javascript:')
-            ) {
-                el.removeAttribute(attr.name);
-            }
-        }
-    });
-}
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function getExtension(filename: string): string {
@@ -198,6 +184,7 @@ export default function FilePreview({
     const { addToast } = useToast();
 
     const [heicUrl, setHeicUrl] = useState<string | null>(null);
+    const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
     const [textContent, setTextContent] = useState<string | null>(null);
     const [blobContent, setBlobContent] = useState<Blob | null>(null);
     const [docxSrcDoc, setDocxSrcDoc] = useState<string | null>(null);
@@ -251,6 +238,7 @@ export default function FilePreview({
         const abortController = new AbortController();
 
         setHeicUrl(null);
+        setPdfBlobUrl(null);
         setTextContent(null);
         setBlobContent(null);
         setDocxSrcDoc(null);
@@ -262,15 +250,19 @@ export default function FilePreview({
         setSaving(false);
         setDisplaySize(null);
 
-        // Streamed types need zero upfront fetch!
-        if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf' || kind === 'none') {
+        // Streamed media types need zero upfront fetch.
+        // PDFs are fetched into a same-origin application/pdf Blob so /api/* keeps X-Frame-Options: DENY.
+        if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'none') {
             setLoading(false);
             return;
         }
 
-        if (fileSizeRef.current > MAX_CLIENT_PARSE_BYTES) {
+        const sizeLimit = kind === 'pdf' ? MAX_PDF_PREVIEW_BYTES : MAX_CLIENT_PARSE_BYTES;
+        if (fileSizeRef.current > sizeLimit) {
             setLoading(false);
-            setError(`File is too large for in-browser document preview (${fileService.formatFileSize(fileSizeRef.current)}). Please download to view.`);
+            setError(
+                `File is too large for in-browser preview (${fileService.formatFileSize(fileSizeRef.current)}, max ${fileService.formatFileSize(sizeLimit)}). Please download to view.`
+            );
             return;
         }
 
@@ -285,11 +277,31 @@ export default function FilePreview({
                     throw new Error(`HTTP ${resp.status}`);
                 }
 
-                if (kind === 'heic') {
-                    const [rawBlob, { default: heic2any }] = await Promise.all([
-                        resp.blob(),
-                        import('heic2any'),
-                    ]);
+                const contentLength = Number(resp.headers.get('content-length') || '0');
+                if (contentLength > sizeLimit) {
+                    throw new Error('PREVIEW_TOO_LARGE');
+                }
+
+                if (kind === 'pdf') {
+                    const buf = await resp.arrayBuffer();
+                    if (cancelled || abortController.signal.aborted) return;
+                    if (buf.byteLength > MAX_PDF_PREVIEW_BYTES) {
+                        throw new Error('PREVIEW_TOO_LARGE');
+                    }
+                    const bytes = new Uint8Array(buf);
+                    if (!hasPdfMagicBytes(bytes)) {
+                        throw new Error('INVALID_PDF_SIGNATURE');
+                    }
+                    const pdfBlob = new Blob([bytes], { type: 'application/pdf' });
+                    createdObjectUrl = URL.createObjectURL(pdfBlob);
+                    setPdfBlobUrl(createdObjectUrl);
+                } else if (kind === 'heic') {
+                    const rawBlob = await resp.blob();
+                    if (cancelled || abortController.signal.aborted) return;
+                    if (rawBlob.size > MAX_CLIENT_PARSE_BYTES) {
+                        throw new Error('PREVIEW_TOO_LARGE');
+                    }
+                    const { default: heic2any } = await import('heic2any');
                     if (cancelled || abortController.signal.aborted) return;
                     const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
                     const converted = await heic2any({
@@ -302,14 +314,25 @@ export default function FilePreview({
                     createdObjectUrl = URL.createObjectURL(outBlob);
                     setHeicUrl(createdObjectUrl);
                 } else if (kind === 'docx') {
-                    const blob = await resp.blob();
+                    const buf = await resp.arrayBuffer();
                     if (cancelled || abortController.signal.aborted) return;
-                    setBlobContent(blob);
+                    if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
+                        throw new Error('PREVIEW_TOO_LARGE');
+                    }
+                    const zipCheck = inspectZipUncompressedSize(buf, MAX_UNCOMPRESSED_PARSE_BYTES);
+                    if (!zipCheck.valid) {
+                        throw new Error(`UNSAFE_ARCHIVE:${zipCheck.reason || 'Uncompressed size limit exceeded'}`);
+                    }
+                    setBlobContent(new Blob([buf]));
                 } else if (kind === 'spreadsheet') {
                     const ext = getExtension(file.original_name);
                     if (ext === 'csv' || ext === 'tsv') {
-                        const text = await resp.text();
+                        const buf = await resp.arrayBuffer();
                         if (cancelled || abortController.signal.aborted) return;
+                        if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
+                            throw new Error('PREVIEW_TOO_LARGE');
+                        }
+                        const text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
                         const allRows = parseCsv(text, ext === 'tsv' ? '\t' : ',');
                         const truncated = allRows.length > MAX_PREVIEW_ROWS;
                         setSheets([
@@ -321,12 +344,18 @@ export default function FilePreview({
                             },
                         ]);
                     } else {
-                        const [blob, { default: readXlsxFile }] = await Promise.all([
-                            resp.blob(),
-                            import('read-excel-file/browser'),
-                        ]);
+                        const buf = await resp.arrayBuffer();
                         if (cancelled || abortController.signal.aborted) return;
-                        const parsedSheets: Sheet[] = await readXlsxFile(blob);
+                        if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
+                            throw new Error('PREVIEW_TOO_LARGE');
+                        }
+                        const zipCheck = inspectZipUncompressedSize(buf, MAX_UNCOMPRESSED_PARSE_BYTES);
+                        if (!zipCheck.valid) {
+                            throw new Error(`UNSAFE_ARCHIVE:${zipCheck.reason || 'Uncompressed size limit exceeded'}`);
+                        }
+                        const { default: readXlsxFile } = await import('read-excel-file/browser');
+                        if (cancelled || abortController.signal.aborted) return;
+                        const parsedSheets: Sheet[] = await readXlsxFile(new Blob([buf]));
                         if (cancelled) return;
                         const mapped: SheetTableData[] = parsedSheets.map((s) => {
                             const totalRows = s.data.length;
@@ -342,8 +371,12 @@ export default function FilePreview({
                         setSheets(mapped);
                     }
                 } else if (kind === 'markdown' || kind === 'text') {
-                    const text = await resp.text();
+                    const buf = await resp.arrayBuffer();
                     if (cancelled || abortController.signal.aborted) return;
+                    if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
+                        throw new Error('PREVIEW_TOO_LARGE');
+                    }
+                    const text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
                     setTextContent(text);
                 }
             } catch (err: unknown) {
@@ -356,7 +389,17 @@ export default function FilePreview({
                 }
                 console.error('Failed to load preview:', err);
                 const message = err instanceof Error ? err.message : '';
-                if (kind === 'heic' && message.includes('ERR_LIBHEIF')) {
+                if (message === 'PREVIEW_TOO_LARGE') {
+                    setError(
+                        `File exceeds the in-browser preview limit (${fileService.formatFileSize(sizeLimit)}). Please download to view.`
+                    );
+                } else if (message === 'INVALID_PDF_SIGNATURE') {
+                    setError('File does not have a valid PDF signature (%PDF-). Please download to inspect safely.');
+                } else if (message.startsWith('UNSAFE_ARCHIVE:')) {
+                    setError(
+                        `${message.slice('UNSAFE_ARCHIVE:'.length)}. Please download to view.`
+                    );
+                } else if (kind === 'heic' && message.includes('ERR_LIBHEIF')) {
                     setError('HEIC preview is not supported for this encoding. Please download to view.');
                 } else {
                     setError('Failed to load preview. Try downloading the file instead.');
@@ -387,7 +430,10 @@ export default function FilePreview({
         let cancelled = false;
         const renderDocx = async () => {
             try {
-                const { renderAsync } = await import('docx-preview');
+                const [{ renderAsync }, { sanitizeDocxHtml, sanitizeDocxStyleContainer }] = await Promise.all([
+                    import('docx-preview'),
+                    import('../../utils/documentSanitizer'),
+                ]);
                 if (cancelled) return;
                 const inertDoc = document.implementation.createHTMLDocument('');
                 const bodyContainer = inertDoc.createElement('div');
@@ -399,8 +445,17 @@ export default function FilePreview({
                     renderAltChunks: false,
                 });
                 if (cancelled) return;
-                sanitizeElementTree(bodyContainer);
-                sanitizeElementTree(styleContainer);
+
+                if (
+                    bodyContainer.innerHTML.length + styleContainer.innerHTML.length >
+                    MAX_UNCOMPRESSED_PARSE_BYTES
+                ) {
+                    setError('Rendered document exceeds the 50 MiB browser safety cap. Please download to view.');
+                    return;
+                }
+
+                const safeBodyHtml = sanitizeDocxHtml(bodyContainer.innerHTML);
+                const safeStyleBlock = sanitizeDocxStyleContainer(styleContainer);
                 const srcDoc = [
                     '<!doctype html>',
                     '<html>',
@@ -408,10 +463,10 @@ export default function FilePreview({
                     '<meta charset="utf-8" />',
                     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; font-src data:;" />',
                     '<style>html,body{margin:0;padding:24px;background:#ffffff;color:#111111;font-family:system-ui,-apple-system,sans-serif;}.docx-wrapper{margin:0 auto;}</style>',
-                    styleContainer.innerHTML,
+                    safeStyleBlock,
                     '</head>',
                     '<body>',
-                    bodyContainer.innerHTML,
+                    safeBodyHtml,
                     '</body>',
                     '</html>',
                 ].join('');
@@ -719,9 +774,17 @@ export default function FilePreview({
         }
 
         if (kind === 'pdf') {
+            if (!pdfBlobUrl) {
+                return (
+                    <div className={styles.genericPreview}>
+                        <div className={styles.spinner} />
+                        <div className={styles.loading}>Loading PDF preview...</div>
+                    </div>
+                );
+            }
             return (
                 <iframe
-                    src={streamUrl}
+                    src={pdfBlobUrl}
                     title={file.original_name}
                     className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
                 />
@@ -758,7 +821,26 @@ export default function FilePreview({
 
             return (
                 <div className={`${styles.markdownPreview} ${inline ? styles.inlineDoc : ''}`}>
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{textContent}</ReactMarkdown>
+                    <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        disallowedElements={['img']}
+                        unwrapDisallowed
+                        components={{
+                            a: ({ href, children }) => {
+                                const safeHref = sanitizeMarkdownHref(href);
+                                if (!safeHref) {
+                                    return <span>{children}</span>;
+                                }
+                                return (
+                                    <a href={safeHref} target="_blank" rel="noopener noreferrer">
+                                        {children}
+                                    </a>
+                                );
+                            },
+                        }}
+                    >
+                        {textContent}
+                    </ReactMarkdown>
                 </div>
             );
         }

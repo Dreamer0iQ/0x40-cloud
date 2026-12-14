@@ -2,6 +2,7 @@ package webdav
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -19,11 +20,21 @@ import (
 )
 
 const (
-	defaultDAVPrefix       = "/dav"
-	davRealm               = `Basic realm="0x40 Cloud WebDAV"`
-	davAuthRateLimitMax    = 20
-	davAuthRateLimitWindow = time.Minute
+	defaultDAVPrefix         = "/dav"
+	davRealm                 = `Basic realm="0x40 Cloud WebDAV"`
+	davAuthRateLimitMax      = 20
+	davAuthRateLimitWindow   = time.Minute
+	davUserRateLimitMax      = 600 // Per-user authenticated rate limit (SEC-11)
+	davUserRateLimitWindow   = time.Minute
+	davMaxRateLimiterEntries = 50_000 // Bounded in-memory limiter cap (SEC-37)
+	davMaxNonPutBodyBytes    = 256 << 10 // 256 KiB XML/control body cap (SEC-11)
+	davMaxLocksPerUser       = 256
+	davMaxLockOwnerBytes     = 4 << 10 // 4 KiB OwnerXML cap
+	davMaxLockDuration       = time.Hour
+	davMaxLockMapUsers       = 10_000
 )
+
+var errLockOwnerTooLarge = errors.New("webdav: lock owner XML exceeds maximum allowed size")
 
 // AuthFunc validates HTTP Basic Auth credentials for WebDAV access.
 // It must return (userID, canWrite, nil) on success, or an error if the credentials
@@ -34,6 +45,11 @@ type AuthFunc func(ctx context.Context, username, password string) (userID uint,
 type authRateLimiter interface {
 	IsLimited(ctx context.Context, clientIP string) (limited bool, retryAfterSec int64)
 	RecordFailure(ctx context.Context, clientIP string) (limited bool, retryAfterSec int64)
+}
+
+// userRequestLimiter enforces per-user authenticated request rate limits on /dav/*.
+type userRequestLimiter interface {
+	Allow(ctx context.Context, userID uint) (allowed bool, retryAfterSec int64)
 }
 
 var davAuthRateLimitScript = redis.NewScript(`
@@ -50,9 +66,10 @@ return {current, ttl}
 `)
 
 type redisAuthRateLimiter struct {
-	client *redis.Client
-	limit  int64
-	window time.Duration
+	client   *redis.Client
+	limit    int64
+	window   time.Duration
+	fallback *memoryAuthRateLimiter
 }
 
 func newRedisAuthRateLimiter(client *redis.Client, limit int64, window time.Duration) authRateLimiter {
@@ -60,9 +77,10 @@ func newRedisAuthRateLimiter(client *redis.Client, limit int64, window time.Dura
 		return nil
 	}
 	return &redisAuthRateLimiter{
-		client: client,
-		limit:  limit,
-		window: window,
+		client:   client,
+		limit:    limit,
+		window:   window,
+		fallback: newMemoryAuthRateLimiterStruct(limit, window, davMaxRateLimiterEntries),
 	}
 }
 
@@ -76,7 +94,20 @@ func (l *redisAuthRateLimiter) IsLimited(ctx context.Context, clientIP string) (
 	}
 	key := l.key(clientIP)
 	count, err := l.client.Get(ctx, key).Int64()
-	if err != nil || count <= l.limit {
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			if l.fallback != nil {
+				return l.fallback.IsLimited(ctx, clientIP)
+			}
+			return false, 0
+		}
+		// Fail closed onto bounded in-memory fallback on Redis outage (SEC-37).
+		if l.fallback != nil {
+			return l.fallback.IsLimited(ctx, clientIP)
+		}
+		return true, 1
+	}
+	if count <= l.limit {
 		return false, 0
 	}
 	ttl, err := l.client.PTTL(ctx, key).Result()
@@ -97,8 +128,11 @@ func (l *redisAuthRateLimiter) RecordFailure(ctx context.Context, clientIP strin
 	}
 	vals, err := davAuthRateLimitScript.Run(ctx, l.client, []string{l.key(clientIP)}, windowMs).Int64Slice()
 	if err != nil || len(vals) < 2 {
-		// Fail open on transient Redis issues.
-		return false, 0
+		// Fail closed onto bounded in-memory fallback on Redis outage (SEC-37).
+		if l.fallback != nil {
+			return l.fallback.RecordFailure(ctx, clientIP)
+		}
+		return true, 1
 	}
 	count := vals[0]
 	ttlMs := vals[1]
@@ -118,23 +152,45 @@ type memAuthRateEntry struct {
 }
 
 type memoryAuthRateLimiter struct {
-	mu      sync.Mutex
-	entries map[string]memAuthRateEntry
-	limit   int64
-	window  time.Duration
-	lastGC  time.Time
+	mu         sync.Mutex
+	entries    map[string]memAuthRateEntry
+	limit      int64
+	window     time.Duration
+	maxEntries int
+	lastGC     time.Time
 }
 
-func newMemoryAuthRateLimiter(limit int64, window time.Duration) authRateLimiter {
+func newMemoryAuthRateLimiterStruct(limit int64, window time.Duration, maxEntries int) *memoryAuthRateLimiter {
 	if limit <= 0 || window <= 0 {
 		return nil
 	}
-	return &memoryAuthRateLimiter{
-		entries: make(map[string]memAuthRateEntry),
-		limit:   limit,
-		window:  window,
-		lastGC:  time.Now(),
+	if maxEntries <= 0 {
+		maxEntries = davMaxRateLimiterEntries
 	}
+	return &memoryAuthRateLimiter{
+		entries:    make(map[string]memAuthRateEntry),
+		limit:      limit,
+		window:     window,
+		maxEntries: maxEntries,
+		lastGC:     time.Now(),
+	}
+}
+
+func newMemoryAuthRateLimiter(limit int64, window time.Duration) authRateLimiter {
+	rl := newMemoryAuthRateLimiterStruct(limit, window, davMaxRateLimiterEntries)
+	if rl == nil {
+		return nil
+	}
+	return rl
+}
+
+func (l *memoryAuthRateLimiter) evictExpiredLocked(now time.Time) {
+	for k, e := range l.entries {
+		if !now.Before(e.expiresAt) {
+			delete(l.entries, k)
+		}
+	}
+	l.lastGC = now
 }
 
 func (l *memoryAuthRateLimiter) IsLimited(_ context.Context, clientIP string) (bool, int64) {
@@ -172,16 +228,27 @@ func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string
 
 	now := time.Now()
 	if len(l.entries) > 1024 && now.Sub(l.lastGC) >= l.window {
-		for k, e := range l.entries {
-			if !now.Before(e.expiresAt) {
-				delete(l.entries, k)
-			}
-		}
-		l.lastGC = now
+		l.evictExpiredLocked(now)
 	}
 
 	entry, ok := l.entries[clientIP]
-	if !ok || !now.Before(entry.expiresAt) {
+	if !ok {
+		if len(l.entries) >= l.maxEntries {
+			l.evictExpiredLocked(now)
+			if len(l.entries) >= l.maxEntries {
+				// Fail closed under extreme cardinality pressure instead of growing RAM unboundedly (SEC-37).
+				retryAfter := int64(math.Ceil(l.window.Seconds()))
+				if retryAfter < 1 {
+					retryAfter = 1
+				}
+				return true, retryAfter
+			}
+		}
+		entry = memAuthRateEntry{
+			count:     1,
+			expiresAt: now.Add(l.window),
+		}
+	} else if !now.Before(entry.expiresAt) {
 		entry = memAuthRateEntry{
 			count:     1,
 			expiresAt: now.Add(l.window),
@@ -201,21 +268,182 @@ func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string
 	return false, 0
 }
 
+type davUserRateLimiter struct {
+	client   *redis.Client
+	limit    int64
+	window   time.Duration
+	fallback *memoryAuthRateLimiter
+}
+
+func newDAVUserRateLimiter(client *redis.Client, limit int64, window time.Duration) userRequestLimiter {
+	if limit <= 0 || window <= 0 {
+		return nil
+	}
+	return &davUserRateLimiter{
+		client:   client,
+		limit:    limit,
+		window:   window,
+		fallback: newMemoryAuthRateLimiterStruct(limit, window, davMaxRateLimiterEntries),
+	}
+}
+
+func (l *davUserRateLimiter) Allow(ctx context.Context, userID uint) (bool, int64) {
+	if l == nil || userID == 0 {
+		return true, 0
+	}
+	key := "dav_user:" + strconv.FormatUint(uint64(userID), 10)
+	if l.client != nil {
+		windowMs := l.window.Milliseconds()
+		if windowMs <= 0 {
+			windowMs = 60000
+		}
+		vals, err := davAuthRateLimitScript.Run(ctx, l.client, []string{key}, windowMs).Int64Slice()
+		if err == nil && len(vals) >= 2 {
+			if vals[0] > l.limit {
+				retryAfter := int64(math.Ceil(float64(vals[1]) / 1000.0))
+				if retryAfter < 1 {
+					retryAfter = 1
+				}
+				return false, retryAfter
+			}
+			return true, 0
+		}
+		// Redis error: fall back to bounded in-memory limiter (fail-closed).
+	}
+	if l.fallback != nil {
+		limited, retryAfter := l.fallback.RecordFailure(ctx, key)
+		return !limited, retryAfter
+	}
+	return true, 0
+}
+
+// boundedLockSystem decorates xwebdav.NewMemLS() with strict memory & lifetime bounds (SEC-11):
+// - caps active locks per user (default 256),
+// - rejects OwnerXML > 4 KiB,
+// - clamps Duration <= 0 (including Timeout: Infinite) and Duration > 1h to maxDuration,
+// - prunes expired lock tracking entries on every operation.
+type boundedLockSystem struct {
+	inner       xwebdav.LockSystem
+	mu          sync.Mutex
+	active      map[string]time.Time
+	maxLocks    int
+	maxOwnerLen int
+	maxDuration time.Duration
+}
+
+func newBoundedLockSystem(maxLocks, maxOwnerLen int, maxDuration time.Duration) *boundedLockSystem {
+	if maxLocks <= 0 {
+		maxLocks = davMaxLocksPerUser
+	}
+	if maxOwnerLen <= 0 {
+		maxOwnerLen = davMaxLockOwnerBytes
+	}
+	if maxDuration <= 0 {
+		maxDuration = davMaxLockDuration
+	}
+	return &boundedLockSystem{
+		inner:       xwebdav.NewMemLS(),
+		active:      make(map[string]time.Time),
+		maxLocks:    maxLocks,
+		maxOwnerLen: maxOwnerLen,
+		maxDuration: maxDuration,
+	}
+}
+
+func (b *boundedLockSystem) clampDuration(d time.Duration) time.Duration {
+	if d <= 0 || d > b.maxDuration {
+		return b.maxDuration
+	}
+	return d
+}
+
+func (b *boundedLockSystem) pruneLocked(now time.Time) {
+	for tok, exp := range b.active {
+		if !now.Before(exp) {
+			delete(b.active, tok)
+		}
+	}
+}
+
+func (b *boundedLockSystem) activeCount(now time.Time) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	return len(b.active)
+}
+
+func (b *boundedLockSystem) Confirm(now time.Time, name0, name1 string, conditions ...xwebdav.Condition) (func(), error) {
+	b.mu.Lock()
+	b.pruneLocked(now)
+	b.mu.Unlock()
+	return b.inner.Confirm(now, name0, name1, conditions...)
+}
+
+func (b *boundedLockSystem) Create(now time.Time, details xwebdav.LockDetails) (string, error) {
+	if len(details.OwnerXML) > b.maxOwnerLen {
+		return "", errLockOwnerTooLarge
+	}
+	details.Duration = b.clampDuration(details.Duration)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	if len(b.active) >= b.maxLocks {
+		return "", xwebdav.ErrLocked
+	}
+	tok, err := b.inner.Create(now, details)
+	if err != nil {
+		return "", err
+	}
+	b.active[tok] = now.Add(details.Duration)
+	return tok, nil
+}
+
+func (b *boundedLockSystem) Refresh(now time.Time, token string, duration time.Duration) (xwebdav.LockDetails, error) {
+	duration = b.clampDuration(duration)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	details, err := b.inner.Refresh(now, token, duration)
+	if err != nil {
+		if errors.Is(err, xwebdav.ErrNoSuchLock) {
+			delete(b.active, token)
+		}
+		return details, err
+	}
+	b.active[token] = now.Add(details.Duration)
+	return details, nil
+}
+
+func (b *boundedLockSystem) Unlock(now time.Time, token string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pruneLocked(now)
+	err := b.inner.Unlock(now, token)
+	if err == nil || errors.Is(err, xwebdav.ErrNoSuchLock) {
+		delete(b.active, token)
+	}
+	return err
+}
+
 // Handler serves an authenticated, per-user RFC 4918 WebDAV gateway at /dav.
 type Handler struct {
 	files         FileBackend
 	authFn        AuthFunc
 	quotaProvider services.QuotaProvider
 	limiter       authRateLimiter
+	userLimiter   userRequestLimiter
 	tempDir       string
 	prefix        string
 
 	locksMu sync.Mutex
-	locks   map[uint]xwebdav.LockSystem
+	locks   map[uint]*boundedLockSystem
 }
 
 // NewHandler creates a WebDAV gateway handler backed by FileService, Basic Auth callback,
-// quota limits, Redis (or in-memory fallback) auth failure rate limiting, and a temp staging directory for uploads.
+// quota limits, Redis (or in-memory fallback) auth failure rate limiting, per-user request
+// rate limiting, and a temp staging directory for uploads.
 func NewHandler(
 	fileService *services.FileService,
 	authFn AuthFunc,
@@ -227,13 +455,15 @@ func NewHandler(
 	if limiter == nil {
 		limiter = newMemoryAuthRateLimiter(davAuthRateLimitMax, davAuthRateLimitWindow)
 	}
-	return newHandlerWithBackend(
+	h := newHandlerWithBackend(
 		fileService,
 		authFn,
 		quotaProvider,
 		limiter,
 		tempDir,
 	)
+	h.userLimiter = newDAVUserRateLimiter(redisClient, davUserRateLimitMax, davUserRateLimitWindow)
+	return h
 }
 
 func newHandlerWithBackend(
@@ -246,16 +476,17 @@ func newHandlerWithBackend(
 	if strings.TrimSpace(tempDir) == "" {
 		tempDir = filepath.Join(os.TempDir(), "0x40-webdav")
 	}
-	_ = os.MkdirAll(tempDir, 0750)
+	_ = os.MkdirAll(tempDir, 0700)
 
 	return &Handler{
 		files:         files,
 		authFn:        authFn,
 		quotaProvider: quotaProvider,
 		limiter:       limiter,
+		userLimiter:   newDAVUserRateLimiter(nil, davUserRateLimitMax, davUserRateLimitWindow),
 		tempDir:       tempDir,
 		prefix:        defaultDAVPrefix,
-		locks:         make(map[uint]xwebdav.LockSystem),
+		locks:         make(map[uint]*boundedLockSystem),
 	}
 }
 
@@ -313,6 +544,14 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 		return
 	}
 
+	// Enforce per-user authenticated WebDAV rate limit (SEC-11).
+	if h.userLimiter != nil {
+		if allowed, retryAfter := h.userLimiter.Allow(r.Context(), userID); !allowed {
+			writeTooManyRequests(w, retryAfter)
+			return
+		}
+	}
+
 	if !canWrite {
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
@@ -327,10 +566,33 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 		}
 	}
 
+	// Reject PROPFIND with Depth: infinity (RFC 4918 §9.1 propfind-finite-depth) and
+	// clamp omitted Depth header to "1" so x/net/webdav never walks infinite trees (SEC-11).
+	if r.Method == "PROPFIND" {
+		depth := strings.TrimSpace(r.Header.Get("Depth"))
+		if strings.EqualFold(depth, "infinity") {
+			http.Error(w, "Forbidden: PROPFIND Depth: infinity is not allowed", http.StatusForbidden)
+			return
+		}
+		if depth == "" {
+			r = r.Clone(r.Context())
+			r.Header.Set("Depth", "1")
+		}
+	}
+
 	if r.Method == http.MethodPut {
 		if maxSize := h.maxUploadSize(); maxSize > 0 && r.ContentLength > maxSize {
 			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
 			return
+		}
+	} else {
+		// Cap XML/control request bodies on all non-PUT WebDAV methods to 256 KiB (SEC-11).
+		if r.ContentLength > davMaxNonPutBodyBytes {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, davMaxNonPutBodyBytes)
 		}
 	}
 
@@ -426,11 +688,19 @@ func (h *Handler) handleAuthFailure(w http.ResponseWriter, r *http.Request, clie
 func (h *Handler) lockSystemForUser(userID uint) xwebdav.LockSystem {
 	h.locksMu.Lock()
 	defer h.locksMu.Unlock()
-	ls, ok := h.locks[userID]
-	if !ok {
-		ls = xwebdav.NewMemLS()
-		h.locks[userID] = ls
+	if ls, ok := h.locks[userID]; ok {
+		return ls
 	}
+	if len(h.locks) >= davMaxLockMapUsers {
+		now := time.Now()
+		for uid, existing := range h.locks {
+			if existing.activeCount(now) == 0 {
+				delete(h.locks, uid)
+			}
+		}
+	}
+	ls := newBoundedLockSystem(davMaxLocksPerUser, davMaxLockOwnerBytes, davMaxLockDuration)
+	h.locks[userID] = ls
 	return ls
 }
 

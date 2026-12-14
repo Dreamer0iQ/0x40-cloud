@@ -49,6 +49,19 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
 				return
 			}
+		} else if fetchSite == "" && hasSessionAuthCookie(c) {
+			// SEC-65: When a browser sends the auth_token session cookie on a state-changing
+			// request without either Sec-Fetch-Site or Origin, require a matching same-origin
+			// or allowlisted Referer to close legacy-browser CSRF gaps.
+			refOrigin, ok := normalizeRefererOrigin(c.GetHeader("Referer"))
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
+				return
+			}
+			if _, allowed := allowedSet[refOrigin]; !allowed && !originMatchesRequestHost(c, refOrigin) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
+				return
+			}
 		}
 
 		c.Next()
@@ -56,6 +69,14 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 }
 
 const csrfPATBearerPrefix = "0x40_pat_"
+
+func hasSessionAuthCookie(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	val, err := c.Cookie("auth_token")
+	return err == nil && strings.TrimSpace(val) != ""
+}
 
 func hasPATBearerAuth(c *gin.Context) bool {
 	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
@@ -72,6 +93,22 @@ func isWebDAVPath(c *gin.Context) bool {
 	}
 	p := c.Request.URL.Path
 	return p == "/dav" || strings.HasPrefix(p, "/dav/")
+}
+
+func normalizeRefererOrigin(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return normalizeOrigin(scheme + "://" + u.Host)
 }
 
 func normalizeOrigin(raw string) (string, bool) {

@@ -33,6 +33,7 @@ Thumbs.db
 .idea/
 
 # Audit artifacts & scratch reports
+.agents/
 audit_results.txt
 security_audit/
 /report

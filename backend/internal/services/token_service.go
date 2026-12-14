@@ -90,17 +90,18 @@ func (s *TokenService) SetAuditRecorder(recorder AuditRecorder) {
 	s.audit = recorder
 }
 
-func (s *TokenService) recordAudit(actorID uint, action, target string, metadata map[string]any) {
+func (s *TokenService) recordAudit(ctx context.Context, actorID uint, action, target string, metadata map[string]any) {
 	if s.audit == nil {
 		return
 	}
-	username := ""
-	if s.userRepo != nil {
+	actor := auditActorFromContext(ctx)
+	username := actor.Username
+	if username == "" && s.userRepo != nil {
 		if u, err := s.userRepo.FindByID(actorID); err == nil && u != nil {
 			username = u.Username
 		}
 	}
-	s.audit.Record(actorID, username, action, target, "", metadata)
+	s.audit.Record(actorID, username, action, target, actor.IP, metadata)
 }
 
 func NewTokenService(
@@ -241,6 +242,10 @@ func isWellFormedRawPAT(rawToken string) bool {
 }
 
 func (s *TokenService) CreateToken(userID uint, req models.CreateAPITokenRequest) (*models.PersonalAccessTokenResponse, string, error) {
+	return s.CreateTokenWithContext(context.Background(), userID, req)
+}
+
+func (s *TokenService) CreateTokenWithContext(ctx context.Context, userID uint, req models.CreateAPITokenRequest) (*models.PersonalAccessTokenResponse, string, error) {
 	if userID == 0 {
 		return nil, "", fmt.Errorf("%w: user_id is required", ErrInvalidInput)
 	}
@@ -298,7 +303,7 @@ func (s *TokenService) CreateToken(userID uint, req models.CreateAPITokenRequest
 		return nil, "", fmt.Errorf("failed to create token: %w", err)
 	}
 
-	s.recordAudit(userID, "token.create", record.ID.String(), map[string]any{
+	s.recordAudit(ctx, userID, "token.create", record.ID.String(), map[string]any{
 		"name":         record.Name,
 		"token_prefix": record.TokenPrefix,
 		"scopes":       scopes,
@@ -326,6 +331,10 @@ func (s *TokenService) ListTokens(userID uint) ([]models.PersonalAccessTokenResp
 }
 
 func (s *TokenService) RevokeToken(userID uint, tokenID uuid.UUID) error {
+	return s.RevokeTokenWithContext(context.Background(), userID, tokenID)
+}
+
+func (s *TokenService) RevokeTokenWithContext(ctx context.Context, userID uint, tokenID uuid.UUID) error {
 	if tokenID == uuid.Nil {
 		return ErrAPITokenNotFound
 	}
@@ -345,7 +354,7 @@ func (s *TokenService) RevokeToken(userID uint, tokenID uuid.UUID) error {
 		return err
 	}
 
-	s.recordAudit(userID, "token.revoke", tokenID.String(), map[string]any{
+	s.recordAudit(ctx, userID, "token.revoke", tokenID.String(), map[string]any{
 		"name":         token.Name,
 		"token_prefix": token.TokenPrefix,
 	})

@@ -46,6 +46,13 @@ const (
 	syncThumbnailSizeThreshold = 5 * 1024 * 1024 // <= 5 MiB generated inline with short timeout
 	exifUploadPeekBytes        = 256 * 1024      // 256 KiB header peek for EXIF parsing on image uploads
 
+	// MaxBatchFileIDs caps file_ids array size for batch download, copy, and batch actions (SEC-35).
+	MaxBatchFileIDs = 500
+	// MaxZipEntries caps total files streamed into a single ZIP archive (SEC-35).
+	MaxZipEntries = 5_000
+	// MaxZipTotalBytes caps total uncompressed bytes streamed into a single ZIP archive (10 GiB) (SEC-35).
+	MaxZipTotalBytes int64 = 10 << 30
+
 	// pqStreamExtHeaderLen is the exact encoded TLV length written by crypto.EncryptStreamPQ:
 	// TLVTypeHybridKEM (4 + 1122) + TLVTypeRecipientFP (4 + 8) = 1138 bytes.
 	pqStreamExtHeaderLen uint32 = 4 + crypto.HybridKEMCiphertextSize + 4 + 8
@@ -60,6 +67,7 @@ type VersionSettingsProvider interface {
 // StoreOptions controls optional overwrite/versioning behavior during file ingestion.
 type StoreOptions struct {
 	CreateVersionOnOverwrite bool
+	SkipQuotaReservation     bool
 }
 
 type fileRepositoryStore interface {
@@ -111,6 +119,14 @@ type fileVersionStore interface {
 	GetTotalSizeByUserID(userID uint) (int64, error)
 }
 
+type atomicFileVersionDeleter interface {
+	DeleteVersionForFile(fileID, versionID uuid.UUID, userID uint) (*models.FileVersion, bool, error)
+}
+
+type atomicUserDataDeleter interface {
+	DeleteAllUserDataAndAccountUnscoped(userID uint) ([]string, error)
+}
+
 type gormDBProvider interface {
 	DB() *gorm.DB
 }
@@ -122,10 +138,12 @@ type fileLockEntry struct {
 
 // Compile-time interface satisfaction checks.
 var (
-	_ FileAdminProvider   = (*FileService)(nil)
-	_ fileRepositoryStore = (*repositories.FileRepository)(nil)
-	_ fileVersionStore    = (*repositories.FileVersionRepository)(nil)
-	_ gormDBProvider      = (*repositories.FileRepository)(nil)
+	_ FileAdminProvider        = (*FileService)(nil)
+	_ fileRepositoryStore      = (*repositories.FileRepository)(nil)
+	_ fileVersionStore         = (*repositories.FileVersionRepository)(nil)
+	_ atomicFileVersionDeleter = (*repositories.FileVersionRepository)(nil)
+	_ atomicUserDataDeleter    = (*repositories.FileRepository)(nil)
+	_ gormDBProvider           = (*repositories.FileRepository)(nil)
 )
 
 type FileService struct {
@@ -143,6 +161,13 @@ type FileService struct {
 
 	fileLocksMu sync.Mutex
 	fileLocks   map[uuid.UUID]*fileLockEntry
+
+	keyLocksMu sync.Mutex
+	keyLocks   map[string]*fileLockEntry
+
+	quotaLocksMu  sync.Mutex
+	quotaLocks    map[uint]*fileLockEntry
+	quotaReserved map[uint]int64
 }
 
 func (s *FileService) lockFileVersion(fileID uuid.UUID) func() {
@@ -168,6 +193,174 @@ func (s *FileService) lockFileVersion(fileID uuid.UUID) func() {
 		}
 		s.fileLocksMu.Unlock()
 	}
+}
+
+func (s *FileService) lockObjectKey(objectKey string) func() {
+	s.keyLocksMu.Lock()
+	if s.keyLocks == nil {
+		s.keyLocks = make(map[string]*fileLockEntry)
+	}
+	entry, ok := s.keyLocks[objectKey]
+	if !ok {
+		entry = &fileLockEntry{}
+		s.keyLocks[objectKey] = entry
+	}
+	entry.refs++
+	s.keyLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.keyLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.keyLocks[objectKey] == entry {
+			delete(s.keyLocks, objectKey)
+		}
+		s.keyLocksMu.Unlock()
+	}
+}
+
+// lockUserQuota acquires a per-user mutex serializing quota checks and in-flight
+// byte reservations across concurrent uploads, copies, deduplication, and edits (SEC-12).
+func (s *FileService) lockUserQuota(userID uint) func() {
+	s.quotaLocksMu.Lock()
+	if s.quotaLocks == nil {
+		s.quotaLocks = make(map[uint]*fileLockEntry)
+	}
+	entry, ok := s.quotaLocks[userID]
+	if !ok {
+		entry = &fileLockEntry{}
+		s.quotaLocks[userID] = entry
+	}
+	entry.refs++
+	s.quotaLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.quotaLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.quotaLocks[userID] == entry {
+			delete(s.quotaLocks, userID)
+		}
+		s.quotaLocksMu.Unlock()
+	}
+}
+
+func (s *FileService) getReservedQuota(userID uint) int64 {
+	s.quotaLocksMu.Lock()
+	defer s.quotaLocksMu.Unlock()
+	if s.quotaReserved == nil {
+		return 0
+	}
+	return s.quotaReserved[userID]
+}
+
+func (s *FileService) addReservedQuota(userID uint, delta int64) {
+	if delta == 0 {
+		return
+	}
+	s.quotaLocksMu.Lock()
+	defer s.quotaLocksMu.Unlock()
+	if s.quotaReserved == nil {
+		s.quotaReserved = make(map[uint]int64)
+	}
+	next := s.quotaReserved[userID] + delta
+	if next <= 0 {
+		delete(s.quotaReserved, userID)
+	} else {
+		s.quotaReserved[userID] = next
+	}
+}
+
+// reserveUserQuota atomically verifies user quota (accounting for currently stored bytes
+// plus all in-flight reservations) and reserves `size` bytes until the returned release callback
+// is invoked post-commit or on rollback (SEC-12).
+func (s *FileService) reserveUserQuota(userID uint, size int64, reclaimedBytes int64) (func(), error) {
+	return s.reserveUserQuotaBytes(userID, size, reclaimedBytes, true)
+}
+
+func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBytes int64, checkMaxUpload bool) (func(), error) {
+	if size < 0 {
+		return func() {}, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if checkMaxUpload {
+		if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+			return func() {}, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+		}
+	}
+
+	unlock := s.lockUserQuota(userID)
+	defer unlock()
+
+	if limit := s.getUserStorageLimit(userID); limit > 0 {
+		stats, err := s.fileRepo.GetStorageStats(userID)
+		if err != nil {
+			return func() {}, fmt.Errorf("failed to check storage quota: %w", err)
+		}
+		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize + s.getReservedQuota(userID) - reclaimedBytes
+		if netUsed < 0 {
+			netUsed = 0
+		}
+		if netUsed+size > limit {
+			return func() {}, ErrQuotaExceeded
+		}
+	}
+
+	if size == 0 {
+		return func() {}, nil
+	}
+	s.addReservedQuota(userID, size)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u := s.lockUserQuota(userID)
+			s.addReservedQuota(userID, -size)
+			u()
+		})
+	}, nil
+}
+
+// CheckUploadQuotaWithPending verifies whether adding size + pendingBytes fits within
+// userID's storage quota under the per-user quota lock (SEC-12).
+func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendingBytes int64) error {
+	if size < 0 {
+		return fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	unlock := s.lockUserQuota(userID)
+	defer unlock()
+
+	if limit := s.getUserStorageLimit(userID); limit > 0 {
+		stats, err := s.fileRepo.GetStorageStats(userID)
+		if err != nil {
+			return fmt.Errorf("failed to check storage quota: %w", err)
+		}
+		if pendingBytes < 0 {
+			pendingBytes = 0
+		}
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+size > limit {
+			return ErrQuotaExceeded
+		}
+	}
+	return nil
+}
+
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "unique failed") ||
+		strings.Contains(msg, "primary key") ||
+		strings.Contains(msg, "23505")
 }
 
 func (s *FileService) versionGormDB(versionRepo fileVersionStore) *gorm.DB {
@@ -359,24 +552,10 @@ func (s *FileService) StorageBackend() storage.Backend {
 	return s.storageBackend
 }
 
-// CheckUploadQuota validates that a file of size bytes fits within max upload size and user quota.
+// CheckUploadQuota validates that a file of size bytes fits within max upload size and user quota,
+// accounting for concurrent in-flight quota reservations (SEC-12).
 func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
-	if size < 0 {
-		return fmt.Errorf("%w: negative file size", ErrInvalidInput)
-	}
-	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
-		return fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
-	}
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
-		stats, err := s.fileRepo.GetStorageStats(userID)
-		if err != nil {
-			return fmt.Errorf("failed to check storage quota: %w", err)
-		}
-		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+size > limit {
-			return ErrQuotaExceeded
-		}
-	}
-	return nil
+	return s.CheckUploadQuotaWithPending(userID, size, 0)
 }
 
 // StoreFromReader validates inputs and quota, sniffs a safe MIME type, streams encryption
@@ -516,8 +695,15 @@ func (s *FileService) storeFromReaderWithOptions(
 		}
 	}
 
-	if err := s.CheckUploadQuota(userID, size); err != nil {
-		return nil, err
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if !opts.SkipQuotaReservation {
+		releaseQuota, quotaErr := s.reserveUserQuota(userID, size, 0)
+		if quotaErr != nil {
+			return nil, quotaErr
+		}
+		defer releaseQuota()
 	}
 
 	var sample []byte
@@ -821,9 +1007,22 @@ func (s *FileService) StorePQFromReader(
 		}
 	}
 
-	if err := s.CheckUploadQuota(userID, size); err != nil {
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	expectedEncSize := crypto.EncryptedSizeWithExt(size, crypto.DefaultChunkSize, pqStreamExtHeaderLen)
+	billedSize := size
+	if expectedEncSize > billedSize {
+		billedSize = expectedEncSize
+	}
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, billedSize, 0, false)
+	if err != nil {
 		return nil, err
 	}
+	defer releaseQuota()
 
 	var sample []byte
 	var plainReader io.Reader
@@ -850,7 +1049,6 @@ func (s *FileService) StorePQFromReader(
 
 	fileID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
-	expectedEncSize := crypto.EncryptedSizeWithExt(size, crypto.DefaultChunkSize, pqStreamExtHeaderLen)
 
 	pr, pw := io.Pipe()
 	type encryptResult struct {
@@ -1046,6 +1244,70 @@ func (s *FileService) MoveFolder(userID uint, folderPath, newParentPath string) 
 	return newPrefix, nil
 }
 
+// AtomicMoveRenameFile atomically soft-deletes an optional destination file and updates
+// srcID's VirtualPath and OriginalName in a single database transaction (SEC-68).
+func (s *FileService) AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstParentDir, dstName string, overwriteID *uuid.UUID) error {
+	cleanPath, err := utils.SanitizePath(dstParentDir)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanName, err := utils.SanitizeFilename(dstName)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	run := func(repo fileRepositoryStore) error {
+		src, err := repo.FindByID(srcID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrFileNotFound
+			}
+			return fmt.Errorf("failed to lookup source file: %w", err)
+		}
+		if src.UserID != userID {
+			return ErrAccessDenied
+		}
+		if src.MimeType == "inode/directory" {
+			return fmt.Errorf("%w: use MoveFolder/RenameFolder for directories", ErrInvalidInput)
+		}
+
+		if overwriteID != nil && *overwriteID != srcID {
+			dst, dstErr := repo.FindByID(*overwriteID)
+			if dstErr != nil && !errors.Is(dstErr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("failed to lookup overwrite target: %w", dstErr)
+			}
+			if dst != nil {
+				if dst.UserID != userID {
+					return ErrAccessDenied
+				}
+				if dst.MimeType == "inode/directory" {
+					return fmt.Errorf("%w: cannot overwrite directory with a file", ErrInvalidInput)
+				}
+				if err := repo.Delete(dst.ID); err != nil {
+					return fmt.Errorf("failed to remove overwritten destination file: %w", err)
+				}
+			}
+		}
+
+		src.VirtualPath = cleanPath
+		src.OriginalName = cleanName
+		src.UpdatedAt = time.Now().UTC()
+		if err := repo.Update(src); err != nil {
+			return fmt.Errorf("failed to move/rename file: %w", err)
+		}
+		return nil
+	}
+
+	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
+		return prov.DB().Transaction(func(tx *gorm.DB) error {
+			return run(repositories.NewFileRepository(tx))
+		})
+	}
+	return run(s.fileRepo)
+}
+
 // ReplaceOrUploadStream encrypts and stores a file stream at fullVirtualDir/filename using
 // 0X40V2 envelope AES-256-GCM encryption with the active KeyRing KEK. When CoW versioning is
 // enabled and an existing non-E2EE file is present, the existing file record (and its File.ID,
@@ -1076,10 +1338,6 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 	if size > 0 && src == nil {
 		return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
-	}
-
-	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
-		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
 	}
 
 	entries, err := s.fileRepo.FindByUserIDAndPath(userID, cleanPath)
@@ -1124,19 +1382,11 @@ func (s *FileService) ReplaceOrUploadStream(
 		}
 	}
 
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
-		stats, err := s.fileRepo.GetStorageStats(userID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check storage quota: %w", err)
-		}
-		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize - reclaimedBytes
-		if netUsed < 0 {
-			netUsed = 0
-		}
-		if netUsed+size > limit {
-			return nil, ErrQuotaExceeded
-		}
+	releaseQuota, err := s.reserveUserQuota(userID, size, reclaimedBytes)
+	if err != nil {
+		return nil, err
 	}
+	defer releaseQuota()
 
 	var sample []byte
 	var plainReader io.Reader
@@ -1473,8 +1723,14 @@ func (w *rangeSliceWriter) Write(p []byte) (int, error) {
 // PreparedStream holds an opened and header-authenticated storage stream so HTTP handlers
 // can surface missing/corrupt storage errors as clean JSON responses BEFORE writing HTTP 200/206 headers.
 type PreparedStream struct {
-	streamFn func(dst io.Writer) error
-	closeFn  func()
+	streamFn   func(dst io.Writer) error
+	closeFn    func()
+	compressed bool
+}
+
+// IsCompressed reports whether the underlying 0X40V2 stream carries FlagCompressed (SEC-63).
+func (p *PreparedStream) IsCompressed() bool {
+	return p != nil && p.compressed
 }
 
 // StreamTo copies or decrypts the prepared stream into dst.
@@ -1553,6 +1809,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 		objectKey := file.ObjectKey
 
 		return &PreparedStream{
+			compressed: header.Flags&crypto.FlagCompressed != 0,
 			streamFn: func(dst io.Writer) error {
 				if err := crypto.DecryptChunksWithDEK(header, dek, objectKey, rc, dst); err != nil {
 					return fmt.Errorf("failed to decrypt file stream: %w", err)
@@ -1663,6 +1920,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 		}
 
 		return &PreparedStream{
+			compressed: true,
 			streamFn: func(dst io.Writer) error {
 				sw := &rangeSliceWriter{
 					dst:       dst,
@@ -1696,6 +1954,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 	}
 
 	return &PreparedStream{
+		compressed: false,
 		streamFn: func(dst io.Writer) error {
 			if err := crypto.DecryptChunkRange(header, dek, objectKey, startChunk, endChunk, skipFirst, plainLen, cipherRC, dst); err != nil {
 				return fmt.Errorf("failed to decrypt chunk range: %w", err)
@@ -2052,17 +2311,56 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 }
 
 // DeleteFileVersion permanently removes a historical version DB record and its physical storage objects.
+// Serialized with RestoreFileVersion, applyVersionedOverwrite, and DeleteFilePermanently so a version
+// promoted to active concurrently can never have its physical object deleted (SEC-16).
 func (s *FileService) DeleteFileVersion(ctx context.Context, fileID, versionID uuid.UUID, userID uint) error {
-	_, version, err := s.GetFileVersion(fileID, versionID, userID)
+	unlock := s.lockFileVersion(fileID)
+
+	file, err := s.GetFile(fileID, userID)
 	if err != nil {
+		unlock()
 		return err
 	}
-
-	if err := s.getVersionRepo().Delete(version.ID); err != nil {
-		return fmt.Errorf("failed to delete file version: %w", err)
+	if file.MimeType == "inode/directory" {
+		unlock()
+		return fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
 	}
 
-	s.deleteVersionPhysicalObjects(ctx, []models.FileVersion{*version})
+	versionRepo := s.getVersionRepo()
+	if versionRepo == nil {
+		unlock()
+		return ErrVersionNotFound
+	}
+
+	var deletedVersion *models.FileVersion
+	if atomicRepo, ok := versionRepo.(atomicFileVersionDeleter); ok {
+		ver, removed, delErr := atomicRepo.DeleteVersionForFile(file.ID, versionID, userID)
+		unlock()
+		if delErr != nil {
+			if errors.Is(delErr, gorm.ErrRecordNotFound) {
+				return ErrVersionNotFound
+			}
+			return fmt.Errorf("failed to delete file version: %w", delErr)
+		}
+		if !removed || ver == nil {
+			return ErrVersionNotFound
+		}
+		deletedVersion = ver
+	} else {
+		_, version, lookupErr := s.GetFileVersion(fileID, versionID, userID)
+		if lookupErr != nil {
+			unlock()
+			return lookupErr
+		}
+		if delErr := versionRepo.Delete(version.ID); delErr != nil {
+			unlock()
+			return fmt.Errorf("failed to delete file version: %w", delErr)
+		}
+		unlock()
+		deletedVersion = version
+	}
+
+	s.deleteVersionPhysicalObjects(ctx, []models.FileVersion{*deletedVersion})
 	return nil
 }
 
@@ -2283,12 +2581,16 @@ func (s *FileService) DeduplicateUploadBySHA256(
 		return nil, false, nil
 	}
 
-	if _, err := utils.SanitizeFilename(originalName); err != nil {
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	if _, err := utils.SanitizePath(virtualPath); err != nil {
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
+	cleanPath = normalizeDirPath(cleanPath)
+
 	if err := s.CheckUploadQuota(userID, size); err != nil {
 		return nil, false, err
 	}
@@ -2311,6 +2613,9 @@ func (s *FileService) DeduplicateUploadBySHA256(
 		return nil, false, fmt.Errorf("failed to verify deduplication source object: %w", statErr)
 	}
 
+	// Track any pre-existing file at the destination path so rollback never deletes it (SEC-68).
+	preExisting, _ := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+
 	effectiveMime := strings.TrimSpace(mimeType)
 	if effectiveMime == "" {
 		effectiveMime = existing.MimeType
@@ -2330,8 +2635,8 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	copied, storeErr := s.storeFromReaderWithOptions(
 		copyCtx,
 		userID,
-		originalName,
-		virtualPath,
+		cleanName,
+		cleanPath,
 		folderName,
 		size,
 		effectiveMime,
@@ -2345,8 +2650,9 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	if storeErr != nil {
 		return nil, false, storeErr
 	}
+	isNewlyCreated := copied.ID != existing.ID && (preExisting == nil || copied.ID != preExisting.ID)
 	if streamErr != nil {
-		if copied.ID != existing.ID {
+		if isNewlyCreated {
 			_ = s.fileRepo.DeletePermanently(copied.ID)
 			s.deletePhysicalObjects(context.Background(), []models.File{*copied})
 		}
@@ -2354,7 +2660,7 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	}
 
 	if copied.SHA256 != cleanSHA {
-		if copied.ID != existing.ID {
+		if isNewlyCreated {
 			_ = s.fileRepo.DeletePermanently(copied.ID)
 			s.deletePhysicalObjects(context.Background(), []models.File{*copied})
 		}
@@ -2367,6 +2673,20 @@ func (s *FileService) DeduplicateUploadBySHA256(
 type zipEntry struct {
 	file    models.File
 	zipPath string
+}
+
+// PreparedBatchZip holds deduplicated, limit-checked ZIP entries resolved once before streaming (SEC-35).
+type PreparedBatchZip struct {
+	service *FileService
+	entries []zipEntry
+}
+
+// WriteTo streams the prepared ZIP archive entries into dst.
+func (p *PreparedBatchZip) WriteTo(ctx context.Context, dst io.Writer) error {
+	if p == nil || p.service == nil {
+		return ErrFileNotFound
+	}
+	return p.service.writeZipEntries(ctx, p.entries, dst)
 }
 
 func sanitizeZipEntryPath(entryPath string) string {
@@ -2456,10 +2776,25 @@ func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath strin
 	}
 
 	used := make(map[string]int)
+	seenFileIDs := make(map[uuid.UUID]struct{}, len(files))
 	entries := make([]zipEntry, 0, len(files))
+	var totalBytes int64
 	for _, file := range files {
 		if file.MimeType == "inode/directory" || file.ObjectKey == "" || file.IsE2EE {
 			continue
+		}
+		if _, dup := seenFileIDs[file.ID]; dup {
+			continue
+		}
+		seenFileIDs[file.ID] = struct{}{}
+		if len(entries) >= MaxZipEntries {
+			return fmt.Errorf("%w: archive exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
+		}
+		if file.Size > 0 {
+			totalBytes += file.Size
+			if totalBytes > MaxZipTotalBytes {
+				return fmt.Errorf("%w: archive exceeds maximum uncompressed size (%d bytes)", ErrFileTooLarge, MaxZipTotalBytes)
+			}
 		}
 		relDir := strings.TrimPrefix(normalizeDirPath(file.VirtualPath), prefix)
 		relPath := path.Join(relDir, file.OriginalName)
@@ -2578,14 +2913,19 @@ func (s *FileService) deleteVersionPhysicalObjects(ctx context.Context, versions
 }
 
 func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUID, userID uint) error {
+	// Serialize permanent deletion with concurrent version operations and in-place edits (SEC-16).
+	unlock := s.lockFileVersion(fileID)
+
 	file, err := s.fileRepo.FindByIDUnscoped(fileID)
 	if err != nil {
+		unlock()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrFileNotFound
 		}
 		return fmt.Errorf("failed to lookup file: %w", err)
 	}
 	if file.UserID != userID {
+		unlock()
 		return ErrAccessDenied
 	}
 
@@ -2600,8 +2940,10 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 	}
 
 	if err := s.fileRepo.DeletePermanently(fileID); err != nil {
+		unlock()
 		return fmt.Errorf("failed to delete file permanently: %w", err)
 	}
+	unlock()
 
 	s.deleteStorageKeys(ctx, collectFileAndVersionKeys([]models.File{*file}, versions))
 	return nil
@@ -2646,6 +2988,9 @@ func (s *FileService) EmptyTrash(ctx context.Context, userID uint) (int64, error
 func (s *FileService) BatchAction(ctx context.Context, userID uint, action string, fileIDs []uuid.UUID, targetPath string) (int64, error) {
 	if len(fileIDs) == 0 {
 		return 0, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
+	}
+	if len(fileIDs) > MaxBatchFileIDs {
+		return 0, fmt.Errorf("%w: cannot process more than %d items at once", ErrInvalidInput, MaxBatchFileIDs)
 	}
 
 	uniqueIDs := deduplicateUUIDs(fileIDs)
@@ -2699,6 +3044,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		deleted := make([]models.File, 0, len(files))
 		var deletedVersions []models.FileVersion
 		for _, f := range files {
+			unlock := s.lockFileVersion(f.ID)
 			var vers []models.FileVersion
 			if versionRepo != nil {
 				if v, verErr := versionRepo.FindByFileID(f.ID); verErr != nil {
@@ -2708,9 +3054,11 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 				}
 			}
 			if err := s.fileRepo.DeletePermanently(f.ID); err != nil {
+				unlock()
 				s.deleteStorageKeys(ctx, collectFileAndVersionKeys(deleted, deletedVersions))
 				return affected, fmt.Errorf("failed to permanently delete file %s: %w", f.ID, err)
 			}
+			unlock()
 			deleted = append(deleted, f)
 			deletedVersions = append(deletedVersions, vers...)
 			affected++
@@ -2759,6 +3107,9 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 	if len(fileIDs) == 0 {
 		return nil, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
 	}
+	if len(fileIDs) > MaxBatchFileIDs {
+		return nil, fmt.Errorf("%w: cannot download more than %d items at once", ErrInvalidInput, MaxBatchFileIDs)
+	}
 
 	uniqueIDs := deduplicateUUIDs(fileIDs)
 	files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
@@ -2770,7 +3121,31 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 	}
 
 	used := make(map[string]int)
+	seenFileIDs := make(map[uuid.UUID]struct{}, len(files))
 	entries := make([]zipEntry, 0, len(files))
+	var totalBytes int64
+
+	appendFile := func(file models.File, zipPath string) error {
+		if _, dup := seenFileIDs[file.ID]; dup {
+			return nil
+		}
+		seenFileIDs[file.ID] = struct{}{}
+		if len(entries) >= MaxZipEntries {
+			return fmt.Errorf("%w: archive exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
+		}
+		if file.Size > 0 {
+			totalBytes += file.Size
+			if totalBytes > MaxZipTotalBytes {
+				return fmt.Errorf("%w: archive exceeds maximum uncompressed size (%d bytes)", ErrFileTooLarge, MaxZipTotalBytes)
+			}
+		}
+		entries = append(entries, zipEntry{
+			file:    file,
+			zipPath: deduplicateZipPath(used, zipPath),
+		})
+		return nil
+	}
+
 	for _, f := range files {
 		if f.MimeType == "inode/directory" {
 			prefix := joinDirPath(f.VirtualPath, f.OriginalName)
@@ -2784,26 +3159,36 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 				}
 				relDir := strings.TrimPrefix(normalizeDirPath(child.VirtualPath), prefix)
 				relPath := path.Join(f.OriginalName, relDir, child.OriginalName)
-				entries = append(entries, zipEntry{
-					file:    child,
-					zipPath: deduplicateZipPath(used, relPath),
-				})
+				if err := appendFile(child, relPath); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
 		if f.ObjectKey == "" || f.IsE2EE {
 			continue
 		}
-		entries = append(entries, zipEntry{
-			file:    f,
-			zipPath: deduplicateZipPath(used, f.OriginalName),
-		})
+		if err := appendFile(f, f.OriginalName); err != nil {
+			return nil, err
+		}
 	}
 
 	if len(entries) == 0 {
 		return nil, ErrFileNotFound
 	}
 	return entries, nil
+}
+
+// PrepareBatchZip resolves, deduplicates, and validates batch ZIP entries once before streaming (SEC-35).
+func (s *FileService) PrepareBatchZip(userID uint, fileIDs []uuid.UUID) (*PreparedBatchZip, error) {
+	entries, err := s.collectBatchZipEntries(userID, fileIDs)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedBatchZip{
+		service: s,
+		entries: entries,
+	}, nil
 }
 
 // HasBatchDownloadFiles verifies at least one downloadable file exists for fileIDs before streaming.
@@ -2814,11 +3199,11 @@ func (s *FileService) HasBatchDownloadFiles(userID uint, fileIDs []uuid.UUID) er
 
 // DownloadBatchAsZip streams the selected files (and any selected folders recursively) into dst as a ZIP.
 func (s *FileService) DownloadBatchAsZip(ctx context.Context, userID uint, fileIDs []uuid.UUID, dst io.Writer) error {
-	entries, err := s.collectBatchZipEntries(userID, fileIDs)
+	prepared, err := s.PrepareBatchZip(userID, fileIDs)
 	if err != nil {
 		return err
 	}
-	return s.writeZipEntries(ctx, entries, dst)
+	return prepared.WriteTo(ctx, dst)
 }
 
 func (s *FileService) GetStorageStats(ctx context.Context, userID uint) (*models.StorageStats, error) {
@@ -2882,6 +3267,22 @@ func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID 
 
 	s.deleteStorageKeys(ctx, collectFileAndVersionKeys(files, allVersions))
 	return nil
+}
+
+// DeleteAllUserDataAndAccount atomically deletes all user-owned database records
+// (passkeys, API tokens, sessions, shares, drop-boxes, stars, versions, files) AND
+// the user row itself inside a single DB transaction, and deletes collected physical
+// storage objects ONLY after the DB transaction commits (SEC-05).
+func (s *FileService) DeleteAllUserDataAndAccount(ctx context.Context, userID uint) error {
+	if atomicRepo, ok := s.fileRepo.(atomicUserDataDeleter); ok {
+		keys, err := atomicRepo.DeleteAllUserDataAndAccountUnscoped(userID)
+		if err != nil {
+			return fmt.Errorf("failed to delete user data and account atomically: %w", err)
+		}
+		s.deleteStorageKeys(ctx, keys)
+		return nil
+	}
+	return s.DeleteAllUserFilesPermanently(ctx, userID)
 }
 
 func deduplicateUUIDs(ids []uuid.UUID) []uuid.UUID {

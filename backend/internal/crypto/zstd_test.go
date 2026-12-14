@@ -487,3 +487,86 @@ func TestHeaderCache_LRUEvictionAndConcurrency(t *testing.T) {
 		t.Fatalf("cache exceeded capacity 64: len=%d", concurrentCache.Len())
 	}
 }
+
+func TestEncryptStreamAdaptive_BoundedConcurrencyFallback(t *testing.T) {
+	kek := make([]byte, 32)
+	for i := range kek {
+		kek[i] = byte(i + 7)
+	}
+	kr, err := NewKeyRing(1, kek)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	plain := bytes.Repeat([]byte("0x40-cloud-compressible-text-line\n"), 400) // ~13.6 KiB, very compressible
+
+	// Saturate all 4 adaptive Zstd slots to force immediate O(1) streaming fallback.
+	for i := 0; i < maxConcurrentZstdBuffer; i++ {
+		adaptiveZstdSem <- struct{}{}
+	}
+	var fallbackBuf bytes.Buffer
+	_, shaFallback, compressedFallback, err := EncryptStreamAdaptiveWithKeyRing(
+		kr,
+		"users/1/fallback.txt",
+		"text/plain",
+		"fallback.txt",
+		int64(len(plain)),
+		bytes.NewReader(plain),
+		&fallbackBuf,
+	)
+	for i := 0; i < maxConcurrentZstdBuffer; i++ {
+		<-adaptiveZstdSem
+	}
+	if err != nil {
+		t.Fatalf("fallback EncryptStreamAdaptiveWithKeyRing failed: %v", err)
+	}
+	if compressedFallback {
+		t.Fatalf("expected compressed=false fallback when all %d adaptive Zstd slots are busy", maxConcurrentZstdBuffer)
+	}
+	var dec bytes.Buffer
+	if err := DecryptStreamWithKeyRing(kr, "users/1/fallback.txt", bytes.NewReader(fallbackBuf.Bytes()), &dec); err != nil {
+		t.Fatalf("DecryptStreamWithKeyRing(fallback): %v", err)
+	}
+	if !bytes.Equal(dec.Bytes(), plain) {
+		t.Fatalf("fallback decrypted plaintext mismatch")
+	}
+
+	// Now verify concurrent calls with released slots all succeed without races and release slots cleanly.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 12)
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			objKey := fmt.Sprintf("users/1/concurrent-%d.txt", idx)
+			var out bytes.Buffer
+			_, shaHex, _, encErr := EncryptStreamAdaptiveWithKeyRing(
+				kr, objKey, "text/plain", "note.txt", int64(len(plain)), bytes.NewReader(plain), &out,
+			)
+			if encErr != nil {
+				errCh <- encErr
+				return
+			}
+			if shaHex != shaFallback {
+				errCh <- fmt.Errorf("sha mismatch: got %q want %q", shaHex, shaFallback)
+				return
+			}
+			var gotPlain bytes.Buffer
+			if decErr := DecryptStreamWithKeyRing(kr, objKey, bytes.NewReader(out.Bytes()), &gotPlain); decErr != nil {
+				errCh <- decErr
+				return
+			}
+			if !bytes.Equal(gotPlain.Bytes(), plain) {
+				errCh <- fmt.Errorf("plaintext mismatch for goroutine %d", idx)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("concurrent adaptive zstd error: %v", e)
+	}
+	if got := len(adaptiveZstdSem); got != 0 {
+		t.Fatalf("expected adaptiveZstdSem drained (0), got %d", got)
+	}
+}

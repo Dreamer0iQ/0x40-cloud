@@ -56,7 +56,7 @@
 
 ### Option 1: Single container (SQLite + embedded UI)
 
-Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one container on port `8080`. Secrets are generated on first boot and persisted in `/data/.0x40-secrets.env` (`chmod 600`) if not supplied via environment variables.
+Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one container bound to `127.0.0.1:8080` by default (set `BIND_ADDR=0.0.0.0` or put a TLS reverse proxy in front for remote access). Auto-generated secrets are persisted in `/data/.0x40-secrets.env` (`chmod 600`) when not supplied via environment variables.
 
 ```bash
 git clone https://github.com/Dreamer0iQ/0x40-cloud.git
@@ -93,7 +93,7 @@ chmod 700 ./backend/storage
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=latest` by default. Set `IMAGE_TAG=v2.6.1` in `.env` to pin a release, or `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=v2.6.2` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -166,7 +166,7 @@ pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn --copy
 0x40 rescue --s3 --s3-bucket my-bucket --key recovery-kit.txt --out ./restored
 
 # Migrate raw ciphertext between local disk and S3 without ENCRYPTION_KEY
-docker compose exec backend ./0x40-migrate --direction local-to-s3 --dry-run
+docker compose exec --user 1000:1000 backend ./0x40-migrate --direction local-to-s3 --dry-run
 
 # Shell completion (bash, zsh, fish) and JSON output
 0x40 completion zsh > ~/.zsh/completions/_0x40

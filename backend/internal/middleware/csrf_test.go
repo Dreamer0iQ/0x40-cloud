@@ -217,6 +217,47 @@ func TestCSRFMiddleware(t *testing.T) {
 			t.Fatalf("expected 201 for WebDAV PUT, got %d", rec.Code)
 		}
 	})
+
+	t.Run("cookie-authenticated POST without Sec-Fetch-Site or Origin verifies Referer (SEC-65)", func(t *testing.T) {
+		// Missing Referer -> 403
+		reqNoRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		reqNoRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
+		recNoRef := httptest.NewRecorder()
+		router.ServeHTTP(recNoRef, reqNoRef)
+		if recNoRef.Code != http.StatusForbidden {
+			t.Fatalf("cookie POST without Origin/Sec-Fetch-Site/Referer: expected 403, got %d", recNoRef.Code)
+		}
+
+		// Cross-site Referer -> 403
+		reqEvilRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		reqEvilRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
+		reqEvilRef.Header.Set("Referer", "https://evil.example/csrf.html")
+		recEvilRef := httptest.NewRecorder()
+		router.ServeHTTP(recEvilRef, reqEvilRef)
+		if recEvilRef.Code != http.StatusForbidden {
+			t.Fatalf("cookie POST with cross-site Referer: expected 403, got %d", recEvilRef.Code)
+		}
+
+		// Allowed origin Referer -> 200
+		reqGoodRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		reqGoodRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
+		reqGoodRef.Header.Set("Referer", "https://cloud.example.com/settings?tab=security")
+		recGoodRef := httptest.NewRecorder()
+		router.ServeHTTP(recGoodRef, reqGoodRef)
+		if recGoodRef.Code != http.StatusOK {
+			t.Fatalf("cookie POST with allowed Referer: expected 200, got %d", recGoodRef.Code)
+		}
+
+		// Same-host Referer -> 200
+		reqSameRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		reqSameRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
+		reqSameRef.Header.Set("Referer", "http://api.local/files")
+		recSameRef := httptest.NewRecorder()
+		router.ServeHTTP(recSameRef, reqSameRef)
+		if recSameRef.Code != http.StatusOK {
+			t.Fatalf("cookie POST with same-host Referer: expected 200, got %d", recSameRef.Code)
+		}
+	})
 }
 
 func TestSecurityHeadersMiddlewareCSP(t *testing.T) {
@@ -230,7 +271,7 @@ func TestSecurityHeadersMiddlewareCSP(t *testing.T) {
 		c.Data(http.StatusOK, "image/svg+xml", []byte("<svg/>"))
 	})
 
-	t.Run("default API CSP", func(t *testing.T) {
+	t.Run("default API CSP and Permissions-Policy", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/json", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
@@ -238,6 +279,10 @@ func TestSecurityHeadersMiddlewareCSP(t *testing.T) {
 		want := "default-src 'none'; frame-ancestors 'none'"
 		if got := rec.Header().Get("Content-Security-Policy"); got != want {
 			t.Fatalf("CSP=%q, want %q", got, want)
+		}
+		wantPP := "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+		if got := rec.Header().Get("Permissions-Policy"); got != wantPP {
+			t.Fatalf("Permissions-Policy=%q, want %q", got, wantPP)
 		}
 	})
 

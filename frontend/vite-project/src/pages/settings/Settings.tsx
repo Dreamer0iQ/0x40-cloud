@@ -14,6 +14,7 @@ import type {
     PasskeyInfo,
 } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
+import { posixShellQuote } from '../../utils/shellQuote';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import { useAuth } from '../../contexts/useAuth';
@@ -182,6 +183,22 @@ export default function Settings() {
     }, [addToast]);
 
     useEffect(() => {
+        if (activeTab !== 'profile') {
+            setCurrentPassword('');
+            setNewPassword('');
+            setConfirmPassword('');
+        }
+        if (activeTab !== '2fa') {
+            setSetupData(null);
+            setVerifyCode('');
+            setBackupCodes(null);
+            setDisablePassword('');
+            setDisableCode('');
+        }
+        if (activeTab !== 'api') {
+            setCreatedToken(null);
+        }
+
         if (activeTab === '2fa') {
             void loadPasskeys();
         } else if (activeTab === 'sessions') {
@@ -1195,7 +1212,7 @@ export default function Settings() {
                                         )}
 
                                         {quickStartTab === 'rclone' && (() => {
-                                            const rcloneCmd = `rclone config create 0x40 webdav url=${webdavUrl} vendor=other user=${user.email} pass=<TOKEN>`;
+                                            const rcloneCmd = `rclone config create 0x40 webdav url=${posixShellQuote(webdavUrl)} vendor=other user=${posixShellQuote(user.email)} pass='<TOKEN>'`;
                                             return (
                                                 <div className={styles.snippetItem}>
                                                     <span className={styles.snippetLabel}>
@@ -1216,7 +1233,7 @@ export default function Settings() {
                                         })()}
 
                                         {quickStartTab === 'cli' && (() => {
-                                            const loginCmd = `0x40 login --url ${origin} --token <TOKEN>`;
+                                            const loginCmd = `0x40 login --url ${posixShellQuote(origin)} --token '<TOKEN>'`;
                                             const pipeCmd = 'pg_dump db | 0x40 put - /backups/db.sql --share --ttl 1h --burn';
                                             return (
                                                 <>

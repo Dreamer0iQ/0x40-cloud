@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { authService } from '../../services/authService';
 import type { AuthProvidersResponse } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
+import { resolveOidcErrorMessage } from '../../utils/oidcError';
 import styles from './login.module.scss';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
 
@@ -34,8 +35,9 @@ export default function Login({ onAuthSuccess }: LoginProps) {
     const oidcErrorParam = searchParams.get('oidc_error');
 
     useEffect(() => {
-        if (oidcErrorParam) {
-            setError(oidcErrorParam);
+        const mapped = resolveOidcErrorMessage(oidcErrorParam);
+        if (mapped) {
+            setError(mapped);
         }
     }, [oidcErrorParam]);
 

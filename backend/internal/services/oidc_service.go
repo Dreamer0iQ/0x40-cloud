@@ -162,6 +162,8 @@ type OIDCService struct {
 	audit         AuditRecorder
 	stateStore    *ephemeralStore
 	jwtSecret     string
+	stateHMACKey  []byte
+	hasPasskeys   func(userID uint) (bool, error)
 
 	oidcCfg         OIDCConfig
 	forwardCfg      ForwardAuthConfig
@@ -204,11 +206,22 @@ func NewOIDCService(
 
 	prefixes := parseTrustedCIDRs(forwardCfg.TrustedCIDRs)
 
+	var stateHMACKey []byte
+	if len(jwtSecret) > 0 {
+		if derived, err := appcrypto.DeriveSubkeyFromSecret([]byte(jwtSecret), appcrypto.PurposeOIDCState); err == nil {
+			stateHMACKey = derived
+		} else {
+			sum := sha256.Sum256(append([]byte(appcrypto.PurposeOIDCState+":"), []byte(jwtSecret)...))
+			stateHMACKey = sum[:]
+		}
+	}
+
 	return &OIDCService{
 		userRepo:        userRepo,
 		sessionIssuer:   sessionIssuer,
 		stateStore:      newEphemeralStore(redisClient, "oidc:state:"),
 		jwtSecret:       jwtSecret,
+		stateHMACKey:    stateHMACKey,
 		oidcCfg:         oidcCfg,
 		forwardCfg:      forwardCfg,
 		trustedPrefixes: prefixes,
@@ -219,6 +232,12 @@ func NewOIDCService(
 // SetAuditRecorder attaches an optional AuditRecorder for OIDC and ForwardAuth security events.
 func (s *OIDCService) SetAuditRecorder(recorder AuditRecorder) {
 	s.audit = recorder
+}
+
+// SetPasskeyChecker installs an optional lookup returning whether userID has any registered
+// WebAuthn passkeys so OIDC verified-email auto-linking refuses to bypass passkey protection (SEC-06).
+func (s *OIDCService) SetPasskeyChecker(fn func(userID uint) (bool, error)) {
+	s.hasPasskeys = fn
 }
 
 func (s *OIDCService) recordAudit(actorID uint, actorUsername, action, target, ip string, metadata map[string]any) {
@@ -246,9 +265,16 @@ func (s *OIDCService) IsForwardAuthEnabled() bool {
 	return s.forwardCfg.Header != "" && len(s.trustedPrefixes) > 0
 }
 
-// SignStateCookie computes an HMAC-SHA256 signature binding an OIDC state token to the caller's cookie.
+// SignStateCookie computes an HMAC-SHA256 signature binding an OIDC state token to the caller's cookie
+// using a domain-separated HKDF subkey derived from jwtSecret (SEC-61).
 func (s *OIDCService) SignStateCookie(state string) string {
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
+	key := s.stateHMACKey
+	if len(key) == 0 && len(s.jwtSecret) > 0 {
+		if derived, err := appcrypto.DeriveSubkeyFromSecret([]byte(s.jwtSecret), appcrypto.PurposeOIDCState); err == nil {
+			key = derived
+		}
+	}
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte("oidc-state-v1:" + state))
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -961,16 +987,29 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		return existing, nil
 	}
 
-	// 2. Link an existing local account ONLY when email is verified by the IdP and the
-	// local account does NOT have TOTP 2FA enabled (prevents bypassing local 2FA via OIDC).
+	// 2. Link an existing local account ONLY when email is verified by the IdP, the local
+	// account is active, and it is NOT protected by TOTP 2FA, passkeys, or admin privileges (SEC-06).
 	if email != "" && emailVerified {
 		byEmail, err := s.userRepo.FindByEmail(email)
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup user by email: %w", err)
 		}
 		if byEmail != nil {
-			if byEmail.TOTPEnabled {
+			// Check account status BEFORE any mutation so disabled accounts are never modified.
+			if !byEmail.IsActive {
+				return nil, ErrAccountDeactivated
+			}
+			if byEmail.TOTPEnabled || byEmail.Role == models.RoleAdmin {
 				return nil, ErrOIDCIdentityConflict
+			}
+			if s.hasPasskeys != nil {
+				hasPK, pkErr := s.hasPasskeys(byEmail.ID)
+				if pkErr != nil {
+					return nil, fmt.Errorf("failed to check user passkeys: %w", pkErr)
+				}
+				if hasPK {
+					return nil, ErrOIDCIdentityConflict
+				}
 			}
 			if byEmail.OIDCSubject != "" && (byEmail.OIDCIssuer != issuer || byEmail.OIDCSubject != subject) {
 				return nil, ErrOIDCIdentityConflict
@@ -1052,6 +1091,14 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 			return nil, fmt.Errorf("failed to lookup forward-auth user by email header: %w", err)
 		}
 		if user != nil {
+			// SEC-33: Never allow TRUSTED_PROXY_EMAIL_HEADER fallback onto an admin account
+			// or an account whose username/email does not match the primary identity header.
+			if user.Role == models.RoleAdmin {
+				return nil, ErrOIDCIdentityConflict
+			}
+			if !strings.EqualFold(user.Username, rawIdentity) && !strings.EqualFold(user.Email, rawIdentity) {
+				return nil, ErrOIDCIdentityConflict
+			}
 			return user, nil
 		}
 	}
@@ -1180,6 +1227,10 @@ func parseTrustedCIDRs(rawCIDRs []string) []netip.Prefix {
 			bits := prefix.Bits()
 			if prefix.Addr().Is4In6() && bits >= 96 {
 				bits -= 96
+			}
+			// SEC-33: Reject catch-all wildcards (0.0.0.0/0, ::/0, ::ffff:0:0/96) that would trust the entire internet.
+			if bits <= 0 {
+				continue
 			}
 			if normPrefix, normErr := addr.Prefix(bits); normErr == nil {
 				out = append(out, normPrefix.Masked())

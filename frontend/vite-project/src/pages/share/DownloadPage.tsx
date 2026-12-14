@@ -5,18 +5,22 @@ import { shareService } from '../../services/shareService';
 import type { PublicShareInfo, PublicFileMeta } from '../../services/shareService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
+import {
+    classifyDecryptedPreview,
+    detectDecryptedPreviewKindHint,
+    type DecryptedPreviewKind,
+} from '../../utils/previewSafety';
 import Logo from '../../elements/Logo/Logo';
 import FilePreview, { detectPreviewKind } from '../../elements/filePreview/filePreview';
 import styles from './download.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useTheme } from '../../contexts/useTheme';
 
-type ZKPreviewKind = 'image' | 'pdf' | 'text' | 'binary';
 type FolderViewMode = 'gallery' | 'list';
 
 interface ZKDecryptedPreview {
     blobUrl: string;
-    kind: ZKPreviewKind;
+    kind: DecryptedPreviewKind;
     text?: string;
     sha256: string;
     filename: string;
@@ -24,13 +28,9 @@ interface ZKDecryptedPreview {
 }
 
 const MAX_ZK_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
-const ZK_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
+const MAX_ZK_BROWSER_DECRYPT_BYTES = 100 * 1024 * 1024; // 100 MiB hard cap for in-browser WASM decryption
+const PUBLIC_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
 const PUBLIC_VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv']);
-const ZK_TEXT_EXTS = new Set([
-    'txt', 'md', 'markdown', 'json', 'csv', 'log', 'yml', 'yaml', 'toml', 'xml',
-    'ini', 'conf', 'sh', 'js', 'jsx', 'ts', 'tsx', 'css', 'scss', 'html', 'go',
-    'py', 'rs', 'c', 'h', 'cpp', 'java', 'sql',
-]);
 
 function extractKeyFromHash(): string {
     if (typeof window === 'undefined') return '';
@@ -58,7 +58,7 @@ function getExt(filename: string): string {
 function isPublicImage(file: PublicFileMeta): boolean {
     const mime = (file.mime_type || '').toLowerCase();
     if (mime.startsWith('image/')) return true;
-    return Boolean(file.has_thumbnail) || ZK_IMAGE_EXTS.has(getExt(file.original_name));
+    return Boolean(file.has_thumbnail) || PUBLIC_IMAGE_EXTS.has(getExt(file.original_name));
 }
 
 function isPublicVideo(file: PublicFileMeta): boolean {
@@ -69,22 +69,6 @@ function isPublicVideo(file: PublicFileMeta): boolean {
 
 function isSvgFile(file: PublicFileMeta): boolean {
     return (file.mime_type || '').toLowerCase() === 'image/svg+xml' || getExt(file.original_name) === 'svg';
-}
-
-function detectZKPreviewKind(filename: string, mimeType: string): ZKPreviewKind {
-    const mime = (mimeType || '').toLowerCase();
-    const ext = getExt(filename);
-    if (mime.startsWith('image/') || ZK_IMAGE_EXTS.has(ext)) return 'image';
-    if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
-    if (
-        mime.startsWith('text/') ||
-        mime === 'application/json' ||
-        mime === 'application/xml' ||
-        ZK_TEXT_EXTS.has(ext)
-    ) {
-        return 'text';
-    }
-    return 'binary';
 }
 
 interface GalleryCardProps {
@@ -397,10 +381,24 @@ export default function DownloadPage() {
     const zkBlobUrlRef = useRef<string | null>(null);
 
     useEffect(() => {
-        const syncHash = () => setHashKey(extractKeyFromHash());
-        syncHash();
-        window.addEventListener('hashchange', syncHash);
-        return () => window.removeEventListener('hashchange', syncHash);
+        const consumeHashKey = () => {
+            const key = extractKeyFromHash();
+            if (key) {
+                setHashKey(key);
+                try {
+                    window.history.replaceState(
+                        null,
+                        '',
+                        window.location.pathname + window.location.search
+                    );
+                } catch {
+                    // Ignore if history.replaceState is restricted
+                }
+            }
+        };
+        consumeHashKey();
+        window.addEventListener('hashchange', consumeHashKey);
+        return () => window.removeEventListener('hashchange', consumeHashKey);
     }, []);
 
     useEffect(() => {
@@ -514,9 +512,21 @@ export default function DownloadPage() {
             return;
         }
 
+        const declaredSize = share.file?.size ?? share.size ?? 0;
+        if (declaredSize > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+            setZkError(
+                `File (${fileService.formatFileSize(declaredSize)}) exceeds the 100 MiB browser WASM decryption limit.`
+            );
+            return;
+        }
+
         setZkError(null);
         setZkBusy(mode);
         setZkStage('Downloading ciphertext...');
+
+        let ctBytes: Uint8Array | null = null;
+        let decryptedPlain: Uint8Array | null = null;
+        let plainCopy: Uint8Array<ArrayBuffer> | null = null;
 
         try {
             const endpoint =
@@ -524,6 +534,12 @@ export default function DownloadPage() {
                     ? `/public/share/${encodeURIComponent(token)}/preview`
                     : `/public/share/${encodeURIComponent(token)}/download`;
             const resp = await api.get<ArrayBuffer>(endpoint, { responseType: 'arraybuffer' });
+
+            if (resp.data.byteLength > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+                throw new Error(
+                    `Encrypted payload (${fileService.formatFileSize(resp.data.byteLength)}) exceeds the 100 MiB browser WASM memory cap.`
+                );
+            }
 
             const headerObjKey =
                 typeof resp.headers?.['x-0x40-object-key'] === 'string'
@@ -535,31 +551,37 @@ export default function DownloadPage() {
             }
 
             setZkStage('Decrypting in browser via WebAssembly...');
-            const ctBytes = new Uint8Array(resp.data);
+            ctBytes = new Uint8Array(resp.data);
             const decrypted = await wasmCrypto.decryptZKFile(ctBytes, effectiveZkKey, objectKey);
+            decryptedPlain = decrypted.plaintext;
 
             const filename = share.file?.original_name || share.name || 'decrypted-file';
-            const mimeType = share.file?.mime_type || share.mime_type || 'application/octet-stream';
-            const plainCopy = new Uint8Array(decrypted.plaintext);
-            const blob = new Blob([plainCopy], { type: mimeType });
+            const rawMime = share.file?.mime_type || share.mime_type || 'application/octet-stream';
+            plainCopy = new Uint8Array(decrypted.plaintext);
+            const plainSize = plainCopy.byteLength;
+
+            const { kind, blobMime } = classifyDecryptedPreview(filename, rawMime, plainCopy);
 
             if (mode === 'download') {
-                const url = window.URL.createObjectURL(blob);
+                const downloadBlob = new Blob([plainCopy], { type: 'application/octet-stream' });
+                const url = window.URL.createObjectURL(downloadBlob);
                 triggerDownload(url, filename);
                 setTimeout(() => window.URL.revokeObjectURL(url), 5000);
                 if (share.burn_after_read) {
+                    setHashKey('');
+                    setManualKey('');
                     setBurned(true);
                 }
             } else {
-                const kind = detectZKPreviewKind(filename, mimeType);
+                const previewBlob = new Blob([plainCopy], { type: blobMime });
                 let text: string | undefined;
-                if (kind === 'text' && plainCopy.byteLength <= MAX_ZK_TEXT_PREVIEW_BYTES) {
+                if (kind === 'text' && plainSize <= MAX_ZK_TEXT_PREVIEW_BYTES) {
                     text = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
                 }
                 if (zkBlobUrlRef.current) {
                     window.URL.revokeObjectURL(zkBlobUrlRef.current);
                 }
-                const blobUrl = window.URL.createObjectURL(blob);
+                const blobUrl = window.URL.createObjectURL(previewBlob);
                 zkBlobUrlRef.current = blobUrl;
                 setZkPreview({
                     blobUrl,
@@ -567,7 +589,7 @@ export default function DownloadPage() {
                     text,
                     sha256: decrypted.sha256,
                     filename,
-                    size: plainCopy.byteLength,
+                    size: plainSize,
                 });
             }
         } catch (err: unknown) {
@@ -578,6 +600,9 @@ export default function DownloadPage() {
                 'Decryption failed. Verify that the #key= fragment is intact and unmodified.';
             setZkError(msg);
         } finally {
+            ctBytes?.fill(0);
+            decryptedPlain?.fill(0);
+            plainCopy?.fill(0);
             setZkBusy(null);
             setZkStage(null);
         }
@@ -611,7 +636,7 @@ export default function DownloadPage() {
         Boolean(share?.is_zk) &&
         share?.allow_preview !== false &&
         !share?.burn_after_read &&
-        detectZKPreviewKind(zkFilename, zkMime) !== 'binary';
+        detectDecryptedPreviewKindHint(zkFilename, zkMime) !== 'binary';
 
     const canInlinePreview =
         !!share &&
@@ -715,7 +740,7 @@ export default function DownloadPage() {
                             <span className={`${styles.badge} ${styles.burnBadge}`}>Self-Destructed</span>
                             <h1>Downloaded — this link has now self-destructed</h1>
                             <p>
-                                Your download of &ldquo;{share.file?.original_name || share.name}&rdquo; has started. This link has been permanently removed and can no longer be accessed.
+                                Your download of &ldquo;{share.file?.original_name || share.name || 'this file'}&rdquo; has started. This link has been permanently removed and can no longer be accessed.
                             </p>
                         </div>
                     </div>
@@ -782,8 +807,8 @@ export default function DownloadPage() {
                                 <div className={styles.fileInfo}>
                                     <h1>{zkFilename}</h1>
                                     <p>
-                                        {fileService.formatFileSize(share.file?.size ?? share.size)}
-                                        {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                        {fileService.formatFileSize(share.file?.size ?? share.size ?? 0)}
+                                        {share.limit ? ` • ${share.downloads ?? 0}/${share.limit} downloads` : ''}
                                         {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
                                     </p>
                                 </div>
@@ -884,14 +909,42 @@ export default function DownloadPage() {
                                         />
                                     )}
                                     {zkPreview.kind === 'pdf' && (
-                                        <iframe
-                                            src={zkPreview.blobUrl}
-                                            title={zkPreview.filename}
-                                            className={styles.zkPreviewPdf}
-                                        />
+                                        <div className={styles.zkPdfWrap}>
+                                            <div className={styles.zkPdfFallbackBar}>
+                                                <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download the file directly.</span>
+                                                <button
+                                                    type="button"
+                                                    className={styles.secondaryBtn}
+                                                    onClick={handleSaveZKPreview}
+                                                >
+                                                    Download PDF
+                                                </button>
+                                            </div>
+                                            <iframe
+                                                sandbox=""
+                                                src={zkPreview.blobUrl}
+                                                title={zkPreview.filename}
+                                                className={styles.zkPreviewPdf}
+                                            />
+                                        </div>
                                     )}
                                     {zkPreview.kind === 'text' && zkPreview.text !== undefined && (
                                         <pre className={styles.zkPreviewText}>{zkPreview.text}</pre>
+                                    )}
+                                    {(zkPreview.kind === 'binary' ||
+                                        (zkPreview.kind === 'text' && zkPreview.text === undefined)) && (
+                                        <div className={styles.zkBinaryReady}>
+                                            <span>
+                                                Inline preview is unavailable for this file ({fileService.formatFileSize(zkPreview.size)}). Save the decrypted file locally to view it safely.
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryBtn}
+                                                onClick={handleSaveZKPreview}
+                                            >
+                                                Download file
+                                            </button>
+                                        </div>
                                     )}
                                 </div>
                             </>
@@ -1028,7 +1081,7 @@ export default function DownloadPage() {
                                     <h1>{share.file.original_name}</h1>
                                     <p>
                                         {fileService.formatFileSize(share.file.size)}
-                                        {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                        {share.limit ? ` • ${share.downloads ?? 0}/${share.limit} downloads` : ''}
                                         {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
                                     </p>
                                 </div>
@@ -1064,10 +1117,10 @@ export default function DownloadPage() {
                         </div>
 
                         <div className={styles.fileInfo}>
-                            <h1>{share.file?.original_name || share.name}</h1>
+                            <h1>{share.file?.original_name || share.name || 'Shared file'}</h1>
                             <p>
-                                {fileService.formatFileSize(share.file?.size ?? share.size)}
-                                {share.limit ? ` • ${share.downloads}/${share.limit} downloads` : ''}
+                                {fileService.formatFileSize(share.file?.size ?? share.size ?? 0)}
+                                {share.limit ? ` • ${share.downloads ?? 0}/${share.limit} downloads` : ''}
                                 {share.expires_at ? ` • Expires ${new Date(share.expires_at).toLocaleDateString()}` : ''}
                             </p>
                         </div>

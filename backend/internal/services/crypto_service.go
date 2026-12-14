@@ -203,12 +203,13 @@ type CryptoService struct {
 	nowFunc        func() time.Time
 	audit          AuditRecorder
 
-	mu                    sync.Mutex
-	keyRing               *appcrypto.KeyRing
-	wrapKey               []byte
-	fallbackPATPeppers    [][]byte
-	fallbackBackupPeppers [][]byte
-	lastManifestSync      *time.Time
+	mu                     sync.Mutex
+	keyRing                *appcrypto.KeyRing
+	wrapKey                []byte
+	fallbackPATPeppers     [][]byte
+	fallbackBackupPeppers  [][]byte
+	fallbackAuditChainKeys [][]byte
+	lastManifestSync       *time.Time
 }
 
 // SetAuditRecorder attaches an optional AuditRecorder for cryptographic lifecycle events.
@@ -287,6 +288,14 @@ func (s *CryptoService) FallbackBackupPeppers() [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return cloneKeySlice(s.fallbackBackupPeppers)
+}
+
+// FallbackAuditChainKeys returns deep copies of all legacy audit-chain HMAC keys preserved
+// in chronological order (oldest first) across ENCRYPTION_KEY rotations.
+func (s *CryptoService) FallbackAuditChainKeys() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneKeySlice(s.fallbackAuditChainKeys)
 }
 
 func cloneKeySlice(keys [][]byte) [][]byte {
@@ -370,6 +379,9 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 			if err := s.reencryptUserTOTPSecrets(previousMasterKey, masterKey); err != nil {
 				return nil, false, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
 			}
+			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
+				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+			}
 			rewrapped = true
 		}
 
@@ -421,16 +433,25 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 				updates[row.KEKID] = reWrapped
 			}
 
-			// Re-encrypt user TOTP secrets before committing KEK re-wrap so a partial failure
-			// remains cleanly retryable on the next startup.
+			// Re-encrypt user TOTP secrets and notification secrets before committing KEK re-wrap
+			// so a partial failure remains cleanly retryable on the next startup.
 			if err := s.reencryptUserTOTPSecrets(previousMasterKey, masterKey); err != nil {
 				return nil, false, fmt.Errorf("crypto service: re-encrypt user TOTP secrets: %w", err)
+			}
+			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
+				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
 			}
 
 			if err := s.keyStore.UpdateWrappedBulk(updates); err != nil {
 				return nil, false, fmt.Errorf("crypto service: persist re-wrapped KEKs: %w", err)
 			}
 			rewrapped = true
+		} else if hasDistinctPrev {
+			// Ensure any notification secrets still encrypted under previousMasterKey (or legacy plaintext)
+			// are migrated even if KEKs were already re-wrapped.
+			if err := s.reencryptNotificationSecrets(previousMasterKey, masterKey); err != nil {
+				return nil, false, fmt.Errorf("crypto service: re-encrypt notification secrets: %w", err)
+			}
 		}
 
 		activeID := selectActiveKEKID(rows)
@@ -448,7 +469,7 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 		}
 	}
 
-	patFallbacks, backupFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
+	patFallbacks, backupFallbacks, auditChainFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
 	if err != nil {
 		return nil, false, fmt.Errorf("crypto service: sync legacy HMAC peppers: %w", err)
 	}
@@ -460,8 +481,10 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 	copy(s.wrapKey, wrapKey)
 	clearKeySlice(s.fallbackPATPeppers)
 	clearKeySlice(s.fallbackBackupPeppers)
+	clearKeySlice(s.fallbackAuditChainKeys)
 	s.fallbackPATPeppers = patFallbacks
 	s.fallbackBackupPeppers = backupFallbacks
+	s.fallbackAuditChainKeys = auditChainFallbacks
 	s.keyRing = kr
 
 	return kr, rewrapped, nil
@@ -583,6 +606,12 @@ func (s *CryptoService) GeneratePQRecoveryKeypair() (*PQKeypairGenerateResponse,
 		return nil, fmt.Errorf("crypto service: persist PQ recovery public key: %w", err)
 	}
 
+	if s.audit != nil {
+		s.audit.Record(0, "system", "admin.pq_recovery.generate", "pq_recovery", "", map[string]any{
+			"fingerprint": fp,
+		})
+	}
+
 	return &PQKeypairGenerateResponse{
 		PublicKey:   pubStr,
 		PrivateKey:  privStr,
@@ -593,6 +622,12 @@ func (s *CryptoService) GeneratePQRecoveryKeypair() (*PQKeypairGenerateResponse,
 // SetPQRecoveryPublicKey validates and persists an offline-generated hybrid PQ public key
 // (or clears it when publicKey is empty), returning the updated cryptographic status.
 func (s *CryptoService) SetPQRecoveryPublicKey(publicKey string) (*CryptoStatusResponse, error) {
+	return s.SetPQRecoveryPublicKeyWithContext(context.Background(), publicKey)
+}
+
+// SetPQRecoveryPublicKeyWithContext validates and persists an offline-generated hybrid PQ public key
+// (or clears it when publicKey is empty), emitting an audit log with actor metadata from ctx.
+func (s *CryptoService) SetPQRecoveryPublicKeyWithContext(ctx context.Context, publicKey string) (*CryptoStatusResponse, error) {
 	if s.settingsStore == nil {
 		return nil, errors.New("crypto service: settings store is nil")
 	}
@@ -602,6 +637,10 @@ func (s *CryptoService) SetPQRecoveryPublicKey(publicKey string) (*CryptoStatusR
 		if err := s.settingsStore.Set(models.SettingPQRecoveryPublicKey, ""); err != nil {
 			return nil, fmt.Errorf("crypto service: clear PQ recovery public key: %w", err)
 		}
+		if s.audit != nil {
+			actor := auditActorFromContext(ctx)
+			s.audit.Record(actor.UserID, actor.Username, "admin.pq_recovery.clear", "pq_recovery", actor.IP, nil)
+		}
 	} else {
 		pub, err := appcrypto.ParseHybridPublicKey(trimmed)
 		if err != nil {
@@ -610,11 +649,17 @@ func (s *CryptoService) SetPQRecoveryPublicKey(publicKey string) (*CryptoStatusR
 		if err := s.settingsStore.Set(models.SettingPQRecoveryPublicKey, pub.String()); err != nil {
 			return nil, fmt.Errorf("crypto service: save PQ recovery public key: %w", err)
 		}
+		if s.audit != nil {
+			actor := auditActorFromContext(ctx)
+			s.audit.Record(actor.UserID, actor.Username, "admin.pq_recovery.set", "pq_recovery", actor.IP, map[string]any{
+				"fingerprint": pub.Fingerprint(),
+			})
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), statusFallbackTimeout)
+	statusCtx, cancel := context.WithTimeout(context.Background(), statusFallbackTimeout)
 	defer cancel()
-	return s.GetCryptoStatus(ctx)
+	return s.GetCryptoStatus(statusCtx)
 }
 
 // SyncManifest serializes all KEKs, users, active files, and file versions into a gzip-compressed
@@ -794,6 +839,17 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	s.lastManifestSync = &syncedAt
 	s.mu.Unlock()
 
+	if s.audit != nil {
+		actor := auditActorFromContext(ctx)
+		s.audit.Record(actor.UserID, actor.Username, "admin.manifest.sync", ManifestObjectKey, actor.IP, map[string]any{
+			"size":           int64(len(sealed)),
+			"files_count":    len(manifestFiles),
+			"versions_count": len(manifestVersions),
+			"keks_count":     len(manifestKEKs),
+			"fingerprint":    pub.Fingerprint(),
+		})
+	}
+
 	return &ManifestSyncResponse{
 		ObjectKey:     ManifestObjectKey,
 		Size:          int64(len(sealed)),
@@ -963,6 +1019,74 @@ func (s *CryptoService) reencryptUserTOTPSecrets(previousMasterKey, newMasterKey
 	return nil
 }
 
+// reencryptNotificationSecrets migrates encrypted (and legacy plaintext) notification secrets
+// in system_settings from HKDF(previousMasterKey, "settings-secret-v1") to
+// HKDF(newMasterKey, "settings-secret-v1") using AAD "setting:<key>".
+// Already-migrated entries decryptable under newMasterKey are skipped for crash-safe retries.
+func (s *CryptoService) reencryptNotificationSecrets(previousMasterKey, newMasterKey []byte) error {
+	if s.settingsStore == nil {
+		return nil
+	}
+
+	oldKey, err := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeSettingsSecret)
+	if err != nil {
+		return fmt.Errorf("derive previous settings secret key: %w", err)
+	}
+	defer clear(oldKey)
+
+	newKey, err := appcrypto.DeriveSubkey(newMasterKey, appcrypto.PurposeSettingsSecret)
+	if err != nil {
+		return fmt.Errorf("derive new settings secret key: %w", err)
+	}
+	defer clear(newKey)
+
+	secretKeys := []string{
+		models.SettingWebhookSecret,
+		models.SettingTelegramBotToken,
+	}
+
+	for _, settingKey := range secretKeys {
+		row, err := s.settingsStore.Get(settingKey)
+		if err != nil {
+			return fmt.Errorf("load setting %s: %w", settingKey, err)
+		}
+		if row == nil || strings.TrimSpace(row.Value) == "" {
+			continue
+		}
+
+		trimmed := strings.TrimSpace(row.Value)
+		aad := settingSecretAAD(settingKey)
+
+		var plain []byte
+		if strings.HasPrefix(trimmed, encryptedSettingPrefix) {
+			encoded := strings.TrimPrefix(trimmed, encryptedSettingPrefix)
+			plain, err = appcrypto.DecryptBytes(oldKey, aad, encoded)
+			if err != nil {
+				// Crash-safe retry: skip if already encrypted under newKey.
+				if already, checkErr := appcrypto.DecryptBytes(newKey, aad, encoded); checkErr == nil {
+					clear(already)
+					continue
+				}
+				return fmt.Errorf("decrypt setting %s: %w", settingKey, err)
+			}
+		} else {
+			// Legacy plaintext value stored prior to v2.6.2: encrypt under newKey.
+			plain = []byte(trimmed)
+		}
+
+		reencrypted, encErr := appcrypto.EncryptBytes(newKey, aad, plain)
+		clear(plain)
+		if encErr != nil {
+			return fmt.Errorf("encrypt setting %s: %w", settingKey, encErr)
+		}
+		if err := s.settingsStore.Set(settingKey, encryptedSettingPrefix+reencrypted); err != nil {
+			return fmt.Errorf("persist re-encrypted setting %s: %w", settingKey, err)
+		}
+	}
+
+	return nil
+}
+
 func unwrapAllKEKs(wrapKey []byte, rows []models.EncryptionKey) (map[uint32][]byte, error) {
 	unwrapped := make(map[uint32][]byte, len(rows))
 	for _, row := range rows {
@@ -1007,43 +1131,52 @@ func clearKEKMap(m map[uint32][]byte) {
 }
 
 type legacyHMACPeppersPayload struct {
-	PATPeppers    []string `json:"pat_peppers,omitempty"`
-	BackupPeppers []string `json:"backup_peppers,omitempty"`
+	PATPeppers     []string `json:"pat_peppers,omitempty"`
+	BackupPeppers  []string `json:"backup_peppers,omitempty"`
+	AuditChainKeys []string `json:"audit_chain_keys,omitempty"`
 }
 
-// syncLegacyHMACPeppers preserves previous ENCRYPTION_KEY HMAC peppers (for PATs and 2FA
-// backup codes) across O(1) master key rotations by storing them encrypted under wrapKey in
-// system_settings. This guarantees existing PATs and backup codes continue verifying even
-// after ENCRYPTION_KEY_PREVIOUS is removed from .env.
+// syncLegacyHMACPeppers preserves previous ENCRYPTION_KEY HMAC peppers (for PATs, 2FA
+// backup codes, and the audit-chain-v1 HMAC key) across O(1) master key rotations by storing
+// them encrypted under wrapKey in system_settings. This guarantees existing PATs, backup codes,
+// and historical audit chain entries continue verifying even after ENCRYPTION_KEY_PREVIOUS is
+// removed from .env.
 func (s *CryptoService) syncLegacyHMACPeppers(
 	wrapKey, masterKey, previousMasterKey []byte,
 	rewrapped bool,
-) (patPeppers [][]byte, backupPeppers [][]byte, err error) {
+) (patPeppers [][]byte, backupPeppers [][]byte, auditChainKeys [][]byte, err error) {
 	curPAT, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposePATPepper)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer clear(curPAT)
 
 	curBackup, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeBackupPepper)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer clear(curBackup)
+
+	curAuditChain, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeAuditChain)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer clear(curAuditChain)
 
 	hasDistinctPrev := len(previousMasterKey) == 32 && !bytes.Equal(previousMasterKey, masterKey)
 
 	var (
-		storedExists  bool
-		needRewrap    bool
-		initialPATLen int
-		initialBakLen int
+		storedExists    bool
+		needRewrap      bool
+		initialPATLen   int
+		initialBakLen   int
+		initialAuditLen int
 	)
 
 	if s.settingsStore != nil {
 		setting, getErr := s.settingsStore.Get(models.SettingLegacyHMACPeppers)
 		if getErr != nil {
-			return nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
+			return nil, nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
 		}
 		if setting != nil && strings.TrimSpace(setting.Value) != "" {
 			storedExists = true
@@ -1051,7 +1184,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			if rewrapped && hasDistinctPrev {
 				prevWrapKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
 				if deriveErr != nil {
-					return nil, nil, fmt.Errorf("derive previous wrap key: %w", deriveErr)
+					return nil, nil, nil, fmt.Errorf("derive previous wrap key: %w", deriveErr)
 				}
 				plain, err = appcrypto.DecryptBytes(prevWrapKey, legacyHMACPeppersAAD, setting.Value)
 				clear(prevWrapKey)
@@ -1076,14 +1209,14 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 				}
 			}
 			if err != nil {
-				return nil, nil, fmt.Errorf("decrypt legacy HMAC peppers: %w", err)
+				return nil, nil, nil, fmt.Errorf("decrypt legacy HMAC peppers: %w", err)
 			}
 
 			var decoded legacyHMACPeppersPayload
 			unmarshalErr := json.Unmarshal(plain, &decoded)
 			clear(plain)
 			if unmarshalErr != nil {
-				return nil, nil, fmt.Errorf("decode legacy HMAC peppers: %w", unmarshalErr)
+				return nil, nil, nil, fmt.Errorf("decode legacy HMAC peppers: %w", unmarshalErr)
 			}
 
 			for _, b64 := range decoded.PATPeppers {
@@ -1098,8 +1231,15 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 					clear(raw)
 				}
 			}
+			for _, b64 := range decoded.AuditChainKeys {
+				if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil && len(raw) == 32 {
+					auditChainKeys = appendUniqueKey(auditChainKeys, curAuditChain, raw)
+					clear(raw)
+				}
+			}
 			initialPATLen = len(patPeppers)
 			initialBakLen = len(backupPeppers)
+			initialAuditLen = len(auditChainKeys)
 		}
 	}
 
@@ -1108,7 +1248,8 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		if deriveErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
-			return nil, nil, deriveErr
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, deriveErr
 		}
 		patPeppers = appendUniqueKey(patPeppers, curPAT, prevPAT)
 		clear(prevPAT)
@@ -1117,20 +1258,35 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		if deriveErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
-			return nil, nil, deriveErr
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, deriveErr
 		}
 		backupPeppers = appendUniqueKey(backupPeppers, curBackup, prevBackup)
 		clear(prevBackup)
+
+		prevAuditChain, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeAuditChain)
+		if deriveErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, deriveErr
+		}
+		auditChainKeys = appendUniqueKey(auditChainKeys, curAuditChain, prevAuditChain)
+		clear(prevAuditChain)
 	}
 
 	shouldPersist := s.settingsStore != nil &&
-		(len(patPeppers) > 0 || len(backupPeppers) > 0) &&
-		(rewrapped || needRewrap || !storedExists || len(patPeppers) != initialPATLen || len(backupPeppers) != initialBakLen)
+		(len(patPeppers) > 0 || len(backupPeppers) > 0 || len(auditChainKeys) > 0) &&
+		(rewrapped || needRewrap || !storedExists ||
+			len(patPeppers) != initialPATLen ||
+			len(backupPeppers) != initialBakLen ||
+			len(auditChainKeys) != initialAuditLen)
 
 	if shouldPersist {
 		payload := legacyHMACPeppersPayload{
-			PATPeppers:    make([]string, 0, len(patPeppers)),
-			BackupPeppers: make([]string, 0, len(backupPeppers)),
+			PATPeppers:     make([]string, 0, len(patPeppers)),
+			BackupPeppers:  make([]string, 0, len(backupPeppers)),
+			AuditChainKeys: make([]string, 0, len(auditChainKeys)),
 		}
 		for _, p := range patPeppers {
 			payload.PATPeppers = append(payload.PATPeppers, base64.StdEncoding.EncodeToString(p))
@@ -1138,25 +1294,31 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		for _, p := range backupPeppers {
 			payload.BackupPeppers = append(payload.BackupPeppers, base64.StdEncoding.EncodeToString(p))
 		}
+		for _, k := range auditChainKeys {
+			payload.AuditChainKeys = append(payload.AuditChainKeys, base64.StdEncoding.EncodeToString(k))
+		}
 		rawJSON, marshalErr := json.Marshal(payload)
 		if marshalErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
-			return nil, nil, fmt.Errorf("marshal legacy HMAC peppers: %w", marshalErr)
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, fmt.Errorf("marshal legacy HMAC peppers: %w", marshalErr)
 		}
 		encrypted, encErr := appcrypto.EncryptBytes(wrapKey, legacyHMACPeppersAAD, rawJSON)
 		clear(rawJSON)
 		if encErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
-			return nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
 		}
 		if setErr := s.settingsStore.Set(models.SettingLegacyHMACPeppers, encrypted); setErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
-			return nil, nil, fmt.Errorf("persist legacy HMAC peppers: %w", setErr)
+			clearKeySlice(auditChainKeys)
+			return nil, nil, nil, fmt.Errorf("persist legacy HMAC peppers: %w", setErr)
 		}
 	}
 
-	return patPeppers, backupPeppers, nil
+	return patPeppers, backupPeppers, auditChainKeys, nil
 }

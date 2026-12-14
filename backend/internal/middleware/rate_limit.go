@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"container/list"
 	"fmt"
 	"math"
 	"net/http"
@@ -31,22 +32,37 @@ return {current, ttl}
 var memRateLimiterMaxEntries = 50000
 
 type memRateLimitEntry struct {
+	key       string
 	count     int64
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type memRateLimiter struct {
 	mu      sync.Mutex
-	entries map[string]memRateLimitEntry
+	entries map[string]*memRateLimitEntry
+	order   *list.List // front = oldest / earliest-expiring, back = newest
 	window  time.Duration
-	lastGC  time.Time
 }
 
 func newMemRateLimiter(window time.Duration) *memRateLimiter {
 	return &memRateLimiter{
-		entries: make(map[string]memRateLimitEntry),
+		entries: make(map[string]*memRateLimitEntry),
+		order:   list.New(),
 		window:  window,
-		lastGC:  time.Now(),
+	}
+}
+
+func (l *memRateLimiter) evictExpiredLocked(now time.Time) {
+	for front := l.order.Front(); front != nil; {
+		entry := front.Value.(*memRateLimitEntry)
+		if now.Before(entry.expiresAt) {
+			break
+		}
+		next := front.Next()
+		l.order.Remove(front)
+		delete(l.entries, entry.key)
+		front = next
 	}
 }
 
@@ -60,54 +76,35 @@ func (l *memRateLimiter) hit(key string) (count int64, ttlMs int64) {
 		maxEntries = 50000
 	}
 
-	if len(l.entries) > 1024 && now.Sub(l.lastGC) >= l.window {
-		for k, e := range l.entries {
-			if !now.Before(e.expiresAt) {
-				delete(l.entries, k)
-			}
-		}
-		l.lastGC = now
-	}
+	// Amortized O(1) expiration cleanup from the oldest end of the FIFO list.
+	l.evictExpiredLocked(now)
 
 	entry, ok := l.entries[key]
 	if !ok {
-		if len(l.entries) >= maxEntries {
-			// First sweep expired entries across the entire map.
-			for k, e := range l.entries {
-				if !now.Before(e.expiresAt) {
-					delete(l.entries, k)
-				}
+		// If still at capacity after purging expired entries, evict oldest entries deterministically.
+		for len(l.entries) >= maxEntries {
+			front := l.order.Front()
+			if front == nil {
+				break
 			}
-			l.lastGC = now
-			// If still at capacity, evict a batch of existing entries to preserve the hard cap.
-			if len(l.entries) >= maxEntries {
-				toEvict := maxEntries / 10
-				if toEvict < 1 {
-					toEvict = 1
-				}
-				evicted := 0
-				for k := range l.entries {
-					delete(l.entries, k)
-					evicted++
-					if evicted >= toEvict || len(l.entries) < maxEntries {
-						break
-					}
-				}
-			}
+			oldest := front.Value.(*memRateLimitEntry)
+			l.order.Remove(front)
+			delete(l.entries, oldest.key)
 		}
-		entry = memRateLimitEntry{
+		entry = &memRateLimitEntry{
+			key:       key,
 			count:     1,
 			expiresAt: now.Add(l.window),
 		}
+		entry.elem = l.order.PushBack(entry)
+		l.entries[key] = entry
 	} else if !now.Before(entry.expiresAt) {
-		entry = memRateLimitEntry{
-			count:     1,
-			expiresAt: now.Add(l.window),
-		}
+		entry.count = 1
+		entry.expiresAt = now.Add(l.window)
+		l.order.MoveToBack(entry.elem)
 	} else {
 		entry.count++
 	}
-	l.entries[key] = entry
 
 	remainingMs := entry.expiresAt.Sub(now).Milliseconds()
 	if remainingMs < 1 {

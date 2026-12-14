@@ -2,12 +2,15 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -18,9 +21,11 @@ var (
 	_ BatchDeleter = (*LocalBackend)(nil)
 )
 
-// LocalBackend stores objects on the local filesystem rooted at baseDir.
+// LocalBackend stores objects on the local filesystem rooted at baseDir using
+// os.Root (Go 1.24+) for kernel-enforced, symlink-safe directory containment (SEC-68).
 type LocalBackend struct {
 	baseDir string
+	root    *os.Root
 }
 
 // NewLocalBackend creates a LocalBackend rooted at baseDir, creating the directory if needed.
@@ -40,7 +45,20 @@ func NewLocalBackend(baseDir string) (*LocalBackend, error) {
 		return nil, fmt.Errorf("storage: create local baseDir: %w", err)
 	}
 
-	return &LocalBackend{baseDir: absBase}, nil
+	root, err := os.OpenRoot(absBase)
+	if err != nil {
+		return nil, fmt.Errorf("storage: open local root: %w", err)
+	}
+
+	return &LocalBackend{baseDir: absBase, root: root}, nil
+}
+
+// Close releases the underlying os.Root file descriptor.
+func (b *LocalBackend) Close() error {
+	if b == nil || b.root == nil {
+		return nil
+	}
+	return b.root.Close()
 }
 
 func (b *LocalBackend) Name() string {
@@ -54,27 +72,20 @@ func (b *LocalBackend) Info() map[string]any {
 	}
 }
 
-func (b *LocalBackend) resolvePath(key string) (string, error) {
+func randomTempSuffix() (string, error) {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+func (b *LocalBackend) resolveRelPath(key string) (string, error) {
 	cleanKey, err := cleanObjectKey(key)
 	if err != nil {
 		return "", err
 	}
-
-	candidate := filepath.Join(b.baseDir, filepath.FromSlash(cleanKey))
-	absPath, err := filepath.Abs(candidate)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidKey, err)
-	}
-
-	prefix := b.baseDir
-	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
-		prefix += string(os.PathSeparator)
-	}
-	if !strings.HasPrefix(absPath, prefix) {
-		return "", fmt.Errorf("%w: path escapes storage root", ErrInvalidKey)
-	}
-
-	return absPath, nil
+	return filepath.FromSlash(cleanKey), nil
 }
 
 func (b *LocalBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
@@ -85,26 +96,37 @@ func (b *LocalBackend) Put(ctx context.Context, key string, r io.Reader, size in
 		return errors.New("storage: reader is nil")
 	}
 
-	targetPath, err := b.resolvePath(key)
+	relPath, err := b.resolveRelPath(key)
 	if err != nil {
 		return err
 	}
 
-	parentDir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return fmt.Errorf("storage: create parent dir: %w", err)
+	parentRel := filepath.Dir(relPath)
+	if parentRel != "." && parentRel != "" {
+		if err := b.root.MkdirAll(parentRel, 0o700); err != nil {
+			return fmt.Errorf("storage: create parent dir: %w", err)
+		}
 	}
 
-	tmpFile, err := os.CreateTemp(parentDir, ".tmp-*")
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return fmt.Errorf("storage: generate temp name: %w", err)
+	}
+	tmpName := ".tmp-" + suffix
+	tmpRel := tmpName
+	if parentRel != "." && parentRel != "" {
+		tmpRel = filepath.Join(parentRel, tmpName)
+	}
+
+	tmpFile, err := b.root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("storage: create temp file: %w", err)
 	}
-	tmpName := tmpFile.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = tmpFile.Close()
-			_ = os.Remove(tmpName)
+			_ = b.root.Remove(tmpRel)
 		}
 	}()
 
@@ -123,7 +145,7 @@ func (b *LocalBackend) Put(ctx context.Context, key string, r io.Reader, size in
 		return fmt.Errorf("storage: close temp file: %w", err)
 	}
 
-	if err := os.Rename(tmpName, targetPath); err != nil {
+	if err := b.root.Rename(tmpRel, relPath); err != nil {
 		return fmt.Errorf("storage: atomic rename: %w", err)
 	}
 	cleanup = false
@@ -135,12 +157,16 @@ func (b *LocalBackend) Get(ctx context.Context, key string) (io.ReadCloser, int6
 		return nil, 0, err
 	}
 
-	targetPath, err := b.resolvePath(key)
+	relPath, err := b.resolveRelPath(key)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	f, err := os.Open(targetPath)
+	if linfo, lerr := b.root.Lstat(relPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, 0, fmt.Errorf("%w: symlinks are not allowed", ErrInvalidKey)
+	}
+
+	f, err := b.root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, fmt.Errorf("%w: %w", ErrNotFound, err)
@@ -169,12 +195,16 @@ func (b *LocalBackend) GetRange(ctx context.Context, key string, offset, length 
 		return nil, fmt.Errorf("%w: negative offset or length", ErrInvalidRange)
 	}
 
-	targetPath, err := b.resolvePath(key)
+	relPath, err := b.resolveRelPath(key)
 	if err != nil {
 		return nil, err
 	}
 
-	f, err := os.Open(targetPath)
+	if linfo, lerr := b.root.Lstat(relPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: symlinks are not allowed", ErrInvalidKey)
+	}
+
+	f, err := b.root.Open(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
@@ -212,17 +242,20 @@ func (b *LocalBackend) Stat(ctx context.Context, key string) (int64, error) {
 		return 0, err
 	}
 
-	targetPath, err := b.resolvePath(key)
+	relPath, err := b.resolveRelPath(key)
 	if err != nil {
 		return 0, err
 	}
 
-	info, err := os.Stat(targetPath)
+	info, err := b.root.Lstat(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, fmt.Errorf("%w: %w", ErrNotFound, err)
 		}
 		return 0, fmt.Errorf("storage: stat object: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("%w: symlinks are not allowed", ErrInvalidKey)
 	}
 	if info.IsDir() {
 		return 0, fmt.Errorf("%w: key points to directory", ErrInvalidKey)
@@ -236,12 +269,12 @@ func (b *LocalBackend) Delete(ctx context.Context, key string) error {
 		return err
 	}
 
-	targetPath, err := b.resolvePath(key)
+	relPath, err := b.resolveRelPath(key)
 	if err != nil {
 		return err
 	}
 
-	if err := os.Remove(targetPath); err != nil {
+	if err := b.root.Remove(relPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -270,17 +303,17 @@ func (b *LocalBackend) DeleteBatch(ctx context.Context, keys []string) (int, err
 			errs = append(errs, err)
 			return deleted, errors.Join(errs...)
 		}
-		targetPath, err := b.resolvePath(key)
+		relPath, err := b.resolveRelPath(key)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if _, dup := seen[targetPath]; dup {
+		if _, dup := seen[relPath]; dup {
 			continue
 		}
-		seen[targetPath] = struct{}{}
+		seen[relPath] = struct{}{}
 
-		if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := b.root.Remove(relPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("storage: delete object %q: %w", key, err))
 			continue
 		}
@@ -302,41 +335,31 @@ func (b *LocalBackend) List(ctx context.Context, prefix string, fn func(ObjectIn
 		return err
 	}
 
-	walkRoot := b.baseDir
+	walkRel := "."
 	if cleanPrefix != "" {
-		relTarget := strings.TrimSuffix(cleanPrefix, "/")
-		candidate := filepath.Join(b.baseDir, filepath.FromSlash(relTarget))
-		absTarget, err := filepath.Abs(candidate)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidKey, err)
-		}
-		rootPrefix := b.baseDir
-		if !strings.HasSuffix(rootPrefix, string(os.PathSeparator)) {
-			rootPrefix += string(os.PathSeparator)
-		}
-		if !strings.HasPrefix(absTarget, rootPrefix) {
-			return fmt.Errorf("%w: prefix escapes storage root", ErrInvalidKey)
-		}
-
 		if strings.HasSuffix(cleanPrefix, "/") {
-			walkRoot = absTarget
+			walkRel = strings.TrimSuffix(cleanPrefix, "/")
 		} else {
-			walkRoot = filepath.Dir(absTarget)
+			walkRel = path.Dir(cleanPrefix)
+		}
+		if walkRel == "" {
+			walkRel = "."
 		}
 
-		info, err := os.Stat(walkRoot)
+		info, err := b.root.Lstat(filepath.FromSlash(walkRel))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return fmt.Errorf("storage: stat list root: %w", err)
 		}
-		if !info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return nil
 		}
 	}
 
-	return filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	rootFS := b.root.FS()
+	return fs.WalkDir(rootFS, walkRel, func(relKey string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -347,11 +370,12 @@ func (b *LocalBackend) List(ctx context.Context, prefix string, fn func(ObjectIn
 			return walkErr
 		}
 
-		relPath, err := filepath.Rel(b.baseDir, path)
-		if err != nil {
-			return err
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
-		relKey := filepath.ToSlash(relPath)
 
 		if d.IsDir() {
 			if relKey == "." {
@@ -360,7 +384,7 @@ func (b *LocalBackend) List(ctx context.Context, prefix string, fn func(ObjectIn
 			if cleanPrefix != "" {
 				dirPrefix := relKey + "/"
 				if !strings.HasPrefix(dirPrefix, cleanPrefix) && !strings.HasPrefix(cleanPrefix, dirPrefix) {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 			}
 			return nil
@@ -415,7 +439,7 @@ func (b *LocalBackend) HealthCheck(ctx context.Context) error {
 		return err
 	}
 
-	info, err := os.Stat(b.baseDir)
+	info, err := b.root.Stat(".")
 	if err != nil {
 		return fmt.Errorf("storage: stat baseDir: %w", err)
 	}
@@ -423,13 +447,17 @@ func (b *LocalBackend) HealthCheck(ctx context.Context) error {
 		return errors.New("storage: baseDir is not a directory")
 	}
 
-	probe, err := os.CreateTemp(b.baseDir, ".health-*")
+	suffix, err := randomTempSuffix()
+	if err != nil {
+		return fmt.Errorf("storage: generate health probe name: %w", err)
+	}
+	probeRel := ".health-" + suffix
+	probe, err := b.root.OpenFile(probeRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("storage: baseDir not writable: %w", err)
 	}
-	probeName := probe.Name()
 	_ = probe.Close()
-	if err := os.Remove(probeName); err != nil {
+	if err := b.root.Remove(probeRel); err != nil {
 		return fmt.Errorf("storage: remove health probe: %w", err)
 	}
 	return nil

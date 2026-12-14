@@ -64,6 +64,12 @@ export default function DropBoxModal({
     const { addToast } = useToast();
 
     useEffect(() => {
+        setPassword('');
+        setShowPassword(false);
+        setPqPublicKey('');
+        setCreatedDropBox(null);
+        setDropUrl(null);
+        setCopied(false);
         if (isOpen) {
             const normalizedDefault = normalizePath(defaultFolderPath || '/');
             const folderSegments = normalizedDefault.split('/').filter(Boolean);
@@ -72,17 +78,11 @@ export default function DropBoxModal({
             setTitle(suggestedTitle);
             setDescription('');
             setFolderPath(normalizedDefault);
-            setPassword('');
-            setShowPassword(false);
             setExpiryPreset('7d');
             setMaxFileSize(100 * MB);
             setMaxTotalSize(1 * GB);
             setMaxFiles('');
             setPqSectionOpen(false);
-            setPqPublicKey('');
-            setCreatedDropBox(null);
-            setDropUrl(null);
-            setCopied(false);
         }
     }, [isOpen, defaultFolderPath]);
 
@@ -134,12 +134,13 @@ export default function DropBoxModal({
             }
 
             const normalizedFolder = normalizePath(folderPath.trim() || '/');
+            const trimmedPassword = password.trim();
 
             const response = await dropboxService.createDropBox({
                 title: trimmedTitle,
                 ...(description.trim() ? { description: description.trim() } : {}),
                 folder_path: normalizedFolder,
-                ...(password.trim() ? { password: password.trim() } : {}),
+                ...(trimmedPassword ? { password: trimmedPassword } : {}),
                 ...(trimmedPqKey ? { pq_public_key: trimmedPqKey } : {}),
                 max_file_size: maxFileSize,
                 max_total_size: maxTotalSize,
@@ -148,6 +149,8 @@ export default function DropBoxModal({
             });
 
             const url = `${window.location.origin}/drop/${response.token}`;
+            setPassword('');
+            setShowPassword(false);
             setCreatedDropBox(response);
             setDropUrl(url);
             onCreated?.(response);

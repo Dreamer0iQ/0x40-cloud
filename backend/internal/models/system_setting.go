@@ -10,6 +10,7 @@ const (
 	SettingMaxVersionsPerFile  = "max_versions_per_file"
 	SettingPQRecoveryPublicKey = "pq_recovery_public_key"
 	SettingLegacyHMACPeppers   = "legacy_hmac_peppers"
+	SettingSetupCompleted      = "setup_completed"
 
 	SettingInstanceName     = "instance_name"
 	SettingInstanceTagline  = "instance_tagline"

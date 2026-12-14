@@ -34,6 +34,12 @@ func (r *AuditRepository) AppendChained(
 	computeHash func(id uint64, prevHash string) string,
 ) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(40400002)").Error; err != nil {
+				return err
+			}
+		}
+
 		var last models.AuditLog
 		prevHash := genesisHash
 		if err := tx.Select("entry_hash").Order("id DESC").Limit(1).First(&last).Error; err != nil {
@@ -101,6 +107,19 @@ func (r *AuditRepository) List(limit, offset int, action string, actorID *uint) 
 func (r *AuditRepository) ListAllOrdered() ([]models.AuditLog, error) {
 	var entries []models.AuditLog
 	if err := r.db.Order("id ASC").Find(&entries).Error; err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// ListAfterID streams audit log rows in ascending ID order strictly after afterID
+// in bounded batches so VerifyChain does not load the entire table into RAM (SEC-27).
+func (r *AuditRepository) ListAfterID(afterID uint64, limit int) ([]models.AuditLog, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	var entries []models.AuditLog
+	if err := r.db.Where("id > ?", afterID).Order("id ASC").Limit(limit).Find(&entries).Error; err != nil {
 		return nil, err
 	}
 	return entries, nil

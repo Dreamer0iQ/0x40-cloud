@@ -32,7 +32,7 @@ type SharedFile struct {
 	ExpiresAt     *time.Time `json:"expires_at"` // nil means never expires
 
 	IsZK        bool   `gorm:"column:is_zk;not null;default:false" json:"is_zk"`
-	ZKObjectKey string `gorm:"column:zk_object_key;size:512;default:''" json:"zk_object_key,omitempty"`
+	ZKObjectKey string `gorm:"column:zk_object_key;size:512;default:'';uniqueIndex:idx_shared_files_zk_object_key,where:zk_object_key != ''" json:"zk_object_key,omitempty"`
 	ZKFileName  string `gorm:"column:zk_file_name;size:255;default:''" json:"zk_file_name,omitempty"`
 	ZKMimeType  string `gorm:"column:zk_mime_type;size:128;default:''" json:"zk_mime_type,omitempty"`
 	ZKSize      int64  `gorm:"column:zk_size;not null;default:0" json:"zk_size,omitempty"`

@@ -3,10 +3,14 @@ package main
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGenerateEncryptionKey(t *testing.T) {
@@ -66,14 +70,59 @@ func TestIsHTTPSDomain(t *testing.T) {
 	}
 }
 
-func TestMaskSecret(t *testing.T) {
-	if got := maskSecret("short"); got != "****" {
-		t.Errorf("expected ****, got %q", got)
+// --- SEC-73: maskSecret full redaction & strict ENCRYPTION_KEY hex/base64 validation ---
+
+func TestMaskSecretRedactsPlaintextCompletely(t *testing.T) {
+	if got := maskSecret(""); got != "********" {
+		t.Errorf("maskSecret(\"\") = %q, want ********", got)
 	}
-	if got := maskSecret("abcdefghijkl"); got != "abcd...ijkl" {
-		t.Errorf("expected abcd...ijkl, got %q", got)
+
+	secret1 := "SUPERSECRET_PREFIX_1234567890_SUFFIX_XYZ"
+	secret2 := "DIFFERENT_SECRET_0987654321_OTHER_ABC"
+	m1 := maskSecret(secret1)
+	m2 := maskSecret(secret2)
+
+	if !strings.HasPrefix(m1, "********") {
+		t.Errorf("maskSecret should start with ********, got %q", m1)
+	}
+	if m1 == m2 {
+		t.Errorf("expected distinct fingerprints for distinct secrets, both got %q", m1)
+	}
+	for _, leak := range []string{"SUPE", "SUPER", "_XYZ", "XYZ", "1234", "7890"} {
+		if strings.Contains(m1, leak) {
+			t.Errorf("maskSecret leaked plaintext substring %q in %q", leak, m1)
+		}
 	}
 }
+
+func TestValidateEncryptionKeyStrictHexAndBase64(t *testing.T) {
+	validHex, err := generateEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := validateEncryptionKey(validHex); !ok {
+		t.Fatalf("expected valid 64-char hex key to pass validation")
+	}
+
+	validB64 := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	if _, ok := validateEncryptionKey(validB64); !ok {
+		t.Fatalf("expected valid 32-byte base64 key to pass validation")
+	}
+
+	for _, bad := range []string{
+		"",
+		strings.Repeat("z", 64), // 64 chars, NOT valid hex!
+		strings.Repeat("g", 64), // 64 chars, NOT valid hex!
+		"deadbeef",
+		base64.StdEncoding.EncodeToString(make([]byte, 16)), // 128-bit, too short
+	} {
+		if fmtDesc, ok := validateEncryptionKey(bad); ok {
+			t.Errorf("validateEncryptionKey(%q) unexpectedly passed (%s)", bad, fmtDesc)
+		}
+	}
+}
+
+// --- SEC-20: Docker Compose-faithful .env parsing, round-trip escaping, and clean cmd.Env ---
 
 func TestUpdateEnvFileAtomicAndEscapeDollars(t *testing.T) {
 	dir := t.TempDir()
@@ -123,35 +172,262 @@ func TestUpdateEnvFileAtomicAndEscapeDollars(t *testing.T) {
 	}
 }
 
-func TestRotateEncryptionKeyPreservesPrevious(t *testing.T) {
+func TestSEC20_ComposeEnvRoundTripAndNoEnvironMutation(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
 
-	oldKey, err := generateEncryptionKey()
+	// Set a decoy DOMAIN in process environment to prove parseEnvFile never expands $DOMAIN
+	// and never overwrites os.Environ().
+	t.Setenv("DOMAIN", "outer-process-env.invalid")
+	t.Setenv("S3_SECRET_KEY", "outer-stale-secret")
+
+	trickySecrets := map[string]string{
+		"SECRET_NUM":     "my$123",
+		"SECRET_VAR":     "my$DOMAIN",
+		"SECRET_DOUBLE":  "two$$dollars",
+		"SECRET_TRIPLE":  "three$$$dollars",
+		"SECRET_COMMENT": "pass #comment",
+		"SECRET_HASH":    "no-space#hash",
+		"SECRET_DQUOTES": `he said "hi" $123`,
+		"SECRET_SQUOTES": `it's a $DOMAIN secret`,
+		"SECRET_MIXED":   `sec"ret's \ $123 $$ $DOMAIN #not-a-comment`,
+		"SECRET_SPACES":  "  leading-and-trailing  ",
+		"DOMAIN":         "cloud.example.com",
+	}
+
+	if err := updateEnvVars(envPath, trickySecrets); err != nil {
+		t.Fatalf("updateEnvVars failed: %v", err)
+	}
+
+	// Perform 3 consecutive parse -> re-save cycles and verify ZERO corruption or $$ doubling!
+	for cycle := 1; cycle <= 3; cycle++ {
+		parsed, err := parseEnvFile(envPath)
+		if err != nil {
+			t.Fatalf("cycle %d parseEnvFile failed: %v", cycle, err)
+		}
+		for k, want := range trickySecrets {
+			if got := parsed[k]; got != want {
+				t.Fatalf("cycle %d key %s = %q, want %q", cycle, k, got, want)
+			}
+		}
+		// Re-write all parsed values back to .env to ensure idempotency (no $$ doubling!).
+		if err := updateEnvVars(envPath, parsed); err != nil {
+			t.Fatalf("cycle %d re-save updateEnvVars failed: %v", cycle, err)
+		}
+	}
+
+	// Verify os.Environ() was NEVER mutated by parseEnvFile or updateEnvVars.
+	if got := os.Getenv("DOMAIN"); got != "outer-process-env.invalid" {
+		t.Errorf("parseEnvFile/updateEnvVars mutated process DOMAIN to %q", got)
+	}
+	if _, exists := os.LookupEnv("SECRET_NUM"); exists {
+		t.Error("parseEnvFile leaked SECRET_NUM into os.Environ()")
+	}
+
+	// Verify hand-written single-quoted and inline-comment lines parse with Compose semantics.
+	handWritten := strings.Join([]string{
+		"# full-line comment",
+		"SINGLE='raw$123 $$ $DOMAIN #keep'",
+		`DOUBLE="escaped \"quote\" \\ $$val #keep"`,
+		"UNQUOTED=plain$$val # trailing inline comment",
+		"export EXPORTED=hello$$123",
+	}, "\n") + "\n"
+	parsedHand := parseEnvContent(handWritten)
+	if parsedHand["SINGLE"] != "raw$123 $$ $DOMAIN #keep" {
+		t.Errorf("single-quoted parsed = %q", parsedHand["SINGLE"])
+	}
+	if parsedHand["DOUBLE"] != `escaped "quote" \ $val #keep` {
+		t.Errorf("double-quoted parsed = %q", parsedHand["DOUBLE"])
+	}
+	if parsedHand["UNQUOTED"] != "plain$val" {
+		t.Errorf("unquoted parsed = %q", parsedHand["UNQUOTED"])
+	}
+	if parsedHand["EXPORTED"] != "hello$123" {
+		t.Errorf("exported parsed = %q", parsedHand["EXPORTED"])
+	}
+
+	// Verify cleanComposeEnv strips application secrets so .env stays the single source of truth.
+	t.Setenv("ENCRYPTION_KEY", "should-not-leak")
+	t.Setenv("DB_PASSWORD", "should-not-leak")
+	t.Setenv("REDIS_PASSWORD", "should-not-leak")
+	t.Setenv("JWT_SECRET", "should-not-leak")
+	cleanEnv := cleanComposeEnv()
+	for _, entry := range cleanEnv {
+		for _, forbidden := range []string{"S3_SECRET_KEY=", "ENCRYPTION_KEY=", "DB_PASSWORD=", "REDIS_PASSWORD=", "JWT_SECRET=", "DOMAIN="} {
+			if strings.HasPrefix(entry, forbidden) {
+				t.Errorf("cleanComposeEnv leaked %q into docker compose subprocess env", entry)
+			}
+		}
+	}
+}
+
+// --- SEC-21: Prevent double ENCRYPTION_KEY rotation lockout & create atomic 0600 backup ---
+
+func TestRotateEncryptionKeyPreservesPreviousAndBlocksDoubleRotation(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+
+	key1, err := generateEncryptionKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	newKey, err := generateEncryptionKey()
+	key2, err := generateEncryptionKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key3, err := generateEncryptionKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := updateEnvFile(envPath, "ENCRYPTION_KEY", oldKey); err != nil {
+	if err := updateEnvVars(envPath, map[string]string{
+		"ENCRYPTION_KEY": key1,
+		"S3_SECRET_KEY":  "keep$my$secret",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rotateEncryptionKeyInEnv(envPath, oldKey, newKey); err != nil {
-		t.Fatalf("rotateEncryptionKeyInEnv failed: %v", err)
+
+	// 1. First rotation succeeds, creates 0600 backup .env.bak.<ts>, and updates both keys atomically.
+	fixedNow := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+	backupPath, err := rotateSecretsInEnv(envPath, key1, key2, "", fixedNow)
+	if err != nil {
+		t.Fatalf("first rotation failed: %v", err)
+	}
+	if backupPath == "" {
+		t.Fatal("expected atomic backup path to be created")
+	}
+	bakInfo, err := os.Stat(backupPath)
+	if err != nil {
+		t.Fatalf("stat backup %s: %v", backupPath, err)
+	}
+	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("backup permissions = %04o, want 0600", perm)
+	}
+	bakParsed, err := parseEnvFile(backupPath)
+	if err != nil || bakParsed["ENCRYPTION_KEY"] != key1 || bakParsed["S3_SECRET_KEY"] != "keep$my$secret" {
+		t.Fatalf("backup content mismatch: %+v err=%v", bakParsed, err)
 	}
 
-	raw, err := os.ReadFile(envPath)
+	parsedAfter1, err := parseEnvFile(envPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := string(raw)
-	if !strings.Contains(content, "ENCRYPTION_KEY="+newKey+"\n") {
-		t.Errorf("missing new ENCRYPTION_KEY in .env:\n%s", content)
+	if parsedAfter1["ENCRYPTION_KEY"] != key2 || parsedAfter1["ENCRYPTION_KEY_PREVIOUS"] != key1 {
+		t.Fatalf("unexpected keys after first rotation: %+v", parsedAfter1)
 	}
-	if !strings.Contains(content, "ENCRYPTION_KEY_PREVIOUS="+oldKey+"\n") {
-		t.Errorf("missing preserved ENCRYPTION_KEY_PREVIOUS in .env:\n%s", content)
+	if parsedAfter1["S3_SECRET_KEY"] != "keep$my$secret" {
+		t.Fatalf("S3_SECRET_KEY corrupted during rotation: %q", parsedAfter1["S3_SECRET_KEY"])
+	}
+
+	// 2. Second rotation while ENCRYPTION_KEY_PREVIOUS is still non-empty MUST BE REFUSED!
+	if err := rotateEncryptionKeyInEnv(envPath, key2, key3); !errors.Is(err, errPreviousEncryptionKeySet) {
+		t.Fatalf("expected double rotation refusal (%v), got: %v", errPreviousEncryptionKeySet, err)
+	}
+	parsedAfterBlocked, err := parseEnvFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedAfterBlocked["ENCRYPTION_KEY"] != key2 || parsedAfterBlocked["ENCRYPTION_KEY_PREVIOUS"] != key1 {
+		t.Fatalf("blocked double rotation modified .env keys! got %+v", parsedAfterBlocked)
+	}
+
+	// 3. Clearing ENCRYPTION_KEY_PREVIOUS allows the next rotation to succeed cleanly.
+	if err := updateEnvFile(envPath, "ENCRYPTION_KEY_PREVIOUS", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := rotateEncryptionKeyInEnv(envPath, key2, key3); err != nil {
+		t.Fatalf("rotation after clearing ENCRYPTION_KEY_PREVIOUS failed: %v", err)
+	}
+	parsedAfter3, err := parseEnvFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedAfter3["ENCRYPTION_KEY"] != key3 || parsedAfter3["ENCRYPTION_KEY_PREVIOUS"] != key2 {
+		t.Fatalf("unexpected keys after cleared rotation: %+v", parsedAfter3)
+	}
+}
+
+// --- SEC-48: ipify response validation, IPv6 bracketing, and RFC 1123 DOMAIN validation ---
+
+func TestSEC48_PublicIPAndDomainValidation(t *testing.T) {
+	// 1. parsePublicIPResponse strict status + netip.ParseAddr checks.
+	if got := parsePublicIPResponse(http.StatusOK, []byte("203.0.113.42\n")); got != "203.0.113.42" {
+		t.Errorf("valid IPv4 = %q", got)
+	}
+	if got := parsePublicIPResponse(http.StatusOK, []byte("2001:db8::1")); got != "2001:db8::1" {
+		t.Errorf("valid IPv6 = %q", got)
+	}
+	if got := formatURLHost("2001:db8::1"); got != "[2001:db8::1]" {
+		t.Errorf("formatURLHost(IPv6) = %q, want [2001:db8::1]", got)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusInternalServerError, "203.0.113.42"},
+		{http.StatusForbidden, "203.0.113.42"},
+		{http.StatusOK, "203.0.113.42,https://evil.example"},
+		{http.StatusOK, "<html>captive portal</html>"},
+		{http.StatusOK, ""},
+	} {
+		if got := parsePublicIPResponse(tc.status, []byte(tc.body)); got != "localhost" {
+			t.Errorf("parsePublicIPResponse(%d, %q) = %q, want localhost", tc.status, tc.body, got)
+		}
+	}
+
+	// End-to-end detectPublicIPFrom against mock server returning non-200 / poisoned payload.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("1.2.3.4"))
+	}))
+	defer badSrv.Close()
+	if got := detectPublicIPFrom(badSrv.Client(), badSrv.URL); got != "localhost" {
+		t.Errorf("detectPublicIPFrom non-200 = %q, want localhost", got)
+	}
+
+	// 2. normalizeAndValidateDomain RFC 1123 validation.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ":80"},
+		{":80", ":80"},
+		{"cloud.example.com", "cloud.example.com"},
+		{"https://cloud.example.com/", "cloud.example.com"},
+		{"http://my-nas-01.internal/", "my-nas-01.internal"},
+	} {
+		got, err := normalizeAndValidateDomain(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("normalizeAndValidateDomain(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"evil.com,https://attacker.com",
+		"evil.com { respond 200 }",
+		"evil.com # comment",
+		`evil"quote.com`,
+		"evil'quote.com",
+		"bad space.com",
+		"-leading-hyphen.com",
+		"trailing-hyphen-.com",
+		"double..dot.com",
+		"evil.com:8443",
+		"evil.com/path",
+		"$INJECT",
+	} {
+		if got, err := normalizeAndValidateDomain(bad); err == nil {
+			t.Errorf("normalizeAndValidateDomain(%q) unexpectedly accepted as %q", bad, got)
+		}
+	}
+}
+
+// --- SEC-58: updateEnv propagates errors instead of swallowing them ---
+
+func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
+	// Pointing envPath to an existing directory causes os.ReadFile / os.Rename to fail.
+	dirAsFile := t.TempDir()
+	if err := updateEnvFile(dirAsFile, "DISABLE_REGISTRATION", "true"); err == nil {
+		t.Fatal("expected updateEnvFile to return an error when target is a directory")
 	}
 }

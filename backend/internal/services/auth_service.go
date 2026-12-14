@@ -30,13 +30,26 @@ const (
 	twoFAUserLockoutTTL    = 15 * time.Minute
 	twoFAMaxAttempts       = 5
 	totpReplayTTL          = 90 * time.Second
+	backupCodeReplayTTL    = 2 * time.Minute
 	lastUsedUpdateThrottle = time.Minute
 	backupCodeCount        = 8
 	backupCodeAlphabet     = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // 31 unambiguous chars (no 0/O/1/I/L)
 	totpIssuer             = "0x40 Cloud"
+	maxLocalAuthMapEntries = 50000
 )
 
 var (
+	// twoFAIncrScript atomically increments a 2FA failure counter and guarantees a positive TTL (SEC-30).
+	twoFAIncrScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+elseif redis.call("PTTL", KEYS[1]) < 0 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
+
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
@@ -80,7 +93,16 @@ type authUserStore interface {
 	Update(user *models.User) error
 }
 
-var _ authUserStore = (*repositories.UserRepository)(nil)
+// backupCodeCASStore is optionally implemented by user stores (including repositories.UserRepository)
+// to atomically consume one-time 2FA backup codes via database compare-and-swap (SEC-30).
+type backupCodeCASStore interface {
+	CompareAndSwapBackupCodes(userID uint, expectedBackupCodes, newBackupCodes string) (bool, error)
+}
+
+var (
+	_ authUserStore      = (*repositories.UserRepository)(nil)
+	_ backupCodeCASStore = (*repositories.UserRepository)(nil)
+)
 
 type twoFAAttemptRecord struct {
 	count     int
@@ -105,10 +127,13 @@ type AuthService struct {
 	pepperMu              sync.RWMutex
 	fallbackBackupPeppers [][]byte
 
+	backupCodeMu sync.Mutex
+
 	attemptsMu           sync.Mutex
 	localAttempts        map[string]twoFAAttemptRecord
 	local2FAChallenges   map[string]local2FAChallenge
 	localTOTPUsed        map[string]time.Time
+	localBackupUsed      map[string]time.Time
 	localRevokedSessions map[uuid.UUID]time.Time
 }
 
@@ -176,6 +201,7 @@ func newAuthServiceWithStore(
 		localAttempts:         make(map[string]twoFAAttemptRecord),
 		local2FAChallenges:    make(map[string]local2FAChallenge),
 		localTOTPUsed:         make(map[string]time.Time),
+		localBackupUsed:       make(map[string]time.Time),
 		localRevokedSessions:  make(map[uuid.UUID]time.Time),
 	}
 }
@@ -337,6 +363,8 @@ func (s *AuthService) record2FAFailure(ctx context.Context, scope string) error 
 	return s.record2FAFailureWithTTL(ctx, scope, twoFAChallengeTTL)
 }
 
+var localAuthMapLimit = maxLocalAuthMapEntries
+
 func (s *AuthService) record2FAFailureWithTTL(ctx context.Context, scope string, ttl time.Duration) error {
 	scope = strings.TrimSpace(scope)
 	if scope == "" {
@@ -347,11 +375,12 @@ func (s *AuthService) record2FAFailureWithTTL(ctx context.Context, scope string,
 	}
 	if s.redisClient != nil {
 		key := twoFAAttemptsKey(scope)
-		attempts, err := s.redisClient.Incr(ctx, key).Result()
+		ttlMs := ttl.Milliseconds()
+		if ttlMs <= 0 {
+			ttlMs = 1000
+		}
+		attempts, err := twoFAIncrScript.Run(ctx, s.redisClient, []string{key}, ttlMs).Int64()
 		if err == nil {
-			if attempts == 1 {
-				_ = s.redisClient.Expire(ctx, key, ttl).Err()
-			}
 			if attempts >= twoFAMaxAttempts {
 				return ErrTooMany2FAAttempts
 			}
@@ -366,6 +395,13 @@ func (s *AuthService) record2FAFailureWithTTL(ctx context.Context, scope string,
 		s.localAttempts = make(map[string]twoFAAttemptRecord)
 	}
 	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
+	if _, exists := s.localAttempts[scope]; !exists && len(s.localAttempts) >= limit {
+		pruneExpiredOrOldestAttempts(s.localAttempts, now, limit)
+	}
 	rec := s.localAttempts[scope]
 	if rec.count == 0 || now.After(rec.expiresAt) {
 		rec = twoFAAttemptRecord{
@@ -380,6 +416,84 @@ func (s *AuthService) record2FAFailureWithTTL(ctx context.Context, scope string,
 		return ErrTooMany2FAAttempts
 	}
 	return nil
+}
+
+func pruneExpiredOrOldestAttempts(m map[string]twoFAAttemptRecord, now time.Time, limit int) {
+	for k, rec := range m {
+		if !now.Before(rec.expiresAt) {
+			delete(m, k)
+		}
+	}
+	for len(m) >= limit {
+		var (
+			oldestKey string
+			oldestExp time.Time
+			found     bool
+		)
+		for k, rec := range m {
+			if !found || rec.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = rec.expiresAt
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
+func pruneExpiredOrOldestTimeMap[K comparable](m map[K]time.Time, now time.Time, limit int) {
+	for k, exp := range m {
+		if !now.Before(exp) {
+			delete(m, k)
+		}
+	}
+	for len(m) >= limit {
+		var (
+			oldestKey K
+			oldestExp time.Time
+			found     bool
+		)
+		for k, exp := range m {
+			if !found || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(m, oldestKey)
+	}
+}
+
+func pruneExpiredOrOldestChallenges(m map[string]local2FAChallenge, now time.Time, limit int) {
+	for k, ch := range m {
+		if !now.Before(ch.expiresAt) {
+			delete(m, k)
+		}
+	}
+	for len(m) >= limit {
+		var (
+			oldestKey string
+			oldestExp time.Time
+			found     bool
+		)
+		for k, ch := range m {
+			if !found || ch.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = ch.expiresAt
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(m, oldestKey)
+	}
 }
 
 func (s *AuthService) clear2FAAttempts(ctx context.Context, scope string) {
@@ -399,8 +513,141 @@ func totpUsedKey(userID uint, normalizedCode string) string {
 	return fmt.Sprintf("totp:used:%d:%s", userID, normalizedCode)
 }
 
+func backupCodeUsedKey(userID uint, codeHash string) string {
+	return fmt.Sprintf("2fa:backup:used:%d:%s", userID, codeHash)
+}
+
 func totpAAD(userID uint) string {
 	return fmt.Sprintf("totp:%d", userID)
+}
+
+// consumeBackupCodeReplayGuard prevents concurrent replay of the same one-time backup code
+// across requests or replicas before/during database CAS persistence (SEC-30).
+func (s *AuthService) consumeBackupCodeReplayGuard(ctx context.Context, userID uint, codeHash string) error {
+	key := backupCodeUsedKey(userID, codeHash)
+	if s.redisClient != nil {
+		ok, err := s.redisClient.SetNX(ctx, key, "1", backupCodeReplayTTL).Result()
+		if err != nil {
+			return fmt.Errorf("failed to record backup code replay protection: %w", err)
+		}
+		if !ok {
+			return ErrInvalid2FACode
+		}
+		return nil
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localBackupUsed == nil {
+		s.localBackupUsed = make(map[string]time.Time)
+	}
+	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
+	if len(s.localBackupUsed) >= limit {
+		pruneExpiredOrOldestTimeMap(s.localBackupUsed, now, limit)
+	}
+	if exp, exists := s.localBackupUsed[key]; exists && now.Before(exp) {
+		return ErrInvalid2FACode
+	}
+	s.localBackupUsed[key] = now.Add(backupCodeReplayTTL)
+	return nil
+}
+
+// consumeBackupCodeAtomic removes a matched one-time backup code from user.BackupCodes
+// atomically using database CompareAndSwapBackupCodes (when supported by userRepo) plus
+// a short-lived replay guard so concurrent requests can never double-spend the same code (SEC-30).
+func (s *AuthService) consumeBackupCodeAtomic(ctx context.Context, user *models.User, cleanCode string, matchedIdx int, hashes []string) error {
+	if user == nil || matchedIdx < 0 || matchedIdx >= len(hashes) {
+		return ErrInvalid2FACode
+	}
+
+	matchedHash := hashes[matchedIdx]
+	if err := s.consumeBackupCodeReplayGuard(ctx, user.ID, matchedHash); err != nil {
+		return err
+	}
+
+	if casStore, ok := s.userRepo.(backupCodeCASStore); ok {
+		currentUser := user
+		currentIdx := matchedIdx
+		currentHashes := hashes
+
+		for attempt := 0; attempt < 4; attempt++ {
+			expectedRaw := currentUser.BackupCodes
+			remaining := make([]string, 0, len(currentHashes)-1)
+			remaining = append(remaining, currentHashes[:currentIdx]...)
+			remaining = append(remaining, currentHashes[currentIdx+1:]...)
+
+			encoded, marshalErr := json.Marshal(remaining)
+			if marshalErr != nil {
+				return fmt.Errorf("failed to update backup codes: %w", marshalErr)
+			}
+
+			swapped, err := casStore.CompareAndSwapBackupCodes(user.ID, expectedRaw, string(encoded))
+			if err != nil {
+				return fmt.Errorf("failed to persist consumed backup code: %w", err)
+			}
+			if swapped {
+				user.BackupCodes = string(encoded)
+				return nil
+			}
+
+			// Row changed concurrently: reload user and check whether this exact code is still unspent.
+			refreshed, findErr := s.userRepo.FindByID(user.ID)
+			if findErr != nil {
+				return fmt.Errorf("failed to reload user for backup code CAS retry: %w", findErr)
+			}
+			if refreshed == nil {
+				return ErrInvalid2FACode
+			}
+			nextIdx, nextHashes, matchErr := s.matchBackupCodeInRawJSON(refreshed.BackupCodes, cleanCode)
+			if matchErr != nil {
+				return matchErr
+			}
+			if nextIdx < 0 {
+				return ErrInvalid2FACode
+			}
+			currentUser = refreshed
+			currentIdx = nextIdx
+			currentHashes = nextHashes
+		}
+		return ErrInvalid2FACode
+	}
+
+	// Fallback for custom stores that do not implement backupCodeCASStore: serialize in-process.
+	s.backupCodeMu.Lock()
+	defer s.backupCodeMu.Unlock()
+
+	refreshed, err := s.userRepo.FindByID(user.ID)
+	if err != nil {
+		return err
+	}
+	if refreshed == nil {
+		return ErrInvalid2FACode
+	}
+	idx, latestHashes, err := s.matchBackupCodeInRawJSON(refreshed.BackupCodes, cleanCode)
+	if err != nil {
+		return err
+	}
+	if idx < 0 {
+		return ErrInvalid2FACode
+	}
+
+	remaining := make([]string, 0, len(latestHashes)-1)
+	remaining = append(remaining, latestHashes[:idx]...)
+	remaining = append(remaining, latestHashes[idx+1:]...)
+	encoded, marshalErr := json.Marshal(remaining)
+	if marshalErr != nil {
+		return fmt.Errorf("failed to update backup codes: %w", marshalErr)
+	}
+	refreshed.BackupCodes = string(encoded)
+	if err := s.userRepo.Update(refreshed); err != nil {
+		return fmt.Errorf("failed to persist consumed backup code: %w", err)
+	}
+	user.BackupCodes = refreshed.BackupCodes
+	return nil
 }
 
 // consumeTOTPCode prevents replay of a valid 6-digit TOTP code within its ±30s skew window
@@ -426,12 +673,12 @@ func (s *AuthService) consumeTOTPCode(ctx context.Context, userID uint, code str
 		s.localTOTPUsed = make(map[string]time.Time)
 	}
 	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
 	if len(s.localTOTPUsed) > 1024 {
-		for k, exp := range s.localTOTPUsed {
-			if !now.Before(exp) {
-				delete(s.localTOTPUsed, k)
-			}
-		}
+		pruneExpiredOrOldestTimeMap(s.localTOTPUsed, now, limit)
 	}
 	if exp, exists := s.localTOTPUsed[key]; exists && now.Before(exp) {
 		return ErrInvalid2FACode
@@ -459,12 +706,12 @@ func (s *AuthService) store2FAChallenge(ctx context.Context, challengeToken stri
 		s.local2FAChallenges = make(map[string]local2FAChallenge)
 	}
 	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
 	if len(s.local2FAChallenges) > 1024 {
-		for k, ch := range s.local2FAChallenges {
-			if !now.Before(ch.expiresAt) {
-				delete(s.local2FAChallenges, k)
-			}
-		}
+		pruneExpiredOrOldestChallenges(s.local2FAChallenges, now, limit)
 	}
 	s.local2FAChallenges[challengeToken] = local2FAChallenge{
 		userID:    userID,
@@ -606,6 +853,10 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 		return nil, err
 	}
 
+	s.recordAudit(user.ID, user.Username, "auth.register", user.Email, ip, map[string]any{
+		"role": user.Role,
+	})
+
 	return &models.AuthResponse{
 		Token: token,
 		User:  user.ToResponse(),
@@ -615,20 +866,40 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userAgent, ip string) (*models.AuthResponse, error) {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 
-	user, err := s.userRepo.FindByEmail(email)
-	if err != nil {
-		return nil, err
-	}
-	if user == nil {
-		appcrypto.DummyVerifyPassword(req.Password)
+	// Reject oversized passwords BEFORE querying the database so existing and
+	// non-existing accounts behave identically with zero timing side-channel (SEC-26).
+	if len(req.Password) > appcrypto.MaxPasswordBytes {
 		s.recordAudit(0, "", "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
 		return nil, ErrInvalidCredentials
 	}
 
-	ok, needsRehash, err := appcrypto.VerifyPassword(user.Password, req.Password)
-	if err != nil || !ok {
+	user, err := s.userRepo.FindByEmail(email)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		if err := appcrypto.DummyVerifyPasswordContext(ctx, req.Password); err != nil {
+			return nil, err
+		}
+		s.recordAudit(0, "", "auth.login.failed", email, ip, map[string]any{
+			"reason": "invalid_credentials",
+		})
+		return nil, ErrInvalidCredentials
+	}
+
+	ok, needsRehash, err := appcrypto.VerifyPasswordContext(ctx, user.Password, req.Password)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		s.recordAudit(user.ID, user.Username, "auth.login.failed", email, ip, map[string]any{
+			"reason": "invalid_credentials",
+		})
+		return nil, ErrInvalidCredentials
+	}
+	if !ok {
 		s.recordAudit(user.ID, user.Username, "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
@@ -753,22 +1024,15 @@ func (s *AuthService) CompleteLogin2FA(ctx context.Context, challengeToken, code
 		return nil, ErrInvalid2FAChallenge
 	}
 
-	s.clear2FAAttempts(ctx, userScope)
-
-	// If a one-time backup code was used, consume it permanently.
+	// If a one-time backup code was used, consume it atomically via DB CAS + replay guard
+	// BEFORE issuing a session so parallel challenges cannot double-spend the same code (SEC-30).
 	if backupIdx >= 0 {
-		remaining := make([]string, 0, len(hashes)-1)
-		remaining = append(remaining, hashes[:backupIdx]...)
-		remaining = append(remaining, hashes[backupIdx+1:]...)
-		encoded, marshalErr := json.Marshal(remaining)
-		if marshalErr != nil {
-			return nil, fmt.Errorf("failed to update backup codes: %w", marshalErr)
-		}
-		user.BackupCodes = string(encoded)
-		if err := s.userRepo.Update(user); err != nil {
-			return nil, fmt.Errorf("failed to persist consumed backup code: %w", err)
+		if err := s.consumeBackupCodeAtomic(ctx, user, code, backupIdx, hashes); err != nil {
+			return nil, err
 		}
 	}
+
+	s.clear2FAAttempts(ctx, userScope)
 
 	token, err := s.createSessionAndToken(user, userAgent, ip)
 	if err != nil {
@@ -930,7 +1194,14 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 		return ErrUserNotFound
 	}
 
-	if ok, _, verifyErr := appcrypto.VerifyPassword(user.Password, req.CurrentPassword); verifyErr != nil || !ok {
+	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, req.CurrentPassword)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			return verifyErr
+		}
+		return ErrInvalidPassword
+	}
+	if !ok {
 		return ErrInvalidPassword
 	}
 
@@ -944,14 +1215,16 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 		return fmt.Errorf("failed to update password: %w", err)
 	}
 
-	if req.RevokeOtherSessions {
+	revokeOthers := req.ShouldRevokeOtherSessions()
+	if revokeOthers {
 		if err := s.RevokeOtherSessions(ctx, userID, currentSessionID); err != nil {
 			return fmt.Errorf("password changed but failed to revoke other sessions: %w", err)
 		}
 	}
 
-	s.recordAudit(user.ID, user.Username, "auth.password.change", user.Email, "", map[string]any{
-		"revoke_other_sessions": req.RevokeOtherSessions,
+	actor := auditActorFromContext(ctx)
+	s.recordAudit(user.ID, user.Username, "auth.password.change", user.Email, actor.IP, map[string]any{
+		"revoke_other_sessions": revokeOthers,
 	})
 
 	return nil
@@ -1001,7 +1274,13 @@ func (s *AuthService) Setup2FA(userID uint) (secret string, otpauthURL string, e
 }
 
 func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, error) {
-	ctx := context.Background()
+	return s.VerifyAndEnable2FAWithContext(context.Background(), userID, code)
+}
+
+func (s *AuthService) VerifyAndEnable2FAWithContext(ctx context.Context, userID uint, code string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	enableScope := twoFAEnableScope(userID)
 	userScope := twoFAUserScope(userID)
 
@@ -1077,7 +1356,8 @@ func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, er
 	}
 
 	s.clear2FAAttempts(ctx, enableScope)
-	s.recordAudit(user.ID, user.Username, "auth.2fa.enable", user.Email, "", map[string]any{
+	actor := auditActorFromContext(ctx)
+	s.recordAudit(user.ID, user.Username, "auth.2fa.enable", user.Email, actor.IP, map[string]any{
 		"backup_codes_generated": len(plaintextCodes),
 	})
 
@@ -1085,7 +1365,13 @@ func (s *AuthService) VerifyAndEnable2FA(userID uint, code string) ([]string, er
 }
 
 func (s *AuthService) Disable2FA(userID uint, password, code string) error {
-	ctx := context.Background()
+	return s.Disable2FAWithContext(context.Background(), userID, password, code)
+}
+
+func (s *AuthService) Disable2FAWithContext(ctx context.Context, userID uint, password, code string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	attemptScope := fmt.Sprintf("disable:%d", userID)
 
 	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
@@ -1103,7 +1389,17 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 		return Err2FANotEnabled
 	}
 
-	if ok, _, verifyErr := appcrypto.VerifyPassword(user.Password, password); verifyErr != nil || !ok {
+	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, password)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			return verifyErr
+		}
+		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+			return limitErr
+		}
+		return ErrInvalidPassword
+	}
+	if !ok {
 		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
 			return limitErr
 		}
@@ -1121,19 +1417,11 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 		return ErrInvalid2FACode
 	}
 
-	// Consume the one-time backup code immediately before disabling 2FA so it
-	// can never be replayed even if the subsequent disable update fails or races.
+	// Consume the one-time backup code atomically before disabling 2FA so it
+	// can never be replayed even if the subsequent disable update fails or races (SEC-30).
 	if backupIdx >= 0 {
-		remaining := make([]string, 0, len(hashes)-1)
-		remaining = append(remaining, hashes[:backupIdx]...)
-		remaining = append(remaining, hashes[backupIdx+1:]...)
-		encoded, marshalErr := json.Marshal(remaining)
-		if marshalErr != nil {
-			return fmt.Errorf("failed to update backup codes: %w", marshalErr)
-		}
-		user.BackupCodes = string(encoded)
-		if err := s.userRepo.Update(user); err != nil {
-			return fmt.Errorf("failed to persist consumed backup code: %w", err)
+		if err := s.consumeBackupCodeAtomic(ctx, user, code, backupIdx, hashes); err != nil {
+			return err
 		}
 	}
 
@@ -1145,7 +1433,8 @@ func (s *AuthService) Disable2FA(userID uint, password, code string) error {
 	}
 
 	s.clear2FAAttempts(ctx, attemptScope)
-	s.recordAudit(user.ID, user.Username, "auth.2fa.disable", user.Email, "", nil)
+	actor := auditActorFromContext(ctx)
+	s.recordAudit(user.ID, user.Username, "auth.2fa.disable", user.Email, actor.IP, nil)
 	return nil
 }
 
@@ -1288,12 +1577,12 @@ func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UU
 		s.localRevokedSessions = make(map[uuid.UUID]time.Time)
 	}
 	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
 	if len(s.localRevokedSessions) > 2048 {
-		for id, exp := range s.localRevokedSessions {
-			if !now.Before(exp) {
-				delete(s.localRevokedSessions, id)
-			}
-		}
+		pruneExpiredOrOldestTimeMap(s.localRevokedSessions, now, limit)
 	}
 	s.localRevokedSessions[sessionID] = expiresAt
 }
@@ -1334,23 +1623,33 @@ func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.Us
 		}
 	}
 
-	// Fallback: check one-time backup codes (keyed HMAC-SHA256).
-	if user.BackupCodes == "" {
-		return false, -1, nil, nil
+	matchedIdx, hashes, err := s.matchBackupCodeInRawJSON(user.BackupCodes, cleanCode)
+	if err != nil {
+		return false, -1, nil, err
+	}
+	if matchedIdx >= 0 {
+		return true, matchedIdx, hashes, nil
+	}
+	return false, -1, hashes, nil
+}
+
+func (s *AuthService) matchBackupCodeInRawJSON(rawBackupCodes, cleanCode string) (int, []string, error) {
+	if rawBackupCodes == "" {
+		return -1, nil, nil
 	}
 
 	var hashes []string
-	if err := json.Unmarshal([]byte(user.BackupCodes), &hashes); err != nil {
-		return false, -1, nil, nil
+	if err := json.Unmarshal([]byte(rawBackupCodes), &hashes); err != nil {
+		return -1, nil, nil
 	}
 
 	pepper, err := s.backupCodePepper()
 	if err != nil {
-		return false, -1, nil, fmt.Errorf("failed to derive backup code pepper: %w", err)
+		return -1, nil, fmt.Errorf("failed to derive backup code pepper: %w", err)
 	}
 
 	if matchedIdx := matchBackupCodeWithPepper(pepper, cleanCode, hashes); matchedIdx >= 0 {
-		return true, matchedIdx, hashes, nil
+		return matchedIdx, hashes, nil
 	}
 
 	// Fallback: verify against previous master key pepper(s) so rotating ENCRYPTION_KEY
@@ -1363,11 +1662,11 @@ func (s *AuthService) checkTOTPOrBackupCode(ctx context.Context, user *models.Us
 			for _, rem := range fallbacks {
 				clear(rem)
 			}
-			return true, matchedIdx, hashes, nil
+			return matchedIdx, hashes, nil
 		}
 	}
 
-	return false, -1, hashes, nil
+	return -1, hashes, nil
 }
 
 func matchBackupCodeWithPepper(pepper []byte, cleanCode string, hashes []string) int {

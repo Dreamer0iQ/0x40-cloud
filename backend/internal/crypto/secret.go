@@ -31,28 +31,46 @@ func ParseKey(raw string) ([]byte, error) {
 
 	if len(raw) == 64 {
 		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == keySize {
-			if isAllZero(decoded) {
-				return nil, fmt.Errorf("crypto: key must not be all zeros")
+			if err := validateKeyEntropy(decoded); err != nil {
+				return nil, err
 			}
 			return decoded, nil
 		}
 	}
 
 	if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && len(decoded) == keySize {
-		if isAllZero(decoded) {
-			return nil, fmt.Errorf("crypto: key must not be all zeros")
+		if err := validateKeyEntropy(decoded); err != nil {
+			return nil, err
 		}
 		return decoded, nil
 	}
 
 	if decoded, err := base64.RawStdEncoding.DecodeString(raw); err == nil && len(decoded) == keySize {
-		if isAllZero(decoded) {
-			return nil, fmt.Errorf("crypto: key must not be all zeros")
+		if err := validateKeyEntropy(decoded); err != nil {
+			return nil, err
 		}
 		return decoded, nil
 	}
 
 	return nil, fmt.Errorf("crypto: key must be 64 hex chars or base64 encoding of 32 bytes")
+}
+
+func validateKeyEntropy(b []byte) error {
+	if isAllZero(b) {
+		return fmt.Errorf("crypto: key must not be all zeros")
+	}
+	var seen [256]bool
+	distinct := 0
+	for _, v := range b {
+		if !seen[v] {
+			seen[v] = true
+			distinct++
+		}
+	}
+	if distinct < 4 {
+		return fmt.Errorf("crypto: key has insufficient entropy (at least 4 distinct byte values required)")
+	}
+	return nil
 }
 
 func isAllZero(b []byte) bool {

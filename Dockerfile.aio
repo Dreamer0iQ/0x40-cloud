@@ -1,4 +1,4 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.6.1
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.6.2
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
@@ -14,7 +14,7 @@ RUN go mod download
 COPY backend/ ./
 
 RUN mkdir -p /out \
-    && GOOS=js GOARCH=wasm go build -trimpath -ldflags="-w -s" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
+    && GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
     && if [ -f "$(go env GOROOT)/lib/wasm/wasm_exec.js" ]; then \
            cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/wasm_exec.js; \
        else \
@@ -53,8 +53,8 @@ RUN rm -rf ./internal/spa/dist && mkdir -p ./internal/spa/dist
 COPY --from=spa-builder /src/frontend/dist/ ./internal/spa/dist/
 
 RUN mkdir -p /out \
-    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -tags embedspa -trimpath -ldflags="-w -s" -o /out/0x40-server ./cmd/server \
-    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-w -s" -o /out/0x40-migrate ./cmd/migrate
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -tags embedspa -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-server ./cmd/server \
+    && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-migrate ./cmd/migrate
 
 # Stage 4: Minimal runtime image (entrypoint fixes PUID/PGID ownership on /data then drops root via su-exec)
 FROM alpine:3.21
@@ -69,11 +69,13 @@ COPY --from=go-builder /out/0x40-server /app/0x40-server
 COPY --from=go-builder /out/0x40-migrate /app/0x40-migrate
 COPY backend/entrypoint-aio.sh /app/entrypoint-aio.sh
 
-RUN chmod +x /app/0x40-server /app/0x40-migrate /app/entrypoint-aio.sh \
+RUN chown root:root /app /app/0x40-server /app/0x40-migrate /app/entrypoint-aio.sh \
+    && chmod 0755 /app /app/entrypoint-aio.sh \
+    && chmod 0555 /app/0x40-server /app/0x40-migrate \
     && ln -sf /app/0x40-migrate /usr/local/bin/0x40-migrate \
     && mkdir -p /data /data/storage /data/tmp \
-    && chown -R appuser:appuser /app /data \
-    && chmod 700 /data/storage /data/tmp
+    && chown -R appuser:appuser /data \
+    && chmod 0700 /data /data/storage /data/tmp
 
 ENV DB_DRIVER=sqlite \
     DB_SQLITE_PATH=/data/0x40.db \
