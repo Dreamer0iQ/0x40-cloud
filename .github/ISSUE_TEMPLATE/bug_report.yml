@@ -45,8 +45,8 @@ body:
     id: version
     attributes:
       label: Version / Image Tag / Commit SHA
-      description: Release tag (e.g., `v2.11.0`), Docker image tag (`:v2.11.0`, `:edge`, `:sha-...`), or commit hash.
-      placeholder: v2.11.0
+      description: Release tag (e.g., `v2.12.0`), Docker image tag (`:v2.12.0`, `:edge`, `:sha-...`), or commit hash.
+      placeholder: v2.12.0
     validations:
       required: true
 

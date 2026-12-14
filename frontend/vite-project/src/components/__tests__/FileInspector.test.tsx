@@ -126,4 +126,50 @@ describe('FileInspector component tests', () => {
       )
     ).toBeInTheDocument();
   });
+
+  it('ignores Escape when a menu or dialog is open in the DOM or when event is defaultPrevented', () => {
+    vi.spyOn(fileService, 'listVersions').mockResolvedValue({
+      file_id: 'file-1',
+      current: {
+        original_name: 'report.pdf',
+        size: 4096,
+        sha256: 'b'.repeat(64),
+        mime_type: 'application/pdf',
+        updated_at: '2026-01-02T00:00:00Z',
+      },
+      versions: [],
+    });
+
+    const onClose = vi.fn();
+    const file = makeFile();
+
+    const { rerender } = render(
+      <ToastProvider>
+        <div role="menu" aria-label="Context menu">
+          <button type="button" role="menuitem">
+            Open
+          </button>
+        </div>
+        <FileInspector file={file} onClose={onClose} hasActiveModal={false} />
+      </ToastProvider>
+    );
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(
+      <ToastProvider>
+        <FileInspector file={file} onClose={onClose} hasActiveModal={false} />
+      </ToastProvider>
+    );
+
+    const preventedEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    preventedEsc.preventDefault();
+    window.dispatchEvent(preventedEsc);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

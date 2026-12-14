@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,4 +128,132 @@ func TestV210_S3ClientDoSignedGetUsesJitteredRetryBackoff(t *testing.T) {
 	if sleeps[1] < 100*time.Millisecond || sleeps[1] > 200*time.Millisecond {
 		t.Errorf("sleep[1] = %v outside [100ms, 200ms]", sleeps[1])
 	}
+}
+
+func TestV212_RescueS3ForwardsSleepAndWarnsInsecureHTTP(t *testing.T) {
+	pub, priv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	sealedManifest, err := SealRescueManifest(pub, &RescueManifest{
+		Format:          RescueManifestFormat,
+		GeneratedAt:     fixedNow,
+		InstanceVersion: Version,
+		StorageBackend:  "s3",
+	})
+	if err != nil {
+		t.Fatalf("SealRescueManifest: %v", err)
+	}
+
+	t.Run("forwards App.Sleep to S3Client and stays silent on loopback HTTP", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`<Error><Code>SlowDown</Code><Message>slow down</Message></Error>`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(sealedManifest)
+		}))
+		defer srv.Close()
+
+		app, _, stderr := newTestApp("", "", nil, fixedNow)
+		app.HTTPClient = srv.Client()
+		app.RetryBaseDelay = 100 * time.Millisecond
+		var (
+			mu     sync.Mutex
+			sleeps []time.Duration
+		)
+		app.Sleep = func(d time.Duration) {
+			mu.Lock()
+			sleeps = append(sleeps, d)
+			mu.Unlock()
+		}
+
+		err := app.Run([]string{
+			"rescue", "--s3",
+			"--s3-bucket", "test-bucket",
+			"--s3-endpoint", srv.URL,
+			"--s3-path-style",
+			"--s3-access-key", "AKIAEXAMPLE",
+			"--s3-secret-key", "SECRETEXAMPLE",
+			"--key", priv.Encode(),
+			"--verify-only",
+		})
+		if err != nil {
+			t.Fatalf("rescue --s3 failed: %v (stderr=%s)", err, stderr.String())
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+		mu.Lock()
+		gotSleeps := append([]time.Duration(nil), sleeps...)
+		mu.Unlock()
+		if len(gotSleeps) != 1 {
+			t.Fatalf("forwarded sleeps = %v, want 1 retry sleep", gotSleeps)
+		}
+		if gotSleeps[0] < 50*time.Millisecond || gotSleeps[0] > 100*time.Millisecond {
+			t.Errorf("forwarded sleep[0] = %v, want within [50ms, 100ms]", gotSleeps[0])
+		}
+		if strings.Contains(stderr.String(), "Warning: using plaintext HTTP") {
+			t.Errorf("unexpected insecure HTTP warning for loopback endpoint %s: %q", srv.URL, stderr.String())
+		}
+	})
+
+	t.Run("warns on non-loopback plaintext HTTP S3 endpoint and stays silent on HTTPS", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			endpoint string
+			wantWarn bool
+		}{
+			{
+				name:     "non-loopback plaintext http",
+				endpoint: "http://s3.remote.example.com:9000",
+				wantWarn: true,
+			},
+			{
+				name:     "non-loopback https",
+				endpoint: "https://s3.remote.example.com:9000",
+				wantWarn: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app, _, stderr := newTestApp("", "", nil, fixedNow)
+				app.HTTPClient = &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(bytes.NewReader(sealedManifest)),
+							Request:    req,
+						}, nil
+					}),
+				}
+				app.Sleep = func(time.Duration) {}
+
+				err := app.Run([]string{
+					"rescue", "--s3",
+					"--s3-bucket", "test-bucket",
+					"--s3-endpoint", tc.endpoint,
+					"--s3-path-style",
+					"--s3-access-key", "AKIAEXAMPLE",
+					"--s3-secret-key", "SECRETEXAMPLE",
+					"--key", priv.Encode(),
+					"--verify-only",
+				})
+				if err != nil {
+					t.Fatalf("rescue --s3 (%s) failed: %v (stderr=%s)", tc.endpoint, err, stderr.String())
+				}
+				gotWarn := strings.Contains(stderr.String(), "Warning: using plaintext HTTP")
+				if gotWarn != tc.wantWarn {
+					t.Errorf("endpoint %s: got insecure HTTP warning=%v, want %v (stderr=%q)", tc.endpoint, gotWarn, tc.wantWarn, stderr.String())
+				}
+				if tc.wantWarn && !strings.Contains(stderr.String(), tc.endpoint) {
+					t.Errorf("warning stderr %q did not include endpoint %q", stderr.String(), tc.endpoint)
+				}
+			})
+		}
+	})
 }

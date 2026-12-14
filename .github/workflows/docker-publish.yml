@@ -17,6 +17,7 @@ jobs:
   verify-ref:
     name: Verify Publish Branch (main only)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Enforce refs/heads/main for :edge publishing
         run: |
@@ -30,6 +31,7 @@ jobs:
     needs: [verify-ref]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -253,6 +255,124 @@ jobs:
             [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
             wget -qO- http://127.0.0.1:8080/readyz >/dev/null
           '
+
+      - name: Hardened single-container edge smoke test (management linux/amd64)
+        if: matrix.component == 'management'
+        run: |
+          set -euo pipefail
+          img="0x40-cloud-edge-scan/management:edge-amd64"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          ver_out="$(docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e HOST_UID=1000 \
+            -e HOST_GID=1000 \
+            -e OX40_WORKDIR=/app \
+            --mount "type=bind,source=${workdir},target=/app" \
+            -w /app \
+            "$img" --version)"
+          echo "$ver_out"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management edge"
+
+          for pass in 1 2; do
+            docker run --rm \
+              --read-only \
+              --cap-drop=ALL \
+              --cap-add=CHOWN \
+              --cap-add=DAC_OVERRIDE \
+              --security-opt no-new-privileges \
+              --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+              -e HOST_UID=1000 \
+              -e HOST_GID=1000 \
+              -e OX40_WORKDIR="${workdir}" \
+              --mount "type=bind,source=${workdir},target=${workdir}" \
+              -w "${workdir}" \
+              "$img" --test-env-write "${workdir}/.env"
+            meta="$(stat -c '%u:%g %a' "${workdir}/.env")"
+            echo "Edge pass ${pass} .env owner/mode: ${meta}"
+            [ "$meta" = "1000:1000 600" ]
+          done
+
+      - name: Hardened single-container edge smoke test (frontend linux/amd64)
+        if: matrix.component == 'frontend'
+        run: |
+          set -euo pipefail
+          img="0x40-cloud-edge-scan/frontend:edge-amd64"
+          cname="edge-frontend-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m \
+            --tmpfs /var/run:rw,noexec,nosuid,nodev,size=4m \
+            "$img" nginx -t
+
+          docker run -d --name "$cname" \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m \
+            --tmpfs /var/run:rw,noexec,nosuid,nodev,size=4m \
+            -p 127.0.0.1:18082:8080 \
+            "$img"
+
+          ready=0
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18082/ >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Edge frontend container failed GET / check" >&2
+            exit 1
+          fi
+
+          root_hdrs="$(curl -fsS -D - -o /dev/null http://127.0.0.1:18082/ | tr -d '\r')"
+          echo "$root_hdrs"
+          printf '%s\n' "$root_hdrs" | head -n1 | grep -Eq ' 200 '
+          csp_count="$(printf '%s\n' "$root_hdrs" | grep -iEc '^content-security-policy:')"
+          [ "$csp_count" -eq 1 ]
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "'wasm-unsafe-eval'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "frame-src 'self';"
+          printf '%s\n' "$root_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
+
+          mjs_file="$(docker exec "$cname" sh -c 'ls /usr/share/nginx/html/assets/pdf.worker.min-*.mjs | head -n1')"
+          test -n "$mjs_file"
+          mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082/assets/$(basename "$mjs_file")" | tr -d '\r')"
+          printf '%s\n' "$mjs_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$mjs_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
+          cc_lines="$(printf '%s\n' "$mjs_hdrs" | grep -i '^cache-control:')"
+          printf '%s\n' "$cc_lines" | grep -qi 'public'
+          printf '%s\n' "$cc_lines" | grep -qi 'max-age=31536000'
+          printf '%s\n' "$cc_lines" | grep -qi 'immutable'
+          ! printf '%s\n' "$cc_lines" | grep -qi 'no-cache'
+
+          wasm_hdrs="$(curl -fsSI "http://127.0.0.1:18082/0x40-crypto.wasm" | tr -d '\r')"
+          printf '%s\n' "$wasm_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$wasm_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
+          wasm_cc="$(printf '%s\n' "$wasm_hdrs" | grep -i '^cache-control:')"
+          printf '%s\n' "$wasm_cc" | grep -qi 'max-age=0'
+          printf '%s\n' "$wasm_cc" | grep -qi 'must-revalidate'
 
       - name: Build local edge image for Trivy scan (linux/arm64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6

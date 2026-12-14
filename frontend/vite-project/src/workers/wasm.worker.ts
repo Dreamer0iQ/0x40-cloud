@@ -1,6 +1,6 @@
 import 'virtual:wasm-exec';
 
-const DEFAULT_VERSION = '2.11.0';
+const DEFAULT_VERSION = '2.12.0';
 const INIT_POLL_INTERVAL_MS = 10;
 const INIT_TIMEOUT_MS = 5000;
 const BUILD_WASM_BINARY_SRI: string =
@@ -166,6 +166,9 @@ function canRunSubtleDigest(
         `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
       );
     }
+    console.warn(
+      `[0x40-crypto] Insecure HTTP context detected in worker: SubtleCrypto is unavailable, so SHA-384 SRI verification for ${url} is disabled. Serve over HTTPS for full integrity protection.`
+    );
     return false;
   }
   return true;

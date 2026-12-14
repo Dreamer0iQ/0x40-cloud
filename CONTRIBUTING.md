@@ -155,6 +155,8 @@ Run the checks for every component you touch before pushing your branch (matchin
   go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server" ./cmd/server
   go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-aio" ./cmd/server
   go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-migrate" ./cmd/migrate
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-arm64" ./cmd/server
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-migrate-arm64" ./cmd/migrate
   GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-crypto.wasm" ./cmd/wasm-crypto
   # Verify committed WASM binary and Go wasm_exec.js match exact Go 1.26.12 build:
   cmp -s "$OUT_DIR/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm
@@ -166,7 +168,7 @@ Run the checks for every component you touch before pushing your branch (matchin
 ```
 
 ### Live PostgreSQL 16 + Live Redis 7 Integration Tests (`backend/`)
-Run the repository, `REPEATABLE READ` service/audit, and live Redis integration suites locally against `docker-compose.dev.yml` (use a dedicated `0x40_cloud_test` database and a disposable Redis instance on port `16379`, because `TestRedisIntegration` calls `FlushDB` before and after each test and port `6379` may already be bound by `docker-compose.dev.yml`):
+Run the repository, `REPEATABLE READ` service/audit, and live Redis integration suites (including WebDAV Redis lock heartbeat renewal) locally against `docker-compose.dev.yml` (use a dedicated `0x40_cloud_test` database and a disposable Redis instance on port `16379`, because `TestRedisIntegration` calls `FlushDB` before and after each test and port `6379` may already be bound by `docker-compose.dev.yml`):
 
 ```bash
 # 1. Start PostgreSQL 16 from docker-compose.dev.yml on 127.0.0.1:5432 and ensure the test DB exists
@@ -184,13 +186,14 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
   docker run --rm -d --name 0x40-test-redis -p 127.0.0.1:16379:6379 redis:7-alpine
   trap 'docker rm -f 0x40-test-redis >/dev/null 2>&1 || true' EXIT
 
-  # 3. Run all three live integration suites
+  # 3. Run all four live integration suites
   cd backend
   export TEST_POSTGRES_DSN="postgres://postgres:${DB_PASSWORD}@127.0.0.1:5432/0x40_cloud_test?sslmode=disable"
   export TEST_REDIS_ADDR="127.0.0.1:16379"
   go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
   go test -v -count=1 -race ./internal/services -run TestPostgresServiceIntegration
   go test -v -count=1 -race ./internal/services -run TestRedisIntegration
+  go test -v -count=1 -race ./internal/webdav -run TestWebDAV_RedisLockHoldHeartbeatRenewal
 )
 ```
 
@@ -204,10 +207,13 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
   go test -race ./...
   go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
   go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40" .
-  # Cross-platform compile verification matching CI:
-  GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-windows-amd64.exe" .
-  GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-darwin-arm64" .
-  GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-linux-arm64" .
+  # Cross-platform vet & compile verification matching CI:
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-windows-amd64.exe" .
+  CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go vet ./...
+  CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-darwin-arm64" .
+  CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go vet ./...
+  CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-linux-arm64" .
 )
 ```
 
@@ -220,11 +226,14 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
   go vet ./...
   go test -race ./...
   go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-  go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
-  # Cross-platform compile verification matching CI:
-  GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-windows-amd64.exe" .
-  GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-darwin-arm64" .
-  GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-linux-arm64" .
+  go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management" .
+  # Cross-platform vet & compile verification matching CI:
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-windows-amd64.exe" .
+  CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go vet ./...
+  CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-darwin-arm64" .
+  CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go vet ./...
+  CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-cloud-management-linux-arm64" .
 )
 ```
 
@@ -262,9 +271,9 @@ sh -c '
 
 Every pull request and push to `main` runs the following automated gates:
 
-- **Backend (Go `1.26.12`)**: `go vet ./...`, `go test -race -coverprofile=coverage.out ./...`, **both** 2-second Go fuzz smoke passes (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s` in `./internal/crypto`), reproducible builds (`0x40-server`, `-tags embedspa`, `0x40-migrate`, `0x40-crypto.wasm`), byte-for-byte `cmp -s` verification of committed `0x40-crypto.wasm` and `wasm_exec.js`, and `govulncheck@v1.11.0 ./...`.
-- **Live PostgreSQL 16 + Live Redis 7 Integration**: boots pinned `postgres:16-alpine` and `redis:7-alpine` service containers (`TEST_POSTGRES_DSN`, `TEST_REDIS_ADDR`) and executes `TestPostgresIntegration` (`./internal/repositories`), `TestPostgresServiceIntegration` (`./internal/services`, validating real PostgreSQL `REPEATABLE READ` `AuditService.VerifyChain`), and `TestRedisIntegration` (`./internal/services`, including Burn-After-Read Redis leases, rate-limit Lua scripts, lockouts, and distributed upload/WebDAV locks).
-- **CLI & Management TUI (Go `1.26.12`)**: `go vet`, `go test -race`, native reproducible builds, **cross-platform builds (`windows/amd64`, `darwin/arm64`, `linux/arm64`)**, and `govulncheck@v1.11.0` across `cli/` and `management/`.
+- **Backend (Go `1.26.12`)**: `go vet ./...`, `go test -race -coverprofile=coverage.out ./...`, **both** 2-second Go fuzz smoke passes (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s` in `./internal/crypto`), reproducible native builds (`0x40-server`, `-tags embedspa`, `0x40-migrate`, `0x40-crypto.wasm`), `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` backend cross-builds (`0x40-server`, `0x40-migrate`), byte-for-byte `cmp -s` verification of committed `0x40-crypto.wasm` and `wasm_exec.js`, and `govulncheck@v1.11.0 ./...`.
+- **Live PostgreSQL 16 + Live Redis 7 Integration**: boots pinned `postgres:16-alpine` and `redis:7-alpine` service containers (`TEST_POSTGRES_DSN`, `TEST_REDIS_ADDR`) and executes `TestPostgresIntegration` (`./internal/repositories`), `TestPostgresServiceIntegration` (`./internal/services`, validating real PostgreSQL `REPEATABLE READ` `AuditService.VerifyChain`), `TestRedisIntegration` (`./internal/services`, including Burn-After-Read Redis leases, rate-limit Lua scripts, lockouts, and distributed upload/WebDAV locks), and `TestWebDAV_RedisLockHoldHeartbeatRenewal` (`./internal/webdav`).
+- **CLI & Management TUI (Go `1.26.12`)**: `go vet`, `go test -race`, native reproducible builds, **`CGO_ENABLED=0` cross-platform `go vet ./...` and builds (`windows/amd64`, `darwin/arm64`, `linux/arm64`)**, and `govulncheck@v1.11.0` across `cli/` and `management/`.
 - **Frontend (Node.js 22)**: `npm ci`, `npm audit --audit-level=moderate`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, and `npm run build`.
 - **Infra & Config Check**: `bash -n`/`sh -n` and `shellcheck -S warning` on `install.sh`, `backend/entrypoint.sh`, `backend/entrypoint-aio.sh`, **and** the extracted `/usr/local/bin/0x40-cloud` host wrapper generated by `install.sh`; `docker compose config -q` across production, dev, and AIO Compose files; Caddyfile (`caddy validate`) and Nginx (`nginx -t`) validation; and Trivy CVE audits of pinned Compose third-party images (`postgres`, `redis`, `caddy`).
 - **Hardened Container Build, Smoke & Trivy CVE Scans (`aio`, `backend`, `frontend`, `management`)**:
@@ -273,7 +282,7 @@ Every pull request and push to `main` runs the following automated gates:
   - **`frontend`**: live HTTP smoke test against unprivileged Nginx verifying `GET /`, CSP and security headers, and `immutable` `Cache-Control` headers on content-hashed `.mjs` worker/module bundles.
   - **`management`**: atomic `0600` `.env` write verification under dropped capabilities and Docker-out-of-Docker (DooD) Compose path-resolution checks.
 - **Full Production `docker-compose.yml` Stack E2E Smoke Test**: boots the full multi-container production stack (PostgreSQL 16 + Redis 7 + Backend + Frontend + Caddy) and verifies end-to-end health, readiness, and proxy routing.
-- **Tagged Release Verification (`.github/workflows/release.yml`)**: enforces **13-point release version synchronization** across backend, CLI, Management TUI, frontend/WASM, `install.sh`, Compose files, `.env.example`, and workflow/Docker references before building multi-arch container images and cross-compiled SLSA-attested binaries.
+- **Tagged Release Verification (`.github/workflows/release.yml`)**: enforces **13-point release version synchronization** across Go binaries/WASM/crypto manifest metadata, frontend `package.json`/WASM assets, `install.sh`, `.env.example`, `management/Dockerfile`, and `docker-compose*.yml` before building multi-arch container images and cross-compiled SLSA-attested binaries.
 
 ---
 
@@ -283,8 +292,8 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`, `npm test`), both crypto fuzz targets (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck@v1.11.0`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`, and cross-platform `windows/amd64`, `darwin/arm64`, `linux/arm64` CLI/management builds) succeed locally.
-- [ ] Live PostgreSQL 16 + Redis 7 integration tests (`TestPostgresIntegration`, `TestPostgresServiceIntegration`, `TestRedisIntegration`) pass when modifying database, audit, cache, lock, or Burn-After-Read code.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), both crypto fuzz targets (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck@v1.11.0`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` backend cross-builds, `cmd/wasm-crypto`, `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`, and `CGO_ENABLED=0` cross-platform `go vet ./...` + builds for `windows/amd64`, `darwin/arm64`, `linux/arm64` on `cli/` and `management/`) succeed locally.
+- [ ] Live PostgreSQL 16 + Redis 7 integration tests (`TestPostgresIntegration`, `TestPostgresServiceIntegration`, `TestRedisIntegration`, and `./internal/webdav` `TestWebDAV_RedisLockHoldHeartbeatRenewal`) pass when modifying database, audit, cache, lock, WebDAV, or Burn-After-Read code.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
 - [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, `docs/`, or `CHANGELOG.md` as appropriate (and release bumps maintain 13-point version sync).

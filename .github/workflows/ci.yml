@@ -17,6 +17,7 @@ jobs:
   backend:
     name: Backend (Go)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -70,6 +71,7 @@ jobs:
   postgres-redis-integration:
     name: Backend Postgres 16 + Redis 7 Integration
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
@@ -116,10 +118,12 @@ jobs:
           go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
           go test -v -count=1 -race ./internal/services -run TestPostgresServiceIntegration
           go test -v -count=1 -race ./internal/services -run TestRedisIntegration
+          go test -v -count=1 -race ./internal/webdav -run TestWebDAV_RedisLockHoldHeartbeatRenewal
 
   cli-and-management:
     name: CLI & Management TUI (Go)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -184,6 +188,7 @@ jobs:
   frontend:
     name: Frontend (React / TypeScript)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -210,6 +215,7 @@ jobs:
   infra:
     name: Infra & Config Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -232,7 +238,7 @@ jobs:
           {
             printf '#!/bin/bash\nset -euo pipefail\n'
             printf 'INSTALL_PATH=/opt/0x40-cloud\n'
-            printf 'DEFAULT_TAG=v2.11.0\n'
+            printf 'DEFAULT_TAG=v2.12.0\n'
             printf 'DOCKER_CMD=(docker)\n'
             awk '/^[[:space:]]*cat <<'\''EOF'\''$/{flag=1;next}/^EOF$/{flag=0}flag' install.sh
           } > /tmp/0x40-cloud-wrapper.sh
@@ -273,6 +279,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.compose_images.outputs.postgres }}
           format: table
+          output: ${{ runner.temp }}/trivy-compose-postgres.txt
           exit-code: "0"
           ignore-unfixed: true
           vuln-type: os,library
@@ -285,6 +292,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.compose_images.outputs.redis }}
           format: table
+          output: ${{ runner.temp }}/trivy-compose-redis.txt
           exit-code: "0"
           ignore-unfixed: true
           vuln-type: os,library
@@ -298,6 +306,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.compose_images.outputs.caddy }}
           format: table
+          output: ${{ runner.temp }}/trivy-compose-caddy.txt
           exit-code: "0"
           ignore-unfixed: true
           vuln-type: os,library
@@ -305,9 +314,56 @@ jobs:
           severity: CRITICAL,HIGH
           skip-setup-trivy: true
 
+      - name: Publish third-party Compose Trivy summary
+        if: always() && steps.compose_images.outcome == 'success'
+        env:
+          POSTGRES_IMG: ${{ steps.compose_images.outputs.postgres }}
+          REDIS_IMG: ${{ steps.compose_images.outputs.redis }}
+          CADDY_IMG: ${{ steps.compose_images.outputs.caddy }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Third-Party Compose Image Trivy CVE Audit (Advisory)"
+            echo ""
+            echo "Scanned pinned upstream images from \`docker-compose.yml\` for fixed \`HIGH\`/\`CRITICAL\` OS/library CVEs (\`exit-code: 0\` advisory)."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for entry in \
+            "postgres|${POSTGRES_IMG}|${RUNNER_TEMP}/trivy-compose-postgres.txt" \
+            "redis|${REDIS_IMG}|${RUNNER_TEMP}/trivy-compose-redis.txt" \
+            "caddy|${CADDY_IMG}|${RUNNER_TEMP}/trivy-compose-caddy.txt"
+          do
+            IFS='|' read -r svc img report <<< "$entry"
+            echo "==== Trivy CVE audit (${svc}: ${img}) ===="
+            if [ -s "$report" ]; then
+              cat "$report"
+              totals="$(grep -E '^Total:' "$report" | tr '\n' '; ' | sed 's/; $//' || true)"
+              [ -n "$totals" ] || totals="Scan completed (see details)"
+              details_tag="<details>"
+              if grep -Eq '^Total: [1-9]' "$report"; then
+                details_tag="<details open>"
+              fi
+              {
+                echo "$details_tag"
+                echo "<summary><strong>${svc}</strong> (<code>${img}</code>) — ${totals}</summary>"
+                echo ""
+                echo '```text'
+                cat "$report"
+                echo '```'
+                echo "</details>"
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No Trivy report generated for ${svc} (${img})."
+              printf -- '- **%s** (`%s`): no report generated\n\n' "$svc" "$img" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
   containers:
     name: Container Build, Hardened Smoke & Trivy (${{ matrix.component }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -405,7 +461,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.12.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
           echo "$readyz_json"
@@ -449,7 +505,7 @@ jobs:
             -w /app \
             0x40-cloud-ci/management:ci --version)"
           echo "$ver_out"
-          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.11.0"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.12.0"
 
           # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
           docker run --rm \
@@ -585,6 +641,7 @@ jobs:
           [ "$csp_count" -eq 1 ]
           printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
           printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "'wasm-unsafe-eval'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "frame-src 'self';"
           printf '%s\n' "$root_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
 
           mjs_file="$(docker exec "$cname" sh -c 'ls /usr/share/nginx/html/assets/pdf.worker.min-*.mjs | head -n1')"
@@ -673,7 +730,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18081/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.12.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
           echo "$readyz_json"
@@ -697,6 +754,7 @@ jobs:
     name: Full Production Compose Stack E2E Smoke
     needs: [containers]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -779,10 +837,10 @@ jobs:
           ! printf '%s' "$fe_nets" | grep -Fq "0x40-internal"
           ! printf '%s' "$caddy_nets" | grep -Fq "0x40-internal"
 
-          # 4. Verify Caddy -> /health returns 2.11.0.
+          # 4. Verify Caddy -> /health returns 2.12.0.
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "Caddy /health: ${health_json}"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.12.0"' >/dev/null
 
           # 5. Verify Caddy -> /readyz returns ready (Postgres + Redis + local storage).
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
@@ -797,6 +855,7 @@ jobs:
           echo "Caddy SPA CSP header count=${csp_count}"
           [ "$csp_count" -eq 1 ]
           printf '%s\n' "$spa_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
+          printf '%s\n' "$spa_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "frame-src 'self';"
           printf '%s\n' "$spa_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
 
           # 7. Verify /metrics returns 403 externally through Caddy.

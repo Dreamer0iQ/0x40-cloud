@@ -1468,12 +1468,18 @@ func (s *AuthService) VerifyStepUpSessionContext(
 	return nil
 }
 
-// ChangePasswordWithOptions updates the user's password after verifying their current
-// password (sharing the unified twoFAUserScope(userID) 5-failure / 15m lockout bucket
-// with Disable2FA, Login2FA, and VerifyStepUpContext even when 2FA is disabled) and
-// mandatory 2FA TOTP/backup code whenever TOTP is enabled, revoking other sessions by
-// default and revoking Personal Access Tokens when enabled (defaults to matching
-// revoke_other_sessions, overridable via opts.RevokeAPITokens).
+// ChangePasswordWithOptions updates (or initializes for passwordless SSO accounts)
+// the user's local password after verifying step-up re-authentication via
+// VerifyStepUpSessionContext (sharing the unified twoFAUserScope(userID)
+// 5-failure / 15m lockout bucket with Disable2FA and Login2FA):
+//   - Local-password accounts (HasLocalPassword == true) require a valid non-empty CurrentPassword.
+//   - Passwordless SSO accounts (HasLocalPassword == false) require an active, unrevoked
+//     current session created within the last 10 minutes (otherwise ErrStepUpReauthRequired),
+//     and flip HasLocalPassword = true once the new local password is saved.
+//   - Whenever TOTPEnabled is true, both account types require a valid live TOTP or backup code.
+//
+// Revokes other sessions by default and revokes Personal Access Tokens when enabled
+// (defaults to matching revoke_other_sessions, overridable via opts.RevokeAPITokens).
 func (s *AuthService) ChangePasswordWithOptions(
 	ctx context.Context,
 	userID uint,
@@ -1484,12 +1490,21 @@ func (s *AuthService) ChangePasswordWithOptions(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if req == nil {
+		return ErrInvalidPassword
+	}
 
-	attemptScope := twoFAUserScope(userID)
-	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
+	totpCode := strings.TrimSpace(opts.TOTPCode)
+	if totpCode == "" {
+		totpCode = strings.TrimSpace(req.TOTPCode)
+	}
+
+	if err := s.VerifyStepUpSessionContext(ctx, userID, currentSessionID, req.CurrentPassword, totpCode); err != nil {
 		return err
 	}
 
+	// Reload after VerifyStepUpSessionContext so any atomically consumed one-time
+	// backup code is preserved when we persist the updated password hash.
 	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		return err
@@ -1498,57 +1513,17 @@ func (s *AuthService) ChangePasswordWithOptions(
 		return ErrUserNotFound
 	}
 
-	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, req.CurrentPassword)
-	if verifyErr != nil {
-		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
-			return verifyErr
-		}
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
-		}
-		return ErrInvalidPassword
-	}
-	if !ok {
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
-		}
-		return ErrInvalidPassword
-	}
-
-	// Enforce mandatory 2FA step-up whenever TOTP is enabled on the account.
-	if user.TOTPEnabled {
-		if strings.TrimSpace(opts.TOTPCode) == "" {
-			return Err2FARequired
-		}
-		valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, opts.TOTPCode)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-				return limitErr
-			}
-			return ErrInvalid2FACode
-		}
-		if backupIdx >= 0 {
-			if err := s.consumeBackupCodeAtomic(ctx, user, opts.TOTPCode, backupIdx, hashes); err != nil {
-				return err
-			}
-		}
-	}
-
 	hashedPassword, err := hashPasswordContext(ctx, req.NewPassword)
 	if err != nil {
 		return err
 	}
 
+	wasPasswordless := !user.HasLocalPassword
 	user.Password = hashedPassword
 	user.HasLocalPassword = true
 	if err := s.userRepo.Update(user); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}
-
-	s.clear2FAAttempts(ctx, attemptScope)
 
 	revokeOthers := req.ShouldRevokeOtherSessions()
 	if revokeOthers {
@@ -1571,6 +1546,7 @@ func (s *AuthService) ChangePasswordWithOptions(
 	s.recordAudit(user.ID, user.Username, "auth.password.change", user.Email, actor.IP, map[string]any{
 		"revoke_other_sessions": revokeOthers,
 		"revoke_api_tokens":     revokePATs,
+		"initial_local_set":     wasPasswordless,
 	})
 
 	return nil
@@ -1711,10 +1687,25 @@ func (s *AuthService) VerifyAndEnable2FAWithContext(ctx context.Context, userID 
 }
 
 func (s *AuthService) Disable2FA(userID uint, password, code string) error {
-	return s.Disable2FAWithContext(context.Background(), userID, password, code)
+	return s.Disable2FAWithSessionContext(context.Background(), userID, uuid.Nil, password, code)
 }
 
 func (s *AuthService) Disable2FAWithContext(ctx context.Context, userID uint, password, code string) error {
+	return s.Disable2FAWithSessionContext(ctx, userID, uuid.Nil, password, code)
+}
+
+// Disable2FAWithSessionContext disables 2FA after verifying unified step-up
+// re-authentication via VerifyStepUpSessionContext:
+//   - Local-password accounts (HasLocalPassword == true) require both a valid password
+//     and a valid live TOTP or single-use backup code.
+//   - Passwordless SSO accounts (HasLocalPassword == false) require both a fresh active
+//     session (<= 10m) and a valid live TOTP or single-use backup code.
+func (s *AuthService) Disable2FAWithSessionContext(
+	ctx context.Context,
+	userID uint,
+	sessionID uuid.UUID,
+	password, code string,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1735,40 +1726,21 @@ func (s *AuthService) Disable2FAWithContext(ctx context.Context, userID uint, pa
 		return Err2FANotEnabled
 	}
 
-	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, password)
-	if verifyErr != nil {
-		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
-			return verifyErr
-		}
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
-		}
-		return ErrInvalidPassword
-	}
-	if !ok {
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
-		}
-		return ErrInvalidPassword
+	if err := s.VerifyStepUpSessionContext(ctx, userID, sessionID, password, code); err != nil {
+		return err
 	}
 
-	valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, code)
+	// Reload user after VerifyStepUpSessionContext (which atomically consumes any
+	// one-time backup code before we persist the disable update).
+	user, err = s.userRepo.FindByID(userID)
 	if err != nil {
 		return err
 	}
-	if !valid {
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
-		}
-		return ErrInvalid2FACode
+	if user == nil {
+		return ErrUserNotFound
 	}
-
-	// Consume the one-time backup code atomically before disabling 2FA so it
-	// can never be replayed even if the subsequent disable update fails or races (SEC-30).
-	if backupIdx >= 0 {
-		if err := s.consumeBackupCodeAtomic(ctx, user, code, backupIdx, hashes); err != nil {
-			return err
-		}
+	if !user.TOTPEnabled {
+		return Err2FANotEnabled
 	}
 
 	user.TOTPSecret = ""

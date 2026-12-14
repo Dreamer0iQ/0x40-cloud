@@ -1,9 +1,9 @@
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { useEffect, useId, useState, useRef, useCallback } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import { isVideoMedia } from '../../utils/mediaUtils';
 import { copyTextToClipboard } from '../../utils/clipboard';
-import { useDialogA11y } from '../../hooks/useDialogA11y';
+import { isTopMostDialog, useDialogA11y } from '../../hooks/useDialogA11y';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import styles from './photoLightbox.module.scss';
 
@@ -75,6 +75,7 @@ export default function PhotoLightbox({
     const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
     const dialogRef = useRef<HTMLDivElement>(null);
+    const infoDrawerId = useId();
 
     useDialogA11y({
         isOpen: Boolean(photo),
@@ -254,7 +255,10 @@ export default function PhotoLightbox({
     useEffect(() => {
         if (!photo) return;
         const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
             if (shortcutsDisabled || isEditableFocused()) return;
+            if (document.querySelector('[role="menu"]')) return;
+            if (dialogRef.current && !isTopMostDialog(dialogRef.current)) return;
 
             if (e.key === 'Escape') {
                 e.preventDefault();
@@ -451,6 +455,7 @@ export default function PhotoLightbox({
                         onClick={() => void onToggleStar(photo)}
                         title={photo.is_starred ? 'Unstar (S)' : 'Star (S)'}
                         aria-label="Toggle star"
+                        aria-pressed={Boolean(photo.is_starred)}
                     >
                         <svg width="18" height="18" viewBox="0 0 24 24" fill={photo.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
@@ -507,6 +512,8 @@ export default function PhotoLightbox({
                         onClick={() => setInfoOpen((prev) => !prev)}
                         title="EXIF & Info (I)"
                         aria-label="Toggle EXIF and info drawer"
+                        aria-expanded={infoOpen}
+                        aria-controls={infoOpen ? infoDrawerId : undefined}
                     >
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <circle cx="12" cy="12" r="10" />
@@ -631,7 +638,7 @@ export default function PhotoLightbox({
                 </div>
 
                 {infoOpen && (
-                    <aside className={styles.infoDrawer}>
+                    <aside id={infoDrawerId} className={styles.infoDrawer} aria-label="EXIF and details">
                         <div className={styles.infoHeader}>
                             <h3>EXIF &amp; Details</h3>
                             <button

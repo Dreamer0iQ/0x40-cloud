@@ -11,7 +11,6 @@ import type {
 } from '../../types/auth';
 import { useAuth } from '../../contexts/useAuth';
 import { useToast } from '../../contexts/useToast';
-import { useConfirm } from '../../contexts/confirmContext';
 import StepUpModal from '../../elements/stepUpModal/StepUpModal';
 import { extractErrorMessage } from './adminUtils';
 import styles from './admin.module.scss';
@@ -34,7 +33,9 @@ interface AdminCryptoTabProps {
 export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTabProps) {
     const { user, refreshUser } = useAuth();
     const { addToast } = useToast();
-    const confirm = useConfirm();
+    const insecureWasmContext =
+        wasmCrypto.isInsecureContext?.() ??
+        (typeof window !== 'undefined' && window.isSecureContext === false);
 
     const [cryptoStatus, setCryptoStatus] = useState<CryptoStatusResponse | null>(null);
     const [cryptoLoading, setCryptoLoading] = useState(false);
@@ -248,28 +249,35 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
 
     const handleRunJanitor = async (dryRun: boolean) => {
         if (!dryRun) {
-            const confirmed = await confirm({
+            setPendingStepUp({
                 title: 'Run Storage Janitor',
-                message:
-                    'Expired trash items, orphaned encrypted blobs, and expired shares, tokens, and sessions will be permanently purged.',
+                description:
+                    'Confirm your identity to permanently purge expired trash items, orphaned encrypted blobs, and expired shares, tokens, and sessions.',
                 confirmLabel: 'Run Janitor',
                 danger: true,
+                run: async (credentials) => {
+                    try {
+                        setRunningJanitor('live');
+                        const report = await adminService.runJanitor(false, credentials);
+                        setJanitorReport(report);
+                        setPendingStepUp(null);
+                        addToast(
+                            `Janitor reclaimed ${fileService.formatFileSize(report.bytes_reclaimed)}`,
+                            'success'
+                        );
+                        onStatsRefresh();
+                    } finally {
+                        setRunningJanitor(null);
+                    }
+                },
             });
-            if (!confirmed) return;
+            return;
         }
         try {
-            setRunningJanitor(dryRun ? 'dry' : 'live');
-            const report = await adminService.runJanitor(dryRun);
+            setRunningJanitor('dry');
+            const report = await adminService.runJanitor(true);
             setJanitorReport(report);
-            addToast(
-                dryRun
-                    ? `Dry run complete: ${report.orphans_found} orphan(s) found`
-                    : `Janitor reclaimed ${fileService.formatFileSize(report.bytes_reclaimed)}`,
-                'success'
-            );
-            if (!dryRun) {
-                onStatsRefresh();
-            }
+            addToast(`Dry run complete: ${report.orphans_found} orphan(s) found`, 'success');
         } catch (err: unknown) {
             addToast(extractErrorMessage(err, 'Failed to run storage janitor'), 'error');
         } finally {
@@ -468,6 +476,16 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                     </div>
 
                     <div className={styles.cardBody}>
+                        {insecureWasmContext && (
+                            <div className={styles.insecureContextBanner} role="alert">
+                                <strong>Insecure HTTP connection detected:</strong> Browser{' '}
+                                <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
+                                integrity verification (SRI) of the WebAssembly key generation module
+                                cannot be enforced. Switch to HTTPS or generate keys offline with{' '}
+                                <code>0x40 keygen</code>.
+                            </div>
+                        )}
+
                         {lastManifestSync && (
                             <div className={styles.syncReceipt}>
                                 <span className={`${styles.dot} ${styles.dotSuccess}`} />

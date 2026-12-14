@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var (
@@ -474,6 +475,102 @@ func (b *LocalBackend) HealthCheck(ctx context.Context) error {
 		return fmt.Errorf("storage: remove health probe: %w", err)
 	}
 	return nil
+}
+
+// SweepStaleTempFiles walks users/ and thumbs/ inside the local storage root safely via Lstat
+// (refusing symlinks) and removes orphaned .tmp-* staging files left behind by crashed Put
+// operations whose age is >= maxAge (or all of them when maxAge <= 0). Reserved _0x40/
+// objects and active non-.tmp-* objects are never touched.
+func (b *LocalBackend) SweepStaleTempFiles(ctx context.Context, maxAge time.Duration) (int, int64, error) {
+	if b == nil || b.root == nil {
+		return 0, 0, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	now := time.Now()
+	rootFS := b.root.FS()
+	var (
+		sweptCount int
+		sweptBytes int64
+	)
+
+	for _, rootDir := range []string{"users", "thumbs"} {
+		if err := ctx.Err(); err != nil {
+			return sweptCount, sweptBytes, err
+		}
+
+		rootInfo, err := b.root.Lstat(rootDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return sweptCount, sweptBytes, fmt.Errorf("storage: lstat temp sweep root %q: %w", rootDir, err)
+		}
+		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+			continue
+		}
+
+		walkErr := fs.WalkDir(rootFS, rootDir, func(relKey string, d fs.DirEntry, wErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if wErr != nil {
+				if errors.Is(wErr, os.ErrNotExist) {
+					return nil
+				}
+				return wErr
+			}
+
+			// Never follow or remove symlinks (either directory symlinks or file symlinks).
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.HasPrefix(d.Name(), ".tmp-") {
+				return nil
+			}
+
+			relPath := filepath.FromSlash(relKey)
+			info, lerr := b.root.Lstat(relPath)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					return nil
+				}
+				return nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 || info.IsDir() || !info.Mode().IsRegular() {
+				return nil
+			}
+			if maxAge > 0 && now.Sub(info.ModTime()) < maxAge {
+				return nil
+			}
+
+			size := info.Size()
+			if err := b.root.Remove(relPath); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return nil
+			}
+			sweptCount++
+			if size > 0 {
+				sweptBytes += size
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return sweptCount, sweptBytes, fmt.Errorf("storage: sweep temp files under %q: %w", rootDir, walkErr)
+		}
+	}
+
+	return sweptCount, sweptBytes, nil
 }
 
 type limitedReadCloser struct {

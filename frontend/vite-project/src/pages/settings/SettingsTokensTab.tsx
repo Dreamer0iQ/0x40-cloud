@@ -150,6 +150,8 @@ export default function SettingsTokensTab({
         }
     };
 
+    const hasLocalPassword = user?.has_local_password !== false;
+
     const handleCreateToken = async (e: React.FormEvent) => {
         e.preventDefault();
         const trimmedName = tokenName.trim();
@@ -161,7 +163,7 @@ export default function SettingsTokensTab({
             addToast('Select at least one scope', 'error');
             return;
         }
-        if (!currentPassword) {
+        if (hasLocalPassword && !currentPassword) {
             addToast('Enter your current password to generate a token', 'error');
             return;
         }
@@ -176,7 +178,7 @@ export default function SettingsTokensTab({
                 name: trimmedName,
                 scopes: selectedScopes,
                 ...(expiresInDays > 0 ? { expires_in_days: expiresInDays } : {}),
-                current_password: currentPassword,
+                ...(hasLocalPassword ? { current_password: currentPassword } : {}),
                 ...(user.totp_enabled ? { totp_code: totpCode.trim() } : {}),
             });
             setCreatedToken(res);
@@ -554,38 +556,48 @@ export default function SettingsTokensTab({
                             </div>
                         </div>
 
-                        <div className={user.totp_enabled ? styles.twoCol : undefined}>
-                            <div className={styles.field}>
-                                <label htmlFor="pat-current-password">Current Password</label>
-                                <input
-                                    id="pat-current-password"
-                                    type="password"
-                                    autoComplete="current-password"
-                                    value={currentPassword}
-                                    onChange={(e) => setCurrentPassword(e.target.value)}
-                                    placeholder="••••••••"
-                                    disabled={creatingToken}
-                                    required
-                                />
+                        {!hasLocalPassword && (
+                            <div className={styles.infoNote} role="note">
+                                Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to generate a personal access token.
                             </div>
+                        )}
 
-                            {user.totp_enabled && (
-                                <div className={styles.field}>
-                                    <label htmlFor="pat-totp-code">2FA Authenticator or Backup Code</label>
-                                    <input
-                                        id="pat-totp-code"
-                                        type="text"
-                                        inputMode="text"
-                                        autoComplete="one-time-code"
-                                        value={totpCode}
-                                        onChange={(e) => setTotpCode(e.target.value)}
-                                        placeholder="6-digit code or backup code"
-                                        disabled={creatingToken}
-                                        required
-                                    />
-                                </div>
-                            )}
-                        </div>
+                        {(hasLocalPassword || user.totp_enabled) && (
+                            <div className={hasLocalPassword && user.totp_enabled ? styles.twoCol : undefined}>
+                                {hasLocalPassword && (
+                                    <div className={styles.field}>
+                                        <label htmlFor="pat-current-password">Current Password</label>
+                                        <input
+                                            id="pat-current-password"
+                                            type="password"
+                                            autoComplete="current-password"
+                                            value={currentPassword}
+                                            onChange={(e) => setCurrentPassword(e.target.value)}
+                                            placeholder="••••••••"
+                                            disabled={creatingToken}
+                                            required
+                                        />
+                                    </div>
+                                )}
+
+                                {user.totp_enabled && (
+                                    <div className={styles.field}>
+                                        <label htmlFor="pat-totp-code">2FA Authenticator or Backup Code</label>
+                                        <input
+                                            id="pat-totp-code"
+                                            type="text"
+                                            inputMode="text"
+                                            autoComplete="one-time-code"
+                                            value={totpCode}
+                                            onChange={(e) => setTotpCode(e.target.value)}
+                                            placeholder="6-digit code or backup code"
+                                            disabled={creatingToken}
+                                            required
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         <div className={styles.formActions}>
                             <button

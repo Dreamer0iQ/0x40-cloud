@@ -24,7 +24,8 @@ func NewCryptoAdminHandler(cryptoService *services.CryptoService, janitorService
 
 // SetStepUpVerifier attaches a session-aware step-up re-authentication callback
 // (e.g. authService.VerifyStepUpSessionContext) enforced before cryptographic
-// control-plane mutations (RotateKEK, SetPQRecoveryPublicKey, SyncManifest).
+// control-plane mutations (RotateKEK, SetPQRecoveryPublicKey, SyncManifest) and
+// live destructive storage janitor runs (dry_run: false).
 func (h *CryptoAdminHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
 	h.stepUpVerifier = verifier
 }
@@ -188,11 +189,26 @@ func (h *CryptoAdminHandler) RunJanitor(c *gin.Context) {
 	}
 
 	var req struct {
-		DryRun bool `json:"dry_run"`
+		DryRun          bool   `json:"dry_run"`
+		CurrentPassword string `json:"current_password"`
+		TOTPCode        string `json:"totp_code"`
 	}
 	if c.Request.Body != nil && c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+	}
+
+	if !req.DryRun && h.stepUpVerifier != nil {
+		adminID, ok := getContextUserID(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
 			return
 		}
 	}

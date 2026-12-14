@@ -47,6 +47,7 @@ testdata/
 cli/
 management/
 frontend/vite-project/public/0x40-crypto.wasm
+frontend/vite-project/public/wasm_exec.js
 
 # Documentation & media assets not needed for image builds
 docs/

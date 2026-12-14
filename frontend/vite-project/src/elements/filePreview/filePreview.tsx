@@ -10,7 +10,7 @@ import {
     MAX_PDF_PREVIEW_BYTES,
 } from '../../utils/previewSafety';
 import { copyTextToClipboard } from '../../utils/clipboard';
-import { useDialogA11y } from '../../hooks/useDialogA11y';
+import { isTopMostDialog, useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './filePreview.module.scss';
@@ -504,6 +504,10 @@ export default function FilePreview({
         if (inline || !onClose) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
+            if (document.querySelector('[role="menu"]')) return;
+            if (modalRef.current && !isTopMostDialog(modalRef.current)) return;
+
             if (isEditing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                 e.preventDefault();
                 void handleSaveEdit();
@@ -714,7 +718,7 @@ export default function FilePreview({
             return (
                 <div className={styles.audioPlayerCard}>
                     <div className={styles.audioArt}>
-                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M9 18V5l12-2v13" />
                             <circle cx="6" cy="18" r="3" />
                             <circle cx="18" cy="16" r="3" />
@@ -742,8 +746,8 @@ export default function FilePreview({
         if (kind === 'pdf') {
             if (!pdfBytes) {
                 return (
-                    <div className={styles.genericPreview}>
-                        <div className={styles.spinner} />
+                    <div className={styles.genericPreview} role="status" aria-live="polite">
+                        <div className={styles.spinner} aria-hidden="true" />
                         <div className={styles.loading}>Loading PDF preview...</div>
                     </div>
                 );
@@ -751,8 +755,8 @@ export default function FilePreview({
             return (
                 <Suspense
                     fallback={
-                        <div className={styles.genericPreview}>
-                            <div className={styles.spinner} />
+                        <div className={styles.genericPreview} role="status" aria-live="polite">
+                            <div className={styles.spinner} aria-hidden="true" />
                             <div className={styles.loading}>Loading PDF renderer...</div>
                         </div>
                     }
@@ -799,8 +803,8 @@ export default function FilePreview({
                 <div className={`${styles.markdownPreview} ${inline ? styles.inlineDoc : ''}`}>
                     <Suspense
                         fallback={
-                            <div className={styles.genericPreview}>
-                                <div className={styles.spinner} />
+                            <div className={styles.genericPreview} role="status" aria-live="polite">
+                                <div className={styles.spinner} aria-hidden="true" />
                                 <div className={styles.loading}>Loading Markdown renderer...</div>
                             </div>
                         }
@@ -827,11 +831,12 @@ export default function FilePreview({
             return (
                 <div className={`${styles.spreadsheetWrapper} ${inline ? styles.inlineDoc : ''}`}>
                     {sheets.length > 1 && (
-                        <div className={styles.sheetTabs}>
+                        <div className={styles.sheetTabs} role="group" aria-label="Spreadsheet sheets">
                             {sheets.map((s, idx) => (
                                 <button
                                     key={`${s.name}-${idx}`}
                                     type="button"
+                                    aria-pressed={idx === activeSheetIdx}
                                     className={`${styles.sheetTab} ${idx === activeSheetIdx ? styles.sheetTabActive : ''}`}
                                     onClick={() => setActiveSheetIdx(idx)}
                                 >
@@ -878,8 +883,8 @@ export default function FilePreview({
         if (kind === 'docx') {
             if (!docxSrcDoc) {
                 return (
-                    <div className={styles.genericPreview}>
-                        <div className={styles.spinner} />
+                    <div className={styles.genericPreview} role="status" aria-live="polite">
+                        <div className={styles.spinner} aria-hidden="true" />
                         <div className={styles.loading}>Rendering document...</div>
                     </div>
                 );
@@ -896,7 +901,7 @@ export default function FilePreview({
 
         return (
             <div className={styles.genericPreview}>
-                <svg viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <svg viewBox="0 0 60 60" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                     <path d="M47.5 22.5V44.5C47.5 47.3002 47.5 48.7005 46.955 49.77C46.4757 50.7108 45.7108 51.4757 44.77 51.955C43.7005 52.5 42.3003 52.5 39.5 52.5H20.5C17.6997 52.5 16.2996 52.5 15.2301 51.955C14.2892 51.4757 13.5243 50.7108 13.045 49.77C12.5 48.7005 12.5 47.3002 12.5 44.5V15.5C12.5 12.6997 12.5 11.2996 13.045 10.2301C13.5243 9.28923 14.2892 8.52432 15.2301 8.04497C16.2996 7.5 17.6997 7.5 20.5 7.5H32.5M47.5 22.5L32.5 7.5M47.5 22.5H35C33.6193 22.5 32.5 21.3807 32.5 20V7.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                 </svg>
                 <span className={styles.fileType}>{extLabel}</span>
@@ -917,7 +922,7 @@ export default function FilePreview({
                         title="Previous file (←)"
                         aria-label="Previous file"
                     >
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polyline points="15 18 9 12 15 6" />
                         </svg>
                     </button>
@@ -932,7 +937,7 @@ export default function FilePreview({
                         title="Next file (→)"
                         aria-label="Next file"
                     >
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polyline points="9 18 15 12 9 6" />
                         </svg>
                     </button>
@@ -962,9 +967,10 @@ export default function FilePreview({
             ) : (
                 <>
                     {kind === 'markdown' && textContent !== null && (
-                        <div className={styles.segmentedToggle}>
+                        <div className={styles.segmentedToggle} role="group" aria-label="Markdown view mode">
                             <button
                                 type="button"
+                                aria-pressed={mdMode === 'rendered'}
                                 className={mdMode === 'rendered' ? styles.segActive : ''}
                                 onClick={() => setMdMode('rendered')}
                             >
@@ -972,6 +978,7 @@ export default function FilePreview({
                             </button>
                             <button
                                 type="button"
+                                aria-pressed={mdMode === 'raw'}
                                 className={mdMode === 'raw' ? styles.segActive : ''}
                                 onClick={() => setMdMode('raw')}
                             >
@@ -1006,7 +1013,7 @@ export default function FilePreview({
 
             {!inline && !isEditing && (
                 <button type="button" onClick={handleDownload} title="Download" aria-label="Download file">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                         <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
                 </button>
@@ -1020,7 +1027,7 @@ export default function FilePreview({
                     aria-label={isEditing ? 'Cancel editing' : 'Close preview'}
                     disabled={saving}
                 >
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                         <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
                 </button>

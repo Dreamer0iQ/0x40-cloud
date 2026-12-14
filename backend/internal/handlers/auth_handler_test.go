@@ -488,6 +488,8 @@ func TestAdminAndCryptoAdminHandlers_StepUpAndJanitorErrors(t *testing.T) {
 		{"SetPQRecoveryPublicKey", http.MethodPut, "/api/admin/crypto/pq-recovery/public-key", pqNoAuthBody},
 		{"SyncManifest", http.MethodPost, "/api/admin/crypto/manifest/sync", nil},
 		{"RotateKEK", http.MethodPost, "/api/admin/crypto/rotate-kek", nil},
+		{"RunJanitor(live)", http.MethodPost, "/api/admin/maintenance/janitor", []byte(`{"dry_run":false}`)},
+		{"RunJanitor(empty->live)", http.MethodPost, "/api/admin/maintenance/janitor", nil},
 	}
 	for _, tc := range unauthCases {
 		var bodyReader *bytes.Reader
@@ -507,7 +509,7 @@ func TestAdminAndCryptoAdminHandlers_StepUpAndJanitorErrors(t *testing.T) {
 		}
 	}
 
-	// 2. With valid step-up current_password -> all 6 endpoints pass step-up!
+	// 2. With valid step-up current_password -> all high-privilege endpoints pass step-up!
 	// 2a. UpdateSettings
 	reqSettings := httptest.NewRequest(http.MethodPatch, "/api/admin/settings", bytes.NewBufferString(`{"instance_name":"Hardened Cloud","current_password":"AdminSecret!2026"}`))
 	reqSettings.Header.Set("Content-Type", "application/json")
@@ -566,12 +568,30 @@ func TestAdminAndCryptoAdminHandlers_StepUpAndJanitorErrors(t *testing.T) {
 		t.Fatalf("DeleteUser with valid step-up: expected 200, got %d body=%s", wDelUser.Code, wDelUser.Body.String())
 	}
 
-	// 3. RunJanitor error mapping:
-	// 3a. ErrJanitorAlreadyRunning -> 409 Conflict when Redis lease is already held by another replica.
+	// 3. RunJanitor step-up and error mapping:
+	// 3a. dry_run: true (read-only preview) succeeds WITHOUT step-up password!
+	reqJanDry := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":true}`))
+	reqJanDry.Header.Set("Content-Type", "application/json")
+	wJanDry := httptest.NewRecorder()
+	r.ServeHTTP(wJanDry, reqJanDry)
+	if wJanDry.Code != http.StatusOK {
+		t.Fatalf("RunJanitor dry_run=true without password: expected 200 OK, got %d body=%s", wJanDry.Code, wJanDry.Body.String())
+	}
+
+	// 3b. dry_run: false WITH valid step-up succeeds!
+	reqJanLive := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":false,"current_password":"AdminSecret!2026"}`))
+	reqJanLive.Header.Set("Content-Type", "application/json")
+	wJanLive := httptest.NewRecorder()
+	r.ServeHTTP(wJanLive, reqJanLive)
+	if wJanLive.Code != http.StatusOK {
+		t.Fatalf("RunJanitor dry_run=false with valid step-up: expected 200 OK, got %d body=%s", wJanLive.Code, wJanLive.Body.String())
+	}
+
+	// 3c. ErrJanitorAlreadyRunning -> 409 Conflict when Redis lease is already held by another replica.
 	if err := mr.Set("janitor:run:lease", "other-replica-token"); err != nil {
 		t.Fatalf("mr.Set(lease): %v", err)
 	}
-	reqJan409 := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":false}`))
+	reqJan409 := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":false,"current_password":"AdminSecret!2026"}`))
 	reqJan409.Header.Set("Content-Type", "application/json")
 	wJan409 := httptest.NewRecorder()
 	r.ServeHTTP(wJan409, reqJan409)
@@ -580,14 +600,323 @@ func TestAdminAndCryptoAdminHandlers_StepUpAndJanitorErrors(t *testing.T) {
 	}
 	mr.Del("janitor:run:lease")
 
-	// 3b. ErrJanitorLeaseLost -> 503 Service Unavailable.
+	// 3d. ErrJanitorLeaseLost -> 503 Service Unavailable.
 	janitorBackend.failWithLeaseLost = true
-	reqJan503 := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":false}`))
+	reqJan503 := httptest.NewRequest(http.MethodPost, "/api/admin/maintenance/janitor", bytes.NewBufferString(`{"dry_run":false,"current_password":"AdminSecret!2026"}`))
 	reqJan503.Header.Set("Content-Type", "application/json")
 	wJan503 := httptest.NewRecorder()
 	r.ServeHTTP(wJan503, reqJan503)
 	if wJan503.Code != http.StatusServiceUnavailable {
 		t.Fatalf("RunJanitor when lease lost: expected 503 Service Unavailable, got %d body=%s", wJan503.Code, wJan503.Body.String())
+	}
+}
+
+func TestAuthHandler_PasswordlessSSO_Disable2FAAndChangePassword(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := newTestSQLiteDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	masterKey := bytes.Repeat([]byte{0x34}, 32)
+	cfg := &config.Config{
+		Server:  config.ServerConfig{CookieSecure: "false"},
+		JWT:     config.JWTConfig{Secret: "pwless-2fa-changepw-secret-at-least-32-chars!!", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey},
+	}
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := services.NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+	authHandler := NewAuthHandler(authSvc)
+
+	pwHash, err := appcrypto.HashPassword("LocalPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+
+	localUser := &models.User{
+		Username:         "local_v212",
+		Email:            "local_v212@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+	}
+	if err := userRepo.Create(localUser); err != nil {
+		t.Fatalf("create localUser: %v", err)
+	}
+	_, localJWT, err := authSvc.IssueSessionForUser(localUser, "LocalUA", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(local): %v", err)
+	}
+	localClaims, err := authSvc.ValidateSessionToken(context.Background(), localJWT)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken(local): %v", err)
+	}
+
+	ssoUser := &models.User{
+		Username:         "sso_v212_http",
+		Email:            "sso_v212_http@example.com",
+		Password:         pwHash,
+		HasLocalPassword: false,
+		Role:             models.RoleUser,
+		IsActive:         true,
+	}
+	if err := userRepo.Create(ssoUser); err != nil {
+		t.Fatalf("create ssoUser: %v", err)
+	}
+	ssoUser.HasLocalPassword = false
+	if err := userRepo.Update(ssoUser); err != nil {
+		t.Fatalf("mark ssoUser passwordless: %v", err)
+	}
+
+	_, freshSSOTok, err := authSvc.IssueSessionForUser(ssoUser, "SSO-Fresh", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(fresh): %v", err)
+	}
+	freshSSOClaims, err := authSvc.ValidateSessionToken(context.Background(), freshSSOTok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken(fresh): %v", err)
+	}
+
+	_, staleSSOTok, err := authSvc.IssueSessionForUser(ssoUser, "SSO-Stale", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(stale): %v", err)
+	}
+	staleSSOClaims, err := authSvc.ValidateSessionToken(context.Background(), staleSSOTok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken(stale): %v", err)
+	}
+	if err := db.Model(&models.Session{}).
+		Where("id = ?", staleSSOClaims.SessionID).
+		Update("created_at", time.Now().Add(-15*time.Minute)).Error; err != nil {
+		t.Fatalf("age stale SSO session: %v", err)
+	}
+
+	r := gin.New()
+	var activeUID uint
+	var activeSID uuid.UUID
+	attachCtx := func(c *gin.Context) {
+		c.Set("user_id", activeUID)
+		if activeSID != uuid.Nil {
+			c.Set("session_id", activeSID)
+		}
+	}
+	r.POST("/api/auth/2fa/setup", func(c *gin.Context) { attachCtx(c); authHandler.Setup2FA(c) })
+	r.POST("/api/auth/2fa/verify", func(c *gin.Context) { attachCtx(c); authHandler.Verify2FA(c) })
+	r.POST("/api/auth/2fa/disable", func(c *gin.Context) { attachCtx(c); authHandler.Disable2FA(c) })
+	r.POST("/api/auth/change-password", func(c *gin.Context) { attachCtx(c); authHandler.ChangePassword(c) })
+
+	// 1. Passwordless SSO user with fresh session enables 2FA -> verifies -> disables 2FA!
+	activeUID = ssoUser.ID
+	activeSID = freshSSOClaims.SessionID
+
+	reqSetup := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/setup", bytes.NewBufferString(`{}`))
+	reqSetup.Header.Set("Content-Type", "application/json")
+	wSetup := httptest.NewRecorder()
+	r.ServeHTTP(wSetup, reqSetup)
+	if wSetup.Code != http.StatusOK {
+		t.Fatalf("SSO Setup2FA: expected 200, got %d body=%s", wSetup.Code, wSetup.Body.String())
+	}
+	var setupResp struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(wSetup.Body.Bytes(), &setupResp)
+	initCode, err := totp.GenerateCode(setupResp.Secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+
+	verifyPayload, _ := json.Marshal(map[string]string{"code": initCode})
+	reqVerify := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/verify", bytes.NewReader(verifyPayload))
+	reqVerify.Header.Set("Content-Type", "application/json")
+	wVerify := httptest.NewRecorder()
+	r.ServeHTTP(wVerify, reqVerify)
+	if wVerify.Code != http.StatusOK {
+		t.Fatalf("SSO Verify2FA: expected 200, got %d body=%s", wVerify.Code, wVerify.Body.String())
+	}
+	var verifyResp struct {
+		Enabled     bool     `json:"enabled"`
+		BackupCodes []string `json:"backup_codes"`
+	}
+	_ = json.Unmarshal(wVerify.Body.Bytes(), &verifyResp)
+	if !verifyResp.Enabled || len(verifyResp.BackupCodes) < 2 {
+		t.Fatalf("unexpected Verify2FA response: %+v", verifyResp)
+	}
+
+	// 1a. Stale SSO session trying to disable 2FA -> 403 Forbidden (requires_reauth: true).
+	activeSID = staleSSOClaims.SessionID
+	staleDisablePayload, _ := json.Marshal(map[string]string{"code": verifyResp.BackupCodes[0]})
+	reqStaleDis := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewReader(staleDisablePayload))
+	reqStaleDis.Header.Set("Content-Type", "application/json")
+	wStaleDis := httptest.NewRecorder()
+	r.ServeHTTP(wStaleDis, reqStaleDis)
+	if wStaleDis.Code != http.StatusForbidden {
+		t.Fatalf("SSO stale Disable2FA: expected 403, got %d body=%s", wStaleDis.Code, wStaleDis.Body.String())
+	}
+	var staleDisBody map[string]any
+	_ = json.Unmarshal(wStaleDis.Body.Bytes(), &staleDisBody)
+	if staleDisBody["requires_reauth"] != true {
+		t.Fatalf("SSO stale Disable2FA: expected requires_reauth=true, got %+v", staleDisBody)
+	}
+
+	// 1b. Fresh SSO session omitting code -> 403 Forbidden (requires_2fa: true).
+	activeSID = freshSSOClaims.SessionID
+	reqNoCode := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewBufferString(`{}`))
+	reqNoCode.Header.Set("Content-Type", "application/json")
+	wNoCode := httptest.NewRecorder()
+	r.ServeHTTP(wNoCode, reqNoCode)
+	if wNoCode.Code != http.StatusForbidden {
+		t.Fatalf("SSO fresh Disable2FA missing code: expected 403, got %d body=%s", wNoCode.Code, wNoCode.Body.String())
+	}
+	var noCodeBody map[string]any
+	_ = json.Unmarshal(wNoCode.Body.Bytes(), &noCodeBody)
+	if noCodeBody["requires_2fa"] != true {
+		t.Fatalf("SSO fresh Disable2FA missing code: expected requires_2fa=true, got %+v", noCodeBody)
+	}
+
+	// 1c. Fresh SSO session with wrong code -> 401 Unauthorized.
+	reqBadCode := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewBufferString(`{"totp_code":"000000"}`))
+	reqBadCode.Header.Set("Content-Type", "application/json")
+	wBadCode := httptest.NewRecorder()
+	r.ServeHTTP(wBadCode, reqBadCode)
+	if wBadCode.Code != http.StatusUnauthorized {
+		t.Fatalf("SSO fresh Disable2FA wrong code: expected 401, got %d body=%s", wBadCode.Code, wBadCode.Body.String())
+	}
+
+	// 1d. Fresh SSO session with valid totp_code alias and NO password -> 200 OK!
+	freshDisablePayload, _ := json.Marshal(map[string]string{"totp_code": verifyResp.BackupCodes[0]})
+	reqFreshDis := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewReader(freshDisablePayload))
+	reqFreshDis.Header.Set("Content-Type", "application/json")
+	wFreshDis := httptest.NewRecorder()
+	r.ServeHTTP(wFreshDis, reqFreshDis)
+	if wFreshDis.Code != http.StatusOK {
+		t.Fatalf("SSO fresh Disable2FA with valid totp_code: expected 200, got %d body=%s", wFreshDis.Code, wFreshDis.Body.String())
+	}
+
+	// 1e. Calling Disable2FA again when 2FA is already off -> 400 Bad Request.
+	reqAlreadyOff := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewBufferString(`{"code":"123456"}`))
+	reqAlreadyOff.Header.Set("Content-Type", "application/json")
+	wAlreadyOff := httptest.NewRecorder()
+	r.ServeHTTP(wAlreadyOff, reqAlreadyOff)
+	if wAlreadyOff.Code != http.StatusBadRequest {
+		t.Fatalf("Disable2FA when already disabled: expected 400, got %d body=%s", wAlreadyOff.Code, wAlreadyOff.Body.String())
+	}
+
+	// 2. Passwordless SSO user setting first local password via POST /api/auth/change-password:
+	// 2a. Stale session -> 403 Forbidden (requires_reauth: true).
+	activeSID = staleSSOClaims.SessionID
+	reqStaleSetPW := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", bytes.NewBufferString(`{"new_password":"BrandNewLocalPW!2026"}`))
+	reqStaleSetPW.Header.Set("Content-Type", "application/json")
+	wStaleSetPW := httptest.NewRecorder()
+	r.ServeHTTP(wStaleSetPW, reqStaleSetPW)
+	if wStaleSetPW.Code != http.StatusForbidden {
+		t.Fatalf("SSO stale ChangePassword: expected 403, got %d body=%s", wStaleSetPW.Code, wStaleSetPW.Body.String())
+	}
+	var staleSetBody map[string]any
+	_ = json.Unmarshal(wStaleSetPW.Body.Bytes(), &staleSetBody)
+	if staleSetBody["requires_reauth"] != true {
+		t.Fatalf("SSO stale ChangePassword: expected requires_reauth=true, got %+v", staleSetBody)
+	}
+
+	// 2b. Fresh session -> 200 OK AND flips HasLocalPassword = true!
+	activeSID = freshSSOClaims.SessionID
+	reqFreshSetPW := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", bytes.NewBufferString(`{"new_password":"BrandNewLocalPW!2026"}`))
+	reqFreshSetPW.Header.Set("Content-Type", "application/json")
+	wFreshSetPW := httptest.NewRecorder()
+	r.ServeHTTP(wFreshSetPW, reqFreshSetPW)
+	if wFreshSetPW.Code != http.StatusOK {
+		t.Fatalf("SSO fresh ChangePassword (initial set): expected 200, got %d body=%s", wFreshSetPW.Code, wFreshSetPW.Body.String())
+	}
+	reloadedSSO, err := userRepo.FindByID(ssoUser.ID)
+	if err != nil || reloadedSSO == nil || !reloadedSSO.HasLocalPassword {
+		t.Fatalf("expected HasLocalPassword=true after initial set, got user=%+v err=%v", reloadedSSO, err)
+	}
+
+	// 2c. Subsequent change-password omitting current_password -> 401 Unauthorized!
+	reqAfterSetNoPW := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", bytes.NewBufferString(`{"new_password":"AnotherLocalPW!2026"}`))
+	reqAfterSetNoPW.Header.Set("Content-Type", "application/json")
+	wAfterSetNoPW := httptest.NewRecorder()
+	r.ServeHTTP(wAfterSetNoPW, reqAfterSetNoPW)
+	if wAfterSetNoPW.Code != http.StatusUnauthorized {
+		t.Fatalf("subsequent ChangePassword without current_password: expected 401, got %d body=%s", wAfterSetNoPW.Code, wAfterSetNoPW.Body.String())
+	}
+
+	// 2d. Subsequent change-password WITH the new local password -> 200 OK!
+	reqAfterSetOK := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", bytes.NewBufferString(`{"current_password":"BrandNewLocalPW!2026","new_password":"AnotherLocalPW!2026"}`))
+	reqAfterSetOK.Header.Set("Content-Type", "application/json")
+	wAfterSetOK := httptest.NewRecorder()
+	r.ServeHTTP(wAfterSetOK, reqAfterSetOK)
+	if wAfterSetOK.Code != http.StatusOK {
+		t.Fatalf("subsequent ChangePassword with new local password: expected 200, got %d body=%s", wAfterSetOK.Code, wAfterSetOK.Body.String())
+	}
+
+	// 3. Local-password user (HasLocalPassword=true):
+	activeUID = localUser.ID
+	activeSID = localClaims.SessionID
+
+	// 3a. Omitting current_password on change-password -> 401 Unauthorized!
+	reqLocalNoPW := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", bytes.NewBufferString(`{"new_password":"ShouldFailPW!2026"}`))
+	reqLocalNoPW.Header.Set("Content-Type", "application/json")
+	wLocalNoPW := httptest.NewRecorder()
+	r.ServeHTTP(wLocalNoPW, reqLocalNoPW)
+	if wLocalNoPW.Code != http.StatusUnauthorized {
+		t.Fatalf("local user ChangePassword omitting current_password: expected 401, got %d body=%s", wLocalNoPW.Code, wLocalNoPW.Body.String())
+	}
+
+	// 3b. Enable 2FA on local user; omitting password on 2fa/disable -> 401 Unauthorized;
+	// both { current_password, totp_code } and { password, code } payload shapes succeed!
+	localSecret, _, err := authSvc.Setup2FA(localUser.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA(local): %v", err)
+	}
+	localInitCode, _ := totp.GenerateCode(localSecret, time.Now().Add(-30*time.Second))
+	localBackupCodes, err := authSvc.VerifyAndEnable2FA(localUser.ID, localInitCode)
+	if err != nil || len(localBackupCodes) < 2 {
+		t.Fatalf("VerifyAndEnable2FA(local): err=%v", err)
+	}
+
+	noPWDisPayload, _ := json.Marshal(map[string]string{"code": localBackupCodes[0]})
+	reqLocalDisNoPW := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewReader(noPWDisPayload))
+	reqLocalDisNoPW.Header.Set("Content-Type", "application/json")
+	wLocalDisNoPW := httptest.NewRecorder()
+	r.ServeHTTP(wLocalDisNoPW, reqLocalDisNoPW)
+	if wLocalDisNoPW.Code != http.StatusUnauthorized {
+		t.Fatalf("local user Disable2FA omitting password: expected 401, got %d body=%s", wLocalDisNoPW.Code, wLocalDisNoPW.Body.String())
+	}
+
+	aliasDisPayload, _ := json.Marshal(map[string]string{
+		"current_password": "LocalPass!2026",
+		"totp_code":        localBackupCodes[0],
+	})
+	reqLocalDisAlias := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewReader(aliasDisPayload))
+	reqLocalDisAlias.Header.Set("Content-Type", "application/json")
+	wLocalDisAlias := httptest.NewRecorder()
+	r.ServeHTTP(wLocalDisAlias, reqLocalDisAlias)
+	if wLocalDisAlias.Code != http.StatusOK {
+		t.Fatalf("local user Disable2FA with {current_password, totp_code}: expected 200, got %d body=%s", wLocalDisAlias.Code, wLocalDisAlias.Body.String())
+	}
+
+	// Re-enable 2FA and verify legacy { password, code } payload shape also works!
+	localSecret2, _, err := authSvc.Setup2FA(localUser.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA(local #2): %v", err)
+	}
+	localInitCode2, _ := totp.GenerateCode(localSecret2, time.Now().Add(-30*time.Second))
+	localBackupCodes2, err := authSvc.VerifyAndEnable2FA(localUser.ID, localInitCode2)
+	if err != nil || len(localBackupCodes2) == 0 {
+		t.Fatalf("VerifyAndEnable2FA(local #2): err=%v", err)
+	}
+	legacyDisPayload, _ := json.Marshal(map[string]string{
+		"password": "LocalPass!2026",
+		"code":     localBackupCodes2[0],
+	})
+	reqLocalDisLegacy := httptest.NewRequest(http.MethodPost, "/api/auth/2fa/disable", bytes.NewReader(legacyDisPayload))
+	reqLocalDisLegacy.Header.Set("Content-Type", "application/json")
+	wLocalDisLegacy := httptest.NewRecorder()
+	r.ServeHTTP(wLocalDisLegacy, reqLocalDisLegacy)
+	if wLocalDisLegacy.Code != http.StatusOK {
+		t.Fatalf("local user Disable2FA with {password, code}: expected 200, got %d body=%s", wLocalDisLegacy.Code, wLocalDisLegacy.Body.String())
 	}
 }
 

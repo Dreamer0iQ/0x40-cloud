@@ -525,6 +525,7 @@ export default function SharedFiles() {
                                 bgColor="#FFFFFF"
                                 fgColor="#0A0A0A"
                                 level="M"
+                                title={`QR code for ${qrTarget.title}`}
                             />
                         </div>
                         <div className={styles.qrLinkRow}>

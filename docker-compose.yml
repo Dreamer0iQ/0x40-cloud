@@ -99,7 +99,7 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.11.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.12.0}
     container_name: 0x40-backend
     restart: unless-stopped
     stop_grace_period: 25s
@@ -218,7 +218,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.11.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.12.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true

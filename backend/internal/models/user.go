@@ -51,9 +51,10 @@ type Login2FARequest struct {
 }
 
 type ChangePasswordRequest struct {
-	CurrentPassword     string `json:"current_password" binding:"required"`
+	CurrentPassword     string `json:"current_password"`
 	NewPassword         string `json:"new_password" binding:"required,min=8,max=128"`
 	RevokeOtherSessions *bool  `json:"revoke_other_sessions"`
+	TOTPCode            string `json:"totp_code"`
 }
 
 // ShouldRevokeOtherSessions returns true by default when revoke_other_sessions is omitted.
@@ -69,8 +70,10 @@ type Verify2FARequest struct {
 }
 
 type Disable2FARequest struct {
-	Password string `json:"password" binding:"required"`
-	Code     string `json:"code" binding:"required"`
+	Password        string `json:"password"`
+	CurrentPassword string `json:"current_password"`
+	Code            string `json:"code"`
+	TOTPCode        string `json:"totp_code"`
 }
 
 type AuthResponse struct {

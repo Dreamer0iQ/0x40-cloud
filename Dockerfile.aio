@@ -1,4 +1,4 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.11.0
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.12.0
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)

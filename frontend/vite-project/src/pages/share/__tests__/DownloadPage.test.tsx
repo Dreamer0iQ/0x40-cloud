@@ -289,4 +289,47 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
     const zkAlert = await screen.findByRole('alert');
     expect(zkAlert).toHaveTextContent('Authentication tag mismatch');
   });
+
+  it('displays insecure-context WASM SRI warning banner with role="alert" on Zero-Knowledge shares over non-HTTPS', async () => {
+    const originalSecureContext = window.isSecureContext;
+    Object.defineProperty(window, 'isSecureContext', {
+      value: false,
+      configurable: true,
+    });
+
+    try {
+      window.history.replaceState(null, '', '/#key=zk-insecure-key');
+      vi.spyOn(shareService, 'getPublicShare').mockResolvedValueOnce({
+        token: 'zk-http-1',
+        share_type: 'file',
+        name: 'secret.txt',
+        size: 64,
+        has_password: false,
+        locked: false,
+        allow_preview: true,
+        burn_after_read: false,
+        is_zk: true,
+        zk_object_key: 'u1/zk-http',
+        file: {
+          id: 'f-zk-http',
+          filename: 'secret.txt',
+          original_name: 'secret.txt',
+          size: 64,
+          mime_type: 'text/plain',
+        },
+      });
+
+      const { container } = renderDownloadRoute('zk-http-1');
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/Insecure HTTP connection detected/i);
+      expect(alert).toHaveTextContent(/SubtleCrypto/i);
+      await expectNoAxeViolations(container);
+    } finally {
+      Object.defineProperty(window, 'isSecureContext', {
+        value: originalSecureContext,
+        configurable: true,
+      });
+    }
+  });
 });

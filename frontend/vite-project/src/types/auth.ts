@@ -209,7 +209,7 @@ export interface CreateTokenRequest {
     name: string;
     scopes: TokenScope[];
     expires_in_days?: number;
-    current_password: string;
+    current_password?: string;
     totp_code?: string;
 }
 

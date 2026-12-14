@@ -66,10 +66,12 @@ if [ "$(id -u)" = "0" ]; then
 	safe_mkdir "$STORAGE_DIR"
 	safe_mkdir "$UPLOAD_DIR"
 
-	ensure_ownership "$STORAGE_DIR"
-	ensure_ownership "$UPLOAD_DIR"
+	# Apply mode before chown so Phase 1 (which drops CAP_FOWNER) can chmod root-owned paths
+	# before handing ownership to PUID:PGID; Phase 2 re-applies chmod as the final owner.
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
+	ensure_ownership "$STORAGE_DIR"
+	ensure_ownership "$UPLOAD_DIR"
 
 	TMPDIR="$UPLOAD_DIR"
 	export PUID PGID TMPDIR

@@ -47,7 +47,7 @@
 - **File management**: List and grid views, column sorting, keyboard navigation, context menus, slide-over file inspector, move/copy modal, inline text/Markdown editor with copy-on-write version history, operator search (`type:`, `>10mb`, `is:e2ee`, `is:starred`, `in:`), SHA-256 duplicate finder, recursive folder uploads, and trash retention with background garbage collection.
 - **Media**: Pure-Go JPEG EXIF parsing (capture time, camera make/model, dimensions, GPS, orientation auto-rotate), cursor-paginated photo and video timeline, lightbox with EXIF drawer, and multi-select batch actions.
 - **Sharing & file requests**: Password-protected, expiring, download-limited, and burn-after-read links; public folder photo galleries with sender notes and OpenGraph tags; write-only Drop-Boxes with signed delivery receipts; optional Webhook (HMAC-SHA256), ntfy, and Telegram notifications.
-- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes, WebAuthn Passkeys (`UV=1`), mandatory step-up re-authentication (`current_password` for local-password accounts, or fresh 10-minute SSO sign-in for passwordless OIDC/ForwardAuth accounts, plus live TOTP/backup code when 2FA is enabled) across 2FA setup/disable, password change, Passkey registration/revocation, PAT creation, and high-privilege admin/crypto-admin actions, per-account login throttling & IPv6 `/64` rate limiting (API/auth, WebDAV auth, OpenGraph crawlers), OIDC (Discovery + PKCE `S256` + JWKS `RS256/384/512` & `ES256/384/512` for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
+- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes, WebAuthn Passkeys (`UV=1`), mandatory step-up re-authentication (`current_password` for local-password accounts, or a fresh 10-minute SSO sign-in for passwordless OIDC/ForwardAuth accounts working end-to-end across both API and Web UI `Settings` and `Admin` tabs, plus live TOTP/backup code when 2FA is enabled) across 2FA setup/disable, setting/changing a local password, Passkey registration/revocation, PAT creation, and high-privilege admin/crypto-admin actions (including live destructive Janitor runs), per-account login throttling & IPv6 `/64` rate limiting (API/auth, WebDAV auth, OpenGraph crawlers), OIDC (Discovery + PKCE `S256` + JWKS `RS256/384/512` & `ES256/384/512` for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
 - **Deployment & CLI**: Single-container all-in-one mode (SQLite WAL + in-memory cache + embedded SPA + first-run setup wizard) or Docker Compose with PostgreSQL 16, Redis 7 (`noeviction`), and Caddy 2.9. Includes a static Go CLI (`0x40`) with two-way sync (`bisync --watch`) and offline S3 recovery (`rescue --s3`).
 
 ---
@@ -70,7 +70,7 @@ Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one 
 One-command launch:
 
 ```bash
-curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.11.0/docker-compose.aio.yml
+curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.12.0/docker-compose.aio.yml
 docker compose -f docker-compose.aio.yml up -d
 ```
 
@@ -89,9 +89,9 @@ Open `http://localhost:8080` to create the initial administrator account via `/s
 Interactive installer (configures `.env`, generates secrets, sets up domain/HTTPS and local or S3 storage — pass `--offline` to skip outbound public IP lookup on air-gapped or LAN hosts):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.11.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.12.0/install.sh)
 # Air-gapped / LAN install (skips public IP lookup):
-# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.11.0/install.sh) --offline
+# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.12.0/install.sh) --offline
 ```
 
 Or configure manually:
@@ -113,7 +113,7 @@ sudo chown -R "${PUID:-1000}:${PGID:-1000}" ./backend/storage
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=v2.11.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=v2.12.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -231,14 +231,14 @@ Repository layout:
 - **Runtime settings precedence**: The First-Run Setup Wizard (`/setup`) persists `disable_registration` and `default_storage_limit` into `system_settings`; the remaining runtime policy fields (`max_upload_size`, `trash_retention_days`, `max_versions_per_file`) override `.env` across restarts once saved in **Admin → Overview & Users → Cloud Settings**.
 - **Host TUI**: `0x40-cloud` manages stack status, storage presets, domain/HTTPS, registration lock, quotas, and secret rotation on the host.
 
-### Upgrading from `v2.6.x` – `v2.10.x`
+### Upgrading from `v2.6.x` – `v2.11.x`
 
-Before updating `IMAGE_TAG=v2.11.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
+Before updating `IMAGE_TAG=v2.12.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
 - `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` default fail-closed (set `DISABLE_REGISTRATION` explicitly in `.env` or **Admin → Overview & Users → Cloud Settings**, and `OIDC_AUTO_LINK_BY_EMAIL` in `.env`, if you intentionally rely on open registration or email-based OIDC linking).
 - Multi-container Compose uses two-tier networks (`0x40-edge` + internal-only `0x40-internal`), forwards `DB_MAX_OPEN_CONNS=25` / `DB_MAX_IDLE_CONNS=10`, and runs Redis with `maxmemory-policy noeviction` (`REDIS_MAXMEMORY=256mb` default); update any custom Compose override referencing the legacy `0x40-network`.
-- Step-up re-authentication (`current_password` for local-password accounts, or a fresh SSO sign-in within the last 10 minutes for passwordless OIDC/ForwardAuth accounts, plus a live TOTP/backup code whenever 2FA is enabled) is enforced on 2FA setup/disable (`POST /api/auth/2fa/setup`, `POST /api/auth/2fa/disable`), password change (`POST /api/auth/change-password`), Passkey registration/revocation (`POST /api/auth/passkeys/register/begin`, `POST /api/auth/passkeys/:id/revoke`, and JSON-body `DELETE /api/auth/passkeys/:id` — no plaintext password headers), PAT creation (`POST /api/auth/tokens`), and high-privilege admin/crypto-admin actions (`PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings`).
-- Burn-After-Read shares enforce atomic pre-first-byte burn, strict pre-expiry Redis lease fencing (shared across Burn-After-Read, Janitor, upload completion, and manifest sync), and fail-closed `503` on Redis outages.
-- Drop-Box receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`); verifying actual legacy pre-`v2.8` pipe-delimited `dropbox-receipt-v1` receipts is disabled by default and requires explicit opt-in via `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true`. `MAX_UPLOAD_SIZE <= 0` falls back safely to `5 GiB`.
+- Step-up re-authentication (`current_password` for local-password accounts, or a fresh 10-minute SSO sign-in for passwordless OIDC/ForwardAuth accounts working end-to-end across both API and Web UI `Settings → Security & 2FA`, `Settings → API & WebDAV`, `Settings → Password`, and `Admin` tabs, plus a live TOTP/backup code whenever 2FA is enabled) is enforced on 2FA setup/disable (`POST /api/auth/2fa/setup`, `POST /api/auth/2fa/disable` accepting `{ password, code }` or `{ current_password, totp_code }` with password omitted for `has_local_password=false`), setting or changing a local password (`POST /api/auth/change-password`), Passkey registration/revocation (`POST /api/auth/passkeys/register/begin`, `POST /api/auth/passkeys/:id/revoke`, and JSON-body `DELETE /api/auth/passkeys/:id` — no plaintext password headers), PAT creation (`POST /api/auth/tokens`), and high-privilege admin/crypto-admin actions (`PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, live destructive `POST /api/admin/maintenance/janitor` with `dry_run: false` under step-up + `authLimiter` while read-only `dry_run: true` remains instant, `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings`; `POST /api/admin/notifications/test` is also guarded by `authLimiter`).
+- Burn-After-Read shares enforce atomic pre-first-byte burn, fail closed before byte 1 on database errors, use strict pre-expiry `deadlineTimer` Redis lease fencing (matching Janitor, upload completion, and manifest sync), and fail closed (`503`) on Redis outages. SPA Content-Security-Policy uses `frame-src 'self'` (without `blob:`).
+- Drop-Box receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`); verifying legacy pipe-delimited receipts issued before `v2.10.0` — **both** `v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts and pre-`v2.7` (`v2.6.0–v2.6.3`) 9-field pipe-delimited `dropbox-receipt-v1:` receipts — is disabled by default (`false`) and requires explicit opt-in via `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true`. `MAX_UPLOAD_SIZE <= 0` falls back safely to `5 GiB`.
 - CLI guardrails: `0x40 rescue --verify-only` exits non-zero on missing or corrupted objects, and `0x40 keygen --out` refuses to overwrite existing files without `--force`.
 
 ---

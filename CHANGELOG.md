@@ -11,13 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.12.0] - 2026-12-14
+
+End-to-end passwordless SSO (`has_local_password=false`) step-up support across both API and Web UI (`Settings → Security & 2FA`, `Settings → API & WebDAV`, `Settings → Password`, and `Admin` tabs), live destructive Janitor step-up + `authLimiter` and test-notification rate limiting, Burn-After-Read pre-first-byte fail-closed DB error handling with strict `deadlineTimer` Redis lease fencing, tightened SPA CSP (`frame-src 'self'`), accurate `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` pre-`v2.10.0` dual-format documentation, Compose-labeled fresh-host AIO restore volumes, and full CI/runbook parity.
+
+> **Upgrading / Breaking Notes**
+> - **Passwordless SSO (`has_local_password=false`) end-to-end across API & Web UI**: Passwordless OIDC/ForwardAuth accounts now complete step-up re-authentication across both the API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Password**, and **Admin** tabs) using a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled) to enable/disable 2FA, set a first local password, enroll/revoke Passkeys, mint PATs, and execute admin/crypto control-plane actions. `POST /api/auth/2fa/disable` accepts `{ password, code }` (or `{ current_password, totp_code }`), omitting the password field for `has_local_password=false`.
+> - **Live destructive Janitor step-up & admin rate limiting**: `POST /api/admin/maintenance/janitor` with `dry_run: false` now enforces step-up re-authentication and `authLimiter` (read-only `dry_run: true` remains instant). `POST /api/admin/notifications/test` is also guarded by `authLimiter`.
+> - **Tightened SPA CSP (`frame-src 'self'`)**: Removed unneeded `blob:` from `frame-src` across `Caddyfile`, `frontend/vite-project/nginx.conf`, and `backend/internal/spa/spa.go`.
+> - **`DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` accurate scope (pre-`v2.10.0`)**: Disabled by default (`false`). Enabling `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true` opts into verifying **both** legacy pipe-delimited formats issued before `v2.10.0`: (1) `v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts AND (2) pre-`v2.7` (`v2.6.0–v2.6.3`) 9-field pipe-delimited `dropbox-receipt-v1:` receipts.
+
+### Security
+- **Passwordless SSO (`has_local_password=false`) End-to-End API & Web UI Step-Up (`backend/`, `frontend/`)**:
+  - Completed end-to-end step-up support for passwordless OIDC/ForwardAuth accounts (`has_local_password=false`) across both API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Password**, and **Admin** tabs), allowing SSO-only users to enable and disable 2FA, set a first local password, enroll and revoke Passkeys, mint PATs, and run admin/crypto control-plane actions via a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled).
+  - Updated `POST /api/auth/2fa/disable` to accept `{ password, code }` (or `{ current_password, totp_code }`), with password omitted for `has_local_password=false` accounts.
+- **Admin Operational Endpoint Hardening (`backend/`)**:
+  - Enforced mandatory step-up re-authentication and `authLimiter` on live destructive `POST /api/admin/maintenance/janitor` (`dry_run: false`) while keeping read-only `dry_run: true` instant.
+  - Placed `POST /api/admin/notifications/test` under `authLimiter`.
+- **Burn-After-Read Fail-Closed DB Handling & `deadlineTimer` Fencing (`backend/`)**:
+  - Made Burn-After-Read fail closed before byte 1 on database errors and enforced strict pre-expiry `deadlineTimer` Redis lease fencing matching Janitor, upload completion, and manifest sync.
+- **Hardened SPA Content-Security-Policy (`Caddyfile`, `frontend/vite-project/nginx.conf`, `backend/internal/spa/spa.go`)**:
+  - Tightened SPA CSP to `frame-src 'self'` (removing unneeded `blob:`) identically across multi-container Caddy, standalone frontend Nginx, and AIO embedded SPA responses.
+
+### Changed & Fixed
+- **Documentation, Runbooks & Contributor CI Parity**:
+  - Fixed `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` scope and version cutoff across `README.md`, `SECURITY.md`, `.env.example`, `backend/.env.example`, and `CHANGELOG.md` so it accurately documents opting into **both** pre-`v2.10.0` legacy pipe-delimited formats (`v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts and pre-`v2.7` `v2.6.0–v2.6.3` 9-field pipe-delimited `dropbox-receipt-v1:` receipts).
+  - Synced `README.md`, `SECURITY.md`, and `docs/sso-oidc-passkeys.md` with complete `v2.12.0` passwordless SSO Web UI/API flows, `POST /api/auth/2fa/disable` payload handling, live Janitor / test-notification hardening, Burn-After-Read `deadlineTimer` fencing & pre-byte-1 DB fail-closed behavior, and `frame-src 'self'` SPA CSP.
+  - Updated `docs/backup-and-restore.md` fresh-host AIO restore instructions to guard volume creation with `docker volume inspect` and apply Compose metadata labels (`com.docker.compose.project=0x40-cloud`, `com.docker.compose.volume=0x40_data`) so Compose v2 adopts the restored volume cleanly without warnings.
+  - Tightened `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` with `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` backend cross-builds, `CGO_ENABLED=0` + cross-platform `go vet ./...` for `cli/` and `management/`, `./internal/webdav` `TestWebDAV_RedisLockHoldHeartbeatRenewal` in the local Redis integration suite, and accurate 13-point `.github/workflows/release.yml` version-sync scope (Go binaries/WASM/crypto manifest metadata, frontend `package.json`/WASM assets, `install.sh`, `.env.example`, `management/Dockerfile`, and `docker-compose*.yml`).
+  - Bumped release/image tags and issue template defaults to `v2.12.0`.
+
+---
+
 ## [2.11.0] - 2026-12-14
 
 Complete step-up re-authentication across 2FA setup, Passkey revocation, and admin/crypto-admin control-plane actions with passwordless OIDC/ForwardAuth 10-minute fresh SSO support, strict pre-expiry Redis lease fencing, IPv6 `/64` rate-limit aggregation across API/WebDAV/OpenGraph limiters, `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` runtime opt-in for legacy pipe-delimited receipts, Compose PostgreSQL pool forwarding, cross-platform CLI/management CI builds, 13-point release version sync, and runbook/contributor fixes.
 
 > **Upgrading / Breaking Notes**
 > - **Expanded step-up re-authentication (User & Admin/Crypto-Admin)**: `POST /api/auth/2fa/setup`, `POST /api/auth/passkeys/:id/revoke` (and JSON-body `DELETE /api/auth/passkeys/:id` — plaintext password headers are not accepted), and high-privilege admin/crypto-admin routes (`PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings`) now require step-up re-authentication alongside `POST /api/auth/2fa/disable`, `POST /api/auth/change-password`, `POST /api/auth/passkeys/register/begin`, and `POST /api/auth/tokens`. Local-password accounts (`has_local_password=true`) supply `current_password` (+ live TOTP/backup code when 2FA is enabled); passwordless OIDC/ForwardAuth accounts (`has_local_password=false`) satisfy step-up with a fresh SSO sign-in within the last 10 minutes (+ live TOTP/backup code when 2FA is enabled).
-> - **Legacy Drop-Box `v1` receipt opt-in (`DROPBOX_ALLOW_LEGACY_V1_RECEIPTS`)**: Disabled by default (`false`). Set `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true` only if you need to authenticate actual legacy pre-`v2.8` pipe-delimited `dropbox-receipt-v1` HMAC receipts.
+> - **Legacy Drop-Box pipe-delimited receipt opt-in (`DROPBOX_ALLOW_LEGACY_V1_RECEIPTS`)**: Disabled by default (`false`). Set `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true` only if you need to authenticate legacy pipe-delimited receipts issued before `v2.10.0` (both `v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts and pre-`v2.7` `v2.6.0–v2.6.3` 9-field pipe-delimited `dropbox-receipt-v1:` receipts).
 > - **PostgreSQL pool forwarding (`docker-compose.yml`)**: `DB_MAX_OPEN_CONNS` (default `25`) and `DB_MAX_IDLE_CONNS` (default `10`) are now forwarded from `.env` to `backend`.
 
 ### Security
@@ -28,8 +60,8 @@ Complete step-up re-authentication across 2FA setup, Passkey revocation, and adm
   - Enforced strict pre-expiry Redis lease fencing across Burn-After-Read, Janitor, upload completion, and manifest sync to cancel work before lease expiry or upon fencing loss.
 - **Unified IPv6 `/64` Rate-Limit Aggregation (`backend/`)**:
   - Applied IPv6 `/64` prefix aggregation consistently across API/auth, WebDAV auth, and OpenGraph crawler rate limiters.
-- **Legacy Drop-Box `v1` Receipt Verification (`backend/`, `docker-compose*.yml`)**:
-  - Added runtime opt-in `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` (default `false`); when explicitly set to `true`, authenticates actual legacy pre-`v2.8` pipe-delimited `dropbox-receipt-v1` HMAC receipts alongside canonical JSON `dropbox-receipt-v2` verification.
+- **Legacy Drop-Box Pipe-Delimited Receipt Verification (`backend/`, `docker-compose*.yml`)**:
+  - Added runtime opt-in `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` (default `false`); when explicitly set to `true`, authenticates both legacy pipe-delimited formats issued before `v2.10.0` (`v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts and pre-`v2.7` `v2.6.0–v2.6.3` 9-field pipe-delimited `dropbox-receipt-v1:` receipts) alongside canonical JSON `dropbox-receipt-v2` verification.
 
 ### Changed & Fixed
 - **Compose Pool Forwarding & CI/Release Parity (`docker-compose.yml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
@@ -51,7 +83,7 @@ Step-up re-authentication across Passkeys and PAT creation, IPv6 `/64` rate-limi
 
 > **Upgrading / Breaking Notes**
 > - **Step-up re-authentication on Passkeys & PAT creation**: `POST /api/auth/passkeys/register/begin`, `DELETE /api/auth/passkeys/:id`, and `POST /api/auth/tokens` now require current password + live TOTP/backup code (when 2FA is enabled) under `authLimiter` and share the unified `twoFAUserScope` per-user lockout alongside password change and 2FA disable.
-> - **Drop-Box legacy `v1` receipt fallback disabled by default**: Active receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`); verification fallback to legacy pre-`v2.8` `dropbox-receipt-v1` receipts is now opt-in and disabled by default.
+> - **Drop-Box legacy pipe-delimited receipt fallback disabled by default**: Active receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`); verification fallback for pre-`v2.10.0` pipe-delimited formats (both `v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` and pre-`v2.7` `v2.6.0–v2.6.3` 9-field pipe-delimited `dropbox-receipt-v1:` receipts) is now opt-in and disabled by default.
 > - **Redis `noeviction` policy (`REDIS_MAXMEMORY=256mb`)**: Multi-container Redis 7 runs with `maxmemory-policy noeviction` so live locks, TOTP replay guards, and lockout counters are never evicted under memory pressure.
 > - **Runtime `system_settings` precedence**: `/setup` persists `disable_registration` and `default_storage_limit` into `system_settings`; `max_upload_size`, `trash_retention_days`, and `max_versions_per_file` override `.env` once saved in **Admin → Overview & Users → Cloud Settings**.
 
@@ -503,7 +535,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.11.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.12.0...HEAD
+[2.12.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.8.0...v2.9.0

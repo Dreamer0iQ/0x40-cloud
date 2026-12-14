@@ -189,7 +189,7 @@ export default function AdminAuditTab({ onCopy }: AdminAuditTabProps) {
                                 ? styles.auditVerifyValid
                                 : styles.auditVerifyInvalid
                         }
-                        role="status"
+                        role={auditVerify.valid ? 'status' : 'alert'}
                     >
                         <div className={styles.auditVerifyLeft}>
                             <span

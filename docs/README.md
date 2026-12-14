@@ -1,6 +1,6 @@
 # 0x40 Cloud Documentation
 
-Operational runbooks, architecture policies, resource sizing, troubleshooting FAQ, and CLI reference for **0x40 Cloud** (`v2.11.0`).
+Operational runbooks, architecture policies, resource sizing, troubleshooting FAQ, and CLI reference for **0x40 Cloud** (`v2.12.0`).
 
 ---
 

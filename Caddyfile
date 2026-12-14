@@ -62,7 +62,7 @@
 	# 'wasm-unsafe-eval' enables the in-browser 0x40-crypto.wasm (X25519 + ML-KEM-768) E2EE engine without unsafe-eval or unsafe-inline scripts.
 	# Request identity from upstream Nginx so Caddy negotiates zstd/gzip once at the edge without double/redundant compression.
 	handle {
-		header >Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		header >Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 		encode zstd gzip
 		reverse_proxy frontend:8080 {
 			header_up Accept-Encoding identity

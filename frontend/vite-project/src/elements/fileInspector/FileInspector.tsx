@@ -235,7 +235,12 @@ export function FileInspector({
   useEffect(() => {
     if (!file || hasActiveModal || localDecryptOpen || isMobileModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) {
+        return;
+      }
       if (e.key === 'Escape') {
+        e.preventDefault();
         onClose();
       }
     };

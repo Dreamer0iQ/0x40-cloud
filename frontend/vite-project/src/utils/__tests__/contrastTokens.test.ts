@@ -200,5 +200,26 @@ describe('WCAG 2.1 AA design token contrast (src/index.css)', () => {
 
     // Starred icon (#C28A10) on light surface meets >= 3.0:1 non-text AA
     expect(contrastRatio('#C28A10', lightTokens['--bg-primary'])).toBeGreaterThanOrEqual(3.0);
+
+    // Light toast warning icon (#B45309) meets >= 4.5:1 on light toast background (--bg-secondary #F7F7F8)
+    const toastScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../elements/toast/toast.module.scss'),
+      'utf8'
+    );
+    expect(toastScss).toContain('#B45309');
+    expect(contrastRatio('#B45309', lightTokens['--bg-secondary'])).toBeGreaterThanOrEqual(4.5);
+
+    // All custom toggle switches expose a high-contrast :focus-visible outline
+    const setupScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../pages/setup/setup.module.scss'),
+      'utf8'
+    );
+    const adminScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../pages/admin/admin.module.scss'),
+      'utf8'
+    );
+    for (const scss of [shareModalScss, setupScss, adminScss]) {
+      expect(scss).toMatch(/\.toggleInput:focus-visible\s*\+\s*\.toggleTrack\s*\{[\s\S]*?outline:\s*2px solid var\(--accent-primary\);/);
+    }
   });
 });

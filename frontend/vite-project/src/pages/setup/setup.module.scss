@@ -305,6 +305,11 @@
     }
 }
 
+.toggleInput:focus-visible + .toggleTrack {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+}
+
 .submitBtn {
     width: 100%;
     height: 38px;

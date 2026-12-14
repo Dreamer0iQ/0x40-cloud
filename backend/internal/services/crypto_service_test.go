@@ -1040,8 +1040,8 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	if err := json.Unmarshal(rawManifest, &parsed); err != nil {
 		t.Fatalf("Unmarshal(RescueManifest): %v", err)
 	}
-	if parsed.InstanceVersion != "2.11.0" {
-		t.Fatalf("manifest InstanceVersion = %q, want 2.11.0", parsed.InstanceVersion)
+	if parsed.InstanceVersion != "2.12.0" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.12.0", parsed.InstanceVersion)
 	}
 	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
 		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)

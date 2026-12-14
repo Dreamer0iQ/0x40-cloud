@@ -377,4 +377,95 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
         });
         expect(onSettingsUpdated).toHaveBeenCalled();
     });
+
+    it('AdminCryptoTab runs Dry Run janitor immediately without step-up, requires StepUpModal for live Run Janitor, and shows insecure-context alert when window.isSecureContext is false', async () => {
+        const user = userEvent.setup();
+        const status = makeCryptoStatus();
+        const onStatsRefresh = vi.fn();
+
+        vi.spyOn(adminService, 'getCryptoStatus').mockResolvedValue(status);
+        const janitorSpy = vi
+            .spyOn(adminService, 'runJanitor')
+            .mockResolvedValueOnce({
+                dry_run: true,
+                trashed_purged: 0,
+                orphans_found: 2,
+                orphans_deleted: 0,
+                bytes_reclaimed: 0,
+                expired_shares_deleted: 1,
+                expired_tokens_deleted: 0,
+                expired_sessions_deleted: 0,
+                duration_ms: 14,
+                ran_at: '2026-12-14T19:00:00Z',
+            })
+            .mockResolvedValueOnce({
+                dry_run: false,
+                trashed_purged: 1,
+                orphans_found: 2,
+                orphans_deleted: 2,
+                bytes_reclaimed: 4096,
+                expired_shares_deleted: 1,
+                expired_tokens_deleted: 0,
+                expired_sessions_deleted: 0,
+                duration_ms: 21,
+                ran_at: '2026-12-14T19:01:00Z',
+            });
+
+        const originalSecureContext = window.isSecureContext;
+        Object.defineProperty(window, 'isSecureContext', {
+            value: false,
+            configurable: true,
+        });
+
+        try {
+            const { container } = render(
+                <main>
+                    <AdminCryptoTab
+                        onCopy={vi.fn().mockResolvedValue(undefined)}
+                        onStatsRefresh={onStatsRefresh}
+                    />
+                </main>
+            );
+
+            // Insecure HTTP context alert is surfaced inside PQ Disaster Recovery
+            const alert = await screen.findByRole('alert');
+            expect(alert).toHaveTextContent(/Insecure HTTP connection detected/i);
+            expect(alert).toHaveTextContent(/0x40 keygen/i);
+
+            // Dry Run executes immediately with no step-up modal
+            await user.click(screen.getByRole('button', { name: 'Dry Run' }));
+            await waitFor(() => {
+                expect(janitorSpy).toHaveBeenCalledWith(true);
+            });
+            expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+            expect(onStatsRefresh).not.toHaveBeenCalled();
+
+            // Live Run Janitor opens StepUpModal and passes credentials on confirm
+            await user.click(screen.getByRole('button', { name: 'Run Janitor' }));
+            expect(janitorSpy).toHaveBeenCalledTimes(1);
+
+            const stepUpDialog = await screen.findByRole('dialog', { name: 'Run Storage Janitor' });
+            expect(stepUpDialog).toBeInTheDocument();
+            await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+            await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '654321');
+
+            const runButtons = screen.getAllByRole('button', { name: 'Run Janitor' });
+            await user.click(runButtons[runButtons.length - 1]);
+
+            await waitFor(() => {
+                expect(janitorSpy).toHaveBeenLastCalledWith(false, {
+                    current_password: 'AdminPass!2026',
+                    totp_code: '654321',
+                });
+            });
+            expect(onStatsRefresh).toHaveBeenCalledTimes(1);
+
+            await expectNoAxeViolations(container);
+        } finally {
+            Object.defineProperty(window, 'isSecureContext', {
+                value: originalSecureContext,
+                configurable: true,
+            });
+        }
+    });
 });

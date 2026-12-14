@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -698,6 +699,201 @@ func TestRedisIntegration_ShareBurnLeaseFencingAndFailClosed(t *testing.T) {
 	}
 	releaseDrop()
 }
+
+type writeCountingWriter struct {
+	calls int
+	buf   bytes.Buffer
+}
+
+func (w *writeCountingWriter) Write(p []byte) (int, error) {
+	w.calls++
+	return w.buf.Write(p)
+}
+
+func TestShareService_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("consume_slot_db_error_writes_zero_bytes", func(t *testing.T) {
+		db, _, fileSvc, shareSvc, user := setupTestShareEnv(t, "share-burn-failclosed-1")
+		shareSvc.SetDB(db)
+
+		secret := []byte("top-secret-service-burn-payload-must-not-be-written")
+		uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeMultipartFileHeader(t, "secret.txt", secret))
+		if err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+		burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateShare: %v", err)
+		}
+
+		if err := db.Callback().Update().Before("gorm:update").Register("test:fail_svc_slot_update", func(tx *gorm.DB) {
+			if tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure in ConsumeDownloadSlot"))
+			}
+		}); err != nil {
+			t.Fatalf("register update callback: %v", err)
+		}
+
+		dst := &writeCountingWriter{}
+		err = shareSvc.StreamPublicShare(ctx, burnShare.Token, nil, true, nil, true, dst)
+		if !errors.Is(err, ErrShareBurnUnavailable) {
+			t.Fatalf("StreamPublicShare = %v, want ErrShareBurnUnavailable", err)
+		}
+		if dst.calls != 0 || dst.buf.Len() != 0 {
+			t.Fatalf("Security P1-1 violation: dst received calls=%d bytes=%d despite ConsumeDownloadSlot DB failure", dst.calls, dst.buf.Len())
+		}
+	})
+
+	t.Run("burn_delete_db_error_writes_zero_bytes", func(t *testing.T) {
+		db, _, fileSvc, shareSvc, user := setupTestShareEnv(t, "share-burn-failclosed-2")
+		shareSvc.SetDB(db)
+
+		secret := []byte("top-secret-service-burn-delete-payload-must-not-leak")
+		uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeMultipartFileHeader(t, "secret2.txt", secret))
+		if err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+		burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateShare: %v", err)
+		}
+
+		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_svc_burn_delete", func(tx *gorm.DB) {
+			if tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure in BurnIfRequired"))
+			}
+		}); err != nil {
+			t.Fatalf("register delete callback: %v", err)
+		}
+
+		dst := &writeCountingWriter{}
+		err = shareSvc.StreamPublicShare(ctx, burnShare.Token, nil, true, nil, true, dst)
+		if !errors.Is(err, ErrShareBurnUnavailable) {
+			t.Fatalf("StreamPublicShare = %v, want ErrShareBurnUnavailable", err)
+		}
+		if dst.calls != 0 || dst.buf.Len() != 0 {
+			t.Fatalf("Security P1-1 violation: dst received calls=%d bytes=%d despite BurnIfRequired DB failure", dst.calls, dst.buf.Len())
+		}
+	})
+}
+
+type burnLeaseRenewTestHook struct {
+	failRenew       atomic.Bool
+	hangRenew       atomic.Bool
+	observedTimeout atomic.Int64
+}
+
+func (h *burnLeaseRenewTestHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *burnLeaseRenewTestHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		name := strings.ToLower(cmd.Name())
+		if name == "evalsha" || name == "eval" {
+			args := cmd.Args()
+			if len(args) >= 2 {
+				arg1, _ := args[1].(string)
+				if arg1 == burnDownloadLeaseRenewScript.Hash() || strings.Contains(arg1, "PEXPIRE") {
+					if dl, ok := ctx.Deadline(); ok {
+						h.observedTimeout.Store(int64(time.Until(dl)))
+					}
+					if h.hangRenew.Load() {
+						<-ctx.Done()
+						cmd.SetErr(ctx.Err())
+						return ctx.Err()
+					}
+					if h.failRenew.Load() {
+						err := errors.New("simulated redis burn lease renewal failure")
+						cmd.SetErr(err)
+						return err
+					}
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *burnLeaseRenewTestHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		return next(ctx, cmds)
+	}
+}
+
+func TestShareService_BurnLeasePreExpiryCancellationOnRenewalHangOrError(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		leaseTTL  time.Duration
+		hangRenew bool
+		maxObs    time.Duration
+	}{
+		{name: "renewal_error_pre_expiry", leaseTTL: 360 * time.Millisecond, hangRenew: false},
+		{name: "hanging_renewal_rpc_clamped", leaseTTL: 360 * time.Millisecond, hangRenew: true, maxObs: 360 * time.Millisecond},
+		// Short TTL where remaining budget < 50ms: verifies removal of the old 50ms callTimeout overshoot bug.
+		{name: "short_ttl_no_50ms_overshoot", leaseTTL: 48 * time.Millisecond, hangRenew: true, maxObs: 45 * time.Millisecond},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+
+			hook := &burnLeaseRenewTestHook{}
+			rdb.AddHook(hook)
+			if tc.hangRenew {
+				hook.hangRenew.Store(true)
+			} else {
+				hook.failRenew.Store(true)
+			}
+
+			svc := newShareServiceWithStores(nil, nil, nil, "burn-lease-fencing-secret")
+			svc.SetRedisClient(rdb)
+			svc.SetBurnDownloadLeaseTTL(tc.leaseTTL)
+
+			start := time.Now()
+			leaseCtx, release, err := svc.AcquireBurnDownloadLeaseWithContext(ctx, "tok-"+tc.name)
+			if err != nil {
+				t.Fatalf("AcquireBurnDownloadLeaseWithContext: %v", err)
+			}
+			defer release()
+
+			select {
+			case <-leaseCtx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("leaseCtx did not cancel before leaseTTL (%v)", tc.leaseTTL)
+			}
+			elapsed := time.Since(start)
+			if elapsed >= tc.leaseTTL {
+				t.Fatalf("expected strict pre-expiry cancellation (< %v), got %v", tc.leaseTTL, elapsed)
+			}
+			cause := context.Cause(leaseCtx)
+			if !errors.Is(cause, ErrBurnLeaseLost) || !errors.Is(cause, ErrShareBurnUnavailable) {
+				t.Fatalf("context.Cause(leaseCtx) = %v, want ErrBurnLeaseLost (wrapping ErrShareBurnUnavailable)", cause)
+			}
+			if !errors.Is(leaseCtx.Err(), context.Canceled) {
+				t.Fatalf("leaseCtx.Err() = %v, want context.Canceled", leaseCtx.Err())
+			}
+			if tc.hangRenew {
+				obs := time.Duration(hook.observedTimeout.Load())
+				if obs <= 0 || obs >= tc.maxObs {
+					t.Fatalf("expected renewal RPC callTimeout strictly within (0, %v), got %v", tc.maxObs, obs)
+				}
+			}
+		})
+	}
+}
+
 
 
 

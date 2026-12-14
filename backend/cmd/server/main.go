@@ -535,7 +535,7 @@ func main() {
 				admin.POST("/users/:id/delete", authLimiter, adminHandler.DeleteUser)
 				admin.GET("/settings", adminHandler.GetSettings)
 				admin.PATCH("/settings", authLimiter, adminHandler.UpdateSettings)
-				admin.POST("/notifications/test", adminHandler.SendTestNotification)
+				admin.POST("/notifications/test", authLimiter, adminHandler.SendTestNotification)
 
 				// Tamper-evident hash-chained Audit Log
 				admin.GET("/audit", auditHandler.ListAdminAudit)
@@ -546,7 +546,7 @@ func main() {
 				admin.POST("/crypto/rotate-kek", authLimiter, cryptoAdminHandler.RotateKEK)
 				admin.PUT("/crypto/pq-recovery/public-key", authLimiter, cryptoAdminHandler.SetPQRecoveryPublicKey)
 				admin.POST("/crypto/manifest/sync", authLimiter, cryptoAdminHandler.SyncManifest)
-				admin.POST("/maintenance/janitor", cryptoAdminHandler.RunJanitor)
+				admin.POST("/maintenance/janitor", authLimiter, cryptoAdminHandler.RunJanitor)
 			}
 		}
 	}

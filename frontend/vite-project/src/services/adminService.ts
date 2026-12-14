@@ -113,9 +113,10 @@ export const adminService = {
         return response.data;
     },
 
-    runJanitor: async (dryRun: boolean): Promise<JanitorReport> => {
+    runJanitor: async (dryRun: boolean, stepUp?: StepUpCredentials): Promise<JanitorReport> => {
         const response = await api.post<JanitorReport>('/admin/maintenance/janitor', {
             dry_run: dryRun,
+            ...buildStepUpBody(stepUp),
         });
         return response.data;
     },

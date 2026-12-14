@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 )
@@ -474,3 +475,122 @@ func TestLocalBackend_ShortWriteRejectionAndGetRangeCancellation(t *testing.T) {
 		t.Fatalf("expected context.Canceled after ctx cancel, got %v", err)
 	}
 }
+
+func TestLocalBackend_SweepStaleTempFiles(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	b, err := NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer b.Close()
+
+	// Seed legitimate objects in users/, thumbs/, and reserved _0x40/.
+	for k, v := range map[string]string{
+		"users/1/real.enc":   "user-object",
+		"thumbs/1/real.jpg":  "thumb-object",
+		"_0x40/manifest.enc": "manifest-object",
+	} {
+		if err := b.Put(ctx, k, bytes.NewReader([]byte(v)), int64(len(v))); err != nil {
+			t.Fatalf("Put(%s): %v", k, err)
+		}
+	}
+
+	staleUserTmp := filepath.Join(baseDir, "users", "1", ".tmp-stale-user")
+	staleThumbTmp := filepath.Join(baseDir, "thumbs", "1", ".tmp-stale-thumb")
+	freshUserTmp := filepath.Join(baseDir, "users", "1", ".tmp-fresh-user")
+	reservedTmp := filepath.Join(baseDir, "_0x40", ".tmp-reserved")
+	rootTmp := filepath.Join(baseDir, ".tmp-root")
+	tmpDir := filepath.Join(baseDir, "users", "1", ".tmp-dir")
+
+	outsideDir := t.TempDir()
+	outsideTarget := filepath.Join(outsideDir, "secret.txt")
+	outsideDirTmp := filepath.Join(outsideDir, ".tmp-outside-victim")
+	symlinkFile := filepath.Join(baseDir, "users", "1", ".tmp-symlink")
+	symlinkDir := filepath.Join(baseDir, "users", "1", "symdir")
+
+	for p, data := range map[string][]byte{
+		staleUserTmp:  bytes.Repeat([]byte("A"), 1500),
+		staleThumbTmp: bytes.Repeat([]byte("B"), 700),
+		freshUserTmp:  bytes.Repeat([]byte("C"), 400),
+		reservedTmp:   []byte("reserved"),
+		rootTmp:       []byte("root"),
+		outsideTarget: []byte("outside-secret"),
+		outsideDirTmp: []byte("outside-tmp"),
+	} {
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	if err := os.Mkdir(tmpDir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", tmpDir, err)
+	}
+	if err := os.Symlink(outsideTarget, symlinkFile); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	if err := os.Symlink(outsideDir, symlinkDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+
+	oldMod := time.Now().Add(-30 * time.Hour)
+	freshMod := time.Now().Add(-1 * time.Hour)
+	for _, p := range []string{staleUserTmp, staleThumbTmp, reservedTmp, rootTmp, outsideDirTmp} {
+		_ = os.Chtimes(p, oldMod, oldMod)
+	}
+	_ = os.Chtimes(freshUserTmp, freshMod, freshMod)
+
+	// 1. Periodic sweep (maxAge = 24h) removes ONLY stale .tmp-* regular files in users/ and thumbs/.
+	count, bytesReclaimed, err := b.SweepStaleTempFiles(ctx, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("SweepStaleTempFiles(24h): %v", err)
+	}
+	if count != 2 || bytesReclaimed != 2200 {
+		t.Fatalf("SweepStaleTempFiles(24h) = (%d, %d), want (2, 2200)", count, bytesReclaimed)
+	}
+	for _, gone := range []string{staleUserTmp, staleThumbTmp} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{
+		freshUserTmp,
+		reservedTmp,
+		rootTmp,
+		tmpDir,
+		outsideTarget,
+		outsideDirTmp,
+		filepath.Join(baseDir, "users", "1", "real.enc"),
+		filepath.Join(baseDir, "thumbs", "1", "real.jpg"),
+		filepath.Join(baseDir, "_0x40", "manifest.enc"),
+	} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to be preserved, stat err=%v", kept, err)
+		}
+	}
+	if _, err := os.Lstat(symlinkFile); err != nil {
+		t.Fatalf("expected symlink file skipped, lstat err=%v", err)
+	}
+	if _, err := os.Lstat(symlinkDir); err != nil {
+		t.Fatalf("expected symlink dir skipped, lstat err=%v", err)
+	}
+
+	// 2. Startup crash-recovery sweep (maxAge = 0) removes remaining fresh .tmp-* under users/.
+	count2, bytes2, err := b.SweepStaleTempFiles(ctx, 0)
+	if err != nil {
+		t.Fatalf("SweepStaleTempFiles(0): %v", err)
+	}
+	if count2 != 1 || bytes2 != 400 {
+		t.Fatalf("SweepStaleTempFiles(0) = (%d, %d), want (1, 400)", count2, bytes2)
+	}
+	if _, err := os.Stat(freshUserTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected freshUserTmp removed on maxAge=0 sweep, stat err=%v", err)
+	}
+
+	// 3. Canceled context returns context.Canceled cleanly.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := b.SweepStaleTempFiles(canceled, 24*time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SweepStaleTempFiles(canceled) = %v, want context.Canceled", err)
+	}
+}
+

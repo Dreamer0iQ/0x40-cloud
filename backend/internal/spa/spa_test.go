@@ -93,6 +93,9 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
 		t.Fatalf("expected object-src 'none' and frame-ancestors 'none' in CSP, got %q", csp)
 	}
+	if !strings.Contains(csp, "frame-src 'self';") || strings.Contains(csp, "frame-src 'self' blob:") {
+		t.Fatalf("expected tightened frame-src 'self' without blob: in CSP, got %q", csp)
+	}
 
 	// 4. Unknown /api/*, /dav/*, /readyz, /metrics return 404 JSON (never index.html).
 	for _, reserved := range []string{"/api/does-not-exist", "/dav/missing", "/readyz", "/metrics"} {

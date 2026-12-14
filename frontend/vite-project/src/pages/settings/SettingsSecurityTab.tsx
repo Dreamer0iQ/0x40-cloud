@@ -142,10 +142,13 @@ export default function SettingsSecurityTab({
 
     const handleDisable2FA = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!disablePassword || !disableCode.trim()) return;
+        if ((hasLocalPassword && !disablePassword) || !disableCode.trim()) return;
         try {
             setTwoFaLoading(true);
-            await authService.disable2FA(disablePassword, disableCode.trim());
+            await authService.disable2FA(
+                hasLocalPassword ? disablePassword : undefined,
+                disableCode.trim()
+            );
             setDisablePassword('');
             setDisableCode('');
             setBackupCodes(null);
@@ -167,7 +170,7 @@ export default function SettingsSecurityTab({
             addToast('Passkeys require a WebAuthn-capable browser over HTTPS or localhost', 'warning');
             return;
         }
-        if (!passkeyRegPassword) {
+        if (hasLocalPassword && !passkeyRegPassword) {
             addToast('Enter your current password to register a passkey', 'error');
             return;
         }
@@ -178,7 +181,7 @@ export default function SettingsSecurityTab({
         try {
             setAddingPasskey(true);
             await authService.registerPasskey(passkeyName.trim() || 'Passkey', {
-                current_password: passkeyRegPassword,
+                ...(hasLocalPassword ? { current_password: passkeyRegPassword } : {}),
                 ...(user.totp_enabled ? { totp_code: passkeyRegTotp.trim() } : {}),
             });
             setPasskeyName('');
@@ -208,7 +211,7 @@ export default function SettingsSecurityTab({
     const handleConfirmDeletePasskey = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!revokeTarget) return;
-        if (!revokePassword) {
+        if (hasLocalPassword && !revokePassword) {
             addToast('Enter your current password to revoke this passkey', 'error');
             return;
         }
@@ -221,7 +224,7 @@ export default function SettingsSecurityTab({
         try {
             setRevokingPasskeyId(targetId);
             await authService.deletePasskey(targetId, {
-                current_password: revokePassword,
+                ...(hasLocalPassword ? { current_password: revokePassword } : {}),
                 ...(user.totp_enabled ? { totp_code: revokeTotp.trim() } : {}),
             });
             setPasskeys((prev) => prev.filter((item) => item.id !== targetId));
@@ -331,6 +334,7 @@ export default function SettingsSecurityTab({
                                             bgColor="#FFFFFF"
                                             fgColor="#0A0A0A"
                                             level="M"
+                                            title="QR code for two-factor authentication setup"
                                         />
                                     </div>
                                     <span className={styles.qrLabel}>Scan with your authenticator app</span>
@@ -401,26 +405,35 @@ export default function SettingsSecurityTab({
                         <div>
                             <h2 className={styles.cardTitle}>Disable Two-Factor Authentication</h2>
                             <p className={styles.cardDesc}>
-                                To turn off 2FA, confirm your account password and enter a current 6-digit authenticator code (or a backup code).
+                                {hasLocalPassword
+                                    ? 'To turn off 2FA, confirm your account password and enter a current 6-digit authenticator code (or a backup code).'
+                                    : 'To turn off 2FA, enter a current 6-digit authenticator code (or a backup code).'}
                             </p>
                         </div>
                     </div>
 
                     <form onSubmit={handleDisable2FA}>
                         <div className={styles.cardBody}>
-                            <div className={styles.twoCol}>
-                                <div className={styles.field}>
-                                    <label htmlFor="disable-pw">Account Password</label>
-                                    <input
-                                        id="disable-pw"
-                                        type="password"
-                                        autoComplete="current-password"
-                                        value={disablePassword}
-                                        onChange={(e) => setDisablePassword(e.target.value)}
-                                        placeholder="••••••••"
-                                        required
-                                    />
+                            {!hasLocalPassword && (
+                                <div className={styles.infoNote} role="note">
+                                    Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to disable 2FA.
                                 </div>
+                            )}
+                            <div className={hasLocalPassword ? styles.twoCol : undefined}>
+                                {hasLocalPassword && (
+                                    <div className={styles.field}>
+                                        <label htmlFor="disable-pw">Account Password</label>
+                                        <input
+                                            id="disable-pw"
+                                            type="password"
+                                            autoComplete="current-password"
+                                            value={disablePassword}
+                                            onChange={(e) => setDisablePassword(e.target.value)}
+                                            placeholder="••••••••"
+                                            required
+                                        />
+                                    </div>
+                                )}
                                 <div className={styles.field}>
                                     <label htmlFor="disable-code">TOTP or Backup Code</label>
                                     <input
@@ -452,7 +465,9 @@ export default function SettingsSecurityTab({
                             <span className={styles.countTag}>{passkeys.length}</span>
                         </div>
                         <p className={styles.cardDesc}>
-                            Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key. Confirm your password{user.totp_enabled ? ' and 2FA code' : ''} before enrolling or revoking a passkey.
+                            {hasLocalPassword
+                                ? `Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key. Confirm your password${user.totp_enabled ? ' and 2FA code' : ''} before enrolling or revoking a passkey.`
+                                : `Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key. A recent SSO sign-in${user.totp_enabled ? ' and your 2FA code are' : ' is'} required before enrolling or revoking a passkey.`}
                         </p>
                     </div>
                 </div>
@@ -477,38 +492,48 @@ export default function SettingsSecurityTab({
                                 />
                             </div>
 
-                            <div className={user.totp_enabled ? styles.twoCol : undefined}>
-                                <div className={styles.field}>
-                                    <label htmlFor="passkey-reg-password">Current Password</label>
-                                    <input
-                                        id="passkey-reg-password"
-                                        type="password"
-                                        autoComplete="current-password"
-                                        placeholder="••••••••"
-                                        value={passkeyRegPassword}
-                                        onChange={(e) => setPasskeyRegPassword(e.target.value)}
-                                        disabled={addingPasskey}
-                                        required
-                                    />
+                            {!hasLocalPassword && (
+                                <div className={styles.infoNote} role="note">
+                                    Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to enroll a passkey.
                                 </div>
+                            )}
 
-                                {user.totp_enabled && (
-                                    <div className={styles.field}>
-                                        <label htmlFor="passkey-reg-totp">2FA Authenticator or Backup Code</label>
-                                        <input
-                                            id="passkey-reg-totp"
-                                            type="text"
-                                            inputMode="text"
-                                            autoComplete="one-time-code"
-                                            placeholder="6-digit code or backup code"
-                                            value={passkeyRegTotp}
-                                            onChange={(e) => setPasskeyRegTotp(e.target.value)}
-                                            disabled={addingPasskey}
-                                            required
-                                        />
-                                    </div>
-                                )}
-                            </div>
+                            {(hasLocalPassword || user.totp_enabled) && (
+                                <div className={hasLocalPassword && user.totp_enabled ? styles.twoCol : undefined}>
+                                    {hasLocalPassword && (
+                                        <div className={styles.field}>
+                                            <label htmlFor="passkey-reg-password">Current Password</label>
+                                            <input
+                                                id="passkey-reg-password"
+                                                type="password"
+                                                autoComplete="current-password"
+                                                placeholder="••••••••"
+                                                value={passkeyRegPassword}
+                                                onChange={(e) => setPasskeyRegPassword(e.target.value)}
+                                                disabled={addingPasskey}
+                                                required
+                                            />
+                                        </div>
+                                    )}
+
+                                    {user.totp_enabled && (
+                                        <div className={styles.field}>
+                                            <label htmlFor="passkey-reg-totp">2FA Authenticator or Backup Code</label>
+                                            <input
+                                                id="passkey-reg-totp"
+                                                type="text"
+                                                inputMode="text"
+                                                autoComplete="one-time-code"
+                                                placeholder="6-digit code or backup code"
+                                                value={passkeyRegTotp}
+                                                onChange={(e) => setPasskeyRegTotp(e.target.value)}
+                                                disabled={addingPasskey}
+                                                required
+                                            />
+                                        </div>
+                                    )}
+                                </div>
+                            )}
 
                             <div className={styles.formActions}>
                                 <button
@@ -673,24 +698,32 @@ export default function SettingsSecurityTab({
                         <div className={styles.modalHeader}>
                             <h3 id={revokeTitleId}>Revoke Passkey</h3>
                             <p id={revokeDescId}>
-                                Confirm your current password{user.totp_enabled ? ' and 2FA code' : ''} to remove &ldquo;{revokeTarget.name || 'Passkey'}&rdquo;. You will no longer be able to sign in with this authenticator.
+                                {hasLocalPassword
+                                    ? `Confirm your current password${user.totp_enabled ? ' and 2FA code' : ''} to remove “${revokeTarget.name || 'Passkey'}”. You will no longer be able to sign in with this authenticator.`
+                                    : `Confirm removal of “${revokeTarget.name || 'Passkey'}”${user.totp_enabled ? ' with your 2FA code' : ''}. You will no longer be able to sign in with this authenticator.`}
                             </p>
                         </div>
                         <form onSubmit={handleConfirmDeletePasskey}>
                             <div className={styles.modalBody}>
-                                <div className={styles.field}>
-                                    <label htmlFor="passkey-revoke-password">Current Password</label>
-                                    <input
-                                        id="passkey-revoke-password"
-                                        type="password"
-                                        autoComplete="current-password"
-                                        placeholder="••••••••"
-                                        value={revokePassword}
-                                        onChange={(e) => setRevokePassword(e.target.value)}
-                                        disabled={revokingPasskeyId !== null}
-                                        required
-                                    />
-                                </div>
+                                {hasLocalPassword ? (
+                                    <div className={styles.field}>
+                                        <label htmlFor="passkey-revoke-password">Current Password</label>
+                                        <input
+                                            id="passkey-revoke-password"
+                                            type="password"
+                                            autoComplete="current-password"
+                                            placeholder="••••••••"
+                                            value={revokePassword}
+                                            onChange={(e) => setRevokePassword(e.target.value)}
+                                            disabled={revokingPasskeyId !== null}
+                                            required
+                                        />
+                                    </div>
+                                ) : (
+                                    <div className={styles.infoNote} role="note">
+                                        Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to revoke a passkey.
+                                    </div>
+                                )}
 
                                 {user.totp_enabled && (
                                     <div className={styles.field}>

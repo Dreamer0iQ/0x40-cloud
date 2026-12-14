@@ -121,14 +121,14 @@ function PhotoTile({
                 ) : isVideo ? (
                     <div className={styles.videoFallback}>
                         <div className={styles.playCircle}>
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                 <polygon points="7 4 20 12 7 20 7 4" />
                             </svg>
                         </div>
                     </div>
                 ) : (
                     <div className={styles.tileFallback}>
-                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                             <circle cx="8.5" cy="8.5" r="1.5" />
                             <polyline points="21 15 16 10 5 21" />
@@ -140,7 +140,7 @@ function PhotoTile({
                 {isVideo && imgSrc && (
                     <div className={styles.videoPlayOverlay} aria-hidden="true">
                         <div className={styles.playCircle}>
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                 <polygon points="7 4 20 12 7 20 7 4" />
                             </svg>
                         </div>
@@ -165,7 +165,7 @@ function PhotoTile({
                 aria-pressed={selected}
             >
                 {selected && (
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <polyline points="20 6 9 17 4 12" />
                     </svg>
                 )}
@@ -188,6 +188,7 @@ function PhotoTile({
                     strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
+                    aria-hidden="true"
                 >
                     <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                 </svg>
@@ -338,7 +339,12 @@ export default function Images() {
     useEffect(() => {
         if (selectedIds.size === 0 || lightboxIndex !== null) return;
         const onKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
+            if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) {
+                return;
+            }
             if (e.key === 'Escape') {
+                e.preventDefault();
                 setSelectedIds(new Set());
             }
         };
@@ -774,7 +780,7 @@ export default function Images() {
                         onClick={() => void handleBatchStar()}
                         disabled={batchBusy}
                     >
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill={allSelectedStarred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill={allSelectedStarred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                         </svg>
                         <span>{allSelectedStarred ? 'Unstar' : 'Star'}</span>
@@ -785,7 +791,7 @@ export default function Images() {
                         onClick={() => void handleBatchDownload()}
                         disabled={batchBusy}
                     >
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                             <polyline points="7 10 12 15 17 10" />
                             <line x1="12" y1="15" x2="12" y2="3" />
@@ -798,7 +804,7 @@ export default function Images() {
                         onClick={() => void handleBatchDelete()}
                         disabled={batchBusy}
                     >
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <polyline points="3 6 5 6 21 6" />
                             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                         </svg>

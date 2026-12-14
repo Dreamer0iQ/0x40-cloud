@@ -76,9 +76,10 @@ export function FileListToolbar({
 
       <div className={styles.toolbarRight}>
         {viewMode === 'grid' && (
-          <div className={styles.gridSortGroup}>
+          <div className={styles.gridSortGroup} role="group" aria-label="Sort files">
             <button
               type="button"
+              aria-pressed={sortKey === 'name'}
               className={`${styles.toolbarQuietBtn} ${sortKey === 'name' ? styles.toolbarQuietActive : ''}`}
               onClick={() => onSortClick('name')}
             >
@@ -86,6 +87,7 @@ export function FileListToolbar({
             </button>
             <button
               type="button"
+              aria-pressed={sortKey === 'modified'}
               className={`${styles.toolbarQuietBtn} ${sortKey === 'modified' ? styles.toolbarQuietActive : ''}`}
               onClick={() => onSortClick('modified')}
             >
@@ -93,6 +95,7 @@ export function FileListToolbar({
             </button>
             <button
               type="button"
+              aria-pressed={sortKey === 'size'}
               className={`${styles.toolbarQuietBtn} ${sortKey === 'size' ? styles.toolbarQuietActive : ''}`}
               onClick={() => onSortClick('size')}
             >
@@ -115,7 +118,7 @@ export function FileListToolbar({
               <line x1="12" y1="8" x2="12.01" y2="8" />
             </svg>
             <span>Inspector</span>
-            <kbd className={styles.inlineKbd}>i</kbd>
+            <kbd className={styles.inlineKbd} aria-hidden="true">i</kbd>
           </button>
         )}
 

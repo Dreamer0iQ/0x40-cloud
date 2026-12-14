@@ -253,8 +253,7 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 
 	var req struct {
 		models.ChangePasswordRequest
-		RevokeAPITokens *bool  `json:"revoke_api_tokens"`
-		TOTPCode        string `json:"totp_code"`
+		RevokeAPITokens *bool `json:"revoke_api_tokens"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": getValidationError(err)})
@@ -271,13 +270,21 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		case errors.Is(err, services.Err2FARequired):
 			c.JSON(http.StatusForbidden, gin.H{"error": "2FA code is required to change password", "requires_2fa": true})
-		case errors.Is(err, services.ErrInvalid2FACode):
+		case errors.Is(err, services.ErrStepUpReauthRequired):
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "requires_reauth": true})
+		case errors.Is(err, services.ErrInvalid2FACode),
+			errors.Is(err, services.ErrInvalidPassword):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrInvalidPassword),
-			errors.Is(err, services.ErrPasswordTooLong):
+		case errors.Is(err, services.ErrAccountDeactivated):
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		case errors.Is(err, services.ErrPasswordTooLong):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrUserNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, context.DeadlineExceeded):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
+		case errors.Is(err, context.Canceled):
+			c.JSON(http.StatusRequestTimeout, gin.H{"error": "request canceled"})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to change password"})
 		}
@@ -433,6 +440,7 @@ func (h *AuthHandler) Disable2FA(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
+	sessionID, _ := getContextSessionID(c)
 
 	var req models.Disable2FARequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -440,19 +448,21 @@ func (h *AuthHandler) Disable2FA(c *gin.Context) {
 		return
 	}
 
-	if err := h.authService.Disable2FAWithContext(c.Request.Context(), userID, req.Password, req.Code); err != nil {
-		switch {
-		case errors.Is(err, services.ErrTooMany2FAAttempts):
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
-		case errors.Is(err, services.Err2FANotEnabled),
-			errors.Is(err, services.ErrInvalidPassword),
-			errors.Is(err, services.ErrInvalid2FACode):
+	effectivePassword := req.Password
+	if effectivePassword == "" {
+		effectivePassword = req.CurrentPassword
+	}
+	effectiveCode := strings.TrimSpace(req.Code)
+	if effectiveCode == "" {
+		effectiveCode = strings.TrimSpace(req.TOTPCode)
+	}
+
+	if err := h.authService.Disable2FAWithSessionContext(c.Request.Context(), userID, sessionID, effectivePassword, effectiveCode); err != nil {
+		if errors.Is(err, services.Err2FANotEnabled) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrUserNotFound):
-			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disable 2FA"})
+			return
 		}
+		writeStepUpError(c, err)
 		return
 	}
 

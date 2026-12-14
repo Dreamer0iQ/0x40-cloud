@@ -212,14 +212,14 @@ export const authService = {
     },
 
     changePassword: async (
-        current_password: string,
+        current_password: string | undefined,
         new_password: string,
         revoke_other_sessions?: boolean,
         totp_code?: string
     ): Promise<{ message: string }> => {
         const trimmedCode = totp_code?.trim();
         const response = await api.post<{ message: string }>('/auth/change-password', {
-            current_password,
+            ...(current_password ? { current_password } : {}),
             new_password,
             revoke_other_sessions,
             ...(trimmedCode ? { totp_code: trimmedCode } : {}),
@@ -254,11 +254,15 @@ export const authService = {
         return response.data;
     },
 
-    disable2FA: async (password: string, code: string): Promise<{ enabled: boolean }> => {
-        const response = await api.post<{ enabled: boolean }>('/auth/2fa/disable', {
-            password,
+    disable2FA: async (
+        password: string | undefined,
+        code: string
+    ): Promise<{ enabled: boolean }> => {
+        const body = {
+            ...(password ? { password } : {}),
             code,
-        });
+        };
+        const response = await api.post<{ enabled: boolean }>('/auth/2fa/disable', body);
         return response.data;
     },
 
@@ -268,7 +272,14 @@ export const authService = {
     },
 
     createToken: async (req: CreateTokenRequest): Promise<CreateTokenResponse> => {
-        const response = await api.post<CreateTokenResponse>('/auth/tokens', req);
+        const { current_password, totp_code, ...rest } = req;
+        const trimmedTotp = totp_code?.trim();
+        const body = {
+            ...rest,
+            ...(current_password ? { current_password } : {}),
+            ...(trimmedTotp ? { totp_code: trimmedTotp } : {}),
+        };
+        const response = await api.post<CreateTokenResponse>('/auth/tokens', body);
         return response.data;
     },
 

@@ -109,6 +109,10 @@ type chunkedReferencedKeyFinder interface {
 	FindExistingReferencedKeys(ctx context.Context, candidateKeys []string) (map[string]struct{}, error)
 }
 
+type staleTempFileSweeper interface {
+	SweepStaleTempFiles(ctx context.Context, maxAge time.Duration) (int, int64, error)
+}
+
 type purgeTarget struct {
 	key       string
 	knownSize int64
@@ -129,6 +133,7 @@ var (
 	_ versionCollectingTrashDeleter = (*repositories.FileRepository)(nil)
 	_ batchVersionFinder            = (*repositories.FileVersionRepository)(nil)
 	_ chunkedReferencedKeyFinder    = (*repositories.FileRepository)(nil)
+	_ staleTempFileSweeper          = (*storage.LocalBackend)(nil)
 )
 
 // JanitorReport summarizes the actions (or dry-run scan findings) of a janitor pass.
@@ -414,6 +419,9 @@ func (s *JanitorService) flushOrphanBatch(
 	dryRun bool,
 	report *JanitorReport,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(candidates) == 0 {
 		return nil
 	}
@@ -448,11 +456,20 @@ func (s *JanitorService) flushOrphanBatch(
 
 	report.OrphansFound += len(validOrphans)
 	if !dryRun && len(orphanKeys) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
 		if delErr != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
 			report.OrphansDeleted += deletedCount
 			for _, obj := range validOrphans {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
 					if obj.Size > 0 {
 						report.BytesReclaimed += obj.Size
@@ -474,6 +491,7 @@ func (s *JanitorService) flushOrphanBatch(
 //  3. Expired session & API token DB cleanup
 //  4. Stale abandoned local chunked/WebDAV upload staging cleanup
 //  5. Stale abandoned shared-storage chunk objects under _0x40/upload-chunks/ cleanup
+//  6. Stale crashed local storage .tmp-* staging files under users/ and thumbs/ cleanup
 func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -926,6 +944,22 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			report.BytesReclaimed += sweptChunkBytes
 			log.Printf("Janitor: swept %d stale shared upload chunk objects (%d bytes) under %s/",
 				sweptChunks, sweptChunkBytes, uploadChunkStoragePrefix)
+		}
+	}
+
+	// Step 6: Sweep stale crashed LocalBackend .tmp-* staging files under users/ and thumbs/ (live runs only).
+	if !dryRun && s.storageBackend != nil {
+		if sweeper, ok := s.storageBackend.(staleTempFileSweeper); ok {
+			sweptTmp, sweptTmpBytes, err := sweeper.SweepStaleTempFiles(runCtx, defaultStaleUploadAge)
+			if err != nil {
+				return nil, checkLeaseErr(err)
+			}
+			if sweptTmp > 0 {
+				report.StaleUploadsDeleted += sweptTmp
+				report.BytesReclaimed += sweptTmpBytes
+				log.Printf("Janitor: swept %d stale local storage .tmp-* staging files (%d bytes)",
+					sweptTmp, sweptTmpBytes)
+			}
 		}
 	}
 
