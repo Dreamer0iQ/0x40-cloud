@@ -336,3 +336,29 @@ func TestInitRedis_InMemoryFallback(t *testing.T) {
 		t.Fatalf("expected (nil, nil) for CacheDriver=memory, got client=%v err=%v", client, err)
 	}
 }
+
+func TestLoad_MaxUploadSizeClamp(t *testing.T) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	const wantDefault int64 = 5 * 1024 * 1024 * 1024 // 5 GiB
+
+	t.Setenv("JWT_SECRET", "Test-JWT-Secret-High-Entropy-Value-0123456789abcdef")
+	t.Setenv("ENCRYPTION_KEY", hex.EncodeToString(raw))
+
+	for _, invalid := range []string{"0", "-1", "-1048576", ""} {
+		t.Setenv("MAX_UPLOAD_SIZE", invalid)
+		cfg := Load()
+		if cfg.Storage.MaxUploadSize != wantDefault {
+			t.Fatalf("MAX_UPLOAD_SIZE=%q: got %d, want default %d (5 GiB)", invalid, cfg.Storage.MaxUploadSize, wantDefault)
+		}
+	}
+
+	t.Setenv("MAX_UPLOAD_SIZE", "104857600")
+	cfgValid := Load()
+	if cfgValid.Storage.MaxUploadSize != 104857600 {
+		t.Fatalf("MAX_UPLOAD_SIZE=104857600: got %d, want 104857600", cfgValid.Storage.MaxUploadSize)
+	}
+}
+

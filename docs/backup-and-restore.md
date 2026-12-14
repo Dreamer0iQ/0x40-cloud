@@ -52,8 +52,10 @@ sqlite3 "./backups/0x40-${TS}.db" "PRAGMA integrity_check;"
 If you use the default named Docker volume (`0x40_data`) from `docker-compose.aio.yml` (the minimal AIO image does not ship `sqlite3`, so run it via a one-shot Alpine helper container sharing the volume). Running `sqlite3` as `${PUID:-1000}:${PGID:-1000}` via `su-exec` with `umask 077` ensures SQLite never creates `root:root`-owned `-wal`/`-shm` files inside `/data` (which would lock out the running non-root container) and writes a `0600` backup snapshot owned by your operator UID/GID. Integrity verification runs inside the same helper container before exiting so host `sqlite3` is not required:
 
 ```bash
-# Ensure ./backups is writable by ${PUID:-1000}:${PGID:-1000} (defaults to 1000:1000)
+# Ensure ./backups is owned by ${PUID:-1000}:${PGID:-1000} so su-exec never hits EACCES
+# (prefix chown with sudo if running as a different non-root UID)
 mkdir -p ./backups && chmod 700 ./backups
+chown "${PUID:-1000}:${PGID:-1000}" ./backups
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DATA_VOL="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Name }}{{ end }}{{ end }}' 0x40-cloud)"
 
@@ -63,7 +65,7 @@ docker run --rm \
   -e "PGID=${PGID:-1000}" \
   -v "${DATA_VOL}:/data" \
   -v "$(pwd)/backups:/backup" \
-  alpine:3.21 sh -ec '
+  alpine:3.24 sh -ec '
     apk add --no-cache sqlite su-exec >/dev/null
     exec su-exec "${PUID}:${PGID}" sh -ec '\''
       umask 077
@@ -129,7 +131,7 @@ DATA_VOL="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" 
 docker run --rm \
   -v "${DATA_VOL}:/data:ro" \
   -v /mnt/backups/0x40-storage:/backup \
-  alpine:3.21 sh -ec 'cp -a /data/storage/. /backup/'
+  alpine:3.24 sh -ec 'cp -a /data/storage/. /backup/'
 ```
 
 ### S3-Compatible Storage (`STORAGE_BACKEND=s3`)
@@ -152,18 +154,20 @@ docker run --rm \
    ```bash
    DATA_VOL="$(docker volume ls -q --filter name=0x40_data | head -n 1)"
    docker run --rm \
+     -e "PUID=${PUID:-1000}" \
+     -e "PGID=${PGID:-1000}" \
      -v "${DATA_VOL}:/data" \
      -v "$(pwd)/backups/0x40-<TIMESTAMP>.db:/restore/0x40.db:ro" \
      -v "$(pwd)/0x40-secrets.env.bak:/secrets/0x40-secrets.env.bak:ro" \
      -v /mnt/backups/0x40-storage:/storage_backup:ro \
-     alpine:3.21 sh -ec '
+     alpine:3.24 sh -ec '
        umask 077
        rm -f /data/0x40.db /data/0x40.db-wal /data/0x40.db-shm
        cp /restore/0x40.db /data/0x40.db
        cp /secrets/0x40-secrets.env.bak /data/.0x40-secrets.env
        mkdir -p /data/storage
        cp -a /storage_backup/. /data/storage/
-       chown -R 1000:1000 /data
+       chown -R "${PUID}:${PGID}" /data
        chmod 700 /data /data/storage
        chmod 600 /data/0x40.db /data/.0x40-secrets.env
      '
@@ -182,7 +186,7 @@ docker run --rm \
    mkdir -p ./backend/storage
    rsync -a /mnt/backups/0x40-storage/ ./backend/storage/
    chmod 700 ./backend/storage
-   sudo chown -R 1000:1000 ./backend/storage
+   sudo chown -R "${PUID:-1000}:${PGID:-1000}" ./backend/storage
    ```
 2. Start PostgreSQL alone and restore the specific dump snapshot (replace `<TIMESTAMP>` with your dump timestamp):
    ```bash
@@ -205,7 +209,7 @@ docker run --rm \
 
 Run these checks after every restore (and periodically on a staging container to prove your backups actually work):
 
-- [ ] **Permissions**: `.env` (or `/data/.0x40-secrets.env`) is `0600`; `./backend/storage` (or `/data/storage`) is `0700` owned by `1000:1000` (or your configured `PUID:PGID`).
+- [ ] **Permissions**: `.env` (or `/data/.0x40-secrets.env`) is `0600`; `./backend/storage` (or `/data/storage`) is `0700` owned by `${PUID:-1000}:${PGID:-1000}`.
 - [ ] **Health & Readiness**: Both probes return `200 OK`:
   ```bash
   curl -fsS http://127.0.0.1:8080/health && echo

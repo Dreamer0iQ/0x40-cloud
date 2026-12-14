@@ -117,4 +117,54 @@ describe('ErrorBoundary component tests', () => {
     await user.click(reloadBtn);
     expect(onReload).toHaveBeenCalledTimes(1);
   });
+
+  it('resets resetAttempted when resetKey changes even while healthy so a new route gets a fresh retry', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onReload = vi.fn();
+
+    let shouldThrow = true;
+    function ToggleThrowingChild({ label }: { label: string }) {
+      if (shouldThrow) {
+        throw new Error(`Crash on ${label}`);
+      }
+      return <div>Healthy {label}</div>;
+    }
+
+    const { rerender } = render(
+      <ErrorBoundary isDev={false} resetKey="/route-a" onReload={onReload}>
+        <ToggleThrowingChild label="A" />
+      </ErrorBoundary>
+    );
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    // Recover via Try again (sets hasError: false, resetAttempted: true)
+    shouldThrow = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.getByText('Healthy A')).toBeInTheDocument();
+    expect(onReload).not.toHaveBeenCalled();
+
+    // Navigate to a new healthy route -> resetKey changes while hasError === false, clearing resetAttempted
+    rerender(
+      <ErrorBoundary isDev={false} resetKey="/route-b" onReload={onReload}>
+        <ToggleThrowingChild label="B" />
+      </ErrorBoundary>
+    );
+    expect(screen.getByText('Healthy B')).toBeInTheDocument();
+
+    // Now crash on /route-b -> first Try again must attempt in-place reset (NOT reload!)
+    shouldThrow = true;
+    rerender(
+      <ErrorBoundary isDev={false} resetKey="/route-b" onReload={onReload}>
+        <ToggleThrowingChild label="B2" />
+      </ErrorBoundary>
+    );
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    shouldThrow = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByText('Healthy B2')).toBeInTheDocument();
+  });
 });

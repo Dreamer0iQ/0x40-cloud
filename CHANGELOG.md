@@ -11,13 +11,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.10.0] - 2026-12-14
+
+Step-up re-authentication across Passkeys and PAT creation, IPv6 `/64` rate-limit aggregation & per-account login throttling, Burn-After-Read atomic pre-first-byte burn with Redis lease fencing-loss cancellation, Redis `noeviction` memory protection, canonical JSON `dropbox-receipt-v2` framing, configurable PostgreSQL connection pool bounds, full `v2.10.0` CI parity, and operational docs polish.
+
+> **Upgrading / Breaking Notes**
+> - **Step-up re-authentication on Passkeys & PAT creation**: `POST /api/auth/passkeys/register/begin`, `DELETE /api/auth/passkeys/:id`, and `POST /api/auth/tokens` now require current password + live TOTP/backup code (when 2FA is enabled) under `authLimiter` and share the unified `twoFAUserScope` per-user lockout alongside password change and 2FA disable.
+> - **Drop-Box legacy `v1` receipt fallback disabled by default**: Active receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`); verification fallback to legacy pre-`v2.8` `dropbox-receipt-v1` receipts is now opt-in and disabled by default.
+> - **Redis `noeviction` policy (`REDIS_MAXMEMORY=256mb`)**: Multi-container Redis 7 runs with `maxmemory-policy noeviction` so live locks, TOTP replay guards, and lockout counters are never evicted under memory pressure.
+> - **Runtime `system_settings` precedence**: `/setup` persists `disable_registration` and `default_storage_limit` into `system_settings`; `max_upload_size`, `trash_retention_days`, and `max_versions_per_file` override `.env` once saved in **Admin → Overview & Users → Cloud Settings**.
+
+### Security
+- **Step-Up Re-Authentication & Unified `twoFAUserScope` Lockouts (`backend/`)**:
+  - Enforced step-up re-authentication (current password + live TOTP or recovery backup code when 2FA is enabled) and `authLimiter` on Passkey registration/deletion (`POST /api/auth/passkeys/register/begin`, `DELETE /api/auth/passkeys/:id`) and PAT creation (`POST /api/auth/tokens`), sharing the unified `twoFAUserScope` per-user lockout with `POST /api/auth/change-password`, `POST /api/auth/2fa/disable`, `POST /api/auth/2fa/verify`, and `POST /api/auth/login/2fa`.
+- **IPv6 `/64` Prefix Aggregation & Per-Account Login Throttling (`backend/`)**:
+  - Aggregated IPv6 addresses to their `/64` prefix in `RateLimitMiddleware` to prevent host-bit rotation bypasses, and added per-account login throttling (`10` failures / `15m`) on `POST /api/auth/login`.
+- **Burn-After-Read Atomic Pre-First-Byte Burn & Lease Fencing Cancellation (`backend/`)**:
+  - Upgraded Burn-After-Read shares to atomic pre-first-byte burn with Redis lease fencing-loss stream cancellation and fail-closed `503 Service Unavailable` on Redis outages.
+- **Redis `noeviction`, Canonical JSON Receipts & Clamped Upload Limits (`docker-compose.yml`, `backend/`)**:
+  - Configured Redis 7 with `maxmemory-policy noeviction` and configurable `REDIS_MAXMEMORY=256mb` to protect live locks, TOTP replay guards, and auth lockouts.
+  - Hardened `dropbox-receipt-v2` to canonical JSON HMAC framing with opt-in legacy `v1` fallback disabled by default, clamped `MAX_UPLOAD_SIZE <= 0` back to the default `5 GiB`, and added upgrade-safe legacy duplicate path deduplication.
+
+### Changed & Fixed
+- **Database Pool Configuration & CI Parity (`.env.example`, `.github/workflows/ci.yml`)**:
+  - Exposed configurable PostgreSQL connection pool bounds (`DB_MAX_OPEN_CONNS=25`, `DB_MAX_IDLE_CONNS=10`) alongside `REDIS_MAXMEMORY=256mb`.
+  - Expanded CI parity across both crypto fuzz targets (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s`), live PostgreSQL 16 service integration (`TestPostgresServiceIntegration` real `REPEATABLE READ` `AuditService.VerifyChain`) + live Redis 7 Burn-After-Read lease tests, full production `docker-compose.yml` stack E2E smoke testing, frontend CSP/security-header verification, and extracted `/usr/local/bin/0x40-cloud` wrapper `shellcheck`.
+- **Documentation, Runbooks & Governance Polish**:
+  - Updated `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` with a 10-row **Codebase Map**, runnable commands for both crypto fuzz targets and local PostgreSQL/Redis integration tests against `docker-compose.dev.yml`, and full `v2.10.0` CI pipeline parity.
+  - Clarified the audit-chain suffix truncation (`K+1..N`) caveat and documented all `v2.10.0` security controls in `SECURITY.md`.
+  - Standardized exact **Admin → Overview & Users → Cloud Settings** UI paths and `/setup` vs. Admin precedence across `README.md`, `.env.example`, `backend/.env.example`, and `CHANGELOG.md`.
+  - Updated `docs/backup-and-restore.md` helper containers to `alpine:3.24`, added `chown "${PUID:-1000}:${PGID:-1000}" ./backups` to prevent `su-exec` `EACCES`, and standardized `${PUID:-1000}:${PGID:-1000}` on restores.
+  - Added **Resource Footprint (AIO vs. Multi-Container)** and **Troubleshooting FAQ** sections to `docs/README.md` (linked from `README.md`), updated `docs/sso-oidc-passkeys.md` for Passkey step-up re-auth, and bumped release tags/templates to `v2.10.0`.
+
+---
+
 ## [2.9.0] - 2026-12-14
 
 Burn-After-Read first-byte destruction & fail-closed Redis burn leases, unified 2FA/password-change rate limiting & lockouts, path-scoped OIDC/Passkey ceremony cookies, Drop-Box receipt HKDF separation (`dropbox-receipt-v2`), explicit `> 100 MiB` PQ Drop-Box consent gate, `multipart-*` temp-file sweeping, expanded `v2.9.0` CI verification, and operational runbook parity.
 
 > **Upgrading / Breaking Notes**
 > - **Burn-After-Read fail-closed semantics**: Burn-After-Read shares now burn once authenticated payload bytes are written to the client (closing mid-stream TCP-reset bypasses while preserving shares if storage/decryption fails before the first byte) and fail closed with `503 Service Unavailable` on Redis burn-lease outages.
-> - **Runtime `system_settings` precedence**: Once saved via the First-Run Setup Wizard or **Admin → Settings**, database `system_settings` values take precedence over `.env` across restarts for `DISABLE_REGISTRATION`, `STORAGE_LIMIT_BYTES`, `MAX_UPLOAD_SIZE`, `TRASH_RETENTION_DAYS`, and `MAX_VERSIONS_PER_FILE`.
+> - **Runtime `system_settings` precedence**: `/setup` persists `disable_registration` and `default_storage_limit` into `system_settings`; `max_upload_size`, `trash_retention_days`, and `max_versions_per_file` override `.env` once saved in **Admin → Overview & Users → Cloud Settings**.
 > - **Upgrading from `v2.6.x`?** Also review the `v2.8.0` and `v2.7.0` upgrading notes below (fail-closed registration/OIDC defaults, two-tier Compose networks, mandatory 2FA step-up on password change, and CLI guardrails).
 
 ### Security
@@ -435,7 +469,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...HEAD
+[2.10.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.3...v2.7.0

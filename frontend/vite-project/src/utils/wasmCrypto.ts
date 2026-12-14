@@ -86,7 +86,7 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.9.0';
+export const WASM_ASSET_VERSION = '2.10.0';
 export const WASM_EXEC_SRI: string =
   typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
 export const WASM_BINARY_SRI: string =

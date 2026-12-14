@@ -13,15 +13,15 @@
 
   /* Crisp off-white typographic scale */
   --text-primary: #EDEDED;
-  --text-secondary: #8F8F96;
-  --text-tertiary: #80808A;
-  --text-muted: #7A7A85;
+  --text-secondary: #A1A1AA;
+  --text-tertiary: #9898A4;
+  --text-muted: #91919D;
 
   /* Surgical Dropbox Blue + High-contrast Vercel monochrome CTA */
   --accent-primary: #0061FF;
   --accent-primary-hover: #1A73FF;
   --accent-text: #4D94FF;
-  --accent-error: #E5484D;
+  --accent-error: #F26468;
   --accent-success: #30A46C;
 
   --btn-primary-bg: #EDEDED;
@@ -50,14 +50,14 @@
 
   --text-primary: #0A0A0A;
   --text-secondary: #5C5C66;
-  --text-tertiary: #6A6A74;
+  --text-tertiary: #62626C;
   --text-muted: #5E5E6B;
 
   --accent-primary: #0061FF;
   --accent-primary-hover: #0052D9;
   --accent-text: #0052D9;
-  --accent-error: #D9383E;
-  --accent-success: #258A58;
+  --accent-error: #B91C22;
+  --accent-success: #146C43;
 
   --btn-primary-bg: #0A0A0A;
   --btn-primary-hover: #262626;

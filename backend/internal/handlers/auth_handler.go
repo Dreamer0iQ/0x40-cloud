@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -20,6 +23,31 @@ type AuthHandler struct {
 func NewAuthHandler(authService *services.AuthService) *AuthHandler {
 	return &AuthHandler{
 		authService: authService,
+	}
+}
+
+func writeStepUpError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, services.ErrTooMany2FAAttempts):
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+	case errors.Is(err, services.Err2FARequired):
+		c.JSON(http.StatusForbidden, gin.H{"error": "2FA code is required", "requires_2fa": true})
+	case errors.Is(err, services.ErrInvalid2FACode),
+		errors.Is(err, services.ErrInvalidPassword):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrAccountDeactivated):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPasswordTooLong):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrUserNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, context.DeadlineExceeded):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
+	case errors.Is(err, context.Canceled):
+		c.JSON(http.StatusRequestTimeout, gin.H{"error": "request canceled"})
+	default:
+		log.Printf("step-up verification error (%s %s): %v", c.Request.Method, c.FullPath(), err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "step-up verification failed"})
 	}
 }
 
@@ -85,10 +113,16 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	response, err := h.authService.Login(c.Request.Context(), &req, c.Request.UserAgent(), c.ClientIP())
 	if err != nil {
 		switch {
+		case errors.Is(err, services.ErrTooManyLoginAttempts):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrInvalidCredentials):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrAccountDeactivated):
 			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		case errors.Is(err, context.DeadlineExceeded):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
+		case errors.Is(err, context.Canceled):
+			c.JSON(http.StatusRequestTimeout, gin.H{"error": "request canceled"})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sign in"})
 		}
@@ -303,6 +337,22 @@ func (h *AuthHandler) Setup2FA(c *gin.Context) {
 	if !ok {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
+	}
+
+	var req struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+	}
+	if req.CurrentPassword != "" {
+		if err := h.authService.VerifyStepUpContext(c.Request.Context(), userID, req.CurrentPassword, ""); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
 	}
 
 	secret, otpauthURL, err := h.authService.Setup2FA(userID)

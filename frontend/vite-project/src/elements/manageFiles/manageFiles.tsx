@@ -385,7 +385,6 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
             }
         };
 
-        let scheduledClear = false;
         try {
             const workerCount = Math.min(UPLOAD_CONCURRENCY, queue.length);
             await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
@@ -411,9 +410,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     emitStorageChanged();
                     onFileUploaded?.();
                 }
-                activeUploadRef.current = false;
                 if (mountedRef.current) {
-                    setIsUploading(false);
                     setUploadItems([]);
                 }
             } else if (firstError) {
@@ -429,9 +426,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     emitStorageChanged();
                     onFileUploaded?.();
                 }
-                activeUploadRef.current = false;
                 if (mountedRef.current) {
-                    setIsUploading(false);
                     setUploadItems([]);
                 }
             } else {
@@ -444,21 +439,19 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     'success'
                 );
 
-                scheduledClear = true;
                 clearTimerRef.current = window.setTimeout(() => {
                     clearTimerRef.current = null;
-                    activeUploadRef.current = false;
-                    if (!mountedRef.current) return;
+                    if (!mountedRef.current || activeUploadRef.current) return;
                     setUploadItems([]);
-                    setIsUploading(false);
                 }, 900);
             }
         } finally {
-            if (!scheduledClear) {
-                activeUploadRef.current = false;
-            }
+            activeUploadRef.current = false;
             if (abortControllerRef.current === controller) {
                 abortControllerRef.current = null;
+            }
+            if (mountedRef.current) {
+                setIsUploading(false);
             }
         }
     };
@@ -705,20 +698,24 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 </section>
             )}
 
-            {isUploading && (
-                <div className={styles.uploadTray}>
+            {(isUploading || uploadItems.length > 0) && (
+                <div className={styles.uploadTray} role="status" aria-live="polite">
                     <div className={styles.uploadHeader}>
                         <div className={styles.loaderInline}>
-                            <DataPulseLoader width={20} height={20} />
+                            {isUploading && <DataPulseLoader width={20} height={20} />}
                             <span className={styles.uploadCount}>
-                                {uploadItems.length > 1
-                                    ? `Uploading ${doneCount}/${uploadItems.length} done`
-                                    : activeUpload?.isChunked
-                                        ? 'Chunked upload'
-                                        : 'Uploading...'}
+                                {!isUploading
+                                    ? uploadItems.length > 1
+                                        ? `Uploaded ${doneCount}/${uploadItems.length}`
+                                        : 'Upload complete'
+                                    : uploadItems.length > 1
+                                        ? `Uploading ${doneCount}/${uploadItems.length} done`
+                                        : activeUpload?.isChunked
+                                            ? 'Chunked upload'
+                                            : 'Uploading...'}
                             </span>
                         </div>
-                        {uploadItems.length > 0 && (
+                        {isUploading && uploadItems.length > 0 && (
                             <button
                                 type="button"
                                 className={styles.cancelUploadBtn}
@@ -739,7 +736,14 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                                     </span>
                                     <span className={styles.uploadItemPct}>{item.percent}%</span>
                                 </div>
-                                <div className={styles.progressBar}>
+                                <div
+                                    className={styles.progressBar}
+                                    role="progressbar"
+                                    aria-label={`Upload progress for ${item.name}`}
+                                    aria-valuenow={item.percent}
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                >
                                     <div
                                         className={styles.progressFill}
                                         style={{ width: `${item.percent}%` }}

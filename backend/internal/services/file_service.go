@@ -379,7 +379,7 @@ func (s *FileService) getQuotaReservationTTL() time.Duration {
 // lockUserQuota acquires a per-user mutex (plus a distributed Redis mutex when
 // Redis is configured) serializing quota checks and in-flight byte reservations
 // across concurrent uploads, copies, deduplication, and edits (SEC-12, P1-2, P1-6).
-// Fails closed with ErrQuotaBusy if distributed lock acquisition times out.
+// Fails closed with ErrQuotaBusy on distributed lock contention timeout or Redis error.
 func (s *FileService) lockUserQuota(userID uint) (func(), error) {
 	s.quotaLocksMu.Lock()
 	if s.quotaLocks == nil {
@@ -419,8 +419,9 @@ func (s *FileService) lockUserQuota(userID uint) (func(), error) {
 			acquired, err := rc.SetNX(ctx, lockKey, lockToken, defaultQuotaLockTTL).Result()
 			cancel()
 			if err != nil {
-				log.Printf("Warning: distributed quota lock unavailable for user %d, falling back to local lock: %v", userID, err)
-				break
+				log.Printf("Warning: distributed quota lock unavailable for user %d (failing closed): %v", userID, err)
+				releaseLocal()
+				return nil, fmt.Errorf("%w: distributed quota lock unavailable", ErrQuotaBusy)
 			}
 			if acquired {
 				redisLocked = true

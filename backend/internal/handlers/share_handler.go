@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -355,6 +356,7 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 }
 
 type downstreamTrackingWriter struct {
+	ctx          context.Context
 	dst          io.Writer
 	onFirstWrite func()
 	firstWritten bool
@@ -363,6 +365,14 @@ type downstreamTrackingWriter struct {
 }
 
 func (w *downstreamTrackingWriter) Write(p []byte) (int, error) {
+	if w.ctx != nil {
+		if err := w.ctx.Err(); err != nil {
+			if cause := context.Cause(w.ctx); cause != nil {
+				return 0, cause
+			}
+			return 0, err
+		}
+	}
 	if len(p) > 0 && !w.firstWritten {
 		w.firstWritten = true
 		if w.onFirstWrite != nil {
@@ -494,10 +504,11 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 }
 
 // DownloadSharedFile preflights storage FIRST, ignores HTTP Range headers on Burn-After-Read
-// and compressed shares (always serving full 200 OK with Accept-Ranges: none), preserves
+// and compressed shares (always serving full 200 OK with Accept-Ranges: none), cancels
+// streaming immediately if a Redis Burn-After-Read lease fencing token is lost, preserves
 // Burn-After-Read shares if upstream storage/AEAD fails before any byte is written, and
-// consumes/burns immediately whenever streaming succeeds OR >= 1 authenticated payload byte
-// has been written to the client (closing the mid-stream disconnect bypass, P1-1).
+// atomically consumes/burns synchronously BEFORE writing byte 1 to c.Writer (closing both
+// SIGKILL/OOM and client TCP-reset bypasses, P1-2).
 func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -513,13 +524,18 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	}
 
 	isBurn := target.BurnAfterRead || (target.Share != nil && target.Share.BurnAfterRead)
+	streamCtx := c.Request.Context()
 
-	// For Burn-After-Read shares, serialize in-flight full-body downloads via a lease so
-	// concurrent callers cannot both download simultaneously. Re-resolve target AFTER
-	// acquiring the lease to eliminate any TOCTOU window where another downloader finished
-	// burning the share right before we acquired the lease.
+	// For Burn-After-Read shares, serialize in-flight full-body downloads via a lease whose
+	// context cancels immediately if fencing is lost (renewed == 0) or renewal fails past expiry.
+	// Re-resolve target AFTER acquiring the lease to eliminate any TOCTOU window where another
+	// downloader finished burning the share right before we acquired the lease.
 	if isBurn {
-		releaseBurn, leaseErr := h.service.AcquireBurnDownloadLease(c.Request.Context(), token)
+		var (
+			releaseBurn func()
+			leaseErr    error
+		)
+		streamCtx, releaseBurn, leaseErr = h.service.AcquireBurnDownloadLeaseWithContext(streamCtx, token)
 		if leaseErr != nil {
 			writeShareError(c, leaseErr)
 			return
@@ -562,7 +578,7 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	// P0-2: Preflight storage/stream BEFORE ConsumeDownloadSlot, BEFORE BurnIfRequired,
 	// and BEFORE writing HTTP 200/206 headers so transient S3 errors or missing blobs
 	// return clean 404/500 JSON and NEVER destroy a burn-after-read share or its ZK blob.
-	prepared, err := h.service.PreparePublicShareStream(c.Request.Context(), target, byteRange)
+	prepared, err := h.service.PreparePublicShareStream(streamCtx, target, byteRange)
 	if err != nil {
 		writeShareError(c, err)
 		return
@@ -570,7 +586,8 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	defer prepared.Close()
 
 	// For non-burn shares, atomically enforce limit & expiration right after preflight.
-	// For burn-after-read shares, consume & burn ONLY after streaming completes or >= 1 byte is written.
+	// For burn-after-read shares, consume & burn synchronously on the first authenticated
+	// payload byte (or post-loop for 0-byte files).
 	if !isBurn {
 		if err := h.service.ConsumeDownloadSlot(token); err != nil {
 			writeShareError(c, err)
@@ -579,14 +596,30 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	}
 
 	hasBurnPassword := isBurn && target.Share != nil && target.Share.PasswordHash != ""
+	var burnedOnce sync.Once
+	burnNow := func() {
+		burnedOnce.Do(func() {
+			_ = h.service.ConsumeDownloadSlot(token)
+			if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
+				log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
+			}
+		})
+	}
+
 	tracker := &downstreamTrackingWriter{
+		ctx: streamCtx,
 		dst: c.Writer,
 	}
-	if hasBurnPassword {
-		// Clear the unlock cookie only when the first authenticated payload byte is written
-		// (never before streaming starts, so upstream failures before byte 1 keep the cookie intact).
+	if isBurn {
+		// P1-2: True first-byte atomic burn — runs synchronously on the very first authenticated
+		// payload byte BEFORE writing byte 1 to c.Writer, clearing the unlock cookie before
+		// headers flush so even SIGKILL/OOM or client TCP reset mid-stream leaves the share
+		// burned and ZK blob deleted. Upstream failures before byte 1 never reach this hook.
 		tracker.onFirstWrite = func() {
-			h.clearShareUnlockCookie(c, token)
+			burnNow()
+			if hasBurnPassword {
+				h.clearShareUnlockCookie(c, token)
+			}
 		}
 	}
 
@@ -645,11 +678,9 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
-	if isBurn && (streamErr == nil || tracker.writtenBytes > 0) {
-		_ = h.service.ConsumeDownloadSlot(token)
-		if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
-			log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
-		}
+	if isBurn && (streamErr == nil || tracker.writtenBytes > 0 || tracker.firstWritten) {
+		// Handles 0-byte empty files (where Write was never called); no-op when already burned in onFirstWrite.
+		burnNow()
 		// For 0-byte empty files (where Write was never called), clear the unlock cookie
 		// after burn fires and before headers are flushed.
 		if hasBurnPassword && !tracker.firstWritten && !c.Writer.Written() {
@@ -659,8 +690,8 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		return
 	}
 
-	// Upstream storage/AEAD failed before any payload byte was written: preserve share & unlock
-	// cookie and return a clean JSON error instead of an empty 200 response.
+	// Upstream storage/AEAD failed (or fencing was lost) before any payload byte was written:
+	// preserve share & unlock cookie and return a clean JSON error instead of an empty 200 response.
 	if streamErr != nil && tracker.writtenBytes == 0 && tracker.writeErr == nil && !c.Writer.Written() {
 		clearPreparedDownloadHeaders(c)
 		writeShareError(c, streamErr)

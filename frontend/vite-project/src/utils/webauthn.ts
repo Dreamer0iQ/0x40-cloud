@@ -86,7 +86,7 @@ export function base64urlToBuffer(value: string): ArrayBuffer {
     const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
     const padLen = (4 - (normalized.length % 4)) % 4;
     const padded = normalized + '='.repeat(padLen);
-    const binary = window.atob(padded);
+    const binary = globalThis.atob(padded);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
@@ -101,7 +101,7 @@ export function bufferToBase64url(buffer: ArrayBuffer | Uint8Array): string {
     for (let i = 0; i < bytes.length; i += chunkSize) {
         binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
     }
-    return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    return globalThis.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 export function prepareCreationOptions(

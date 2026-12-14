@@ -193,28 +193,18 @@ export default function SearchBar() {
         return () => window.removeEventListener('keydown', handleGlobalKeyDown);
     }, []);
 
-    // WAI-ARIA role="menu" keyboard focus management for Account menu
-    useEffect(() => {
-        if (!accountMenuOpen) return;
-
-        const getMenuItems = () =>
+    const getAccountMenuItems = useCallback(
+        () =>
             Array.from(
                 accountDropdownRef.current?.querySelectorAll<HTMLButtonElement>(
                     'button[role="menuitem"]:not(:disabled)'
                 ) ?? []
-            );
+            ),
+        []
+    );
 
-        const initialItems = getMenuItems();
-        if (initialItems.length > 0) {
-            if (accountOpenFocusRef.current === 'last') {
-                initialItems[initialItems.length - 1]?.focus();
-            } else {
-                initialItems[0]?.focus();
-            }
-        }
-        accountOpenFocusRef.current = 'first';
-
-        const handleAccountMenuKeyDown = (e: KeyboardEvent) => {
+    const handleAccountMenuKeyNavigation = useCallback(
+        (e: KeyboardEvent | React.KeyboardEvent<HTMLDivElement>) => {
             if (e.key === 'Escape' || e.key === 'Tab') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -229,7 +219,7 @@ export default function SearchBar() {
             ) {
                 e.preventDefault();
                 e.stopPropagation();
-                const items = getMenuItems();
+                const items = getAccountMenuItems();
                 if (items.length === 0) return;
                 if (e.key === 'Home') {
                     items[0]?.focus();
@@ -250,11 +240,32 @@ export default function SearchBar() {
                             : idx - 1;
                 items[nextIdx]?.focus();
             }
+        },
+        [closeAccountMenu, getAccountMenuItems]
+    );
+
+    // WAI-ARIA role="menu" keyboard focus management for Account menu
+    useEffect(() => {
+        if (!accountMenuOpen) return;
+
+        const initialItems = getAccountMenuItems();
+        if (initialItems.length > 0) {
+            if (accountOpenFocusRef.current === 'last') {
+                initialItems[initialItems.length - 1]?.focus();
+            } else {
+                initialItems[0]?.focus();
+            }
+        }
+        accountOpenFocusRef.current = 'first';
+
+        const handleWindowKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
+            handleAccountMenuKeyNavigation(e);
         };
 
-        window.addEventListener('keydown', handleAccountMenuKeyDown);
-        return () => window.removeEventListener('keydown', handleAccountMenuKeyDown);
-    }, [accountMenuOpen, closeAccountMenu]);
+        window.addEventListener('keydown', handleWindowKeyDown);
+        return () => window.removeEventListener('keydown', handleWindowKeyDown);
+    }, [accountMenuOpen, getAccountMenuItems, handleAccountMenuKeyNavigation]);
 
     useEffect(() => {
         const trimmed = query.trim();
@@ -376,6 +387,7 @@ export default function SearchBar() {
         if (accountMenuOpen) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
+            e.stopPropagation();
             accountOpenFocusRef.current = e.key === 'ArrowUp' ? 'last' : 'first';
             setShowDropdown(false);
             setAccountMenuOpen(true);
@@ -656,57 +668,24 @@ export default function SearchBar() {
                     </button>
 
                     {accountMenuOpen && (
-                        <div
-                            ref={accountDropdownRef}
-                            className={styles.accountDropdown}
-                            role="menu"
-                            aria-label="Account menu"
-                        >
+                        <div className={styles.accountDropdown}>
                             {user && (
                                 <>
                                     <div className={styles.accountHeader}>
                                         <span className={styles.accountHeaderName}>{user.username}</span>
                                         <span className={styles.accountHeaderEmail}>{user.email}</span>
                                     </div>
-                                    <div className={styles.menuDivider} role="separator" />
+                                    <div className={styles.menuDivider} aria-hidden="true" />
                                 </>
                             )}
 
-                            <button
-                                type="button"
-                                role="menuitem"
-                                tabIndex={-1}
-                                className={styles.menuItem}
-                                onClick={() => {
-                                    setAccountMenuOpen(false);
-                                    navigate('/settings');
-                                }}
+                            <div
+                                ref={accountDropdownRef}
+                                className={styles.accountMenuList}
+                                role="menu"
+                                aria-label="Account menu"
+                                onKeyDown={handleAccountMenuKeyNavigation}
                             >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                    <circle cx="12" cy="12" r="3" />
-                                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                                </svg>
-                                <span>Settings</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                role="menuitem"
-                                tabIndex={-1}
-                                className={styles.menuItem}
-                                onClick={() => {
-                                    setAccountMenuOpen(false);
-                                    setDuplicatesOpen(true);
-                                }}
-                            >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                                </svg>
-                                <span>Find duplicates</span>
-                            </button>
-
-                            {user?.role === 'admin' && (
                                 <button
                                     type="button"
                                     role="menuitem"
@@ -714,32 +693,68 @@ export default function SearchBar() {
                                     className={styles.menuItem}
                                     onClick={() => {
                                         setAccountMenuOpen(false);
-                                        navigate('/admin');
+                                        navigate('/settings');
                                     }}
                                 >
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                        <circle cx="12" cy="12" r="3" />
+                                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
                                     </svg>
-                                    <span>Admin Console</span>
+                                    <span>Settings</span>
                                 </button>
-                            )}
 
-                            <div className={styles.menuDivider} role="separator" />
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    tabIndex={-1}
+                                    className={styles.menuItem}
+                                    onClick={() => {
+                                        setAccountMenuOpen(false);
+                                        setDuplicatesOpen(true);
+                                    }}
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                    </svg>
+                                    <span>Find duplicates</span>
+                                </button>
 
-                            <button
-                                type="button"
-                                role="menuitem"
-                                tabIndex={-1}
-                                className={`${styles.menuItem} ${styles.menuItemDanger}`}
-                                onClick={handleLogout}
-                            >
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                                    <polyline points="16 17 21 12 16 7" />
-                                    <line x1="21" y1="12" x2="9" y2="12" />
-                                </svg>
-                                <span>Log out</span>
-                            </button>
+                                {user?.role === 'admin' && (
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        tabIndex={-1}
+                                        className={styles.menuItem}
+                                        onClick={() => {
+                                            setAccountMenuOpen(false);
+                                            navigate('/admin');
+                                        }}
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                                        </svg>
+                                        <span>Admin Console</span>
+                                    </button>
+                                )}
+
+                                <div className={styles.menuDivider} role="separator" />
+
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    tabIndex={-1}
+                                    className={`${styles.menuItem} ${styles.menuItemDanger}`}
+                                    onClick={handleLogout}
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                                        <polyline points="16 17 21 12 16 7" />
+                                        <line x1="21" y1="12" x2="9" y2="12" />
+                                    </svg>
+                                    <span>Log out</span>
+                                </button>
+                            </div>
                         </div>
                     )}
                 </div>

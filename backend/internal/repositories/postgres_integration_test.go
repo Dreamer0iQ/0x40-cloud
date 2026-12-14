@@ -3,6 +3,7 @@ package repositories
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -618,5 +620,491 @@ func TestInitDatabase_NoRedundantIndexRebuildAndUniquePathIndex(t *testing.T) {
 	}
 	if remVersions != 0 {
 		t.Fatalf("expected 0 remaining file_versions after atomic permanent delete, got %d", remVersions)
+	}
+}
+
+func TestInitDatabase_DeduplicatesLegacyActivePathsAndEnforcesUniqueIndex(t *testing.T) {
+	dbPath := t.TempDir() + "/legacy-dedup.db"
+	cfg := &config.Config{
+		Server: config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	}
+
+	db, err := config.InitDatabase(cfg)
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	// Downgrade idx_files_user_vpath_name_active to a legacy pre-v2.9.0 non-unique index.
+	if err := db.Exec(`DROP INDEX idx_files_user_vpath_name_active`).Error; err != nil {
+		t.Fatalf("drop unique index: %v", err)
+	}
+	if err := db.Exec(`CREATE INDEX idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`).Error; err != nil {
+		t.Fatalf("create legacy non-unique index: %v", err)
+	}
+
+	u1 := &models.User{Username: "leg_u1", Email: "leg_u1@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	u2 := &models.User{Username: "leg_u2", Email: "leg_u2@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(u1).Error; err != nil {
+		t.Fatalf("create u1: %v", err)
+	}
+	if err := db.Create(u2).Error; err != nil {
+		t.Fatalf("create u2: %v", err)
+	}
+
+	baseTime := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. 3 duplicate active "report.pdf" rows + an already-existing "report (legacy-1).pdf".
+	oldestReport := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "r1.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/1/r1.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 100,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	middleReport := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "r2.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/1/r2.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 200,
+		CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+	newestReport := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "r3.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/1/r3.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 300,
+		CreatedAt: baseTime.Add(2 * time.Minute), UpdatedAt: baseTime.Add(2 * time.Minute),
+	}
+	existingLegacy1 := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "rl1.pdf", OriginalName: "report (legacy-1).pdf",
+		ObjectKey: "users/1/rl1.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 50,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	// Soft-deleted duplicate must stay untouched.
+	trashedReport := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "rdel.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/1/rdel.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 75,
+		CreatedAt: baseTime, UpdatedAt: baseTime, DeletedAt: gorm.DeletedAt{Time: baseTime.Add(3 * time.Minute), Valid: true},
+	}
+	// Another user with the same path/name must stay untouched.
+	otherUserReport := &models.File{
+		ID: uuid.New(), UserID: u2.ID, Filename: "ru2.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/2/ru2.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 90,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+
+	// 2. Max-length 255-byte ASCII duplicate filenames.
+	longASCII := strings.Repeat("a", 251) + ".pdf" // 255 bytes
+	longASCIIOld := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "la1.pdf", OriginalName: longASCII,
+		ObjectKey: "users/1/la1.enc", VirtualPath: "/Long/", MimeType: "application/pdf", Size: 10,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	longASCIINew := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "la2.pdf", OriginalName: longASCII,
+		ObjectKey: "users/1/la2.enc", VirtualPath: "/Long/", MimeType: "application/pdf", Size: 20,
+		CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+
+	// 3. Multi-byte UTF-8 near-255-byte duplicate filenames (254 bytes: 125 * 2 + 4).
+	longUTF8 := strings.Repeat("ж", 125) + ".txt"
+	longUTF8Old := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "lu1.txt", OriginalName: longUTF8,
+		ObjectKey: "users/1/lu1.enc", VirtualPath: "/Long/", MimeType: "text/plain", Size: 10,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	longUTF8New := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "lu2.txt", OriginalName: longUTF8,
+		ObjectKey: "users/1/lu2.enc", VirtualPath: "/Long/", MimeType: "text/plain", Size: 20,
+		CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+
+	// 4. Duplicate dotfile (".env").
+	dotOld := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "dot1", OriginalName: ".env",
+		ObjectKey: "users/1/dot1.enc", VirtualPath: "/Cfg/", MimeType: "text/plain", Size: 10,
+		CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	dotNew := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "dot2", OriginalName: ".env",
+		ObjectKey: "users/1/dot2.enc", VirtualPath: "/Cfg/", MimeType: "text/plain", Size: 20,
+		CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+
+	allSeeds := []*models.File{
+		oldestReport, middleReport, newestReport, existingLegacy1, trashedReport, otherUserReport,
+		longASCIIOld, longASCIINew, longUTF8Old, longUTF8New, dotOld, dotNew,
+	}
+	for _, f := range allSeeds {
+		if err := db.Create(f).Error; err != nil {
+			t.Fatalf("seed legacy file %s (%s): %v", f.ID, f.OriginalName, err)
+		}
+	}
+
+	// Upgrade via RunMigrations: must disambiguate duplicates cleanly and create UNIQUE index!
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations on legacy duplicate schema failed: %v", err)
+	}
+
+	// Verify zero data loss.
+	var totalCount int64
+	if err := db.Unscoped().Model(&models.File{}).Count(&totalCount).Error; err != nil {
+		t.Fatalf("count files: %v", err)
+	}
+	if totalCount != int64(len(allSeeds)) {
+		t.Fatalf("data loss detected: got %d files, want %d", totalCount, len(allSeeds))
+	}
+
+	loadName := func(id uuid.UUID) string {
+		var f models.File
+		if err := db.Unscoped().Where("id = ?", id).First(&f).Error; err != nil {
+			t.Fatalf("load file %s: %v", id, err)
+		}
+		return f.OriginalName
+	}
+
+	if got := loadName(newestReport.ID); got != "report.pdf" {
+		t.Fatalf("newest duplicate should remain untouched as report.pdf, got %q", got)
+	}
+	if got := loadName(existingLegacy1.ID); got != "report (legacy-1).pdf" {
+		t.Fatalf("existing legacy-1 row should remain untouched, got %q", got)
+	}
+	if got := loadName(middleReport.ID); got != "report (legacy-2).pdf" {
+		t.Fatalf("middle duplicate should skip existing legacy-1 and become report (legacy-2).pdf, got %q", got)
+	}
+	if got := loadName(oldestReport.ID); got != "report (legacy-3).pdf" {
+		t.Fatalf("oldest duplicate should become report (legacy-3).pdf, got %q", got)
+	}
+	if got := loadName(trashedReport.ID); got != "report.pdf" {
+		t.Fatalf("soft-deleted duplicate should remain untouched as report.pdf, got %q", got)
+	}
+	if got := loadName(otherUserReport.ID); got != "report.pdf" {
+		t.Fatalf("other user's file should remain untouched as report.pdf, got %q", got)
+	}
+
+	if got := loadName(longASCIINew.ID); got != longASCII {
+		t.Fatalf("newest long ASCII row should remain untouched")
+	}
+	if got := loadName(longASCIIOld.ID); len(got) > 255 || !strings.HasSuffix(got, " (legacy-1).pdf") {
+		t.Fatalf("renamed long ASCII duplicate = %q (len=%d), want <= 255 bytes ending with ' (legacy-1).pdf'", got, len(got))
+	}
+
+	if got := loadName(longUTF8New.ID); got != longUTF8 {
+		t.Fatalf("newest long UTF-8 row should remain untouched")
+	}
+	if got := loadName(longUTF8Old.ID); len(got) > 255 || !utf8.ValidString(got) || !strings.HasSuffix(got, " (legacy-1).txt") {
+		t.Fatalf("renamed long UTF-8 duplicate = %q (len=%d, validUTF8=%v), want valid UTF-8 <= 255 bytes ending with ' (legacy-1).txt'", got, len(got), utf8.ValidString(got))
+	}
+
+	if got := loadName(dotNew.ID); got != ".env" {
+		t.Fatalf("newest dotfile should remain untouched as .env, got %q", got)
+	}
+	if got := loadName(dotOld.ID); got != ".env (legacy-1)" {
+		t.Fatalf("older dotfile duplicate = %q, want '.env (legacy-1)'", got)
+	}
+
+	// Verify UNIQUE index is now active and rejects new duplicate inserts.
+	var idxSQL string
+	if err := db.Raw(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_user_vpath_name_active'`).Scan(&idxSQL).Error; err != nil {
+		t.Fatalf("query unique index: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(idxSQL), "UNIQUE") {
+		t.Fatalf("expected idx_files_user_vpath_name_active to be UNIQUE, got %q", idxSQL)
+	}
+	dupInsert := &models.File{
+		ID: uuid.New(), UserID: u1.ID, Filename: "dup.pdf", OriginalName: "report.pdf",
+		ObjectKey: "users/1/dup-after.enc", VirtualPath: "/Docs/", MimeType: "application/pdf", Size: 10,
+	}
+	if err := db.Create(dupInsert).Error; err == nil {
+		t.Fatalf("expected UNIQUE index to reject duplicate active path after upgrade")
+	}
+}
+
+func TestRepositories_DeleteExpiredContextAndSettingsDB(t *testing.T) {
+	dbPath := t.TempDir() + "/repos-p2.db"
+	db, err := config.InitDatabase(&config.Config{
+		Server:   config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{Driver: "sqlite", SQLitePath: dbPath},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
+
+	settingsRepo := NewSettingsRepository(db)
+	if settingsRepo.DB() != db {
+		t.Fatalf("SettingsRepository.DB() = %p, want %p", settingsRepo.DB(), db)
+	}
+	var nilSettingsRepo *SettingsRepository
+	if nilSettingsRepo.DB() != nil {
+		t.Fatalf("expected nil SettingsRepository.DB() == nil")
+	}
+
+	user := &models.User{Username: "exp_u", Email: "exp_u@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	sessionRepo := NewSessionRepository(db)
+	tokenRepo := NewAPITokenRepository(db)
+
+	past := time.Now().UTC().Add(-time.Hour)
+	future := time.Now().UTC().Add(time.Hour)
+	if err := sessionRepo.Create(&models.Session{ID: uuid.New(), UserID: user.ID, ExpiresAt: past}); err != nil {
+		t.Fatalf("create expired session: %v", err)
+	}
+	if err := sessionRepo.Create(&models.Session{ID: uuid.New(), UserID: user.ID, ExpiresAt: future}); err != nil {
+		t.Fatalf("create live session: %v", err)
+	}
+	if err := tokenRepo.Create(&models.APIToken{ID: uuid.New(), UserID: user.ID, Name: "old", TokenHash: "hash-old", TokenPrefix: "0x40_old", Scopes: "files:read", ExpiresAt: &past}); err != nil {
+		t.Fatalf("create expired token: %v", err)
+	}
+	if err := tokenRepo.Create(&models.APIToken{ID: uuid.New(), UserID: user.ID, Name: "live", TokenHash: "hash-live", TokenPrefix: "0x40_liv", Scopes: "files:read", ExpiresAt: &future}); err != nil {
+		t.Fatalf("create live token: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sessionRepo.DeleteExpiredContext(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SessionRepository.DeleteExpiredContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := tokenRepo.DeleteExpiredContext(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("APITokenRepository.DeleteExpiredContext(canceled) = %v, want context.Canceled", err)
+	}
+
+	delSess, err := sessionRepo.DeleteExpiredContext(context.Background())
+	if err != nil || delSess != 1 {
+		t.Fatalf("SessionRepository.DeleteExpiredContext = (%d, %v), want (1, nil)", delSess, err)
+	}
+	delTok, err := tokenRepo.DeleteExpiredContext(context.Background())
+	if err != nil || delTok != 1 {
+		t.Fatalf("APITokenRepository.DeleteExpiredContext = (%d, %v), want (1, nil)", delTok, err)
+	}
+}
+
+func TestPostgresIntegration_DeduplicateLegacyActivePathsAndAdvisoryLock(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+
+	runTag := strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	fileRepo := NewFileRepository(db)
+	user := &models.User{
+		Username: "pg_dup_" + runTag,
+		Email:    "pg_dup_" + runTag + "@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create test user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = fileRepo.DeleteAllUserDataAndAccountUnscoped(user.ID)
+	})
+
+	// Simulate a pre-v2.9.0 PostgreSQL schema with a non-unique active-path index.
+	if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
+		t.Fatalf("drop unique index: %v", err)
+	}
+	if err := db.Exec(`CREATE INDEX idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`).Error; err != nil {
+		t.Fatalf("create legacy non-unique index: %v", err)
+	}
+
+	baseTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	oldRow := &models.File{
+		ID: uuid.New(), UserID: user.ID, Filename: "d1.pdf", OriginalName: "budget.pdf",
+		ObjectKey: fmt.Sprintf("users/%d/pg-d1-%s.enc", user.ID, runTag), VirtualPath: "/Finance/",
+		MimeType: "application/pdf", Size: 100, CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	newRow := &models.File{
+		ID: uuid.New(), UserID: user.ID, Filename: "d2.pdf", OriginalName: "budget.pdf",
+		ObjectKey: fmt.Sprintf("users/%d/pg-d2-%s.enc", user.ID, runTag), VirtualPath: "/Finance/",
+		MimeType: "application/pdf", Size: 200, CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+	existingLeg1 := &models.File{
+		ID: uuid.New(), UserID: user.ID, Filename: "dl1.pdf", OriginalName: "budget (legacy-1).pdf",
+		ObjectKey: fmt.Sprintf("users/%d/pg-dl1-%s.enc", user.ID, runTag), VirtualPath: "/Finance/",
+		MimeType: "application/pdf", Size: 50, CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	longName := strings.Repeat("p", 251) + ".bin"
+	longOld := &models.File{
+		ID: uuid.New(), UserID: user.ID, Filename: "l1.bin", OriginalName: longName,
+		ObjectKey: fmt.Sprintf("users/%d/pg-l1-%s.enc", user.ID, runTag), VirtualPath: "/Finance/",
+		MimeType: "application/octet-stream", Size: 10, CreatedAt: baseTime, UpdatedAt: baseTime,
+	}
+	longNew := &models.File{
+		ID: uuid.New(), UserID: user.ID, Filename: "l2.bin", OriginalName: longName,
+		ObjectKey: fmt.Sprintf("users/%d/pg-l2-%s.enc", user.ID, runTag), VirtualPath: "/Finance/",
+		MimeType: "application/octet-stream", Size: 20, CreatedAt: baseTime.Add(time.Minute), UpdatedAt: baseTime.Add(time.Minute),
+	}
+	for _, f := range []*models.File{oldRow, newRow, existingLeg1, longOld, longNew} {
+		if err := db.Create(f).Error; err != nil {
+			t.Fatalf("seed pg legacy row %s: %v", f.OriginalName, err)
+		}
+	}
+
+	// Simulate 4 replicas booting concurrently: pg_advisory_lock(40400004) must serialize
+	// AutoMigrate + deduplicateLegacyActivePaths + CREATE UNIQUE INDEX with zero DDL races!
+	const replicas = 4
+	var wg sync.WaitGroup
+	errs := make([]error, replicas)
+	for i := 0; i < replicas; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = config.RunMigrations(db)
+		}(i)
+	}
+	wg.Wait()
+	for i, mErr := range errs {
+		if mErr != nil {
+			t.Fatalf("concurrent RunMigrations replica[%d] failed: %v", i, mErr)
+		}
+	}
+
+	// Verify newest rows untouched, older duplicates renamed safely, and zero rows lost.
+	loadPGName := func(id uuid.UUID) string {
+		var f models.File
+		if err := db.Unscoped().Where("id = ?", id).First(&f).Error; err != nil {
+			t.Fatalf("load pg file %s: %v", id, err)
+		}
+		return f.OriginalName
+	}
+	if got := loadPGName(newRow.ID); got != "budget.pdf" {
+		t.Fatalf("newest pg duplicate = %q, want budget.pdf", got)
+	}
+	if got := loadPGName(oldRow.ID); got != "budget (legacy-2).pdf" {
+		t.Fatalf("older pg duplicate = %q, want 'budget (legacy-2).pdf'", got)
+	}
+	if got := loadPGName(longNew.ID); got != longName {
+		t.Fatalf("newest long pg row modified unexpectedly")
+	}
+	if got := loadPGName(longOld.ID); len(got) > 255 || !strings.HasSuffix(got, " (legacy-1).bin") {
+		t.Fatalf("older long pg duplicate = %q (len=%d), want <= 255 bytes ending with ' (legacy-1).bin'", got, len(got))
+	}
+
+	// Verify idx_files_user_vpath_name_active is UNIQUE in pg_index.
+	var isUnique bool
+	if err := db.Raw(`
+		SELECT ix.indisunique
+		FROM pg_index ix
+		JOIN pg_class i ON i.oid = ix.indexrelid
+		JOIN pg_namespace n ON n.oid = i.relnamespace
+		WHERE n.nspname = current_schema() AND i.relname = 'idx_files_user_vpath_name_active'
+		LIMIT 1
+	`).Scan(&isUnique).Error; err != nil || !isUnique {
+		t.Fatalf("expected idx_files_user_vpath_name_active indisunique=true, got (%v, err=%v)", isUnique, err)
+	}
+
+	// Verify session advisory lock 40400004 was cleanly released (not leaked onto a pooled conn).
+	if err := db.Connection(func(connDB *gorm.DB) error {
+		var acquired bool
+		if err := connDB.Raw(`SELECT pg_try_advisory_lock(40400004)`).Scan(&acquired).Error; err != nil {
+			return err
+		}
+		if !acquired {
+			return errors.New("advisory lock 40400004 remained held after RunMigrations")
+		}
+		return connDB.Exec(`SELECT pg_advisory_unlock(40400004)`).Error
+	}); err != nil {
+		t.Fatalf("verify migration advisory lock release: %v", err)
+	}
+}
+
+func TestPostgresIntegration_AuditChainRepeatableReadSnapshot(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+
+	runTag := strings.ReplaceAll(uuid.New().String(), "-", "")[:12]
+	actionName := "pg.snapshot.audit." + runTag
+	auditRepo := NewAuditRepository(db)
+
+	appendOne := func(target string) *models.AuditLog {
+		entry := &models.AuditLog{
+			ActorID:       1,
+			ActorUsername: "pg_snap_" + runTag,
+			Action:        actionName,
+			Target:        target,
+			IPAddress:     "127.0.0.1",
+			MetadataJSON:  "{}",
+		}
+		if err := auditRepo.AppendChained(entry, "genesis", func(id uint64, prevHash string) string {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%s|%s", id, prevHash, target)))
+			return hex.EncodeToString(sum[:])
+		}); err != nil {
+			t.Fatalf("AppendChained(%s): %v", target, err)
+		}
+		return entry
+	}
+
+	t.Cleanup(func() {
+		_ = db.Where("action = ?", actionName).Delete(&models.AuditLog{}).Error
+	})
+
+	first := appendOne("before-1")
+	second := appendOne("before-2")
+	if second.PrevHash != first.EntryHash {
+		t.Fatalf("chain mismatch before snapshot: second.PrevHash=%q want %q", second.PrevHash, first.EntryHash)
+	}
+
+	var third *models.AuditLog
+	err := db.Transaction(func(tx *gorm.DB) error {
+		// Batch 1 inside REPEATABLE READ READ ONLY establishes the MVCC snapshot.
+		var batch1 []models.AuditLog
+		if err := tx.Where("action = ? AND id >= ?", actionName, first.ID).Order("id ASC").Limit(1).Find(&batch1).Error; err != nil {
+			return fmt.Errorf("snapshot batch1: %w", err)
+		}
+		if len(batch1) != 1 || batch1[0].ID != first.ID {
+			return fmt.Errorf("snapshot batch1 got %+v, want ID %d", batch1, first.ID)
+		}
+
+		// Concurrently append a new chained row outside the snapshot transaction.
+		third = appendOne("during-snapshot-3")
+
+		// Batch 2 inside the SAME REPEATABLE READ READ ONLY snapshot must see `second`
+		// and MUST NOT see `third` (no phantom / torn chain reads!).
+		var batch2 []models.AuditLog
+		if err := tx.Where("action = ? AND id > ?", actionName, batch1[0].ID).Order("id ASC").Find(&batch2).Error; err != nil {
+			return fmt.Errorf("snapshot batch2: %w", err)
+		}
+		if len(batch2) != 1 || batch2[0].ID != second.ID {
+			return fmt.Errorf("REPEATABLE READ violated: batch2 saw %d rows (%+v), want only ID %d (must exclude concurrent ID %d)",
+				len(batch2), batch2, second.ID, third.ID)
+		}
+		return nil
+	}, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("REPEATABLE READ READ ONLY snapshot tx failed: %v", err)
+	}
+	if third == nil || third.PrevHash != second.EntryHash {
+		t.Fatalf("concurrent third entry chain mismatch: third=%+v", third)
+	}
+
+	// Verify PostgreSQL enforces READ ONLY on a REPEATABLE READ READ ONLY transaction.
+	readOnlyWriteErr := db.Transaction(func(tx *gorm.DB) error {
+		return tx.Exec(`DELETE FROM audit_logs WHERE id = ?`, first.ID).Error
+	}, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if readOnlyWriteErr == nil {
+		t.Fatalf("expected PostgreSQL REPEATABLE READ READ ONLY transaction to reject DELETE")
+	}
+
+	// After the snapshot closes, a fresh query sees all 3 rows with unbroken hash linkage.
+	var allRows []models.AuditLog
+	if err := db.Where("action = ?", actionName).Order("id ASC").Find(&allRows).Error; err != nil {
+		t.Fatalf("load all audit rows post-snapshot: %v", err)
+	}
+	if len(allRows) != 3 {
+		t.Fatalf("expected 3 audit rows post-snapshot, got %d", len(allRows))
+	}
+	if allRows[1].PrevHash != allRows[0].EntryHash || allRows[2].PrevHash != allRows[1].EntryHash {
+		t.Fatalf("post-snapshot audit hash chain broken: %+v", allRows)
 	}
 }

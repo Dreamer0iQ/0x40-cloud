@@ -15,6 +15,23 @@ Please report security issues privately using GitHub Security Advisories as docu
 
 ---
 
+## Codebase Map
+
+| Path | Responsibility |
+| --- | --- |
+| `backend/cmd/{server,migrate,wasm-crypto}/` | Entrypoints for the API/WebDAV server (`-tags embedspa` for AIO), raw-ciphertext `Local ↔ S3` migrator, and browser WASM module |
+| `backend/internal/crypto/` | Frozen `0X40V2` streaming AEAD envelope, `HKDF-SHA256` subkey derivation, hybrid `X25519 + ML-KEM-768`, and Go fuzz targets |
+| `backend/internal/{handlers,middleware}/` | HTTP routes, `Sec-Fetch-Site` CSRF guard, IPv6 `/64` rate limiting, auth/step-up, OIDC, ForwardAuth, Passkeys, shares, and Drop-Boxes |
+| `backend/internal/{services,repositories,models}/` | Business logic, GORM PostgreSQL/SQLite persistence, Redis leases/lockouts, audit hash chain, and runtime `system_settings` |
+| `backend/internal/{storage,webdav,exif,spa,metrics}/` | Local (`os.OpenRoot`) & S3 backends, WebDAV server, pure-Go JPEG EXIF parser, embedded SPA + OpenGraph injector, and Prometheus `/metrics` |
+| `frontend/vite-project/` | React 19 + TypeScript + Vite SPA, bundled WASM module Web Worker (`SHA-384` SRI), Vitest tests, and standalone Nginx config |
+| `cli/` | Static Go `0x40` client (`put`, `get`, `ls`, `share`, `sync`, `bisync`, `versions`, offline PQ `keygen`/`decrypt`/`rescue`) |
+| `management/` | Interactive `0x40-cloud` host management TUI (atomic `0600` `.env` editor and Docker-out-of-Docker Compose wrapper) |
+| `docs/` | Operational runbooks (`backup-and-restore`, `reverse-proxy`, `sso-oidc-passkeys`, `disaster-recovery`), resource footprint, and troubleshooting FAQ |
+| `docker-compose*.yml`, `Dockerfile.aio`, `Caddyfile`, `install.sh` | Multi-container production stack, single-container AIO image/Compose, local dev override, Caddy TLS proxy, and host installer |
+
+---
+
 ## Workflow & Branching (GitHub Flow)
 
 `main` is a protected branch and is always kept releasable.
@@ -118,17 +135,19 @@ set -a && source .env && set +a
 
 ---
 
-## Running Tests & Verification
+## Local Verification
 
 Run the checks for every component you touch before pushing your branch (matching `.github/workflows/ci.yml`).
 
-### Backend, Embedded SPA & WASM (`backend/`)
+### Backend, Fuzz Targets, Embedded SPA & WASM (`backend/`)
 ```bash
 cd backend
 OUT_DIR="$(mktemp -d)"
 trap 'rm -rf "$OUT_DIR"' EXIT
 go vet ./...
 go test -race -coverprofile=coverage.out ./...
+go test -run=^$ -fuzz=FuzzDecryptStreamHeader -fuzztime=2s ./internal/crypto
+go test -run=^$ -fuzz=FuzzDecryptZstdBounded -fuzztime=2s ./internal/crypto
 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server" ./cmd/server
 go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-aio" ./cmd/server
@@ -140,6 +159,33 @@ GOROOT_DIR="$(go env GOROOT)"
 WASM_EXEC_SRC="$GOROOT_DIR/lib/wasm/wasm_exec.js"
 [ -f "$WASM_EXEC_SRC" ] || WASM_EXEC_SRC="$GOROOT_DIR/misc/wasm/wasm_exec.js"
 cmp -s "$WASM_EXEC_SRC" ../frontend/vite-project/public/wasm_exec.js
+```
+
+### Live PostgreSQL 16 + Live Redis 7 Integration Tests (`backend/`)
+Run the repository, `REPEATABLE READ` service/audit, and live Redis integration suites locally against `docker-compose.dev.yml` (use a dedicated `0x40_cloud_test` database and a disposable Redis instance, because `TestRedisIntegration` calls `FlushDB` before and after each test):
+
+```bash
+# 1. Start PostgreSQL 16 from docker-compose.dev.yml on 127.0.0.1:5432 and ensure the test DB exists
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres
+set -a && source .env && set +a
+docker compose exec -T postgres psql -U postgres -tc \
+  "SELECT 1 FROM pg_database WHERE datname = '0x40_cloud_test'" \
+  | grep -q 1 || docker compose exec -T postgres createdb -U postgres 0x40_cloud_test
+
+# 2. Start a disposable unauthenticated Redis 7 on 127.0.0.1:6379 (or leave TEST_REDIS_ADDR unset to fall back to miniredis;
+#    note that docker-compose.yml's redis service enforces requirepass, whereas TEST_REDIS_ADDR connects without auth)
+docker run --rm -d --name 0x40-test-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+trap 'docker rm -f 0x40-test-redis >/dev/null 2>&1 || true' EXIT
+
+# 3. Run all three live integration suites
+(
+  cd backend
+  export TEST_POSTGRES_DSN="postgres://postgres:${DB_PASSWORD}@127.0.0.1:5432/0x40_cloud_test?sslmode=disable"
+  export TEST_REDIS_ADDR="127.0.0.1:6379"
+  go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
+  go test -v -count=1 -race ./internal/services -run TestPostgresServiceIntegration
+  go test -v -count=1 -race ./internal/services -run TestRedisIntegration
+)
 ```
 
 ### CLI (`cli/`)
@@ -173,7 +219,7 @@ npx tsc -b
 npm run build
 ```
 
-### Infrastructure, AIO & Compose
+### Infrastructure, Shell Scripts & Compose
 ```bash
 bash -n install.sh
 sh -n backend/entrypoint.sh
@@ -190,15 +236,23 @@ sh -c '
 '
 ```
 
-### Additional Automated CI Gates (`.github/workflows/ci.yml`)
-In addition to the local commands above, GitHub Actions CI runs:
-- **Live PostgreSQL 16 + live Redis 7 integration tests (`TEST_POSTGRES_DSN`, `TEST_REDIS_ADDR`)**: validates real database migrations, `REPEATABLE READ` audit chain verification, and live Redis-backed rate limiting, lockouts, burn-lease coordination, and caching against service containers.
-- **2-second Go fuzz smoke checks**: runs `-fuzztime=2s` fuzz smoke passes over `backend/internal/crypto` stream-header and bounded-Zstd parsers (`FuzzDecryptStreamHeader`, `FuzzDecryptZstdBounded`) to catch panics or parser regressions on every PR.
-- **Hardened container smoke tests**:
-  - **`aio` & `backend`**: Phase-1 `root` → `su-exec` privilege-drop smoke tests verifying read-only root filesystems, minimal capabilities, non-root execution, `TMPDIR` routing into upload scratch space, and `/health` + `/readyz` readiness probes.
-  - **`frontend`**: live HTTP smoke test against unprivileged Nginx verifying SPA serving, CSP/security headers, and `immutable` caching on content-hashed `.mjs` worker/module bundles.
-  - **`management`**: atomic `0600` `.env` write verification under dropped capabilities and Docker-out-of-Docker (DooD) Compose verification.
-- **Trivy container image CVE scans**: checks built `aio`, `backend`, `frontend`, and `management` images for fixable `HIGH` and `CRITICAL` OS and library vulnerabilities.
+---
+
+## CI Pipeline (`.github/workflows/ci.yml`)
+
+Every pull request and push to `main` runs the following automated gates:
+
+- **Backend (Go `1.26.12`)**: `go vet ./...`, `go test -race -coverprofile=coverage.out ./...`, **both** 2-second Go fuzz smoke passes (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s` in `./internal/crypto`), reproducible builds (`0x40-server`, `-tags embedspa`, `0x40-migrate`, `0x40-crypto.wasm`), byte-for-byte `cmp -s` verification of committed `0x40-crypto.wasm` and `wasm_exec.js`, and `govulncheck@v1.11.0 ./...`.
+- **Live PostgreSQL 16 + Live Redis 7 Integration**: boots pinned `postgres:16-alpine` and `redis:7-alpine` service containers (`TEST_POSTGRES_DSN`, `TEST_REDIS_ADDR`) and executes `TestPostgresIntegration` (`./internal/repositories`), `TestPostgresServiceIntegration` (`./internal/services`, validating real PostgreSQL `REPEATABLE READ` `AuditService.VerifyChain`), and `TestRedisIntegration` (`./internal/services`, including Burn-After-Read Redis leases, rate-limit Lua scripts, lockouts, and distributed upload/WebDAV locks).
+- **CLI & Management TUI (Go `1.26.12`)**: `go vet`, `go test -race`, reproducible builds, and `govulncheck@v1.11.0` across `cli/` and `management/`.
+- **Frontend (Node.js 22)**: `npm ci`, `npm audit --audit-level=moderate`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, and `npm run build`.
+- **Infra & Config Check**: `bash -n`/`sh -n` and `shellcheck -S warning` on `install.sh`, `backend/entrypoint.sh`, `backend/entrypoint-aio.sh`, **and** the extracted `/usr/local/bin/0x40-cloud` host wrapper generated by `install.sh`; `docker compose config -q` across production, dev, and AIO Compose files; Caddyfile (`caddy validate`) and Nginx (`nginx -t`) validation; and Trivy CVE audits of pinned Compose third-party images (`postgres`, `redis`, `caddy`).
+- **Hardened Container Build, Smoke & Trivy CVE Scans (`aio`, `backend`, `frontend`, `management`)**:
+  - **Trivy CVE scans**: fails CI (`exit-code: 1`) on fixable `HIGH` or `CRITICAL` OS/library vulnerabilities in every built image.
+  - **`aio` & `backend`**: Phase-1 `root` → `su-exec` privilege-drop smoke tests under the production `--read-only` / `--cap-drop=ALL` profile verifying non-root PID 1 (`1000:1000`), `TMPDIR` upload routing, `/data/.0x40-secrets.env` (`0600`), and `/health` + `/readyz`.
+  - **`frontend`**: live HTTP smoke test against unprivileged Nginx verifying `GET /`, CSP and security headers, and `immutable` `Cache-Control` headers on content-hashed `.mjs` worker/module bundles.
+  - **`management`**: atomic `0600` `.env` write verification under dropped capabilities and Docker-out-of-Docker (DooD) Compose path-resolution checks.
+- **Full Production `docker-compose.yml` Stack E2E Smoke Test**: boots the full multi-container production stack (PostgreSQL 16 + Redis 7 + Backend + Frontend + Caddy) and verifies end-to-end health, readiness, and proxy routing.
 
 ---
 
@@ -208,7 +262,8 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`, `npm test`), fuzz smoke checks (`-fuzztime=2s`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, and `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`) succeed locally.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), both crypto fuzz targets (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck@v1.11.0`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, and `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`) succeed locally.
+- [ ] Live PostgreSQL 16 + Redis 7 integration tests (`TestPostgresIntegration`, `TestPostgresServiceIntegration`, `TestRedisIntegration`) pass when modifying database, audit, cache, lock, or Burn-After-Read code.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
-- [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, or `CHANGELOG.md` as appropriate.
+- [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, `docs/`, or `CHANGELOG.md` as appropriate.

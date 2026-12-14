@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2.9.0
+ARG VERSION=2.10.0
 
 WORKDIR /app
 
@@ -25,9 +25,9 @@ WORKDIR /app
 RUN apk upgrade --no-cache \
     && apk add --no-cache docker-cli docker-cli-compose ca-certificates
 
-COPY --from=builder /app/management /app/management
-RUN chown root:root /app /app/management \
+COPY --from=builder /app/management /usr/local/bin/0x40-management
+RUN chown root:root /app /usr/local/bin/0x40-management \
     && chmod 0755 /app \
-    && chmod 0555 /app/management
+    && chmod 0555 /usr/local/bin/0x40-management
 
-ENTRYPOINT ["/app/management"]
+ENTRYPOINT ["/usr/local/bin/0x40-management"]

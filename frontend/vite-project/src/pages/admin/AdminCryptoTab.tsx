@@ -13,7 +13,7 @@ import { useConfirm } from '../../contexts/confirmContext';
 import { extractErrorMessage } from './adminUtils';
 import styles from './admin.module.scss';
 
-const RESCUE_CMD = '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored';
+const RESCUE_CMD = '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored';
 
 interface AdminCryptoTabProps {
     onCopy: (text: string, label: string) => Promise<void>;
@@ -565,6 +565,9 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                                 Copy
                             </button>
                         </div>
+                        <p className={styles.commandHint}>
+                            For S3 storage, pass <code>--s3</code> instead of <code>--source</code>; for Docker / All-in-One deployments, point <code>--source</code> to your mounted storage volume.
+                        </p>
                     </div>
                 </section>
             )}

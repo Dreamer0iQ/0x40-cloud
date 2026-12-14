@@ -60,12 +60,14 @@ const EXPIRATION_OPTIONS: { value: number; label: string }[] = [
 
 interface SettingsTokensTabProps {
     user: User;
+    refreshUser?: () => Promise<unknown>;
     onCopy: (text: string, label: string) => Promise<void>;
     formatRelativeTime: (dateStr: string) => string;
 }
 
 export default function SettingsTokensTab({
     user,
+    refreshUser,
     onCopy,
     formatRelativeTime,
 }: SettingsTokensTabProps) {
@@ -91,6 +93,8 @@ export default function SettingsTokensTab({
         'shares:write',
     ]);
     const [expiresInDays, setExpiresInDays] = useState<number>(90);
+    const [currentPassword, setCurrentPassword] = useState('');
+    const [totpCode, setTotpCode] = useState('');
     const [creatingToken, setCreatingToken] = useState(false);
     const [createdToken, setCreatedToken] = useState<CreateTokenResponse | null>(null);
     const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
@@ -157,6 +161,14 @@ export default function SettingsTokensTab({
             addToast('Select at least one scope', 'error');
             return;
         }
+        if (!currentPassword) {
+            addToast('Enter your current password to generate a token', 'error');
+            return;
+        }
+        if (user.totp_enabled && !totpCode.trim()) {
+            addToast('Enter your 2FA authenticator or backup code to generate a token', 'error');
+            return;
+        }
 
         try {
             setCreatingToken(true);
@@ -164,16 +176,24 @@ export default function SettingsTokensTab({
                 name: trimmedName,
                 scopes: selectedScopes,
                 ...(expiresInDays > 0 ? { expires_in_days: expiresInDays } : {}),
+                current_password: currentPassword,
+                ...(user.totp_enabled ? { totp_code: totpCode.trim() } : {}),
             });
             setCreatedToken(res);
             setTokens((prev) => [res.token, ...prev]);
             setTokenName('');
             setExpiresInDays(90);
+            setCurrentPassword('');
+            setTotpCode('');
             addToast('Personal Access Token created', 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to create token';
+            const errData = (
+                err as { response?: { data?: { error?: string; requires_2fa?: boolean } } }
+            )?.response?.data;
+            if (errData?.requires_2fa) {
+                void refreshUser?.();
+            }
+            const msg = errData?.error || 'Failed to create token';
             addToast(msg, 'error');
         } finally {
             setCreatingToken(false);
@@ -336,11 +356,11 @@ export default function SettingsTokensTab({
                         )}
 
                         {quickStartTab === 'rclone' && (() => {
-                            const rcloneCmd = `rclone config create 0x40 webdav url=${posixShellQuote(webdavUrl)} vendor=other user=${posixShellQuote(user.email)} pass='<TOKEN>'`;
+                            const rcloneCmd = `rclone config create ox40 webdav url=${posixShellQuote(webdavUrl)} vendor=other user=${posixShellQuote(user.email)}`;
                             return (
                                 <div className={styles.snippetItem}>
                                     <span className={styles.snippetLabel}>
-                                        Configure an rclone remote in one command
+                                        Configure an rclone remote without leaking your token in shell arguments
                                     </span>
                                     <div className={styles.snippetRow}>
                                         <code className={styles.snippetCode}>{rcloneCmd}</code>
@@ -352,18 +372,21 @@ export default function SettingsTokensTab({
                                             Copy
                                         </button>
                                     </div>
+                                    <p className={styles.snippetHint}>
+                                        Supply the token via the <code>RCLONE_CONFIG_OX40_PASS</code> environment variable (obfuscated with <code>rclone obscure</code>) or enter it interactively instead of passing <code>pass=</code> on the command line.
+                                    </p>
                                 </div>
                             );
                         })()}
 
                         {quickStartTab === 'cli' && (() => {
-                            const loginCmd = `0x40 login --url ${posixShellQuote(origin)} --token '<TOKEN>'`;
+                            const loginCmd = `printf '%s\\n' '<TOKEN>' | 0x40 login --url ${posixShellQuote(origin)} --token-stdin`;
                             const pipeCmd = 'pg_dump db | 0x40 put - /backups/db.sql --share --ttl 1h --burn';
                             return (
                                 <>
                                     <div className={styles.snippetItem}>
                                         <span className={styles.snippetLabel}>
-                                            1. Authenticate the CLI
+                                            1. Authenticate the CLI (reads PAT from stdin, never exposed in argv)
                                         </span>
                                         <div className={styles.snippetRow}>
                                             <code className={styles.snippetCode}>{loginCmd}</code>
@@ -529,6 +552,39 @@ export default function SettingsTokensTab({
                                     );
                                 })}
                             </div>
+                        </div>
+
+                        <div className={user.totp_enabled ? styles.twoCol : undefined}>
+                            <div className={styles.field}>
+                                <label htmlFor="pat-current-password">Current Password</label>
+                                <input
+                                    id="pat-current-password"
+                                    type="password"
+                                    autoComplete="current-password"
+                                    value={currentPassword}
+                                    onChange={(e) => setCurrentPassword(e.target.value)}
+                                    placeholder="••••••••"
+                                    disabled={creatingToken}
+                                    required
+                                />
+                            </div>
+
+                            {user.totp_enabled && (
+                                <div className={styles.field}>
+                                    <label htmlFor="pat-totp-code">2FA Authenticator or Backup Code</label>
+                                    <input
+                                        id="pat-totp-code"
+                                        type="text"
+                                        inputMode="text"
+                                        autoComplete="one-time-code"
+                                        value={totpCode}
+                                        onChange={(e) => setTotpCode(e.target.value)}
+                                        placeholder="6-digit code or backup code"
+                                        disabled={creatingToken}
+                                        required
+                                    />
+                                </div>
+                            )}
                         </div>
 
                         <div className={styles.formActions}>

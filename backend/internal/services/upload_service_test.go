@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -520,5 +522,362 @@ func TestUploadService_CrossPathNoQuotaDoubleCounting(t *testing.T) {
 	close(blk.releaseCh)
 	if err := <-done1; err != nil {
 		t.Fatalf("CompleteUpload #1 failed: %v", err)
+	}
+}
+
+type chunkListSpyBackend struct {
+	storage.Backend
+	statCalls atomic.Int64
+	listCalls atomic.Int64
+	getCalls  atomic.Int64
+	putCalls  atomic.Int64
+}
+
+func (b *chunkListSpyBackend) Stat(ctx context.Context, key string) (int64, error) {
+	b.statCalls.Add(1)
+	return b.Backend.Stat(ctx, key)
+}
+
+func (b *chunkListSpyBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	b.listCalls.Add(1)
+	return b.Backend.List(ctx, prefix, fn)
+}
+
+func (b *chunkListSpyBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	b.getCalls.Add(1)
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *chunkListSpyBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	b.putCalls.Add(1)
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func TestUploadService_SharedChunkCompleteUsesListNotStatAndPrefetches(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	user := &models.User{Username: "listchunk", Email: "listchunk@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	chunkSpy := &chunkListSpyBackend{Backend: local}
+	quota := &mockVersionQuotaProvider{userLimit: 100 << 20, maxUploadSize: 100 << 20}
+	fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, local, makeTestMasterKey(0x64), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetChunkStorage(chunkSpy)
+
+	// 4 chunks (3 x 1 MiB + 1 x 256 KiB = 3.25 MiB) with distinct per-chunk bytes to verify exact ordering.
+	c0 := bytes.Repeat([]byte{0x11}, int(MinUploadChunkSize))
+	c1 := bytes.Repeat([]byte{0x22}, int(MinUploadChunkSize))
+	c2 := bytes.Repeat([]byte{0x33}, int(MinUploadChunkSize))
+	c3 := bytes.Repeat([]byte{0x44}, 256*1024)
+	full := make([]byte, 0, len(c0)+len(c1)+len(c2)+len(c3))
+	full = append(full, c0...)
+	full = append(full, c1...)
+	full = append(full, c2...)
+	full = append(full, c3...)
+
+	initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename:    "four-chunks.bin",
+		Size:        int64(len(full)),
+		MimeType:    "application/octet-stream",
+		VirtualPath: "/",
+		ChunkSize:   MinUploadChunkSize,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if initRes.TotalChunks != 4 {
+		t.Fatalf("TotalChunks = %d, want 4", initRes.TotalChunks)
+	}
+
+	// Upload chunks 0, 2, 3 first (missing chunk 1) -> CompleteUpload must fail with ErrUploadIncomplete using List (0 Stat calls!).
+	for idx, data := range map[int][]byte{0: c0, 2: c2, 3: c3} {
+		if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, idx, bytes.NewReader(data)); err != nil {
+			t.Fatalf("UploadChunk(%d): %v", idx, err)
+		}
+	}
+	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID); !errors.Is(err, ErrUploadIncomplete) {
+		t.Fatalf("CompleteUpload(missing chunk 1) = %v, want ErrUploadIncomplete", err)
+	}
+	if got := chunkSpy.statCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Stat calls during incomplete verification, got %d", got)
+	}
+
+	// Upload a truncated chunk 1 -> must also fail with ErrUploadIncomplete (0 Stat calls!).
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 1, bytes.NewReader(c1[:1024])); err != nil {
+		t.Fatalf("UploadChunk(1 truncated): %v", err)
+	}
+	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID); !errors.Is(err, ErrUploadIncomplete) {
+		t.Fatalf("CompleteUpload(truncated chunk 1) = %v, want ErrUploadIncomplete", err)
+	}
+	if got := chunkSpy.statCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Stat calls during size-mismatch verification, got %d", got)
+	}
+
+	// Overwrite chunk 1 with full data and complete -> MUST use List, 0 Stat calls, and stream all 4 chunks accurately!
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 1, bytes.NewReader(c1)); err != nil {
+		t.Fatalf("UploadChunk(1 full): %v", err)
+	}
+	chunkSpy.listCalls.Store(0)
+	chunkSpy.statCalls.Store(0)
+	chunkSpy.getCalls.Store(0)
+
+	fileModel, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID)
+	if err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+	if got := chunkSpy.statCalls.Load(); got != 0 {
+		t.Fatalf("P1-3: expected 0 Stat calls during shared-chunk CompleteUpload, got %d", got)
+	}
+	if got := chunkSpy.listCalls.Load(); got < 1 {
+		t.Fatalf("P1-3: expected >= 1 List call during shared-chunk CompleteUpload, got %d", got)
+	}
+	if got := chunkSpy.getCalls.Load(); got != 4 {
+		t.Fatalf("expected 4 chunk Get calls, got %d", got)
+	}
+
+	var decrypted bytes.Buffer
+	if err := fileSvc.StreamFile(ctx, fileModel, nil, &decrypted); err != nil {
+		t.Fatalf("StreamFile: %v", err)
+	}
+	if !bytes.Equal(decrypted.Bytes(), full) {
+		t.Fatalf("decrypted content mismatch: got %d bytes, want %d", decrypted.Len(), len(full))
+	}
+}
+
+type prefetchTrackingReadCloser struct {
+	io.Reader
+	openCount *atomic.Int32
+	closed    atomic.Bool
+}
+
+func (r *prefetchTrackingReadCloser) Close() error {
+	if r.closed.CompareAndSwap(false, true) {
+		r.openCount.Add(-1)
+	}
+	return nil
+}
+
+type prefetchProbeBackend struct {
+	storage.Backend
+	chunks     map[string][]byte
+	mu         sync.Mutex
+	requested  []string
+	openCount  atomic.Int32
+	maxOpen    atomic.Int32
+	chunk1Seen chan struct{}
+	once1      sync.Once
+}
+
+func (b *prefetchProbeBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	b.mu.Lock()
+	b.requested = append(b.requested, key)
+	data, ok := b.chunks[key]
+	b.mu.Unlock()
+	if !ok {
+		return nil, 0, storage.ErrNotFound
+	}
+	if strings.HasSuffix(key, "/1") {
+		b.once1.Do(func() { close(b.chunk1Seen) })
+	}
+	cur := b.openCount.Add(1)
+	for {
+		prev := b.maxOpen.Load()
+		if cur <= prev || b.maxOpen.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return &prefetchTrackingReadCloser{Reader: bytes.NewReader(data), openCount: &b.openCount}, int64(len(data)), nil
+}
+
+func TestUploadService_BackendSequentialChunkReaderPrefetchAndCancel(t *testing.T) {
+	uploadID := "22222222-3333-4444-5555-666666666666"
+	probe := &prefetchProbeBackend{
+		chunks: map[string][]byte{
+			uploadChunkObjectKey(uploadID, 0): bytes.Repeat([]byte("0"), 4096),
+			uploadChunkObjectKey(uploadID, 1): bytes.Repeat([]byte("1"), 4096),
+			uploadChunkObjectKey(uploadID, 2): bytes.Repeat([]byte("2"), 4096),
+			uploadChunkObjectKey(uploadID, 3): bytes.Repeat([]byte("3"), 4096),
+		},
+		chunk1Seen: make(chan struct{}),
+	}
+
+	// 1. Verify chunk 1 is prefetched while chunk 0 is still open, and concurrency stays <= 2.
+	r := newBackendSequentialChunkReader(context.Background(), probe, uploadID, 4)
+	head := make([]byte, 16)
+	if _, err := io.ReadFull(r, head); err != nil {
+		t.Fatalf("ReadFull(head): %v", err)
+	}
+	select {
+	case <-probe.chunk1Seen:
+	case <-time.After(2 * time.Second):
+		_ = r.Close()
+		t.Fatalf("expected chunk 1 to be prefetched while chunk 0 is streaming")
+	}
+
+	// Close early mid-chunk-0: must cancel prefetch cleanly and close BOTH chunk 0 and prefetched chunk 1!
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if open := probe.openCount.Load(); open != 0 {
+		t.Fatalf("expected 0 leaked open chunk readers after Close(), got %d", open)
+	}
+	if maxOpen := probe.maxOpen.Load(); maxOpen > 2 {
+		t.Fatalf("expected bounded 1-chunk read-ahead (<= 2 open readers), got maxOpen=%d", maxOpen)
+	}
+
+	// 2. Verify full read delivers all 4 chunks in exact order with 0 leaked readers and <= 2 open.
+	probe2 := &prefetchProbeBackend{
+		chunks:     probe.chunks,
+		chunk1Seen: make(chan struct{}),
+	}
+	r2 := newBackendSequentialChunkReader(context.Background(), probe2, uploadID, 4)
+	got, err := io.ReadAll(r2)
+	if closeErr := r2.Close(); closeErr != nil {
+		t.Fatalf("r2.Close: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("io.ReadAll: %v", err)
+	}
+	want := append(append(append(
+		bytes.Repeat([]byte("0"), 4096),
+		bytes.Repeat([]byte("1"), 4096)...),
+		bytes.Repeat([]byte("2"), 4096)...),
+		bytes.Repeat([]byte("3"), 4096)...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("prefetched stream payload mismatch: got %d bytes, want %d", len(got), len(want))
+	}
+	if open := probe2.openCount.Load(); open != 0 {
+		t.Fatalf("expected 0 open readers after full read, got %d", open)
+	}
+	if maxOpen := probe2.maxOpen.Load(); maxOpen > 2 {
+		t.Fatalf("expected bounded maxOpen <= 2, got %d", maxOpen)
+	}
+}
+
+type lockStealingListBackend struct {
+	storage.Backend
+	onList func()
+	once   sync.Once
+}
+
+func (b *lockStealingListBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	b.once.Do(func() {
+		if b.onList != nil {
+			b.onList()
+		}
+	})
+	return b.Backend.List(ctx, prefix, fn)
+}
+
+func TestUploadService_PreStoreVerifyCompletionLockAbortsBeforePut(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	user := &models.User{Username: "prestore", Email: "prestore@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+	putSpy := &chunkListSpyBackend{Backend: local}
+
+	quota := &mockVersionQuotaProvider{userLimit: 10 << 20, maxUploadSize: 10 << 20}
+	fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, putSpy, makeTestMasterKey(0x65), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	// Long lockTTL so the heartbeat does not tick; the pre-store verifyCompletionLock MUST catch the theft!
+	uploadSvc.SetCompletionLockTTL(10 * time.Minute)
+
+	chunkLocal, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(chunks): %v", err)
+	}
+	defer chunkLocal.Close()
+	uploadSvc.SetChunkStorage(chunkLocal)
+
+	payload := bytes.Repeat([]byte("P"), 256)
+	initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename:  "prestore-fenced.bin",
+		Size:      int64(len(payload)),
+		ChunkSize: int64(len(payload)),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 0, bytes.NewReader(payload)); err != nil {
+		t.Fatalf("UploadChunk: %v", err)
+	}
+
+	// Swap chunk storage to steal the completion lock right during CompleteUpload's List verification
+	// (BEFORE storeFromReaderWithOptions is invoked).
+	uploadSvc.SetChunkStorage(&lockStealingListBackend{
+		Backend: chunkLocal,
+		onList: func() {
+			uploadSvc.memStore.mu.Lock()
+			uploadSvc.memStore.locks[initRes.UploadID] = memUploadLock{
+				token:     "stolen-before-store",
+				expiresAt: time.Now().Add(time.Minute),
+			}
+			uploadSvc.memStore.mu.Unlock()
+		},
+	})
+
+	putSpy.putCalls.Store(0)
+	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID); !errors.Is(err, ErrUploadLockLost) {
+		t.Fatalf("CompleteUpload after pre-store lock theft = %v, want ErrUploadLockLost", err)
+	}
+	if got := putSpy.putCalls.Load(); got != 0 {
+		t.Fatalf("P1-4: pre-store verifyCompletionLock must abort BEFORE storage Put, got %d Put calls", got)
+	}
+	var fileCount int64
+	if err := db.Model(&models.File{}).Count(&fileCount).Error; err != nil {
+		t.Fatalf("count files: %v", err)
+	}
+	if fileCount != 0 {
+		t.Fatalf("P1-4: expected 0 DB file rows committed after pre-store lock loss, got %d", fileCount)
 	}
 }

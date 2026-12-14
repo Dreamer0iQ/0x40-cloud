@@ -131,23 +131,23 @@ describe('FileList unified DOM focus, roving tabIndex, batch Delete, ContextMenu
     expect(betaRow).toHaveAttribute('tabindex', '-1');
 
     // ArrowDown starts at first item and moves real DOM focus + roving tabIndex
-    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    await user.keyboard('{ArrowDown}');
     await waitFor(() => expect(docsRow).toHaveFocus());
     expect(docsRow).toHaveAttribute('tabindex', '0');
     expect(alphaRow).toHaveAttribute('tabindex', '-1');
 
-    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    await user.keyboard('{ArrowDown}');
     await waitFor(() => expect(alphaRow).toHaveFocus());
     expect(docsRow).toHaveAttribute('tabindex', '-1');
     expect(alphaRow).toHaveAttribute('tabindex', '0');
     expect(betaRow).toHaveAttribute('tabindex', '-1');
 
-    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    await user.keyboard('{ArrowDown}');
     await waitFor(() => expect(betaRow).toHaveFocus());
     expect(alphaRow).toHaveAttribute('tabindex', '-1');
     expect(betaRow).toHaveAttribute('tabindex', '0');
 
-    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    await user.keyboard('{ArrowUp}');
     await waitFor(() => expect(alphaRow).toHaveFocus());
     expect(alphaRow).toHaveAttribute('tabindex', '0');
     expect(betaRow).toHaveAttribute('tabindex', '-1');

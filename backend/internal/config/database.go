@@ -1,12 +1,14 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/glebarez/sqlite"
@@ -14,6 +16,28 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+const (
+	defaultPostgresMaxOpenConns = 25
+	defaultPostgresMaxIdleConns = 10
+	migrationAdvisoryLockID     = int64(40400004)
+	maxLegacyFilenameBytes      = 255
+)
+
+func resolvePostgresPoolSizes() (maxOpen, maxIdle int) {
+	maxOpen = getEnvAsInt("DB_MAX_OPEN_CONNS", defaultPostgresMaxOpenConns)
+	if maxOpen <= 0 {
+		maxOpen = defaultPostgresMaxOpenConns
+	}
+	maxIdle = getEnvAsInt("DB_MAX_IDLE_CONNS", defaultPostgresMaxIdleConns)
+	if maxIdle <= 0 {
+		maxIdle = defaultPostgresMaxIdleConns
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	return maxOpen, maxIdle
+}
 
 func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	if cfg == nil {
@@ -79,8 +103,9 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		if sqlErr != nil {
 			return nil, fmt.Errorf("failed to acquire postgres sql.DB: %w", sqlErr)
 		}
-		sqlDB.SetMaxOpenConns(25)
-		sqlDB.SetMaxIdleConns(10)
+		maxOpen, maxIdle := resolvePostgresPoolSizes()
+		sqlDB.SetMaxOpenConns(maxOpen)
+		sqlDB.SetMaxIdleConns(maxIdle)
 		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 		sqlDB.SetConnMaxIdleTime(10 * time.Minute)
 
@@ -127,8 +152,40 @@ func buildPostgresDSN(dbCfg DatabaseConfig) string {
 }
 
 // RunMigrations runs pre-migration schema fixups followed by GORM AutoMigrate for all core models
-// and backend-specific performance indexes. Exported for integration tests and tooling.
+// and backend-specific performance indexes. On PostgreSQL, the entire migration sequence is
+// serialized behind a dedicated-connection session advisory lock (40400004) so concurrent
+// multi-replica rolling boots never race on DDL. Exported for integration tests and tooling.
 func RunMigrations(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		if db.Statement != nil {
+			if _, inTx := db.Statement.ConnPool.(gorm.TxCommitter); inTx {
+				if err := db.Exec("SELECT pg_advisory_xact_lock(?)", migrationAdvisoryLockID).Error; err != nil {
+					return fmt.Errorf("acquire migration advisory xact lock: %w", err)
+				}
+				return runMigrationsUnlocked(db)
+			}
+		}
+		return db.Connection(func(connDB *gorm.DB) error {
+			pinned := connDB.Session(&gorm.Session{NewDB: true})
+			if err := pinned.Exec("SELECT pg_advisory_lock(?)", migrationAdvisoryLockID).Error; err != nil {
+				return fmt.Errorf("acquire migration advisory lock: %w", err)
+			}
+			defer func() {
+				unlockDB := pinned.Session(&gorm.Session{Context: context.Background(), NewDB: true})
+				if err := unlockDB.Exec("SELECT pg_advisory_unlock(?)", migrationAdvisoryLockID).Error; err != nil {
+					log.Printf("Warning: failed to release migration advisory lock: %v", err)
+				}
+			}()
+			return runMigrationsUnlocked(pinned)
+		})
+	}
+	return runMigrationsUnlocked(db)
+}
+
+func runMigrationsUnlocked(db *gorm.DB) error {
 	log.Println("Running database migrations...")
 
 	if err := migrateLegacyOIDCColumns(db); err != nil {
@@ -173,6 +230,9 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 	dialect := db.Dialector.Name()
 	if err := upgradeLegacyNonUniqueActivePathIndex(db, dialect); err != nil {
 		return err
+	}
+	if err := deduplicateLegacyActivePaths(db); err != nil {
+		return fmt.Errorf("deduplicate legacy active file paths: %w", err)
 	}
 
 	var stmts []string
@@ -256,6 +316,180 @@ func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) error {
 		}
 	}
 	return nil
+}
+
+// deduplicateLegacyActivePaths disambiguates any pre-v2.9.0 duplicate active
+// (user_id, virtual_path, original_name) rows (deleted_at IS NULL) BEFORE creating the
+// partial UNIQUE index idx_files_user_vpath_name_active. Within each duplicate group,
+// the newest row (by updated_at DESC, created_at DESC, id DESC) is kept untouched and
+// older duplicates are atomically renamed to "<stem> (legacy-N)<ext>" (clamped <= 255 bytes)
+// without colliding against any existing active entry in the same directory.
+func deduplicateLegacyActivePaths(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable("files") {
+		return nil
+	}
+
+	type dupGroup struct {
+		UserID       uint   `gorm:"column:user_id"`
+		VirtualPath  string `gorm:"column:virtual_path"`
+		OriginalName string `gorm:"column:original_name"`
+	}
+
+	findDuplicateGroups := func(q *gorm.DB) ([]dupGroup, error) {
+		var groups []dupGroup
+		err := q.Raw(`
+			SELECT user_id, virtual_path, original_name
+			FROM files
+			WHERE deleted_at IS NULL
+			GROUP BY user_id, virtual_path, original_name
+			HAVING COUNT(*) > 1
+			ORDER BY user_id ASC, virtual_path ASC, original_name ASC
+		`).Scan(&groups).Error
+		return groups, err
+	}
+
+	// Fast path on already-clean databases: single read-only query, zero write transactions.
+	initialGroups, err := findDuplicateGroups(db)
+	if err != nil {
+		return fmt.Errorf("scan legacy duplicate active paths: %w", err)
+	}
+	if len(initialGroups) == 0 {
+		return nil
+	}
+
+	type dirKey struct {
+		userID      uint
+		virtualPath string
+	}
+	type dupRow struct {
+		ID string `gorm:"column:id"`
+	}
+
+	var renamedCount int
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		groups, err := findDuplicateGroups(tx)
+		if err != nil {
+			return fmt.Errorf("reload legacy duplicate active paths: %w", err)
+		}
+		if len(groups) == 0 {
+			return nil
+		}
+
+		existingNamesByDir := make(map[dirKey]map[string]struct{}, len(groups))
+		loadDirNames := func(dk dirKey) (map[string]struct{}, error) {
+			if m, ok := existingNamesByDir[dk]; ok {
+				return m, nil
+			}
+			var names []string
+			if err := tx.Raw(
+				`SELECT original_name FROM files WHERE user_id = ? AND virtual_path = ? AND deleted_at IS NULL`,
+				dk.userID, dk.virtualPath,
+			).Scan(&names).Error; err != nil {
+				return nil, fmt.Errorf("load active names for user %d path %q: %w", dk.userID, dk.virtualPath, err)
+			}
+			m := make(map[string]struct{}, len(names)+4)
+			for _, name := range names {
+				m[name] = struct{}{}
+			}
+			existingNamesByDir[dk] = m
+			return m, nil
+		}
+
+		for _, g := range groups {
+			var rows []dupRow
+			if err := tx.Raw(`
+				SELECT id
+				FROM files
+				WHERE user_id = ? AND virtual_path = ? AND original_name = ? AND deleted_at IS NULL
+				ORDER BY updated_at DESC, created_at DESC, id DESC
+			`, g.UserID, g.VirtualPath, g.OriginalName).Scan(&rows).Error; err != nil {
+				return fmt.Errorf("load duplicate group for user %d path %q name %q: %w", g.UserID, g.VirtualPath, g.OriginalName, err)
+			}
+			if len(rows) <= 1 {
+				continue
+			}
+
+			existingNames, err := loadDirNames(dirKey{userID: g.UserID, virtualPath: g.VirtualPath})
+			if err != nil {
+				return err
+			}
+
+			// rows[0] is the newest row and stays untouched; rename rows[1:].
+			seq := 1
+			for _, row := range rows[1:] {
+				var candidate string
+				for {
+					candidate = formatLegacyDuplicateName(g.OriginalName, seq)
+					seq++
+					if _, exists := existingNames[candidate]; !exists {
+						break
+					}
+				}
+				existingNames[candidate] = struct{}{}
+				if err := tx.Exec(`UPDATE files SET original_name = ? WHERE id = ?`, candidate, row.ID).Error; err != nil {
+					return fmt.Errorf("rename legacy duplicate file %s -> %q: %w", row.ID, candidate, err)
+				}
+				renamedCount++
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if renamedCount > 0 {
+		log.Printf("✓ Disambiguated %d legacy duplicate active file path(s) before creating unique active-path index", renamedCount)
+	}
+	return nil
+}
+
+// formatLegacyDuplicateName builds "<stem> (legacy-N)<ext>" while preserving dotfiles,
+// valid UTF-8 boundaries, and a strict <= 255-byte ceiling.
+func formatLegacyDuplicateName(originalName string, seq int) string {
+	suffix := fmt.Sprintf(" (legacy-%d)", seq)
+	var stem, ext string
+	if dot := strings.LastIndexByte(originalName, '.'); dot > 0 && dot < len(originalName)-1 {
+		stem = originalName[:dot]
+		ext = originalName[dot:]
+	} else {
+		stem = originalName
+	}
+
+	if len(stem)+len(suffix)+len(ext) <= maxLegacyFilenameBytes {
+		return stem + suffix + ext
+	}
+
+	maxStemBytes := maxLegacyFilenameBytes - len(suffix) - len(ext)
+	if maxStemBytes >= 1 {
+		trimmedStem := truncateUTF8Bytes(stem, maxStemBytes)
+		if trimmedStem != "" {
+			return trimmedStem + suffix + ext
+		}
+	}
+
+	maxBaseBytes := maxLegacyFilenameBytes - len(suffix)
+	if maxBaseBytes <= 0 {
+		return truncateUTF8Bytes(suffix, maxLegacyFilenameBytes)
+	}
+	return truncateUTF8Bytes(originalName, maxBaseBytes) + suffix
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if size <= 0 || n+size > maxBytes {
+			break
+		}
+		n += size
+	}
+	return s[:n]
 }
 
 // migrateLegacyOIDCColumns safely renames legacy GORM-generated columns

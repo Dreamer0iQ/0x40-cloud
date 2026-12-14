@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -11,7 +12,8 @@ import (
 )
 
 type TokenHandler struct {
-	tokenService *services.TokenService
+	tokenService   *services.TokenService
+	stepUpVerifier func(ctx context.Context, userID uint, currentPassword, totpCode string) error
 }
 
 func NewTokenHandler(tokenService *services.TokenService) *TokenHandler {
@@ -20,7 +22,13 @@ func NewTokenHandler(tokenService *services.TokenService) *TokenHandler {
 	}
 }
 
-// CreateToken handles POST /api/auth/tokens (session-only).
+// SetStepUpVerifier attaches a step-up re-authentication callback (e.g. authService.VerifyStepUpContext)
+// enforced before minting Personal Access Tokens.
+func (h *TokenHandler) SetStepUpVerifier(verifier func(ctx context.Context, userID uint, currentPassword, totpCode string) error) {
+	h.stepUpVerifier = verifier
+}
+
+// CreateToken handles POST /api/auth/tokens (session-only, step-up protected).
 func (h *TokenHandler) CreateToken(c *gin.Context) {
 	userID, ok := getContextUserID(c)
 	if !ok {
@@ -28,13 +36,24 @@ func (h *TokenHandler) CreateToken(c *gin.Context) {
 		return
 	}
 
-	var req models.CreateAPITokenRequest
+	var req struct {
+		models.CreateAPITokenRequest
+		CurrentPassword string `json:"current_password"`
+		TOTPCode        string `json:"totp_code"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
-	token, rawToken, err := h.tokenService.CreateTokenWithContext(c.Request.Context(), userID, req)
+	if h.stepUpVerifier != nil {
+		if err := h.stepUpVerifier(c.Request.Context(), userID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
+	}
+
+	token, rawToken, err := h.tokenService.CreateTokenWithContext(c.Request.Context(), userID, req.CreateAPITokenRequest)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

@@ -921,7 +921,11 @@ export default function DownloadPage() {
 
                         {burnWarningBanner}
 
-                        {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
+                        {unlockError && (
+                            <div className={styles.inlineError} role="alert">
+                                {unlockError}
+                            </div>
+                        )}
 
                         <form className={styles.unlockForm} onSubmit={handleUnlock}>
                             <input
@@ -988,7 +992,11 @@ export default function DownloadPage() {
                                     </div>
                                 )}
 
-                                {zkError && <div className={styles.inlineError}>{zkError}</div>}
+                                {zkError && (
+                                    <div className={styles.inlineError} role="alert">
+                                        {zkError}
+                                    </div>
+                                )}
 
                                 {zkStage && (
                                     <div className={styles.zkStageBar}>

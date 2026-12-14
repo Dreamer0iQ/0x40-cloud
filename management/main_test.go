@@ -107,20 +107,73 @@ func TestValidateEncryptionKeyStrictHexAndBase64(t *testing.T) {
 		t.Fatalf("expected valid 64-char hex key to pass validation")
 	}
 
-	validB64 := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	rawKey := make([]byte, 32)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 1)
+	}
+	validB64 := base64.StdEncoding.EncodeToString(rawKey)
 	if _, ok := validateEncryptionKey(validB64); !ok {
-		t.Fatalf("expected valid 32-byte base64 key to pass validation")
+		t.Fatalf("expected valid 32-byte padded base64 key to pass validation")
+	}
+
+	validRawB64 := base64.RawStdEncoding.EncodeToString(rawKey)
+	if len(validRawB64) != 43 {
+		t.Fatalf("expected 43-char unpadded base64 key, got %d", len(validRawB64))
+	}
+	if _, ok := validateEncryptionKey(validRawB64); !ok {
+		t.Fatalf("expected valid 43-char unpadded base64 key to pass validation")
+	}
+
+	lowEntropy := make([]byte, 32)
+	for i := range lowEntropy {
+		lowEntropy[i] = byte(i%3 + 1) // only 3 distinct byte values (< 4 required)
 	}
 
 	for _, bad := range []string{
 		"",
-		strings.Repeat("z", 64), // 64 chars, NOT valid hex!
-		strings.Repeat("g", 64), // 64 chars, NOT valid hex!
-		"deadbeef",
-		base64.StdEncoding.EncodeToString(make([]byte, 16)), // 128-bit, too short
+		strings.Repeat("0", 64),                                 // all-zero 256-bit hex
+		base64.StdEncoding.EncodeToString(make([]byte, 32)),     // all-zero 256-bit padded base64
+		base64.RawStdEncoding.EncodeToString(make([]byte, 32)),  // all-zero 256-bit unpadded base64
+		hex.EncodeToString(lowEntropy),                          // low-entropy hex (<4 distinct bytes)
+		base64.StdEncoding.EncodeToString(lowEntropy),           // low-entropy padded base64
+		base64.RawStdEncoding.EncodeToString(lowEntropy),        // low-entropy unpadded base64
+		"12345678901234567890123456789012",                      // forbidden default
+		"a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",                      // forbidden default
+		strings.Repeat("z", 64),                                 // 64 chars, NOT valid hex!
+		strings.Repeat("g", 64),                                 // 64 chars, NOT valid hex!
+		"deadbeef",                                              // too short
+		base64.StdEncoding.EncodeToString(rawKey[:16]),          // 128-bit, too short
 	} {
 		if fmtDesc, ok := validateEncryptionKey(bad); ok {
 			t.Errorf("validateEncryptionKey(%q) unexpectedly passed (%s)", bad, fmtDesc)
+		}
+	}
+}
+
+func TestValidateJWTSecretMatchesBackend(t *testing.T) {
+	generated, err := generateJWTSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateJWTSecret(generated); err != nil {
+		t.Fatalf("expected generated JWT secret to pass, got: %v", err)
+	}
+	if err := validateJWTSecret(strings.Repeat("abcd", 8)); err != nil {
+		t.Fatalf("expected 32-char 4-distinct-char secret to pass, got: %v", err)
+	}
+
+	for _, bad := range []string{
+		"",
+		"short-secret",
+		strings.Repeat("a", 48),
+		strings.Repeat("ab", 24),
+		strings.Repeat("abc", 16),
+		"please-change-this-secret-value-in-production-1234",
+		"MUST_CHANGE_THIS_JWT_SECRET_BEFORE_DEPLOYMENT_1234",
+		"your-secret-key",
+	} {
+		if err := validateJWTSecret(bad); err == nil {
+			t.Errorf("validateJWTSecret(%q) unexpectedly passed", bad)
 		}
 	}
 }
@@ -435,11 +488,11 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 	}
 }
 
-// --- v2.9.0 Hardening Tests ---
+// --- v2.10.0 Hardening Tests ---
 
-func TestVersionIs290(t *testing.T) {
-	if Version != "2.9.0" {
-		t.Fatalf("Version = %q, want 2.9.0", Version)
+func TestVersionIs2100(t *testing.T) {
+	if Version != "2.10.0" {
+		t.Fatalf("Version = %q, want 2.10.0", Version)
 	}
 }
 

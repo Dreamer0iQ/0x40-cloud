@@ -46,6 +46,7 @@ export default function PdfViewer({
     setPdfDoc(null);
     setNumPages(0);
     setPageNum(1);
+    setScale(1);
 
     const loadDocument = async () => {
       try {
@@ -186,20 +187,24 @@ export default function PdfViewer({
             type="button"
             className={styles.toolBtn}
             onClick={handlePrev}
-            disabled={loading || pageNum <= 1}
+            disabled={loading || !pdfDoc || pageNum <= 1}
             aria-label="Previous page"
             title="Previous page"
           >
             Prev
           </button>
           <span className={styles.pageReadout} aria-live="polite">
-            {numPages > 0 ? `Page ${pageNum} / ${numPages}` : 'Loading…'}
+            {numPages > 0
+              ? `Page ${pageNum} / ${numPages}`
+              : loading
+                ? 'Loading…'
+                : 'PDF preview unavailable'}
           </span>
           <button
             type="button"
             className={styles.toolBtn}
             onClick={handleNext}
-            disabled={loading || numPages === 0 || pageNum >= numPages}
+            disabled={loading || !pdfDoc || numPages === 0 || pageNum >= numPages}
             aria-label="Next page"
             title="Next page"
           >
@@ -212,7 +217,7 @@ export default function PdfViewer({
             type="button"
             className={styles.toolBtn}
             onClick={handleZoomOut}
-            disabled={loading || scale <= MIN_SCALE}
+            disabled={loading || !pdfDoc || scale <= MIN_SCALE}
             aria-label="Zoom out"
             title="Zoom out"
           >
@@ -222,7 +227,7 @@ export default function PdfViewer({
             type="button"
             className={styles.zoomReadout}
             onClick={handleZoomReset}
-            disabled={loading}
+            disabled={loading || !pdfDoc}
             title="Reset zoom to 100%"
             aria-label={`Zoom ${Math.round(scale * 100)}%, reset to 100%`}
           >
@@ -232,7 +237,7 @@ export default function PdfViewer({
             type="button"
             className={styles.toolBtn}
             onClick={handleZoomIn}
-            disabled={loading || scale >= MAX_SCALE}
+            disabled={loading || !pdfDoc || scale >= MAX_SCALE}
             aria-label="Zoom in"
             title="Zoom in"
           >

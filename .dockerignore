@@ -43,6 +43,11 @@ testdata/
 **/testdata/
 **/testdata/**
 
+# Standalone modules & prebuilt WASM rebuilt from source inside root-context Dockerfiles (Dockerfile.aio, frontend/vite-project/Dockerfile)
+cli/
+management/
+frontend/vite-project/public/0x40-crypto.wasm
+
 # Documentation & media assets not needed for image builds
 docs/
 

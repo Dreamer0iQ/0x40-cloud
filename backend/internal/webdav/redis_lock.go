@@ -243,6 +243,43 @@ end
 return 1
 `)
 
+	davRedisRenewHoldScript = redis.NewScript(davRedisLockLuaHelpers + `
+local key = KEYS[1]
+local nowMs = tonumber(ARGV[1])
+local holdTok = ARGV[2]
+local newHoldExpMs = tonumber(ARGV[3])
+local graceMs = tonumber(ARGV[4])
+local renewed = 0
+local maxExp = newHoldExpMs
+for i = 5, #ARGV do
+	local tok = ARGV[i]
+	if tok ~= "" then
+		local val = redis.call("HGET", key, tok)
+		if val then
+			local zd, expMs, curHold, _, durNs, root, owner = parse_entry(val)
+			if zd and curHold == holdTok then
+				redis.call("HSET", key, tok, encode_entry(zd, expMs, holdTok, newHoldExpMs, durNs, root, owner))
+				renewed = renewed + 1
+				if expMs > maxExp then
+					maxExp = expMs
+				end
+			end
+		end
+	end
+end
+if renewed > 0 then
+	local curPTTL = redis.call("PTTL", key)
+	local desiredRem = (maxExp - nowMs) + graceMs
+	if desiredRem < graceMs then
+		desiredRem = graceMs
+	end
+	if curPTTL < desiredRem then
+		redis.call("PEXPIRE", key, desiredRem)
+	end
+end
+return renewed
+`)
+
 	davRedisRefreshScript = redis.NewScript(davRedisLockLuaHelpers + `
 local key = KEYS[1]
 local nowMs = tonumber(ARGV[1])
@@ -455,9 +492,62 @@ func (r *redisLockSystem) Confirm(now time.Time, name0, name1 string, conditions
 		}
 	}
 
+	var (
+		hbCancel context.CancelFunc
+		hbDone   chan struct{}
+	)
+	if len(heldTokens) > 0 {
+		hbCtx, cancel := context.WithCancel(context.Background())
+		hbCancel = cancel
+		hbDone = make(chan struct{})
+		hbInterval := r.holdTTL / 3
+		if hbInterval < 10*time.Millisecond {
+			hbInterval = 10 * time.Millisecond
+		}
+		startWall := time.Now()
+		tokensCopy := append([]string(nil), heldTokens...)
+		go func() {
+			defer close(hbDone)
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-ticker.C:
+					curNow := now.Add(time.Since(startWall))
+					renewArgs := make([]any, 0, 4+len(tokensCopy))
+					renewArgs = append(
+						renewArgs,
+						curNow.UnixMilli(),
+						holdToken,
+						curNow.Add(r.holdTTL).UnixMilli(),
+						davRedisLockKeyGraceMs,
+					)
+					for _, tok := range tokensCopy {
+						renewArgs = append(renewArgs, tok)
+					}
+					rCtx, rCancel := context.WithTimeout(hbCtx, davRedisLockOpTimeout)
+					renewed, rErr := davRedisRenewHoldScript.Run(rCtx, r.client, []string{r.key}, renewArgs...).Int64()
+					rCancel()
+					if hbCtx.Err() != nil {
+						return
+					}
+					if rErr == nil && renewed == 0 {
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if hbCancel != nil {
+				hbCancel()
+				<-hbDone
+			}
 			if len(heldTokens) == 0 {
 				return
 			}

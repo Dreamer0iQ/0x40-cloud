@@ -17,6 +17,15 @@ func NewSettingsRepository(db *gorm.DB) *SettingsRepository {
 	return &SettingsRepository{db: db}
 }
 
+// DB returns the underlying *gorm.DB so SettingsService can persist multi-key updates
+// atomically inside a single database transaction without requiring a separate SetDB call.
+func (r *SettingsRepository) DB() *gorm.DB {
+	if r == nil {
+		return nil
+	}
+	return r.db
+}
+
 func (r *SettingsRepository) Get(key string) (*models.SystemSetting, error) {
 	var setting models.SystemSetting
 	err := r.db.Where("key = ?", key).First(&setting).Error

@@ -115,6 +115,12 @@ describe('ManageFiles concurrent drag-and-drop upload guard', () => {
     );
     expect(fileService.uploadFileSmart).toHaveBeenCalledTimes(1);
 
+    // Verify accessible progressbar semantics while uploading
+    const progressbar = screen.getByRole('progressbar', { name: /Upload progress for first\.bin/i });
+    expect(progressbar).toHaveAttribute('aria-valuemin', '0');
+    expect(progressbar).toHaveAttribute('aria-valuemax', '100');
+    expect(progressbar).toHaveAttribute('aria-valuenow', '0');
+
     // Clicking Cancel still aborts the original first upload's AbortController cleanly
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     await waitFor(() => {
@@ -123,5 +129,58 @@ describe('ManageFiles concurrent drag-and-drop upload guard', () => {
 
     // Cleanly settle if not already rejected
     rejectFirstUpload(new DOMException('Upload aborted', 'AbortError'));
+  });
+
+  it('releases upload lock and hides Cancel immediately on completion while tray clears', async () => {
+    vi.mocked(fileService.uploadFileSmart).mockImplementation(async (file, onProgress) => {
+      onProgress?.(100, { percent: 100, loadedBytes: file.size, totalBytes: file.size });
+      return {
+        id: `uploaded-${file.name}`,
+        filename: file.name,
+        original_name: file.name,
+        size: file.size,
+        mime_type: file.type,
+        sha256: 'a'.repeat(64),
+        virtual_path: '/',
+        folder_name: '',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+    });
+
+    const ref = createRef<ManageFilesHandle>();
+    render(
+      <MemoryRouter initialEntries={['/storage']}>
+        <ManageFiles ref={ref} currentPath="/" />
+      </MemoryRouter>
+    );
+
+    const firstFile = new File(['one'], 'one.txt', { type: 'text/plain' });
+    const secondFile = new File(['two'], 'two.txt', { type: 'text/plain' });
+
+    act(() => {
+      ref.current?.handleDroppedFiles(makeFileList([firstFile]));
+    });
+
+    await waitFor(() => {
+      expect(fileService.uploadFileSmart).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Upload complete')).toBeInTheDocument();
+    });
+
+    // Dead Cancel button must be gone immediately upon completion
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+
+    // Dropping a new file immediately (within the 900ms tray fade window) must succeed without lock warning
+    act(() => {
+      ref.current?.handleDroppedFiles(makeFileList([secondFile]));
+    });
+
+    await waitFor(() => {
+      expect(fileService.uploadFileSmart).toHaveBeenCalledTimes(2);
+    });
+    expect(mockAddToast).not.toHaveBeenCalledWith(
+      'An upload is already in progress. Wait for it to finish before dropping more files.',
+      'warning'
+    );
   });
 });

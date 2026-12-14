@@ -1,8 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import styles from './StorageWidget.module.scss';
 import { fileService } from '../../services/fileService';
-import { onStorageChanged } from '../../utils/storageEvents';
+import {
+    getCachedStorageStats,
+    getLastStorageChangeTimestamp,
+    getSharedStorageStats,
+    subscribeStorageStats,
+} from '../../utils/storageEvents';
 import type { StorageStats } from '../../types/file';
 
 const DuplicatesModal = lazy(() => import('../duplicatesModal/DuplicatesModal'));
@@ -15,79 +20,56 @@ interface StorageWidgetProps {
 }
 
 export default function StorageWidget({ refreshTrigger, onStorageChanged: onStorageChangedProp }: StorageWidgetProps) {
-    const [stats, setStats] = useState<StorageStats | null>(null);
-    const [loading, setLoading] = useState(true);
+    const initialCached = getCachedStorageStats();
+    const [stats, setStats] = useState<StorageStats | null>(initialCached);
+    const [loading, setLoading] = useState(initialCached === null);
     const [duplicatesOpen, setDuplicatesOpen] = useState(false);
     const navigate = useNavigate();
 
-    const mountedRef = useRef(true);
-    const hasLoadedOnceRef = useRef(false);
-    const inFlightRef = useRef<Promise<void> | null>(null);
-    const inFlightIdRef = useRef(0);
-    const lastStorageEventAtRef = useRef(0);
-    const lastRefreshTriggerAtRef = useRef(0);
+    const prevRefreshTriggerRef = useRef(refreshTrigger);
 
     useEffect(() => {
-        mountedRef.current = true;
+        let active = true;
+        const unsubscribe = subscribeStorageStats((data) => {
+            if (active) {
+                setStats(data);
+                setLoading(false);
+            }
+        });
+
+        void getSharedStorageStats()
+            .then((data) => {
+                if (active) {
+                    setStats(data);
+                }
+            })
+            .catch((error) => {
+                console.error('Failed to load storage stats:', error);
+            })
+            .finally(() => {
+                if (active) {
+                    setLoading(false);
+                }
+            });
+
         return () => {
-            mountedRef.current = false;
+            active = false;
+            unsubscribe();
         };
     }, []);
 
-    const loadStats = useCallback(() => {
-        if (inFlightRef.current) {
-            return inFlightRef.current;
-        }
-        const reqId = ++inFlightIdRef.current;
-        const req = (async () => {
-            try {
-                const data = await fileService.getStorageStats();
-                if (mountedRef.current) {
-                    setStats(data);
-                }
-            } catch (error) {
-                console.error('Failed to load storage stats:', error);
-            } finally {
-                if (inFlightIdRef.current === reqId) {
-                    inFlightRef.current = null;
-                }
-                if (mountedRef.current) {
-                    setLoading(false);
-                }
-            }
-        })();
-        inFlightRef.current = req;
-        return req;
-    }, []);
-
     useEffect(() => {
-        if (!hasLoadedOnceRef.current) {
-            hasLoadedOnceRef.current = true;
-            void loadStats();
+        if (prevRefreshTriggerRef.current === refreshTrigger) {
             return;
         }
-        if (
-            inFlightRef.current ||
-            Date.now() - lastStorageEventAtRef.current < STORAGE_EVENT_DEDUPE_MS
-        ) {
+        prevRefreshTriggerRef.current = refreshTrigger;
+        if (Date.now() - getLastStorageChangeTimestamp() < STORAGE_EVENT_DEDUPE_MS) {
             return;
         }
-        lastRefreshTriggerAtRef.current = Date.now();
-        void loadStats();
-    }, [refreshTrigger, loadStats]);
-
-    useEffect(() => {
-        return onStorageChanged(() => {
-            if (
-                inFlightRef.current ||
-                Date.now() - lastRefreshTriggerAtRef.current < STORAGE_EVENT_DEDUPE_MS
-            ) {
-                return;
-            }
-            lastStorageEventAtRef.current = Date.now();
-            void loadStats();
+        void getSharedStorageStats(true).catch((error) => {
+            console.error('Failed to load storage stats:', error);
         });
-    }, [loadStats]);
+    }, [refreshTrigger]);
 
     const formatSize = (bytes: number) => fileService.formatFileSize(bytes);
 

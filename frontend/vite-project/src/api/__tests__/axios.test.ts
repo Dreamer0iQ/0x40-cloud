@@ -90,4 +90,45 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
             window.removeEventListener('0x40-user-updated', listener);
         }
     });
+
+    it('preserves session on step-up password/2FA 401 errors while still clearing session on genuine auth 401', async () => {
+        expect(
+            shouldClearAuthOn401('/auth/tokens', { error: 'current password is incorrect' })
+        ).toBe(false);
+        expect(
+            shouldClearAuthOn401('/auth/passkeys/register/begin', { error: 'invalid 2FA code' })
+        ).toBe(false);
+        expect(
+            shouldClearAuthOn401('/auth/passkeys/pk-123', { error: 'current password is incorrect' })
+        ).toBe(false);
+        expect(shouldClearAuthOn401('/auth/tokens', { error: 'unauthorized' })).toBe(true);
+        expect(shouldClearAuthOn401('/auth/passkeys/pk-123', { error: 'session revoked' })).toBe(
+            true
+        );
+
+        sessionStorage.setItem('user', JSON.stringify({ id: 1, username: 'alice' }));
+        const events: Array<unknown> = [];
+        const listener = (e: Event) => {
+            events.push((e as CustomEvent).detail);
+        };
+        window.addEventListener('0x40-user-updated', listener);
+
+        api.defaults.adapter = async (config: InternalAxiosRequestConfig) => {
+            throw new AxiosError('Unauthorized', 'ERR_BAD_REQUEST', config, null, {
+                status: 401,
+                statusText: 'Unauthorized',
+                headers: {},
+                config,
+                data: { error: 'current password is incorrect' },
+            });
+        };
+
+        try {
+            await expect(api.post('/auth/tokens', {})).rejects.toThrow();
+            expect(sessionStorage.getItem('user')).not.toBeNull();
+            expect(events).toEqual([]);
+        } finally {
+            window.removeEventListener('0x40-user-updated', listener);
+        }
+    });
 });

@@ -259,10 +259,13 @@ func (s *davStreamReader) Close() error {
 	return err
 }
 
+const davSniffBufferSize = 512
+
 // davReadFile implements a seekable, O(1)-memory read-only webdav.File backed by a
 // lazy persistent sequential io.ReadCloser opened on the first Read() (streaming from
-// current offset to EOF in a single storage GET). The stream is closed and reopened
-// ONLY when Seek() moves the offset away from the current stream position.
+// current offset to EOF in a single storage GET). The first 512 bytes read from offset 0
+// are buffered in memory so http.ServeContent's MIME-sniff Read(512) + Seek(0) on
+// extensionless files does not tear down and re-open the underlying storage stream.
 type davReadFile struct {
 	ctx   context.Context
 	files FileBackend
@@ -272,6 +275,7 @@ type davReadFile struct {
 	pos       int64
 	stream    io.ReadCloser
 	streamPos int64
+	headBuf   []byte
 	closed    bool
 }
 
@@ -367,9 +371,10 @@ func (r *davReadFile) Seek(offset int64, whence int) (int64, error) {
 	if next < 0 {
 		return 0, os.ErrInvalid
 	}
-	if r.stream != nil && next != r.streamPos {
-		_ = r.closeStream()
-	}
+	// Do not eagerly tear down r.stream here: http.ServeContent performs
+	// Read(512) -> Seek(0, SeekStart) -> Seek(0, SeekEnd) -> Seek(0, SeekStart)
+	// for extensionless files. Read() reuses r.stream if pos realigns with streamPos
+	// (directly or after draining headBuf) and only reopens on true discontinuous reads.
 	r.pos = next
 	return r.pos, nil
 }
@@ -384,6 +389,20 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 	if r.pos >= r.file.Size {
 		return 0, io.EOF
 	}
+	if r.pos < int64(len(r.headBuf)) {
+		if !r.file.IsCompressed || int64(len(r.headBuf)) >= r.file.Size || (r.stream != nil && r.streamPos == int64(len(r.headBuf))) {
+			n := copy(p, r.headBuf[r.pos:])
+			r.pos += int64(n)
+			return n, nil
+		}
+		if r.pos == 0 {
+			_ = r.closeStream()
+			r.headBuf = nil
+		}
+	}
+	if r.stream != nil && r.pos != r.streamPos {
+		_ = r.closeStream()
+	}
 	if r.stream == nil && r.file.IsCompressed && r.pos > 0 {
 		// Refuse arbitrary offset reads on Zstd-compressed streams to prevent decompression amplification.
 		return 0, os.ErrInvalid
@@ -396,6 +415,13 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 
 	n, err := r.stream.Read(p)
 	if n > 0 {
+		if r.streamPos == int64(len(r.headBuf)) && len(r.headBuf) < davSniffBufferSize {
+			need := davSniffBufferSize - len(r.headBuf)
+			if n < need {
+				need = n
+			}
+			r.headBuf = append(r.headBuf, p[:need]...)
+		}
 		r.pos += int64(n)
 		r.streamPos += int64(n)
 	}

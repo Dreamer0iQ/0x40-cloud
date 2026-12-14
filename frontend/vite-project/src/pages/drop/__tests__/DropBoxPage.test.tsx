@@ -131,9 +131,15 @@ describe('DropBoxPage >100 MiB PQ consent gate, client-side WASM E2EE, AbortCont
     const consentDialog = await screen.findByRole('alertdialog');
     expect(consentDialog).toHaveTextContent(/File exceeds the 100 MiB browser E2EE limit/i);
     expect(consentDialog).toHaveTextContent(/archive\.tar/);
+    expect(consentDialog).toHaveTextContent(/keep files at or under 100 MiB/i);
+    expect(consentDialog).not.toHaveTextContent(/0x40 CLI/i);
     const descId = consentDialog.getAttribute('aria-describedby');
     expect(descId).toBeTruthy();
     expect(document.getElementById(descId!)).toHaveTextContent(/archive\.tar/);
+    const dropZoneBtn = screen.getByRole('button', { name: 'Drop files or click to browse' });
+    const dropZoneDescId = dropZoneBtn.getAttribute('aria-describedby');
+    expect(dropZoneDescId).toBeTruthy();
+    expect(document.getElementById(dropZoneDescId!)).toHaveTextContent(/Files <=100 MiB/i);
     const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
     await waitFor(() => expect(cancelBtn).toHaveFocus());
     expect(dropboxService.uploadToDropBox).not.toHaveBeenCalled();
@@ -174,6 +180,33 @@ describe('DropBoxPage >100 MiB PQ consent gate, client-side WASM E2EE, AbortCont
       await screen.findByText(/Sealed server-side with recipient PQ key \(>100 MiB\)/i)
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Download Receipt/i })).toBeInTheDocument();
+  });
+
+  it('rejects files exceeding max_file_size or remaining_bytes BEFORE showing the >100 MiB consent dialog', async () => {
+    vi.mocked(dropboxService.getPublicDropBox).mockResolvedValue(
+      makePqDropBox({
+        max_file_size: 150 * 1024 * 1024,
+        remaining_bytes: 110 * 1024 * 1024,
+      })
+    );
+
+    const { container } = renderDropBoxRoute();
+    expect(await screen.findByRole('heading', { name: 'Client Tax Intake' })).toBeInTheDocument();
+
+    const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]');
+
+    // Exceeds max_file_size (200 MiB > 150 MiB): must fail immediately without alertdialog
+    const tooLargeForLimit = makeSizedFile('huge.tar', 200 * 1024 * 1024);
+    fireEvent.change(fileInput!, { target: { files: [tooLargeForLimit] } });
+    expect(await screen.findByText(/Exceeds max file size/i)).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+
+    // Within max_file_size (130 MiB <= 150 MiB) but exceeds remaining_bytes (110 MiB): must fail without alertdialog
+    const overQuotaFile = makeSizedFile('quota-buster.tar', 130 * 1024 * 1024);
+    fireEvent.change(fileInput!, { target: { files: [overQuotaFile] } });
+    expect(await screen.findByText(/Exceeds remaining quota/i)).toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(dropboxService.uploadToDropBox).not.toHaveBeenCalled();
   });
 
   it('encrypts <=100 MiB files client-side via WASM without showing the >100 MiB consent gate', async () => {

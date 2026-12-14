@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -505,5 +507,197 @@ func TestShareService_BurnLeaseRedisFailClosedHeartbeatAndSingleWinner(t *testin
 		t.Fatalf("expected strictly 1 share.burned notification across 8 concurrent BurnIfRequired calls, got %d", burnedCount)
 	}
 }
+
+type fencingLossWriter struct {
+	onFirstChunk func()
+	fired        bool
+	writes       int
+	buf          bytes.Buffer
+}
+
+func (w *fencingLossWriter) Write(p []byte) (int, error) {
+	w.writes++
+	n, err := w.buf.Write(p)
+	if !w.fired {
+		w.fired = true
+		if w.onFirstChunk != nil {
+			w.onFirstChunk()
+		}
+	}
+	return n, err
+}
+
+func TestRedisIntegration_ShareBurnLeaseFencingAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	var rdb *redis.Client
+	if addr := strings.TrimSpace(os.Getenv("TEST_REDIS_ADDR")); addr != "" {
+		rdb = redis.NewClient(&redis.Options{Addr: addr})
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := rdb.Ping(pingCtx).Err(); err != nil {
+			cancel()
+			_ = rdb.Close()
+			t.Fatalf("connect TEST_REDIS_ADDR (%s): %v", addr, err)
+		}
+		cancel()
+		t.Cleanup(func() { _ = rdb.Close() })
+	} else {
+		mr := miniredis.RunT(t)
+		rdb = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+	}
+
+	db, _, fileSvc, replicaA, user := setupTestShareEnv(t, "share-burn-fencing-secret")
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	shareRepo := repositories.NewSharedFileRepository(db)
+	fileRepo := repositories.NewFileRepository(db)
+
+	replicaA.SetDB(db)
+	replicaA.SetRedisClient(rdb)
+	replicaA.SetBurnDownloadLeaseTTL(150 * time.Millisecond)
+
+	replicaB := NewShareService(shareRepo, fileRepo, fileSvc, "share-burn-fencing-secret")
+	replicaB.SetDB(db)
+	replicaB.SetRedisClient(rdb)
+	replicaB.SetBurnDownloadLeaseTTL(150 * time.Millisecond)
+
+	// 1. Distributed mutual exclusion across two replicas on live Redis 7 / miniredis.
+	tokMutex := "burn-mutex-" + uuid.NewString()
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), burnDownloadLeasePrefix+tokMutex).Err() })
+
+	leaseCtxA, releaseA, err := replicaA.AcquireBurnDownloadLeaseWithContext(ctx, tokMutex)
+	if err != nil {
+		t.Fatalf("replicaA AcquireBurnDownloadLeaseWithContext: %v", err)
+	}
+	if leaseCtxA.Err() != nil {
+		t.Fatalf("expected active leaseCtxA, got %v", leaseCtxA.Err())
+	}
+	if _, _, err := replicaB.AcquireBurnDownloadLeaseWithContext(ctx, tokMutex); !errors.Is(err, ErrShareBurnInProgress) {
+		t.Fatalf("replicaB concurrent acquire: got %v, want ErrShareBurnInProgress", err)
+	}
+	releaseA()
+
+	leaseCtxB, releaseB, err := replicaB.AcquireBurnDownloadLeaseWithContext(ctx, tokMutex)
+	if err != nil {
+		t.Fatalf("replicaB acquire after replicaA release: %v", err)
+	}
+	if leaseCtxB.Err() != nil {
+		t.Fatalf("expected active leaseCtxB, got %v", leaseCtxB.Err())
+	}
+	releaseB()
+
+	// 2. Fencing-loss cancellation: when renewed == 0 (foreign owner overwrites Redis key),
+	// heartbeat cancels leaseCtx immediately, never extends foreign TTL, and release() keeps foreign key.
+	tokFence := "burn-fence-" + uuid.NewString()
+	fenceKey := burnDownloadLeasePrefix + tokFence
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), fenceKey).Err() })
+
+	leaseCtxFence, releaseFence, err := replicaA.AcquireBurnDownloadLeaseWithContext(ctx, tokFence)
+	if err != nil {
+		t.Fatalf("AcquireBurnDownloadLeaseWithContext(fence): %v", err)
+	}
+	if err := rdb.Set(ctx, fenceKey, "foreign-replica-owner", 2*time.Second).Err(); err != nil {
+		t.Fatalf("overwrite Redis lease key: %v", err)
+	}
+
+	select {
+	case <-leaseCtxFence.Done():
+	case <-time.After(2 * time.Second):
+		releaseFence()
+		t.Fatalf("expected leaseCtxFence to be canceled immediately when fencing token is lost (renewed == 0)")
+	}
+	if !errors.Is(context.Cause(leaseCtxFence), ErrShareBurnUnavailable) || !errors.Is(leaseCtxFence.Err(), context.Canceled) {
+		t.Fatalf("unexpected fencing cancel cause=%v err=%v", context.Cause(leaseCtxFence), leaseCtxFence.Err())
+	}
+	releaseFence()
+	gotOwner, err := rdb.Get(ctx, fenceKey).Result()
+	if err != nil || gotOwner != "foreign-replica-owner" {
+		t.Fatalf("releaseFence must not delete foreign replica lease: got=%q err=%v", gotOwner, err)
+	}
+
+	// 3. Active multi-chunk StreamPublicShare halts mid-stream if fencing token is lost!
+	bigPayload := bytes.Repeat([]byte("FENCING-CANCEL-MULTI-CHUNK-PAYLOAD-0123456789abcdef\n"), 4096) // ~208 KiB (>3 chunks of 64 KiB)
+	uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeMultipartFileHeader(t, "multi-chunk.bin", bigPayload))
+	if err != nil {
+		t.Fatalf("UploadFile(multi-chunk): %v", err)
+	}
+	burnShare, err := replicaA.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare(burn multi-chunk): %v", err)
+	}
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), burnDownloadLeasePrefix+burnShare.Token).Err() })
+
+	var firstChunkBurned bool
+	fw := &fencingLossWriter{
+		onFirstChunk: func() {
+			// Verify true first-byte atomic burn: DB row is ALREADY gone when byte 1 hits dst.Write!
+			if _, lookupErr := shareRepo.GetByToken(burnShare.Token); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+				firstChunkBurned = true
+			}
+			// Simulate fencing loss right after chunk 0 and wait long enough for heartbeat (50ms) to cancel leaseCtx.
+			_ = rdb.Set(context.Background(), burnDownloadLeasePrefix+burnShare.Token, "stolen-mid-stream", 2*time.Second).Err()
+			time.Sleep(140 * time.Millisecond)
+		},
+	}
+	streamErr := replicaA.StreamPublicShare(ctx, burnShare.Token, nil, true, nil, true, fw)
+	if !firstChunkBurned {
+		t.Fatalf("expected Burn-After-Read DB row to be deleted synchronously BEFORE byte 1 reached dst.Write")
+	}
+	if streamErr == nil || !errors.Is(streamErr, ErrShareBurnUnavailable) {
+		t.Fatalf("expected StreamPublicShare to halt immediately on fencing loss with ErrShareBurnUnavailable, got %v", streamErr)
+	}
+	if fw.buf.Len() >= len(bigPayload) {
+		t.Fatalf("expected StreamPublicShare to halt before streaming entire %d-byte payload, streamed %d bytes", len(bigPayload), fw.buf.Len())
+	}
+
+	// 4. Redis outage fails closed with ErrShareBurnUnavailable (HTTP 503) on acquire AND
+	// cancels an active lease if Redis dies past expiry.
+	deadRedis := redis.NewClient(&redis.Options{
+		Addr:         "127.0.0.1:1",
+		DialTimeout:  50 * time.Millisecond,
+		ReadTimeout:  50 * time.Millisecond,
+		WriteTimeout: 50 * time.Millisecond,
+		MaxRetries:   0,
+	})
+	t.Cleanup(func() { _ = deadRedis.Close() })
+	replicaDead := NewShareService(shareRepo, fileRepo, fileSvc, "share-burn-dead-secret")
+	replicaDead.SetRedisClient(deadRedis)
+	if _, _, err := replicaDead.AcquireBurnDownloadLeaseWithContext(ctx, "tok-outage-503"); !errors.Is(err, ErrShareBurnUnavailable) {
+		t.Fatalf("AcquireBurnDownloadLeaseWithContext on Redis outage: got %v, want ErrShareBurnUnavailable", err)
+	}
+
+	mrDrop := miniredis.RunT(t)
+	rdbDrop := redis.NewClient(&redis.Options{
+		Addr:         mrDrop.Addr(),
+		DialTimeout:  50 * time.Millisecond,
+		ReadTimeout:  50 * time.Millisecond,
+		WriteTimeout: 50 * time.Millisecond,
+		MaxRetries:   0,
+	})
+	t.Cleanup(func() { _ = rdbDrop.Close() })
+	replicaDrop := NewShareService(shareRepo, fileRepo, fileSvc, "share-burn-drop-secret")
+	replicaDrop.SetRedisClient(rdbDrop)
+	replicaDrop.SetBurnDownloadLeaseTTL(120 * time.Millisecond)
+
+	leaseCtxDrop, releaseDrop, err := replicaDrop.AcquireBurnDownloadLeaseWithContext(ctx, "tok-mid-outage")
+	if err != nil {
+		t.Fatalf("AcquireBurnDownloadLeaseWithContext(mid-outage): %v", err)
+	}
+	mrDrop.Close()
+	select {
+	case <-leaseCtxDrop.Done():
+	case <-time.After(2 * time.Second):
+		releaseDrop()
+		t.Fatalf("expected active leaseCtxDrop to be canceled once renewal fails past expiry during Redis outage")
+	}
+	if !errors.Is(context.Cause(leaseCtxDrop), ErrShareBurnUnavailable) {
+		t.Fatalf("expected ErrShareBurnUnavailable cancel cause on outage expiry, got %v", context.Cause(leaseCtxDrop))
+	}
+	releaseDrop()
+}
+
 
 

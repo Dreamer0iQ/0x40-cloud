@@ -88,6 +88,9 @@ export function useClipboardUpload({
         if (!enabled) return;
 
         const handlePaste = async (e: ClipboardEvent) => {
+            if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+                return;
+            }
             if (isEditableElement(document.activeElement) || isEditableElement(e.target)) {
                 return;
             }

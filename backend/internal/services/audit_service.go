@@ -79,6 +79,7 @@ type AuditService struct {
 	fallbackChainKeys  [][]byte // historical audit-chain-v1 keys in oldest -> newest order
 	errorHook          func()
 	initializedChecker func() (bool, error)
+	verifyTxObserver   func(tx *gorm.DB)
 }
 
 var _ AuditRecorder = (*AuditService)(nil)
@@ -379,10 +380,10 @@ const (
 	auditEmptyInitializedTamperText = "audit log is empty on an initialized instance (possible tampering or truncation)"
 )
 
-func (s *AuditService) snapshotVerifyDeps() (*gorm.DB, func() (bool, error)) {
+func (s *AuditService) snapshotVerifyDeps() (*gorm.DB, func() (bool, error), func(*gorm.DB)) {
 	s.keyMu.RLock()
 	defer s.keyMu.RUnlock()
-	return s.db, s.initializedChecker
+	return s.db, s.initializedChecker, s.verifyTxObserver
 }
 
 // VerifyChain streams every audit log row in ascending ID order in 1000-row batches without
@@ -402,7 +403,7 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 		}, nil
 	}
 
-	db, initChecker := s.snapshotVerifyDeps()
+	db, initChecker, txObserver := s.snapshotVerifyDeps()
 	if s.repo == nil && db == nil {
 		return &AuditVerifyResult{
 			Valid:          true,
@@ -424,6 +425,9 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 
 	if db != nil {
 		runVerifyInTx := func(tx *gorm.DB) error {
+			if txObserver != nil {
+				txObserver(tx)
+			}
 			var txErr error
 			res, txErr = s.verifyChainBatches(activeKey, fallbackKeys, func(afterID uint64, limit int) ([]models.AuditLog, error) {
 				var entries []models.AuditLog

@@ -296,6 +296,13 @@ func Load() *Config {
 	spaDir := strings.TrimSpace(getEnv("SPA_DIR", ""))
 	trustedProxies := ParseTrustedProxies(os.Getenv("GIN_TRUSTED_PROXIES"))
 
+	const defaultMaxUploadSize int64 = 5 * 1024 * 1024 * 1024 // 5 GiB
+	maxUploadSize := getEnvAsInt64("MAX_UPLOAD_SIZE", defaultMaxUploadSize)
+	if maxUploadSize <= 0 {
+		log.Printf("Warning: MAX_UPLOAD_SIZE=%d is invalid (must be > 0); clamping to default %d bytes (5 GiB)", maxUploadSize, defaultMaxUploadSize)
+		maxUploadSize = defaultMaxUploadSize
+	}
+
 	return &Config{
 		Server: ServerConfig{
 			Port:           getEnv("PORT", "8080"),
@@ -331,7 +338,7 @@ func Load() *Config {
 			PreviousEncryptionKey:      prevEncKeyRaw,
 			PreviousEncryptionKeyBytes: prevEncKeyBytes,
 			Limit:                      getEnvAsInt64("STORAGE_LIMIT_BYTES", 10*1024*1024*1024), // 10 GB
-			MaxUploadSize:              getEnvAsInt64("MAX_UPLOAD_SIZE", 5*1024*1024*1024),       // 5 GB
+			MaxUploadSize:              maxUploadSize,
 			TrashRetentionDays:         trashRetentionDays,
 			MaxVersionsPerFile:         maxVersionsPerFile,
 			S3:                         s3Cfg,

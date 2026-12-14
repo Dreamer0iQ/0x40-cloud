@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -380,28 +381,53 @@ func (c *S3Client) GetObject(ctx context.Context, key string) (io.ReadCloser, in
 	return resp.Body, resp.ContentLength, nil
 }
 
-func (c *S3Client) doSignedGetWithRetry(ctx context.Context, rawKey string, query url.Values) (*http.Response, error) {
-	var lastErr error
-	var lastRetryAfter time.Duration
-	var hasRetryAfter bool
+// retryDelay computes exponential jittered backoff, honoring server-provided
+// Retry-After when present (matching Client.retryDelay).
+func (c *S3Client) retryDelay(attempt int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	if hasRetryAfter && retryAfter > 0 {
+		jitterCap := retryAfter / 10
+		if jitterCap > 250*time.Millisecond {
+			jitterCap = 250 * time.Millisecond
+		}
+		if jitterCap > 0 {
+			return retryAfter + time.Duration(rand.Int64N(int64(jitterCap)+1))
+		}
+		return retryAfter
+	}
 
 	baseDelay := c.RetryBaseDelay
 	if baseDelay <= 0 {
 		baseDelay = 250 * time.Millisecond
 	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 10 {
+		shift = 10
+	}
+	exp := baseDelay * time.Duration(1<<shift)
+	if exp > MaxRetryBackoff {
+		exp = MaxRetryBackoff
+	}
+	half := exp / 2
+	if half <= 0 {
+		return exp
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func (c *S3Client) doSignedGetWithRetry(ctx context.Context, rawKey string, query url.Values) (*http.Response, error) {
+	var lastErr error
+	var lastRetryAfter time.Duration
+	var hasRetryAfter bool
 
 	for attempt := 0; attempt <= MaxHTTPRetries; attempt++ {
 		if attempt > 0 {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			delay := baseDelay * time.Duration(1<<(attempt-1))
-			if delay > MaxRetryBackoff {
-				delay = MaxRetryBackoff
-			}
-			if hasRetryAfter && lastRetryAfter > 0 {
-				delay = lastRetryAfter
-			}
+			delay := c.retryDelay(attempt, lastRetryAfter, hasRetryAfter)
 			if err := c.sleepContext(ctx, delay); err != nil {
 				return nil, err
 			}

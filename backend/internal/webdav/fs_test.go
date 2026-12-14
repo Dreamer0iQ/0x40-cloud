@@ -1603,4 +1603,128 @@ func TestWebDAV_RedisLockSystemLifecycleAndHierarchy(t *testing.T) {
 	}
 }
 
+func TestWebDAV_CopyQuotaAndSizeErrorsReturn507And413(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Seed a 1000-byte source file (1144B billed) inside a 1800-byte quota with maxUploadSize=2048.
+	// Copying it requires another 1144B -> exceeds remaining quota (656B) while <= maxUploadSize -> 507!
+	base := newMemEncryptedBackend(t, 2048, 1800)
+	qaBackend := &quotaAwareMemBackend{memEncryptedBackend: base, versioningEnabled: false}
+	quota := &mockQuotaProvider{maxUploadSize: 2048, userLimit: 1800}
+	h := newHandlerWithBackend(qaBackend, func(_ context.Context, user, pass string) (uint, bool, error) {
+		if user == "alice" && pass == "pw" {
+			return 1, true, nil
+		}
+		return 0, false, errors.New("denied")
+	}, quota, nil, t.TempDir())
+	r := gin.New()
+	h.RegisterRoutes(r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	if _, err := base.ReplaceOrUploadStream(context.Background(), 1, "/", "source.bin", 1000, bytes.NewReader(bytes.Repeat([]byte("S"), 1000))); err != nil {
+		t.Fatalf("seed source.bin: %v", err)
+	}
+
+	// 1. COPY exceeding remaining quota -> 507 Insufficient Storage!
+	copyOverQuota, err := http.NewRequest("COPY", srv.URL+"/dav/source.bin", nil)
+	if err != nil {
+		t.Fatalf("NewRequest COPY: %v", err)
+	}
+	copyOverQuota.SetBasicAuth("alice", "pw")
+	copyOverQuota.Header.Set("Destination", srv.URL+"/dav/source-copy.bin")
+	respQuota, err := srv.Client().Do(copyOverQuota)
+	if err != nil {
+		t.Fatalf("Do COPY (over quota): %v", err)
+	}
+	respQuota.Body.Close()
+	if respQuota.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("P2: COPY exceeding user quota status = %d, want 507 Insufficient Storage", respQuota.StatusCode)
+	}
+
+	// 2. Lower maxUploadSize below source size while raising quota -> COPY must return 413 Request Entity Too Large!
+	quota.userLimit = 100 * 1024
+	quota.maxUploadSize = 500
+	base.userQuota = 100 * 1024
+	base.maxUploadSize = 500
+
+	copyTooLarge, err := http.NewRequest("COPY", srv.URL+"/dav/source.bin", nil)
+	if err != nil {
+		t.Fatalf("NewRequest COPY (too large): %v", err)
+	}
+	copyTooLarge.SetBasicAuth("alice", "pw")
+	copyTooLarge.Header.Set("Destination", srv.URL+"/dav/source-copy2.bin")
+	respLarge, err := srv.Client().Do(copyTooLarge)
+	if err != nil {
+		t.Fatalf("Do COPY (over maxUploadSize): %v", err)
+	}
+	respLarge.Body.Close()
+	if respLarge.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("P2: COPY exceeding maxUploadSize status = %d, want 413 Request Entity Too Large", respLarge.StatusCode)
+	}
+}
+
+func TestWebDAV_RedisLockHoldHeartbeatRenewal(t *testing.T) {
+	var rdb *redis.Client
+	if addr := strings.TrimSpace(os.Getenv("TEST_REDIS_ADDR")); addr != "" {
+		rdb = redis.NewClient(&redis.Options{Addr: addr})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			_ = rdb.Close()
+			t.Fatalf("connect TEST_REDIS_ADDR (%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = rdb.Close() })
+	} else {
+		mr := miniredis.RunT(t)
+		rdb = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+	}
+
+	key := "webdav:locks:test:hb:" + uuid.NewString()
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = rdb.Del(cleanCtx, key).Err()
+		cancel()
+	})
+
+	const shortHoldTTL = 120 * time.Millisecond
+	lsA := newRedisLockSystem(rdb, key, davMaxLocksPerUser, davMaxLockOwnerBytes, davMaxLockDuration, shortHoldTTL)
+	lsB := newRedisLockSystem(rdb, key, davMaxLocksPerUser, davMaxLockOwnerBytes, davMaxLockDuration, shortHoldTTL)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tok, err := lsA.Create(now, xwebdav.LockDetails{
+		Root:      "/large-put.bin",
+		Duration:  10 * time.Minute,
+		ZeroDepth: true,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	release, err := lsA.Confirm(now, "/large-put.bin", "", xwebdav.Condition{Token: tok})
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+
+	// Sleep past 2.5x shortHoldTTL (300ms > 120ms): background heartbeat (every 40ms) MUST keep
+	// the hold active so peer Pod B still observes ErrConfirmationFailed and ErrLocked!
+	time.Sleep(300 * time.Millisecond)
+	later := time.Now().UTC()
+	if _, err := lsB.Confirm(later, "/large-put.bin", "", xwebdav.Condition{Token: tok}); !errors.Is(err, xwebdav.ErrConfirmationFailed) {
+		release()
+		t.Fatalf("peer Confirm after 2.5x holdTTL = %v, want ErrConfirmationFailed (heartbeat failed to renew hold)", err)
+	}
+	if err := lsB.Unlock(later, tok); !errors.Is(err, xwebdav.ErrLocked) {
+		release()
+		t.Fatalf("peer Unlock after 2.5x holdTTL = %v, want ErrLocked (heartbeat failed to renew hold)", err)
+	}
+
+	// Releasing stops the heartbeat cleanly and unlocks the hold immediately.
+	release()
+	if err := lsB.Unlock(time.Now().UTC(), tok); err != nil {
+		t.Fatalf("peer Unlock after release = %v, want nil", err)
+	}
+}
+
 

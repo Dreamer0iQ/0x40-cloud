@@ -49,7 +49,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps) {
-    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+    if (prevProps.resetKey !== this.props.resetKey && (this.state.hasError || this.state.resetAttempted)) {
       this.setState({
         hasError: false,
         errorMessage: '',

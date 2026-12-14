@@ -303,13 +303,13 @@ export const fileService = {
     return response.data.files || [];
   },
 
-  getRecentFiles: async (limit: number = 4): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>(`/files/recent?limit=${limit}`);
+  getRecentFiles: async (limit: number = 4, signal?: AbortSignal): Promise<FileMetadata[]> => {
+    const response = await api.get<FileListResponse>(`/files/recent?limit=${limit}`, { signal });
     return response.data.files || [];
   },
 
-  getSuggestedFiles: async (limit: number = 4): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>(`/files/suggested?limit=${limit}`);
+  getSuggestedFiles: async (limit: number = 4, signal?: AbortSignal): Promise<FileMetadata[]> => {
+    const response = await api.get<FileListResponse>(`/files/suggested?limit=${limit}`, { signal });
     return response.data.files || [];
   },
 
@@ -446,8 +446,8 @@ export const fileService = {
     setTimeout(() => window.URL.revokeObjectURL(url), 5000);
   },
 
-  getImages: async (limit: number = 50): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>(`/files/images?limit=${limit}`);
+  getImages: async (limit: number = 50, signal?: AbortSignal): Promise<FileMetadata[]> => {
+    const response = await api.get<FileListResponse>(`/files/images?limit=${limit}`, { signal });
     return response.data.files || [];
   },
 

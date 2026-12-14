@@ -223,8 +223,8 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 
 	// 7. SEC-67: Even if all users are deleted later, setup_completed keeps /api/setup/status
 	// and /api/setup/init permanently locked (409 Conflict).
-	if AppVersion != "2.9.0" {
-		t.Fatalf("AppVersion = %q, want 2.9.0", AppVersion)
+	if AppVersion != "2.10.0" {
+		t.Fatalf("AppVersion = %q, want 2.10.0", AppVersion)
 	}
 	if err := db.Unscoped().Where("1 = 1").Delete(&models.User{}).Error; err != nil {
 		t.Fatalf("delete all users: %v", err)

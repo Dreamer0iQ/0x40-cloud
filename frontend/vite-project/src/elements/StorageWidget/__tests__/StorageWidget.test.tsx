@@ -3,9 +3,20 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import StorageWidget from '../StorageWidget';
+import ToolBar from '../../toolBar/toolbar';
 import { fileService } from '../../../services/fileService';
-import { emitStorageChanged } from '../../../utils/storageEvents';
+import { emitStorageChanged, resetStorageStatsCache } from '../../../utils/storageEvents';
 import type { StorageStats } from '../../../types/file';
+
+vi.mock('../../../contexts/useTheme', () => ({
+  useTheme: () => ({ theme: 'dark', toggleTheme: vi.fn() }),
+}));
+
+vi.mock('../../../contexts/useAuth', () => ({
+  useAuth: () => ({
+    user: { id: 1, username: 'alice', email: 'alice@example.com', role: 'user' },
+  }),
+}));
 
 vi.mock('../../../services/fileService', () => ({
   fileService: {
@@ -28,14 +39,31 @@ const MOCK_STATS: StorageStats = {
   storage_backend: 'local',
 };
 
-describe('StorageWidget event & refreshTrigger deduplication', () => {
+describe('StorageWidget & ToolBar shared storage stats cache', () => {
   beforeEach(() => {
+    resetStorageStatsCache();
     vi.mocked(fileService.getStorageStats).mockResolvedValue(MOCK_STATS);
   });
 
   afterEach(() => {
     cleanup();
+    resetStorageStatsCache();
     vi.clearAllMocks();
+  });
+
+  it('deduplicates simultaneous ToolBar + StorageWidget mounts into a single GET /files/storage call', async () => {
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <ToolBar>
+          <StorageWidget refreshTrigger={0} />
+        </ToolBar>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('2048 B')).toHaveLength(2);
+    });
+    expect(fileService.getStorageStats).toHaveBeenCalledTimes(1);
   });
 
   it('deduplicates paired emitStorageChanged() + refreshTrigger increment into a single GET /files/storage call', async () => {
@@ -65,5 +93,67 @@ describe('StorageWidget event & refreshTrigger deduplication', () => {
     // Ensure no duplicate third call occurred
     await Promise.resolve();
     expect(fileService.getStorageStats).toHaveBeenCalledTimes(2);
+  });
+
+  it('triggers a trailing refetch when emitStorageChanged() fires during an in-flight fetch and displays fresh stats', async () => {
+    let resolveFirst!: (stats: StorageStats) => void;
+    let resolveSecond!: (stats: StorageStats) => void;
+
+    const freshStats: StorageStats = {
+      ...MOCK_STATS,
+      total_used: 8192,
+      image_size: 4096,
+      doc_size: 4096,
+    };
+
+    vi.mocked(fileService.getStorageStats)
+      .mockImplementationOnce(
+        () =>
+          new Promise<StorageStats>((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<StorageStats>((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <ToolBar>
+          <StorageWidget refreshTrigger={0} />
+        </ToolBar>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(fileService.getStorageStats).toHaveBeenCalledTimes(1);
+    });
+
+    // Mutation fires WHILE the initial request is still in flight — must NOT be dropped
+    act(() => {
+      emitStorageChanged();
+    });
+    expect(fileService.getStorageStats).toHaveBeenCalledTimes(1);
+
+    // Completing the stale first fetch must immediately launch the trailing refetch
+    await act(async () => {
+      resolveFirst(MOCK_STATS);
+    });
+
+    await waitFor(() => {
+      expect(fileService.getStorageStats).toHaveBeenCalledTimes(2);
+    });
+
+    // Resolving the trailing refetch updates both ToolBar and StorageWidget with fresh stats
+    await act(async () => {
+      resolveSecond(freshStats);
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('8192 B')).toHaveLength(2);
+    });
   });
 });

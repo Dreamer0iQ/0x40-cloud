@@ -63,12 +63,15 @@ export function useFileListKeyboard({
       if (e.defaultPrevented) return;
       if (suppressed) return;
 
-      // Suppress when an external dialog (confirm modal, upload modal, command palette) is open
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+      // Suppress when an external dialog or menu (confirm modal, upload modal, account/context menu) is open
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) {
         return;
       }
 
-      const target = e.target as HTMLElement | null;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest('[role="menu"]')) {
+        return;
+      }
       const isFileListCheckbox = Boolean(
         target &&
           target.tagName === 'INPUT' &&

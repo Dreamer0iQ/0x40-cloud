@@ -6,11 +6,30 @@ const FOCUSABLE_SELECTOR = [
   'input:not([disabled]):not([type="hidden"])',
   'select:not([disabled])',
   'textarea:not([disabled])',
+  'video[controls]',
+  'audio[controls]',
+  'iframe:not([tabindex="-1"])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
+function isNativeMediaOrFrame(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (tag === 'IFRAME') return true;
+  if ((tag === 'VIDEO' || tag === 'AUDIO') && el.hasAttribute('controls')) return true;
+  return false;
+}
+
 function isElementFocusableVisible(el: HTMLElement, container: HTMLElement): boolean {
-  if (el.hasAttribute('disabled') || el.tabIndex < 0) {
+  if (el.hasAttribute('disabled')) {
+    return false;
+  }
+
+  if (isNativeMediaOrFrame(el)) {
+    const explicitTabIndex = el.getAttribute('tabindex');
+    if (explicitTabIndex !== null && Number.parseInt(explicitTabIndex, 10) < 0) {
+      return false;
+    }
+  } else if (el.tabIndex < 0) {
     return false;
   }
 

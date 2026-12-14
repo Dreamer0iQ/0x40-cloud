@@ -29,6 +29,8 @@ const (
 	twoFAChallengeTTL      = 5 * time.Minute
 	twoFAUserLockoutTTL    = 15 * time.Minute
 	twoFAMaxAttempts       = 5
+	loginLockoutTTL        = 15 * time.Minute
+	loginMaxFailedAttempts = 10
 	totpReplayTTL          = 90 * time.Second
 	backupCodeReplayTTL    = 2 * time.Minute
 	lastUsedUpdateThrottle = time.Minute
@@ -52,12 +54,13 @@ return current
 
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
+	ErrTooManyLoginAttempts = errors.New("too many failed login attempts, please try again later")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
 	ErrAccountAlreadyExists = errors.New("an account with these details already exists")
 	ErrPasswordTooLong      = errors.New("password must be at most 1024 bytes")
 	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
 	ErrInvalid2FACode       = errors.New("invalid 2FA code")
-	Err2FARequired          = errors.New("2FA code is required to change password")
+	Err2FARequired          = errors.New("2FA code is required")
 	ErrTooMany2FAAttempts   = errors.New("too many failed 2FA attempts")
 	Err2FAAlreadyEnabled    = errors.New("2FA is already enabled")
 	Err2FANotEnabled        = errors.New("2FA is not enabled")
@@ -146,6 +149,7 @@ type AuthService struct {
 
 	attemptsMu           sync.Mutex
 	localAttempts        map[string]twoFAAttemptRecord
+	localLoginAttempts   map[string]twoFAAttemptRecord
 	local2FAChallenges   map[string]local2FAChallenge
 	localTOTPUsed        map[string]time.Time
 	localBackupUsed      map[string]time.Time
@@ -220,6 +224,7 @@ func newAuthServiceWithStore(
 		backupPepper:          backupPepper,
 		fallbackBackupPeppers: fallbackPeppers,
 		localAttempts:         make(map[string]twoFAAttemptRecord),
+		localLoginAttempts:    make(map[string]twoFAAttemptRecord),
 		local2FAChallenges:    make(map[string]local2FAChallenge),
 		localTOTPUsed:         make(map[string]time.Time),
 		localBackupUsed:       make(map[string]time.Time),
@@ -340,8 +345,114 @@ func twoFAEnableScope(userID uint) string {
 	return fmt.Sprintf("enable:%d", userID)
 }
 
-func changePassUserScope(userID uint) string {
-	return fmt.Sprintf("changepw:%d", userID)
+func loginAcctScope(normalizedEmail string) string {
+	sum := sha256.Sum256([]byte("login:acct:" + normalizedEmail))
+	return hex.EncodeToString(sum[:])
+}
+
+func loginAttemptsKey(scope string) string {
+	return fmt.Sprintf("login:attempts:%s", scope)
+}
+
+func (s *AuthService) checkLoginAttempts(ctx context.Context, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if s.redisClient != nil {
+		attempts, err := s.redisClient.Get(ctx, loginAttemptsKey(scope)).Int()
+		if err == nil {
+			if attempts >= loginMaxFailedAttempts {
+				return ErrTooManyLoginAttempts
+			}
+			return nil
+		}
+		if errors.Is(err, redis.Nil) {
+			return nil
+		}
+		// Fall through to local in-memory attempt tracker on Redis errors (fail closed).
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localLoginAttempts == nil {
+		return nil
+	}
+	rec, ok := s.localLoginAttempts[scope]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(rec.expiresAt) {
+		delete(s.localLoginAttempts, scope)
+		return nil
+	}
+	if rec.count >= loginMaxFailedAttempts {
+		return ErrTooManyLoginAttempts
+	}
+	return nil
+}
+
+func (s *AuthService) recordLoginFailure(ctx context.Context, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if s.redisClient != nil {
+		key := loginAttemptsKey(scope)
+		ttlMs := loginLockoutTTL.Milliseconds()
+		if ttlMs <= 0 {
+			ttlMs = 1000
+		}
+		attempts, err := twoFAIncrScript.Run(ctx, s.redisClient, []string{key}, ttlMs).Int64()
+		if err == nil {
+			if attempts >= loginMaxFailedAttempts {
+				return ErrTooManyLoginAttempts
+			}
+			return nil
+		}
+		// Fall through to local in-memory attempt tracker on Redis errors (fail closed).
+	}
+
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localLoginAttempts == nil {
+		s.localLoginAttempts = make(map[string]twoFAAttemptRecord)
+	}
+	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
+	if _, exists := s.localLoginAttempts[scope]; !exists && len(s.localLoginAttempts) >= limit {
+		pruneExpiredOrOldestAttempts(s.localLoginAttempts, now, limit)
+	}
+	rec := s.localLoginAttempts[scope]
+	if rec.count == 0 || now.After(rec.expiresAt) {
+		rec = twoFAAttemptRecord{
+			count:     1,
+			expiresAt: now.Add(loginLockoutTTL),
+		}
+	} else {
+		rec.count++
+	}
+	s.localLoginAttempts[scope] = rec
+	if rec.count >= loginMaxFailedAttempts {
+		return ErrTooManyLoginAttempts
+	}
+	return nil
+}
+
+func (s *AuthService) clearLoginAttempts(ctx context.Context, scope string) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return
+	}
+	if s.redisClient != nil {
+		_ = s.redisClient.Del(ctx, loginAttemptsKey(scope)).Err()
+	}
+	s.attemptsMu.Lock()
+	delete(s.localLoginAttempts, scope)
+	s.attemptsMu.Unlock()
 }
 
 // Check2FAAttempt returns ErrTooMany2FAAttempts if the given scope has reached
@@ -890,7 +1001,20 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 }
 
 func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userAgent, ip string) (*models.AuthResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	email := strings.ToLower(strings.TrimSpace(req.Email))
+	acctScope := loginAcctScope(email)
+
+	// P1-3: Enforce per-account login backoff BEFORE querying DB or running Argon2id so
+	// distributed IP/IPv6 attackers cannot brute-force non-2FA accounts or starve authArgon2Sem.
+	if err := s.checkLoginAttempts(ctx, acctScope); err != nil {
+		s.recordAudit(0, "", "auth.login.failed", email, ip, map[string]any{
+			"reason": "too_many_login_attempts",
+		})
+		return nil, err
+	}
 
 	// Reject oversized passwords BEFORE querying the database so existing and
 	// non-existing accounts behave identically with zero timing side-channel (SEC-26).
@@ -898,6 +1022,9 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 		s.recordAudit(0, "", "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
+		if limitErr := s.recordLoginFailure(ctx, acctScope); limitErr != nil {
+			return nil, limitErr
+		}
 		return nil, ErrInvalidCredentials
 	}
 
@@ -912,6 +1039,9 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 		s.recordAudit(0, "", "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
+		if limitErr := s.recordLoginFailure(ctx, acctScope); limitErr != nil {
+			return nil, limitErr
+		}
 		return nil, ErrInvalidCredentials
 	}
 
@@ -923,14 +1053,22 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 		s.recordAudit(user.ID, user.Username, "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
+		if limitErr := s.recordLoginFailure(ctx, acctScope); limitErr != nil {
+			return nil, limitErr
+		}
 		return nil, ErrInvalidCredentials
 	}
 	if !ok {
 		s.recordAudit(user.ID, user.Username, "auth.login.failed", email, ip, map[string]any{
 			"reason": "invalid_credentials",
 		})
+		if limitErr := s.recordLoginFailure(ctx, acctScope); limitErr != nil {
+			return nil, limitErr
+		}
 		return nil, ErrInvalidCredentials
 	}
+
+	s.clearLoginAttempts(ctx, acctScope)
 
 	if !user.IsActive {
 		s.recordAudit(user.ID, user.Username, "auth.login.failed", email, ip, map[string]any{
@@ -1215,11 +1353,85 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 	return s.ChangePasswordWithOptions(ctx, userID, currentSessionID, req, ChangePasswordOptions{})
 }
 
+// VerifyStepUpContext enforces fresh re-authentication (current password plus
+// mandatory live TOTP or single-use backup code whenever 2FA is enabled) before
+// high-privilege session-only actions such as passkey enrollment/deletion and PAT creation.
+// All failures share the unified twoFAUserScope(userID) lockout (5 failures / 15m, reset on success).
+func (s *AuthService) VerifyStepUpContext(ctx context.Context, userID uint, currentPassword, totpCode string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	attemptScope := twoFAUserScope(userID)
+	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
+		return err
+	}
+
+	if currentPassword == "" {
+		return ErrInvalidPassword
+	}
+	if len(currentPassword) > appcrypto.MaxPasswordBytes {
+		return ErrPasswordTooLong
+	}
+
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+	if !user.IsActive {
+		return ErrAccountDeactivated
+	}
+
+	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, currentPassword)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+			return verifyErr
+		}
+		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+			return limitErr
+		}
+		return ErrInvalidPassword
+	}
+	if !ok {
+		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+			return limitErr
+		}
+		return ErrInvalidPassword
+	}
+
+	if user.TOTPEnabled {
+		if strings.TrimSpace(totpCode) == "" {
+			return Err2FARequired
+		}
+		valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, totpCode)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+				return limitErr
+			}
+			return ErrInvalid2FACode
+		}
+		if backupIdx >= 0 {
+			if err := s.consumeBackupCodeAtomic(ctx, user, totpCode, backupIdx, hashes); err != nil {
+				return err
+			}
+		}
+	}
+
+	s.clear2FAAttempts(ctx, attemptScope)
+	return nil
+}
+
 // ChangePasswordWithOptions updates the user's password after verifying their current
-// password (enforcing per-user failed-password lockout of 5 failures / 15m even when 2FA
-// is disabled) and mandatory 2FA TOTP/backup code whenever TOTP is enabled, revoking other
-// sessions by default and revoking Personal Access Tokens when enabled (defaults to
-// matching revoke_other_sessions, overridable via opts.RevokeAPITokens).
+// password (sharing the unified twoFAUserScope(userID) 5-failure / 15m lockout bucket
+// with Disable2FA, Login2FA, and VerifyStepUpContext even when 2FA is disabled) and
+// mandatory 2FA TOTP/backup code whenever TOTP is enabled, revoking other sessions by
+// default and revoking Personal Access Tokens when enabled (defaults to matching
+// revoke_other_sessions, overridable via opts.RevokeAPITokens).
 func (s *AuthService) ChangePasswordWithOptions(
 	ctx context.Context,
 	userID uint,
@@ -1231,8 +1443,8 @@ func (s *AuthService) ChangePasswordWithOptions(
 		ctx = context.Background()
 	}
 
-	pwScope := changePassUserScope(userID)
-	if err := s.Check2FAAttempt(ctx, pwScope); err != nil {
+	attemptScope := twoFAUserScope(userID)
+	if err := s.Check2FAAttempt(ctx, attemptScope); err != nil {
 		return err
 	}
 
@@ -1249,13 +1461,13 @@ func (s *AuthService) ChangePasswordWithOptions(
 		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
 			return verifyErr
 		}
-		if limitErr := s.record2FAFailureWithTTL(ctx, pwScope, twoFAUserLockoutTTL); limitErr != nil {
+		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
 			return limitErr
 		}
 		return ErrInvalidPassword
 	}
 	if !ok {
-		if limitErr := s.record2FAFailureWithTTL(ctx, pwScope, twoFAUserLockoutTTL); limitErr != nil {
+		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
 			return limitErr
 		}
 		return ErrInvalidPassword
@@ -1266,16 +1478,12 @@ func (s *AuthService) ChangePasswordWithOptions(
 		if strings.TrimSpace(opts.TOTPCode) == "" {
 			return Err2FARequired
 		}
-		userScope := twoFAUserScope(user.ID)
-		if err := s.Check2FAAttempt(ctx, userScope); err != nil {
-			return err
-		}
 		valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, opts.TOTPCode)
 		if err != nil {
 			return err
 		}
 		if !valid {
-			if limitErr := s.record2FAFailureWithTTL(ctx, userScope, twoFAUserLockoutTTL); limitErr != nil {
+			if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
 				return limitErr
 			}
 			return ErrInvalid2FACode
@@ -1285,7 +1493,6 @@ func (s *AuthService) ChangePasswordWithOptions(
 				return err
 			}
 		}
-		s.clear2FAAttempts(ctx, userScope)
 	}
 
 	hashedPassword, err := hashPasswordContext(ctx, req.NewPassword)
@@ -1298,7 +1505,7 @@ func (s *AuthService) ChangePasswordWithOptions(
 		return fmt.Errorf("failed to update password: %w", err)
 	}
 
-	s.clear2FAAttempts(ctx, pwScope)
+	s.clear2FAAttempts(ctx, attemptScope)
 
 	revokeOthers := req.ShouldRevokeOtherSessions()
 	if revokeOthers {

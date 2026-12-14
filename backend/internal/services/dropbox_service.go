@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -194,9 +195,10 @@ type DropBoxService struct {
 	auditRecorder   AuditRecorder
 	redis           *redis.Client
 
-	receiptKeyMu        sync.RWMutex
-	receiptKey          []byte
-	fallbackReceiptKeys [][]byte
+	receiptKeyMu               sync.RWMutex
+	receiptKey                 []byte
+	fallbackReceiptKeys        [][]byte
+	allowLegacyV1ReceiptVerify bool
 
 	preEncMu     sync.Mutex
 	preEncNonces map[string]time.Time
@@ -247,6 +249,16 @@ func (s *DropBoxService) SetReceiptMasterKey(masterKey []byte) {
 		clear(s.receiptKey)
 	}
 	s.receiptKey = derived
+	s.receiptKeyMu.Unlock()
+}
+
+// SetAllowLegacyV1ReceiptVerify controls whether VerifyUploadReceipt accepts legacy
+// JWT_SECRET-derived dropbox-receipt-v1 signatures when SetReceiptMasterKey is configured.
+// Defaults to false once SetReceiptMasterKey is active so JWT_SECRET-signed tokens cannot
+// verify as delivery receipts unless explicitly opted in for pre-v2.8 migration windows.
+func (s *DropBoxService) SetAllowLegacyV1ReceiptVerify(allow bool) {
+	s.receiptKeyMu.Lock()
+	s.allowLegacyV1ReceiptVerify = allow
 	s.receiptKeyMu.Unlock()
 }
 
@@ -1205,22 +1217,40 @@ func (s *DropBoxService) UploadToDropBox(
 
 const dropBoxReceiptMACPrefix = "dropbox-receipt-v2:"
 
+type canonicalDropBoxReceiptPayload struct {
+	ReceiptID               string `json:"receipt_id"`
+	BoxToken                string `json:"box_token"`
+	FileID                  string `json:"file_id"`
+	OriginalName            string `json:"original_name"`
+	Size                    int64  `json:"size"`
+	ReceivedAt              string `json:"received_at"`
+	SHA256                  string `json:"sha256"`
+	CiphertextSHA256        string `json:"ciphertext_sha256"`
+	PlaintextSHA256Asserted string `json:"plaintext_sha256_asserted"`
+	SHA256Source            string `json:"sha256_source"`
+	IsPQEncrypted           bool   `json:"is_pq_encrypted"`
+	PQFingerprint           string `json:"pq_fingerprint"`
+}
+
+// dropBoxReceiptPayload produces a canonical JSON representation of all receipt fields so
+// delimiter characters (such as '|') in OriginalName or other strings can never shift HMAC
+// field boundaries.
 func dropBoxReceiptPayload(boxToken string, r *DropBoxReceipt) string {
-	return fmt.Sprintf(
-		"%s|%s|%s|%s|%d|%s|%s|%s|%s|%s|%t|%s",
-		r.ReceiptID,
-		boxToken,
-		r.ID.String(),
-		r.OriginalName,
-		r.Size,
-		r.ReceivedAt.UTC().Format(time.RFC3339Nano),
-		r.SHA256,
-		r.CiphertextSHA256,
-		r.PlaintextSHA256Asserted,
-		r.SHA256Source,
-		r.IsPQEncrypted,
-		r.PQFingerprint,
-	)
+	raw, _ := json.Marshal(canonicalDropBoxReceiptPayload{
+		ReceiptID:               r.ReceiptID,
+		BoxToken:                boxToken,
+		FileID:                  r.ID.String(),
+		OriginalName:            r.OriginalName,
+		Size:                    r.Size,
+		ReceivedAt:              r.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		SHA256:                  r.SHA256,
+		CiphertextSHA256:        r.CiphertextSHA256,
+		PlaintextSHA256Asserted: r.PlaintextSHA256Asserted,
+		SHA256Source:            r.SHA256Source,
+		IsPQEncrypted:           r.IsPQEncrypted,
+		PQFingerprint:           r.PQFingerprint,
+	})
+	return string(raw)
 }
 
 func computeDropBoxReceiptMAC(key []byte, payload string) string {
@@ -1249,8 +1279,9 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) s
 
 // VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in
 // constant time against the primary receipt key (master-key-derived dropbox-receipt-v2 when
-// SetReceiptMasterKey is configured), any configured ENCRYPTION_KEY rotation fallback keys,
-// and the legacy JWT_SECRET-derived dropbox-receipt-v1 subkey so pre-v2.8 receipts continue verifying.
+// SetReceiptMasterKey is configured) and any configured ENCRYPTION_KEY rotation fallback keys.
+// Once SetReceiptMasterKey is configured, the legacy JWT_SECRET-derived dropbox-receipt-v1
+// key is disabled by default unless explicitly opted in via SetAllowLegacyV1ReceiptVerify(true).
 func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxReceipt) bool {
 	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
 		return false
@@ -1258,8 +1289,10 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 	payload := dropBoxReceiptPayload(boxToken, receipt)
 
 	s.receiptKeyMu.RLock()
+	hasMasterKey := len(s.receiptKey) > 0
+	allowLegacyV1 := s.allowLegacyV1ReceiptVerify
 	candidates := make([][]byte, 0, 2+len(s.fallbackReceiptKeys))
-	if len(s.receiptKey) > 0 {
+	if hasMasterKey {
 		cp := make([]byte, len(s.receiptKey))
 		copy(cp, s.receiptKey)
 		candidates = append(candidates, cp)
@@ -1274,9 +1307,9 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 	}
 	s.receiptKeyMu.RUnlock()
 
-	// Append legacy JWT_SECRET-derived dropbox-receipt-v1 key as fallback so receipts issued
-	// before v2.8.0 continue verifying after SetReceiptMasterKey is enabled.
-	if len(candidates) == 0 || strings.TrimSpace(s.jwtSecret) != "" {
+	// Use legacy JWT_SECRET-derived dropbox-receipt-v1 key when SetReceiptMasterKey is not
+	// configured, or when explicitly opted in via SetAllowLegacyV1ReceiptVerify(true).
+	if !hasMasterKey || (allowLegacyV1 && strings.TrimSpace(s.jwtSecret) != "") {
 		legacyV1 := s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
 		dup := false
 		for _, existing := range candidates {

@@ -572,6 +572,16 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 	}
 	falseVal := false
 	actorCtx := WithAuditActor(ctx, AuditActor{UserID: user.ID, Username: user.Username, IP: "203.0.113.88"})
+	// P2-1: ChangePassword shares the unified twoFAUserScope(user.ID) lockout from step 3,
+	// so it must fast-fail with ErrTooMany2FAAttempts before running Argon2id while locked.
+	if err := authSvc.ChangePassword(actorCtx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword:     "StartPass!123",
+		NewPassword:         "RotatedPass!789",
+		RevokeOtherSessions: &falseVal,
+	}); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("ChangePassword while locked by unified twoFAUserScope: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+	authSvc.clear2FAAttempts(ctx, twoFAUserScope(user.ID))
 	if err := authSvc.ChangePassword(actorCtx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
 		CurrentPassword:     "StartPass!123",
 		NewPassword:         "RotatedPass!789",
@@ -579,7 +589,6 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 	}); !errors.Is(err, Err2FARequired) {
 		t.Fatalf("ChangePassword without 2FA code: expected Err2FARequired, got %v", err)
 	}
-	authSvc.clear2FAAttempts(ctx, twoFAUserScope(user.ID))
 	if err := authSvc.ChangePasswordWithOptions(actorCtx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
 		CurrentPassword:     "StartPass!123",
 		NewPassword:         "RotatedPass!789",

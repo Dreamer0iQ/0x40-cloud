@@ -16,8 +16,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.9.0" .
-var Version = "2.9.0"
+// go build -ldflags "-X main.Version=2.10.0" .
+var Version = "2.10.0"
 
 // App encapsulates CLI dependencies for clean execution and race-free testing.
 type App struct {

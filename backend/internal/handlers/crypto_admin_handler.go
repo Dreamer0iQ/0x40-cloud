@@ -107,7 +107,10 @@ func (h *CryptoAdminHandler) SyncManifest(c *gin.Context) {
 		case errors.Is(err, services.ErrPQRecoveryNotConfigured),
 			errors.Is(err, services.ErrInvalidInput):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrKeyRingNotInitialized):
+		case errors.Is(err, services.ErrManifestSyncInProgress):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, services.ErrKeyRingNotInitialized),
+			errors.Is(err, services.ErrManifestSyncUnavailable):
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to sync encrypted manifest"})

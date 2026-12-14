@@ -23,7 +23,7 @@ interface WorkerPostCall {
   transfer?: Transferable[];
 }
 
-describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Sticky Recovery & Timeout)', () => {
+describe('wasmCrypto v2.10.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Sticky Recovery & Timeout)', () => {
   const originalWorker = globalThis.Worker;
 
   beforeEach(() => {
@@ -56,7 +56,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
     const expectedBinarySri = `sha384-${createHash('sha384').update(REAL_WASM_BINARY_BYTES).digest('base64')}`;
 
     const { WASM_ASSET_VERSION, WASM_EXEC_SRI, WASM_BINARY_SRI } = await import('../wasmCrypto');
-    expect(WASM_ASSET_VERSION).toBe('2.9.0');
+    expect(WASM_ASSET_VERSION).toBe('2.10.0');
     expect(__WASM_EXEC_SRI__).toBe(expectedExecSri);
     expect(WASM_EXEC_SRI).toBe(expectedExecSri);
     expect(WASM_EXEC_SRI).toMatch(/^sha384-[A-Za-z0-9+/]{64}$/);
@@ -79,7 +79,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
 
   it('removes failed wasm_exec.js script tag on error, sets SRI on main-thread load, and instantiates verified WASM buffer', async () => {
     const { loadOx40Crypto, WASM_ASSET_VERSION, WASM_EXEC_SRI } = await import('../wasmCrypto');
-    expect(WASM_ASSET_VERSION).toBe('2.9.0');
+    expect(WASM_ASSET_VERSION).toBe('2.10.0');
 
     // First attempt: simulate transient network failure while loading wasm_exec.js
     const firstPromise = loadOx40Crypto();
@@ -250,7 +250,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
           const { id, cmd, payload } = message;
           if (cmd === 'init') {
             this.onmessage?.({
-              data: { id, ok: true, result: { version: '2.9.0', suite: '0X40V2' } },
+              data: { id, ok: true, result: { version: '2.10.0', suite: '0X40V2' } },
             } as MessageEvent);
           } else if (cmd === 'pqKeygen') {
             this.onmessage?.({
@@ -397,7 +397,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
               return;
             }
             this.onmessage?.({
-              data: { id: message.id, ok: true, result: { version: '2.9.0', suite: '0X40V2' } },
+              data: { id: message.id, ok: true, result: { version: '2.10.0', suite: '0X40V2' } },
             } as MessageEvent);
             return;
           }
@@ -541,7 +541,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
         if (message.cmd === 'init') {
           queueMicrotask(() => {
             this.onmessage?.({
-              data: { id: message.id, ok: true, result: { version: '2.9.0', suite: '0X40V2' } },
+              data: { id: message.id, ok: true, result: { version: '2.10.0', suite: '0X40V2' } },
             } as MessageEvent);
           });
           return;
@@ -601,7 +601,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
             data: {
               id: message.id,
               ok: false,
-              error: 'SRI integrity mismatch for /0x40-crypto.wasm?v=2.9.0',
+              error: 'SRI integrity mismatch for /0x40-crypto.wasm?v=2.10.0',
               code: 'SRI_MISMATCH',
             },
           } as MessageEvent);
@@ -654,7 +654,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
           importObject: WebAssembly.Imports = {};
           async run() {
             scope.Ox40Crypto = {
-              version: '2.9.0',
+              version: '2.10.0',
               suite: '0X40V2',
               generatePQKeypair: () => ({
                 publicKey: 'w-pub',
@@ -742,7 +742,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
     const badWasmInit = await tamperedWasm.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.9.0', wasmSri: validBinarySri },
+      payload: { version: '2.10.0', wasmSri: validBinarySri },
     });
     expect(badWasmInit.data.ok).toBe(false);
     expect(badWasmInit.data.code).toBe('SRI_MISMATCH');
@@ -757,7 +757,7 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
     const httpsFail = await missingSubtleHttps.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.9.0', wasmSri: validBinarySri },
+      payload: { version: '2.10.0', wasmSri: validBinarySri },
     });
     expect(httpsFail.data.ok).toBe(false);
     expect(httpsFail.data.code).toBe('SRI_MISMATCH');
@@ -770,12 +770,12 @@ describe('wasmCrypto v2.9.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Stic
     const okInit = await validHarness.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.9.0', wasmSri: validBinarySri },
+      payload: { version: '2.10.0', wasmSri: validBinarySri },
     });
     expect(okInit.data.ok).toBe(true);
     expect(validHarness.fetchMock).toHaveBeenCalledTimes(1);
     expect(validHarness.fetchMock).toHaveBeenCalledWith(
-      '/0x40-crypto.wasm?v=2.9.0',
+      '/0x40-crypto.wasm?v=2.10.0',
       expect.objectContaining({ credentials: 'same-origin' })
     );
     expect(validHarness.instantiateMock).toHaveBeenCalledTimes(1);

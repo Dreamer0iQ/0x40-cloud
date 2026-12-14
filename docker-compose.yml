@@ -45,7 +45,7 @@ services:
     networks:
       - 0x40-internal
 
-  # Redis 7 (strictly internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence)
+  # Redis 7 (strictly internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence, noeviction for security/coordination keys)
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: 0x40-redis
@@ -76,13 +76,16 @@ services:
       - |
         umask 077
         esc_pw=$$(printf '%s' "$$REDISCLI_AUTH" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')
-        printf 'appendonly yes\nmaxmemory 384mb\nmaxmemory-policy volatile-lru\nrequirepass "%s"\n' "$$esc_pw" > /tmp/redis.conf
+        maxmem=$$(printf '%s' "$${REDIS_MAXMEMORY:-256mb}" | tr -cd '0-9A-Za-z')
+        [ -n "$$maxmem" ] || maxmem="256mb"
+        printf 'appendonly yes\nmaxmemory %s\nmaxmemory-policy noeviction\nrequirepass "%s"\n' "$$maxmem" "$$esc_pw" > /tmp/redis.conf
         if [ "$$(id -u)" = "0" ]; then
           chown redis:redis /tmp/redis.conf
         fi
         exec docker-entrypoint.sh redis-server /tmp/redis.conf
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
     volumes:
       - redis_data:/data
     healthcheck:
@@ -96,7 +99,7 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.9.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.10.0}
     container_name: 0x40-backend
     restart: unless-stopped
     stop_grace_period: 25s
@@ -196,7 +199,7 @@ services:
       - ./backend/storage:/app/storage
       - upload_tmp:/tmp/0x40-uploads
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8080/health || exit 1"]
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:$${PORT:-8080}/readyz || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -212,7 +215,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.9.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.10.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true

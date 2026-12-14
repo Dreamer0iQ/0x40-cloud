@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.9.0"
+DEFAULT_IMAGE_TAG="v2.10.0"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
@@ -107,7 +107,49 @@ normalize_id() {
     printf '%s' "$val"
 }
 
-detect_operator_uid() {
+# Host file owner UID/GID for cloned repo, .env, and management TUI HOST_UID/HOST_GID.
+# When executed directly as root WITHOUT sudo (SUDO_UID) or explicit PUID/PGID,
+# return 0:0 so root's 0600 .env master keys and repo files are NEVER handed to an arbitrary local UID 1000.
+detect_host_owner_uid() {
+    if [ -n "${PUID:-}" ]; then
+        if [ "$(id -u)" = "0" ] && [ "$PUID" = "0" ]; then
+            printf '0'
+        else
+            normalize_id "PUID" "$PUID"
+        fi
+    elif [ "$(id -u)" != "0" ]; then
+        id -u
+    elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != "0" ]; then
+        normalize_id "SUDO_UID" "$SUDO_UID"
+    else
+        printf '0'
+    fi
+}
+
+detect_host_owner_gid() {
+    if [ -n "${PGID:-}" ]; then
+        if [ "$(id -u)" = "0" ] && [ "$PGID" = "0" ]; then
+            printf '0'
+        else
+            normalize_id "PGID" "$PGID"
+        fi
+    elif [ "$(id -u)" != "0" ]; then
+        id -g
+    elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != "0" ]; then
+        if [ -n "${SUDO_GID:-}" ] && [ "${SUDO_GID}" != "0" ]; then
+            normalize_id "SUDO_GID" "$SUDO_GID"
+        else
+            normalize_id "SUDO_UID" "$SUDO_UID"
+        fi
+    elif [ -n "${PUID:-}" ] && [ "$PUID" != "0" ]; then
+        normalize_id "PUID" "$PUID"
+    else
+        printf '0'
+    fi
+}
+
+# Non-root container runtime UID/GID for ./backend/storage and .env PUID/PGID (always 1..2147483647, default 1000).
+detect_storage_puid() {
     local raw=""
     if [ -n "${PUID:-}" ]; then
         raw="$PUID"
@@ -121,7 +163,7 @@ detect_operator_uid() {
     normalize_id "PUID" "$raw"
 }
 
-detect_operator_gid() {
+detect_storage_pgid() {
     local raw=""
     if [ -n "${PGID:-}" ]; then
         raw="$PGID"
@@ -129,6 +171,8 @@ detect_operator_gid() {
         raw="$(id -g)"
     elif [ -n "${SUDO_GID:-}" ] && [ "${SUDO_GID}" != "0" ]; then
         raw="$SUDO_GID"
+    elif [ -n "${PUID:-}" ] && [ "$PUID" != "0" ]; then
+        raw="$PUID"
     else
         raw="1000"
     fi
@@ -248,11 +292,11 @@ is_valid_s3_bucket() {
     [[ "$raw" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
 }
 
-# Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults)
+# Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults & all-zero keys)
 is_valid_encryption_key() {
     local key="$1"
     case "$key" in
-        ''|'12345678901234567890123456789012'|'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6'|'0000000000000000000000000000000000000000000000000000000000000000')
+        ''|'12345678901234567890123456789012'|'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6'|'0000000000000000000000000000000000000000000000000000000000000000'|'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='|'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')
             return 1
             ;;
     esac
@@ -275,12 +319,12 @@ is_valid_encryption_key() {
     return 1
 }
 
-# Non-executing .env key reader with Compose quote/comment unwrapping
+# Non-executing .env key reader with Compose last-wins (tail -n1) & quote/comment unwrapping
 read_env_val() {
     local file="$1"
     local key="$2"
     local line val
-    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" 2>/dev/null | head -n1 || true)"
+    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" 2>/dev/null | tail -n1 || true)"
     [ -n "$line" ] || return 0
     val="${line#*=}"
     val="${val//$'\r'/}"
@@ -487,12 +531,15 @@ else
     fi
 fi
 
-# Auto-detect non-root operator UID/GID (fallback to 1000 if plain root)
-HOST_OP_UID="$(detect_operator_uid)"
-HOST_OP_GID="$(detect_operator_gid)"
+# Detect host file owner (stays 0:0 for direct root unless sudo or explicit PUID/PGID is supplied)
+# and non-root backend storage UID/GID (always 1..2147483647, default 1000:1000 for direct root).
+HOST_OP_UID="$(detect_host_owner_uid)"
+HOST_OP_GID="$(detect_host_owner_gid)"
+DEFAULT_STORAGE_PUID="$(detect_storage_puid)"
+DEFAULT_STORAGE_PGID="$(detect_storage_pgid)"
 
-# When run under sudo/root on a fresh clone, transfer ownership to the non-root operator
-if [ "$FRESH_CLONE" -eq 1 ] && [ "$(id -u)" -eq 0 ] && [ "$HOST_OP_UID" != "0" ]; then
+# Transfer ownership of a fresh clone only when invoked via sudo or explicit operator PUID/PGID
+if [ "$FRESH_CLONE" -eq 1 ] && [ "$(id -u)" -eq 0 ] && { [ "$HOST_OP_UID" != "0" ] || [ "$HOST_OP_GID" != "0" ]; }; then
     chown -Rh "${HOST_OP_UID}:${HOST_OP_GID}" . 2>/dev/null || print_warn "Could not transfer ownership of cloned directory to ${HOST_OP_UID}:${HOST_OP_GID}."
 fi
 
@@ -658,8 +705,8 @@ if [ ! -f ".env" ]; then
         write_env_kv "$tmp_env" "DOMAIN" "$DOMAIN_CONFIGURED"
         write_env_kv "$tmp_env" "HTTP_PORT" "80"
         write_env_kv "$tmp_env" "HTTPS_PORT" "443"
-        write_env_kv "$tmp_env" "PUID" "$HOST_OP_UID"
-        write_env_kv "$tmp_env" "PGID" "$HOST_OP_GID"
+        write_env_kv "$tmp_env" "PUID" "$DEFAULT_STORAGE_PUID"
+        write_env_kv "$tmp_env" "PGID" "$DEFAULT_STORAGE_PGID"
         write_env_kv "$tmp_env" "DB_PASSWORD" "$DB_PASSWORD"
         write_env_kv "$tmp_env" "REDIS_PASSWORD" "$REDIS_PASSWORD"
         write_env_kv "$tmp_env" "JWT_SECRET" "$JWT_SECRET"
@@ -681,7 +728,7 @@ if [ ! -f ".env" ]; then
         write_env_kv "$tmp_env" "MAX_VERSIONS_PER_FILE" "10"
         write_env_kv "$tmp_env" "DISABLE_REGISTRATION" "true"
         chmod 600 "$tmp_env"
-        if [ "$(id -u)" -eq 0 ] && [ "$HOST_OP_UID" != "0" ]; then
+        if [ "$(id -u)" -eq 0 ] && { [ "$HOST_OP_UID" != "0" ] || [ "$HOST_OP_GID" != "0" ]; }; then
             chown "${HOST_OP_UID}:${HOST_OP_GID}" "$tmp_env"
         fi
         mv -f "$tmp_env" "$ENV_FILE"
@@ -700,7 +747,7 @@ else
     ENV_FILE=".env"
     print_info ".env file already exists. Enforcing chmod 600..."
     chmod 600 "$ENV_FILE" 2>/dev/null || run_privileged chmod 600 "$ENV_FILE"
-    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$HOST_OP_UID" != "0" ] && [ "$(stat -c '%u' "$ENV_FILE" 2>/dev/null || echo '')" = "0" ]; then
+    if [ "$(id -u)" -eq 0 ] && { [ -n "${SUDO_UID:-}" ] || [ -n "${PUID:-}" ]; } && [ "$HOST_OP_UID" != "0" ] && [ "$(stat -c '%u' "$ENV_FILE" 2>/dev/null || echo '')" = "0" ]; then
         chown "${HOST_OP_UID}:${HOST_OP_GID}" "$ENV_FILE"
     fi
 
@@ -752,8 +799,8 @@ if [ -L "$STORAGE_DIR" ]; then
 fi
 ENV_PUID="$(read_env_val .env PUID)"
 ENV_PGID="$(read_env_val .env PGID)"
-STORAGE_PUID="$(normalize_id "PUID" "${ENV_PUID:-$HOST_OP_UID}")"
-STORAGE_PGID="$(normalize_id "PGID" "${ENV_PGID:-$HOST_OP_GID}")"
+STORAGE_PUID="$(normalize_id "PUID" "${ENV_PUID:-$DEFAULT_STORAGE_PUID}")"
+STORAGE_PGID="$(normalize_id "PGID" "${ENV_PGID:-$DEFAULT_STORAGE_PGID}")"
 
 mkdir -p "$STORAGE_DIR"
 STORAGE_CHOWN_OK=1
@@ -797,7 +844,7 @@ fi
 
 if [ -z "$FINAL_IMAGE" ]; then
     print_info "Building management interface from source..."
-    if "${DOCKER_ARGS[@]}" build -t "$LOCAL_IMAGE_NAME" ./management/; then
+    if "${DOCKER_ARGS[@]}" build --build-arg "VERSION=${DEFAULT_IMAGE_TAG#v}" -t "$LOCAL_IMAGE_NAME" ./management/; then
         print_success "Management image built successfully."
         FINAL_IMAGE="$LOCAL_IMAGE_NAME"
     else
@@ -854,7 +901,7 @@ trap cleanup_wrapper_tmp EXIT
 TAG="$DEFAULT_TAG"
 ENV_FILE="${INSTALL_PATH}/.env"
 if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
-    RAW_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | head -n1 || true)"
+    RAW_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n1 || true)"
     if [ -n "$RAW_LINE" ]; then
         RAW_TAG="${RAW_LINE#*=}"
         RAW_TAG="${RAW_TAG//$'\r'/}"
@@ -901,7 +948,7 @@ exec "${DOCKER_CMD[@]}" run ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} --rm \
     -e OX40_WORKDIR="${INSTALL_PATH}" \
     ${PROXY_FLAGS[@]+"${PROXY_FLAGS[@]}"} \
     -v /var/run/docker.sock:/var/run/docker.sock \
-    -v "${INSTALL_PATH}:${INSTALL_PATH}" \
+    --mount type=bind,source="${INSTALL_PATH}",target="${INSTALL_PATH}" \
     -w "${INSTALL_PATH}" \
     "$IMAGE" "$@"
 EOF
@@ -912,11 +959,23 @@ WRAPPER_TMP=""
 trap - EXIT
 print_success "Command '0x40-cloud' installed!"
 
-# 7. Launch Management TUI (if interactive TTY is present)
-if [ -t 0 ] || [ -r /dev/tty ]; then
+# 7. Launch Management TUI (only when interactive TTY stdin + stdout are present)
+TUI_HAS_TTY_IN=0
+if [ -t 0 ] || { [ -r /dev/tty ] && { : < /dev/tty; } 2>/dev/null; }; then
+    TUI_HAS_TTY_IN=1
+fi
+if [ "$TUI_HAS_TTY_IN" -eq 1 ] && [ -t 1 ]; then
     print_header "Launch"
     print_info "Starting Management Interface..."
     printf '%bUse arrow keys to navigate. Select '\''Start / Stop Cloud'\'' to launch all services.%b\n\n' "${CYAN}" "${NC}"
+    TUI_TTY_FLAGS=()
+    if [ -t 0 ] && [ -t 1 ]; then
+        TUI_TTY_FLAGS=(-it)
+    elif [ -t 1 ] && [ -r /dev/tty ]; then
+        TUI_TTY_FLAGS=(-it)
+    elif [ -t 0 ]; then
+        TUI_TTY_FLAGS=(-i)
+    fi
     TUI_PROXY_ARGS=()
     for _pvar in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
         if [ -n "${!_pvar:-}" ]; then
@@ -924,7 +983,9 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
         fi
     done
     TUI_RUN_ARGS=(
-        run -it --rm
+        run
+        ${TUI_TTY_FLAGS[@]+"${TUI_TTY_FLAGS[@]}"}
+        --rm
         --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE
         --security-opt=no-new-privileges
         --read-only
@@ -935,7 +996,7 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
         -e "OX40_WORKDIR=${INSTALL_PATH}"
         ${TUI_PROXY_ARGS[@]+"${TUI_PROXY_ARGS[@]}"}
         -v /var/run/docker.sock:/var/run/docker.sock
-        -v "${INSTALL_PATH}:${INSTALL_PATH}"
+        --mount "type=bind,source=${INSTALL_PATH},target=${INSTALL_PATH}"
         -w "${INSTALL_PATH}"
         "$FINAL_IMAGE"
     )

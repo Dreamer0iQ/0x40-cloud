@@ -195,10 +195,17 @@ export interface PersonalAccessToken {
     created_at: string;
 }
 
+export interface StepUpCredentials {
+    current_password: string;
+    totp_code?: string;
+}
+
 export interface CreateTokenRequest {
     name: string;
     scopes: TokenScope[];
     expires_in_days?: number;
+    current_password: string;
+    totp_code?: string;
 }
 
 export interface CreateTokenResponse {

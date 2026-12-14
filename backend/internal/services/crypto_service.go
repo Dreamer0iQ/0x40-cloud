@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"slices"
 	"strings"
@@ -31,8 +30,8 @@ const (
 
 	manifestFormatVersion           = "0x40-manifest-v1"
 	manifestPrefix                  = "_0x40/"
-	cryptoInstanceVersion           = "2.9.0"
-	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)"
+	cryptoInstanceVersion           = "2.10.0"
+	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)"
 	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName             = "X25519 + ML-KEM-768"
 	statusFallbackTimeout           = 10 * time.Second
@@ -47,6 +46,7 @@ var (
 	ErrPQRecoveryNotConfigured = errors.New("post-quantum recovery public key is not configured")
 	ErrKeyRingNotInitialized   = errors.New("encryption keyring is not initialized")
 	ErrManifestSyncInProgress  = errors.New("recovery manifest sync is already in progress on another replica")
+	ErrManifestSyncUnavailable = errors.New("distributed recovery manifest sync coordination is temporarily unavailable")
 
 	manifestSyncLeaseReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -1033,17 +1033,16 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		leaseToken := uuid.NewString()
 		acquired, leaseErr := rdb.SetNX(ctx, manifestSyncLeaseKey, leaseToken, manifestSyncLeaseTTL).Result()
 		if leaseErr != nil {
-			log.Printf("Warning: distributed manifest sync lease unavailable, proceeding with local lock: %v", leaseErr)
-		} else {
-			if !acquired {
-				return nil, ErrManifestSyncInProgress
-			}
-			defer func() {
-				relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = manifestSyncLeaseReleaseScript.Run(relCtx, rdb, []string{manifestSyncLeaseKey}, leaseToken).Err()
-			}()
+			return nil, fmt.Errorf("%w: %v", ErrManifestSyncUnavailable, leaseErr)
 		}
+		if !acquired {
+			return nil, ErrManifestSyncInProgress
+		}
+		defer func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = manifestSyncLeaseReleaseScript.Run(relCtx, rdb, []string{manifestSyncLeaseKey}, leaseToken).Err()
+		}()
 	}
 
 	setting, err := s.settingsStore.Get(models.SettingPQRecoveryPublicKey)

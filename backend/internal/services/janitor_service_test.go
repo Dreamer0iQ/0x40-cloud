@@ -13,8 +13,10 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -937,4 +939,98 @@ func TestJanitorService_MultipartSpillSweepAndStartupPurge(t *testing.T) {
 	if _, err := os.Lstat(symlinkSpill); err != nil {
 		t.Fatalf("expected symlink skipped on startup sweep, lstat err=%v", err)
 	}
+}
+
+func TestJanitorService_SweepsStaleSharedUploadChunks(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	local, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	now := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+	staleTime := now.Add(-30 * time.Hour)
+	recentTime := now.Add(-2 * time.Hour)
+	ancientTime := now.Add(-90 * 24 * time.Hour)
+
+	abandonedID := uuid.NewString()
+	liveSessionID := uuid.NewString()
+	liveLockID := uuid.NewString()
+	recentID := uuid.NewString()
+
+	abandoned0 := uploadChunkObjectKey(abandonedID, 0)
+	abandoned1 := uploadChunkObjectKey(abandonedID, 1)
+	liveSession0 := uploadChunkObjectKey(liveSessionID, 0)
+	liveLock0 := uploadChunkObjectKey(liveLockID, 0)
+	recent0 := uploadChunkObjectKey(recentID, 0)
+
+	chunkA := bytes.Repeat([]byte("A"), 2048)
+	chunkB := bytes.Repeat([]byte("B"), 1024)
+	putLocalObjectWithAge(t, baseDir, local, abandoned0, chunkA, staleTime)
+	putLocalObjectWithAge(t, baseDir, local, abandoned1, chunkB, staleTime)
+	putLocalObjectWithAge(t, baseDir, local, liveSession0, []byte("live-session-chunk"), staleTime)
+	putLocalObjectWithAge(t, baseDir, local, liveLock0, []byte("live-lock-chunk"), staleTime)
+	putLocalObjectWithAge(t, baseDir, local, recent0, []byte("recent-chunk"), recentTime)
+	putLocalObjectWithAge(t, baseDir, local, ManifestObjectKey, []byte("manifest-sealed"), ancientTime)
+
+	// Mark liveSessionID as having a live Redis session and liveLockID as actively completing.
+	if err := rdb.Set(ctx, uploadSessionKey(liveSessionID), `{"upload_id":"live"}`, time.Hour).Err(); err != nil {
+		t.Fatalf("Set live upload session: %v", err)
+	}
+	if err := rdb.Set(ctx, uploadLockKey(liveLockID), "lock-token", time.Minute).Err(); err != nil {
+		t.Fatalf("Set live upload lock: %v", err)
+	}
+
+	wrapped := &manifestInjectingBackend{Backend: local, manifestAge: ancientTime}
+	janitor := NewJanitorServiceWithStores(wrapped, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetRedisClient(rdb)
+
+	// 1. Dry run must not delete any staged chunk objects.
+	dryReport, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if dryReport.StaleUploadsDeleted != 0 || dryReport.BytesReclaimed != 0 {
+		t.Fatalf("dry-run unexpectedly swept shared chunks: %+v", dryReport)
+	}
+	assertObjectExists(t, local, abandoned0, true)
+	assertObjectExists(t, local, abandoned1, true)
+
+	// 2. Live run with Redis sweeps ONLY abandoned >24h chunks whose Redis session/lock is gone.
+	liveReport, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	wantBytes := int64(len(chunkA) + len(chunkB))
+	if liveReport.StaleUploadsDeleted != 2 || liveReport.BytesReclaimed != wantBytes {
+		t.Fatalf("unexpected live report: %+v (want StaleUploadsDeleted=2 BytesReclaimed=%d)", liveReport, wantBytes)
+	}
+	assertObjectExists(t, local, abandoned0, false)
+	assertObjectExists(t, local, abandoned1, false)
+	assertObjectExists(t, local, liveSession0, true)
+	assertObjectExists(t, local, liveLock0, true)
+	assertObjectExists(t, local, recent0, true)
+	assertObjectExists(t, local, ManifestObjectKey, true)
+
+	// 3. Without Redis wired, pure age (>24h) sweep deletes remaining >24h chunks while preserving recent & manifest.
+	janitorNoRedis := NewJanitorServiceWithStores(wrapped, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitorNoRedis.nowFunc = func() time.Time { return now }
+	ageReport, err := janitorNoRedis.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(no redis): %v", err)
+	}
+	if ageReport.StaleUploadsDeleted != 2 {
+		t.Fatalf("expected 2 remaining >24h shared chunks swept without Redis, got %+v", ageReport)
+	}
+	assertObjectExists(t, local, liveSession0, false)
+	assertObjectExists(t, local, liveLock0, false)
+	assertObjectExists(t, local, recent0, true)
+	assertObjectExists(t, local, ManifestObjectKey, true)
 }
