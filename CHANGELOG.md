@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.3] - 2026-12-14
+
+Supply-chain pinning, SLSA build provenance, runtime container hardening, Web Worker WASM offloading with SHA-384 SRI, and multi-container OpenGraph crawler routing.
+
+### Security
+- **CI/CD Supply-Chain Pinning, WASM Verification & SLSA Provenance (`SEC-56`, `SEC-74`)**:
+  - Pinned every GitHub Action `uses:` reference across `.github/workflows/ci.yml`, `docker-publish.yml`, and `release.yml` to verified 40-character commit SHAs while keeping `persist-credentials: false`.
+  - Locked CI and release Go toolchains to exact `1.26.12` (`check-latest: false`) and added a byte-for-byte `cmp -s` verification step confirming that committed `frontend/vite-project/public/0x40-crypto.wasm` matches the reproducible `-trimpath -buildvcs=false -ldflags="-w -s -buildid="` build.
+  - Added signed SLSA build provenance attestations (`actions/attest-build-provenance`, `id-token: write`, `attestations: write`) for all cross-compiled `dist/0x40-*` release binaries and `dist/SHA256SUMS.txt`.
+- **Pinned Multi-Arch Container Digests & Runtime Hardening (`SEC-56`, `SEC-58`)**:
+  - Pinned all `FROM` base images in `Dockerfile.aio`, `backend/Dockerfile`, `frontend/vite-project/Dockerfile`, and `management/Dockerfile`, plus `postgres:16-alpine`, `redis:7-alpine`, and `caddy:2.9-alpine` in `docker-compose.yml`, to verified multi-arch OCI index `@sha256:` digests.
+  - Enforced `read_only: true` root filesystems, bounded `tmpfs` mounts, `pids_limit` caps, and configurable `mem_limit` defaults (`POSTGRES_MEM_LIMIT`, `REDIS_MEM_LIMIT`, `BACKEND_MEM_LIMIT`, `FRONTEND_MEM_LIMIT`, `CADDY_MEM_LIMIT`, `AIO_MEM_LIMIT`) across every service in `docker-compose.yml` and `docker-compose.aio.yml`.
+- **Browser WASM Worker Isolation & Build-Time SHA-384 SRI**:
+  - Offloaded `0x40-crypto.wasm` execution into a dedicated Web Worker to keep cryptographic operations off the UI thread and verified build-time SHA-384 Subresource Integrity digests before WASM instantiation.
+- **Multi-Container OpenGraph Routing & Crypto Hygiene (`SEC-46`)**:
+  - Added an `@og_crawler` matcher in `Caddyfile` routing recognized social link-preview crawlers on `/share/*` and `/drop/*` to `backend:8080` before the static frontend fallback so OpenGraph cards render across multi-container deployments without exposing locked share metadata.
+  - Removed unused `PurposeManifest` label from `backend/internal/crypto/hkdf.go`, bumped default `IMAGE_TAG` to `v2.6.3`, and aligned `SECURITY.md`, `.env.example`, `install.sh`, and `README.md`.
+
+---
+
 ## [2.6.2] - 2026-12-14
 
 Comprehensive security hardening release closing all 23 High findings (`SEC-01`–`SEC-23`) and high-impact Medium/Low items from the independent multi-agent security audit across backend, frontend, CLI, Management TUI, containers, installer, and CI/CD.
@@ -315,7 +335,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.2...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.3...HEAD
+[2.6.3]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.0...v2.6.1
 [2.6.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.5.0...v2.6.0

@@ -668,8 +668,11 @@ func TestDeriveSubkey(t *testing.T) {
 		PurposeTOTPSecret,
 		PurposeBackupPepper,
 		PurposePATPepper,
-		PurposeManifest,
 		PurposeKEKWrap,
+		PurposeAuditChain,
+		PurposeSettingsSecret,
+		PurposeOIDCState,
+		PurposePasskeyDummyID,
 	}
 
 	derived := make(map[string][]byte, len(purposes))

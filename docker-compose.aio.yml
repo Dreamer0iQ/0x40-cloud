@@ -1,4 +1,4 @@
-# 0x40 Cloud v2.6.2 — Single-Container All-in-One Quickstart
+# 0x40 Cloud v2.6.3 — Single-Container All-in-One Quickstart
 # Zero external database or Redis required (embedded SQLite WAL + in-memory cache + SPA + PQC WASM).
 #
 # Quickstart:
@@ -7,9 +7,14 @@
 
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.6.2}
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.6.3}
     container_name: 0x40-cloud
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    pids_limit: 512
+    mem_limit: ${AIO_MEM_LIMIT:-1g}
     security_opt:
       - no-new-privileges:true
     cap_drop:

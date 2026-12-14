@@ -206,23 +206,7 @@ func extractOGClientIP(r *http.Request) string {
 	return strings.TrimSpace(r.RemoteAddr)
 }
 
-// InjectOpenGraphMeta safely injects HTML-escaped OpenGraph and Twitter Card meta tags
-// immediately before the closing </head> tag of htmlBytes.
-func InjectOpenGraphMeta(htmlBytes []byte, title, description, url string) []byte {
-	cleanTitle := strings.TrimSpace(title)
-	cleanDesc := strings.TrimSpace(description)
-	cleanURL := strings.TrimSpace(url)
-	if len(htmlBytes) == 0 || (cleanTitle == "" && cleanDesc == "") {
-		return htmlBytes
-	}
-
-	headCloseIdx := bytes.Index(bytes.ToLower(htmlBytes), []byte("</head>"))
-	if headCloseIdx < 0 {
-		return htmlBytes
-	}
-
-	var b strings.Builder
-	b.Grow(256)
+func writeOpenGraphMetaTags(b *strings.Builder, cleanTitle, cleanDesc, cleanURL string) {
 	b.WriteString("\n    <meta property=\"og:type\" content=\"website\" />")
 	b.WriteString("\n    <meta name=\"twitter:card\" content=\"summary\" />")
 	if cleanTitle != "" {
@@ -249,6 +233,26 @@ func InjectOpenGraphMeta(htmlBytes []byte, title, description, url string) []byt
 		b.WriteString(escURL)
 		b.WriteString("\" />")
 	}
+}
+
+// InjectOpenGraphMeta safely injects HTML-escaped OpenGraph and Twitter Card meta tags
+// immediately before the closing </head> tag of htmlBytes.
+func InjectOpenGraphMeta(htmlBytes []byte, title, description, url string) []byte {
+	cleanTitle := strings.TrimSpace(title)
+	cleanDesc := strings.TrimSpace(description)
+	cleanURL := strings.TrimSpace(url)
+	if len(htmlBytes) == 0 || (cleanTitle == "" && cleanDesc == "") {
+		return htmlBytes
+	}
+
+	headCloseIdx := bytes.Index(bytes.ToLower(htmlBytes), []byte("</head>"))
+	if headCloseIdx < 0 {
+		return htmlBytes
+	}
+
+	var b strings.Builder
+	b.Grow(256)
+	writeOpenGraphMetaTags(&b, cleanTitle, cleanDesc, cleanURL)
 	b.WriteString("\n  ")
 
 	injected := []byte(b.String())
@@ -257,4 +261,34 @@ func InjectOpenGraphMeta(htmlBytes []byte, title, description, url string) []byt
 	out = append(out, injected...)
 	out = append(out, htmlBytes[headCloseIdx:]...)
 	return out
+}
+
+// RenderOGHTML renders a minimal, valid, HTML-escaped HTML5 document containing
+// OpenGraph and Twitter Card meta tags for social preview crawlers when the backend
+// runs without an embedded or directory-backed SPA bundle (SEC-46).
+func RenderOGHTML(title, description, pageURL string) []byte {
+	cleanTitle := strings.TrimSpace(title)
+	cleanDesc := strings.TrimSpace(description)
+	cleanURL := strings.TrimSpace(pageURL)
+
+	docTitle := cleanTitle
+	if docTitle == "" {
+		docTitle = "0x40 Cloud"
+	}
+
+	var b strings.Builder
+	b.Grow(512)
+	b.WriteString("<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\" />\n    <title>")
+	b.WriteString(html.EscapeString(docTitle))
+	b.WriteString("</title>")
+	if cleanDesc != "" {
+		b.WriteString("\n    <meta name=\"description\" content=\"")
+		b.WriteString(html.EscapeString(cleanDesc))
+		b.WriteString("\" />")
+	}
+	if cleanTitle != "" || cleanDesc != "" || cleanURL != "" {
+		writeOpenGraphMetaTags(&b, cleanTitle, cleanDesc, cleanURL)
+	}
+	b.WriteString("\n  </head>\n  <body></body>\n</html>\n")
+	return []byte(b.String())
 }

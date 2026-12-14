@@ -20,15 +20,59 @@ import (
 const SPASecurityCSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // RegisterRoutes mounts the embedded (when built with -tags embedspa) or directory-backed
-// frontend SPA on r. If neither an embedded bundle with index.html nor a valid spaDir is
-// available, it is a safe no-op.
-func RegisterRoutes(r *gin.Engine, spaDir string) {
+// frontend SPA on r and reports whether an SPA bundle was mounted. If neither an embedded
+// bundle with index.html nor a valid spaDir is available, it is a safe no-op returning false.
+func RegisterRoutes(r *gin.Engine, spaDir string) bool {
+	if r == nil {
+		return false
+	}
 	spaFS, source := resolveFS(spaDir)
 	if spaFS == nil {
-		return
+		return false
 	}
 	log.Printf("✓ Embedded SPA enabled (%s)", source)
 	RegisterRoutesWithFS(r, spaFS)
+	return true
+}
+
+// RegisterOGCrawlerFallback mounts lightweight GET/HEAD OpenGraph endpoints for
+// /share/:token and /drop/:token when no embedded or directory SPA is mounted
+// (multi-container deployments where Caddy routes social crawlers to backend:8080; SEC-46).
+// Any supplied middlewares (such as rate limiters) are applied before OG resolution.
+func RegisterOGCrawlerFallback(r *gin.Engine, middlewares ...gin.HandlerFunc) {
+	if r == nil {
+		return
+	}
+
+	handler := func(c *gin.Context) {
+		clientIP := c.ClientIP()
+		if clientIP == "" {
+			clientIP = extractOGClientIP(c.Request)
+		}
+		title, desc, ok := resolveOpenGraph(c.Request.URL.Path, clientIP)
+		if !ok {
+			c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+			return
+		}
+
+		body := RenderOGHTML(title, desc, buildPublicRequestURL(c.Request))
+		setSPAHeaders(c, "index.html", "no-cache")
+		http.ServeContent(c.Writer, c.Request, "index.html", time.Time{}, bytes.NewReader(body))
+	}
+
+	chain := make([]gin.HandlerFunc, 0, len(middlewares)+1)
+	for _, mw := range middlewares {
+		if mw != nil {
+			chain = append(chain, mw)
+		}
+	}
+	chain = append(chain, handler)
+
+	log.Println("✓ Multi-container OpenGraph crawler fallback enabled (/share/:token, /drop/:token)")
+	r.GET("/share/:token", chain...)
+	r.HEAD("/share/:token", chain...)
+	r.GET("/drop/:token", chain...)
+	r.HEAD("/drop/:token", chain...)
 }
 
 // RegisterRoutesWithFS mounts SPA static asset serving and HTML5 history fallback routes
@@ -75,7 +119,7 @@ func RegisterRoutesWithFS(r *gin.Engine, spaFS fs.FS) {
 				cacheControl = "public, max-age=31536000, immutable"
 			case clean == "index.html":
 				cacheControl = "no-cache"
-			case clean == "0x40-crypto.wasm" || clean == "wasm_exec.js" || clean == "theme-init.js":
+			case clean == "0x40-crypto.wasm" || clean == "wasm_exec.js" || clean == "wasm-worker.js" || clean == "theme-init.js":
 				cacheControl = "public, max-age=0, must-revalidate"
 			}
 			if serveStaticFile(c, spaFS, clean, cacheControl) {

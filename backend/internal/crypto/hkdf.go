@@ -14,7 +14,6 @@ const (
 	PurposeTOTPSecret     = "totp-secret"
 	PurposeBackupPepper   = "backup-pepper"
 	PurposePATPepper      = "pat-pepper"
-	PurposeManifest       = "manifest"
 	PurposeKEKWrap        = "kek-wrap"
 	PurposeAuditChain     = "audit-chain-v1"
 	PurposeSettingsSecret = "settings-secret-v1"

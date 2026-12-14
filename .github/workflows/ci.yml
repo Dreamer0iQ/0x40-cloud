@@ -19,15 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26 (latest patch)
-        uses: actions/setup-go@v5
+      - name: Set up Go 1.26.12
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.26"
-          check-latest: true
+          go-version: "1.26.12"
+          check-latest: false
           cache-dependency-path: backend/go.sum
 
       - name: Vet, test (race) & build backend
@@ -42,6 +42,11 @@ jobs:
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
           GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-crypto.wasm" ./cmd/wasm-crypto
+          cmp -s "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm || {
+            echo "ERROR: committed frontend/vite-project/public/0x40-crypto.wasm does not match reproducible go1.26.12 build!" >&2
+            sha256sum "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm >&2
+            exit 1
+          }
 
       - name: Scan backend dependencies (govulncheck)
         working-directory: ./backend
@@ -52,15 +57,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - name: Set up Go 1.26 (latest patch)
-        uses: actions/setup-go@v5
+      - name: Set up Go 1.26.12
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.26"
-          check-latest: true
+          go-version: "1.26.12"
+          check-latest: false
           cache-dependency-path: |
             cli/go.sum
             management/go.sum
@@ -94,12 +99,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -120,7 +125,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 

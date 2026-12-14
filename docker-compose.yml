@@ -1,9 +1,15 @@
 services:
   # PostgreSQL 16 (internal network only, SCRAM-SHA-256 auth)
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: 0x40-postgres
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m
+    pids_limit: 256
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
     security_opt:
       - no-new-privileges:true
     environment:
@@ -25,9 +31,14 @@ services:
 
   # Redis 7 (internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence)
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: 0x40-redis
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    pids_limit: 128
+    mem_limit: ${REDIS_MEM_LIMIT:-512m}
     security_opt:
       - no-new-privileges:true
     command:
@@ -57,9 +68,14 @@ services:
 
   # Backend API (internal network only, proxied by Caddy)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.6.2}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.6.3}
     container_name: 0x40-backend
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    pids_limit: 512
+    mem_limit: ${BACKEND_MEM_LIMIT:-1g}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -158,9 +174,16 @@ services:
 
   # Frontend SPA (internal network only, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.6.2}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.6.3}
     container_name: 0x40-frontend
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,size=32m
+      - /var/run:rw,noexec,nosuid,size=4m
+    pids_limit: 128
+    mem_limit: ${FRONTEND_MEM_LIMIT:-256m}
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -173,9 +196,14 @@ services:
 
   # Caddy 2 Reverse Proxy (automatic HTTPS when DOMAIN is configured)
   caddy:
-    image: caddy:2.9-alpine
+    image: caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
     container_name: 0x40-caddy
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    pids_limit: 256
+    mem_limit: ${CADDY_MEM_LIMIT:-256m}
     security_opt:
       - no-new-privileges:true
     ports:

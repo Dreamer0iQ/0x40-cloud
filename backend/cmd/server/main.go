@@ -513,8 +513,12 @@ func main() {
 		return "", "", false
 	})
 
-	// Single-container All-in-One embedded/directory SPA serving (mounted last)
-	spa.RegisterRoutes(r, cfg.Server.SPADir)
+	// Single-container All-in-One embedded/directory SPA serving (mounted last).
+	// In multi-container deployments (no embedded/directory SPA), mount lightweight
+	// rate-limited OpenGraph crawler fallback routes for /share/:token and /drop/:token (SEC-46).
+	if !spa.RegisterRoutes(r, cfg.Server.SPADir) {
+		spa.RegisterOGCrawlerFallback(r, publicShareLimiter)
+	}
 
 	// Periodic cleanup of expired sessions and expired API tokens
 	go func() {
