@@ -1279,3 +1279,146 @@ func TestJanitorService_PreExpiryLeaseCancellationOnRenewalFailure(t *testing.T)
 	}
 }
 
+func TestJanitorService_SweepsLocalBackendStaleTempFiles(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	local, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	// Seed active objects so users/ and thumbs/ directories exist.
+	if err := local.Put(ctx, "users/1/live.enc", bytes.NewReader([]byte("live-file")), 9); err != nil {
+		t.Fatalf("Put live user object: %v", err)
+	}
+	if err := local.Put(ctx, "thumbs/1/live.jpg", bytes.NewReader([]byte("live-thumb")), 10); err != nil {
+		t.Fatalf("Put live thumb object: %v", err)
+	}
+
+	staleUserTmp := filepath.Join(baseDir, "users", "1", ".tmp-crashed-user")
+	staleThumbTmp := filepath.Join(baseDir, "thumbs", "1", ".tmp-crashed-thumb")
+	freshUserTmp := filepath.Join(baseDir, "users", "1", ".tmp-active-upload")
+	if err := os.WriteFile(staleUserTmp, bytes.Repeat([]byte("U"), 1200), 0o600); err != nil {
+		t.Fatalf("write staleUserTmp: %v", err)
+	}
+	if err := os.WriteFile(staleThumbTmp, bytes.Repeat([]byte("T"), 800), 0o600); err != nil {
+		t.Fatalf("write staleThumbTmp: %v", err)
+	}
+	if err := os.WriteFile(freshUserTmp, bytes.Repeat([]byte("F"), 500), 0o600); err != nil {
+		t.Fatalf("write freshUserTmp: %v", err)
+	}
+	oldMod := time.Now().Add(-30 * time.Hour)
+	_ = os.Chtimes(staleUserTmp, oldMod, oldMod)
+	_ = os.Chtimes(staleThumbTmp, oldMod, oldMod)
+
+	janitor := NewJanitorServiceWithStores(local, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+
+	// Dry run must NOT remove stale .tmp-* files.
+	dryRep, err := janitor.Run(ctx, true)
+	if err != nil {
+		t.Fatalf("Run(dryRun=true): %v", err)
+	}
+	if dryRep.StaleUploadsDeleted != 0 || dryRep.BytesReclaimed != 0 {
+		t.Fatalf("dry-run unexpectedly swept local .tmp-* files: %+v", dryRep)
+	}
+	if _, err := os.Stat(staleUserTmp); err != nil {
+		t.Fatalf("dry-run removed staleUserTmp: %v", err)
+	}
+
+	// Live run sweeps stale (>24h) .tmp-* files under users/ and thumbs/ and preserves fresh & live objects.
+	liveRep, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("Run(dryRun=false): %v", err)
+	}
+	if liveRep.StaleUploadsDeleted != 2 || liveRep.BytesReclaimed != 2000 {
+		t.Fatalf("unexpected live report: %+v (want StaleUploadsDeleted=2 BytesReclaimed=2000)", liveRep)
+	}
+	if _, err := os.Stat(staleUserTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected staleUserTmp removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(staleThumbTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected staleThumbTmp removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(freshUserTmp); err != nil {
+		t.Fatalf("expected freshUserTmp preserved, stat err=%v", err)
+	}
+	assertObjectExists(t, local, "users/1/live.enc", true)
+	assertObjectExists(t, local, "thumbs/1/live.jpg", true)
+}
+
+type cancelTrackingChunkFinder struct {
+	calls atomic.Int64
+}
+
+func (f *cancelTrackingChunkFinder) FindExistingReferencedKeys(ctx context.Context, candidateKeys []string) (map[string]struct{}, error) {
+	f.calls.Add(1)
+	return map[string]struct{}{}, nil
+}
+
+type cancelOnDeleteBackend struct {
+	storage.Backend
+	cancel    context.CancelFunc
+	statCalls atomic.Int64
+}
+
+func (b *cancelOnDeleteBackend) Delete(ctx context.Context, key string) error {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return context.Canceled
+}
+
+func (b *cancelOnDeleteBackend) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	if b.cancel != nil {
+		b.cancel()
+	}
+	return 0, context.Canceled
+}
+
+func (b *cancelOnDeleteBackend) Stat(ctx context.Context, key string) (int64, error) {
+	b.statCalls.Add(1)
+	return b.Backend.Stat(ctx, key)
+}
+
+func TestJanitorService_FlushOrphanBatchFastExitsOnCanceledContext(t *testing.T) {
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	candidates := []storage.ObjectInfo{
+		{Key: "users/1/orphan-a.enc", Size: 100},
+		{Key: "users/1/orphan-b.enc", Size: 200},
+	}
+
+	// 1. Pre-canceled context exits immediately without querying DB or storage.
+	canceledCtx, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	finder1 := &cancelTrackingChunkFinder{}
+	backend1 := &cancelOnDeleteBackend{Backend: local}
+	janitor1 := NewJanitorServiceWithStores(backend1, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	rep1 := &JanitorReport{}
+	if err := janitor1.flushOrphanBatch(canceledCtx, finder1, candidates, false, rep1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("flushOrphanBatch(pre-canceled) = %v, want context.Canceled", err)
+	}
+	if finder1.calls.Load() != 0 || backend1.statCalls.Load() != 0 {
+		t.Fatalf("expected 0 DB/Stat calls on pre-canceled context, got finder=%d stat=%d", finder1.calls.Load(), backend1.statCalls.Load())
+	}
+
+	// 2. Context canceled during DeleteBatch fast-exits immediately with context.Canceled and ZERO fallback Stat calls.
+	runCtx, cancel2 := context.WithCancel(context.Background())
+	finder2 := &cancelTrackingChunkFinder{}
+	backend2 := &cancelOnDeleteBackend{Backend: local, cancel: cancel2}
+	janitor2 := NewJanitorServiceWithStores(backend2, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	rep2 := &JanitorReport{}
+	if err := janitor2.flushOrphanBatch(runCtx, finder2, candidates, false, rep2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("flushOrphanBatch(canceled in DeleteBatch) = %v, want context.Canceled", err)
+	}
+	if got := backend2.statCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 fallback Stat calls after context cancellation in DeleteBatch, got %d", got)
+	}
+}
+
+

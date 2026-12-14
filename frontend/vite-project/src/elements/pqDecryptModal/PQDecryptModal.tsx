@@ -597,7 +597,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                 {(decrypted.previewKind === 'binary' ||
                                     (decrypted.previewKind === 'text' && decrypted.textPreview === undefined)) && (
                                     <div className={styles.binaryReady}>
-                                        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                                        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                             <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
                                             <polyline points="13 2 13 9 20 9" />
                                         </svg>

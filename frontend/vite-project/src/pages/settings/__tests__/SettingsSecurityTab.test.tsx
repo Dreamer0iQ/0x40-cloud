@@ -11,6 +11,7 @@ import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
 const mockAddToast = vi.fn();
 const mockConfirm = vi.fn();
 const mockRefreshUser = vi.fn();
+const mockSetUser = vi.fn();
 let mockCurrentUser: User;
 
 vi.mock('../../../contexts/useToast', () => ({
@@ -26,6 +27,7 @@ vi.mock('../../../contexts/useAuth', () => ({
     user: mockCurrentUser,
     loading: false,
     refreshUser: mockRefreshUser,
+    setUser: mockSetUser,
   }),
 }));
 
@@ -43,6 +45,7 @@ vi.mock('../../../services/authService', () => ({
     deletePasskey: vi.fn(),
     listTokens: vi.fn(),
     createToken: vi.fn(),
+    setCachedUser: vi.fn(),
   },
 }));
 
@@ -492,5 +495,190 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     });
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(await screen.findByText('SSOSECRETKEY1234')).toBeInTheDocument();
+  });
+
+  it('unblocks passwordless SSO users (has_local_password=false) in Disable 2FA, Register Passkey, and Revoke Passkey with zero axe violations', async () => {
+    const user = userEvent.setup();
+    const originalPKC = window.PublicKeyCredential;
+    const originalCredentials = navigator.credentials;
+
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      value: function MockPublicKeyCredential() {},
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      value: { create: vi.fn(), get: vi.fn() },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      vi.mocked(authService.listPasskeys).mockResolvedValue([
+        {
+          id: 'pk-sso',
+          name: 'SSO YubiKey',
+          created_at: '2026-01-01T00:00:00Z',
+          last_used_at: null,
+        },
+      ]);
+      vi.mocked(authService.registerPasskey).mockResolvedValue({
+        id: 'pk-sso-2',
+        name: 'Touch ID SSO',
+        created_at: '2026-12-01T00:00:00Z',
+      });
+      vi.mocked(authService.deletePasskey).mockResolvedValue(undefined);
+
+      const { container } = render(
+        <main>
+          <SettingsSecurityTab
+            user={makeUser({ totp_enabled: true, has_local_password: false })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+          />
+        </main>
+      );
+
+      expect(await screen.findByText('SSO YubiKey')).toBeInTheDocument();
+
+      // No password inputs should be rendered for passwordless SSO user
+      expect(screen.queryByLabelText('Account Password')).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('Current Password')).not.toBeInTheDocument();
+      const ssoNotes = screen.getAllByRole('note');
+      expect(ssoNotes.length).toBeGreaterThanOrEqual(2);
+      expect(ssoNotes[0]).toHaveTextContent(/recent SSO sign-in within the last 10 minutes/i);
+
+      // 1. Disable 2FA submits undefined password + code
+      await user.type(screen.getByLabelText('TOTP or Backup Code'), '123456');
+      await user.click(screen.getByRole('button', { name: 'Disable 2FA' }));
+      await waitFor(() => {
+        expect(authService.disable2FA).toHaveBeenCalledWith(undefined, '123456');
+      });
+
+      // 2. Register Passkey submits { totp_code } without current_password
+      await user.type(screen.getByLabelText('Passkey Name'), 'Touch ID SSO');
+      await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '654321');
+      await user.click(screen.getByRole('button', { name: 'Add passkey' }));
+      await waitFor(() => {
+        expect(authService.registerPasskey).toHaveBeenCalledWith('Touch ID SSO', {
+          totp_code: '654321',
+        });
+      });
+
+      // 3. Revoke Passkey modal hides password input, shows SSO note, and submits { totp_code }
+      await user.click(screen.getByRole('button', { name: 'Revoke' }));
+      const revokeDialog = await screen.findByRole('dialog', { name: 'Revoke Passkey' });
+      expect(revokeDialog.querySelector('#passkey-revoke-password')).toBeNull();
+      expect(revokeDialog).toHaveTextContent(/recent SSO sign-in within the last 10 minutes/i);
+
+      const modalTotpInput = revokeDialog.querySelector<HTMLInputElement>('#passkey-revoke-totp')!;
+      await user.type(modalTotpInput, '998877');
+      await user.click(screen.getByRole('button', { name: 'Revoke Passkey' }));
+
+      await waitFor(() => {
+        expect(authService.deletePasskey).toHaveBeenCalledWith('pk-sso', {
+          totp_code: '998877',
+        });
+      });
+
+      await expectNoAxeViolations(container);
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        value: originalPKC,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(navigator, 'credentials', {
+        value: originalCredentials,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('unblocks passwordless SSO users (has_local_password=false) when creating PATs in SettingsTokensTab with zero axe violations', async () => {
+    const user = userEvent.setup();
+    const { default: SettingsTokensTab } = await import('../SettingsTokensTab');
+
+    vi.mocked(authService.createToken).mockResolvedValue({
+      raw_token: '0x40_pat_sso_secret',
+      token: {
+        id: 'tok-sso',
+        name: 'SSO Automation',
+        prefix: '0x40_pat_sso',
+        scopes: ['files:read', 'files:write', 'dav:read', 'dav:write', 'shares:write'],
+        created_at: '2026-12-14T00:00:00Z',
+      },
+    });
+
+    const { container } = render(
+      <main>
+        <SettingsTokensTab
+          user={makeUser({ totp_enabled: true, has_local_password: false })}
+          refreshUser={mockRefreshUser}
+          onCopy={vi.fn().mockResolvedValue(undefined)}
+          formatRelativeTime={() => 'Just now'}
+        />
+      </main>
+    );
+
+    expect(screen.queryByLabelText('Current Password')).not.toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(
+      /recent SSO sign-in within the last 10 minutes/i
+    );
+
+    await user.type(screen.getByLabelText('Token Name'), 'SSO Automation');
+    await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '445566');
+    await user.click(screen.getByRole('button', { name: 'Generate Token' }));
+
+    await waitFor(() => {
+      expect(authService.createToken).toHaveBeenCalledWith({
+        name: 'SSO Automation',
+        scopes: ['files:read', 'files:write', 'dav:read', 'dav:write', 'shares:write'],
+        expires_in_days: 90,
+        totp_code: '445566',
+      });
+    });
+
+    await expectNoAxeViolations(container);
+  });
+
+  it('renders Set Local Password flow for passwordless SSO users in Settings and updates has_local_password on success', async () => {
+    const user = userEvent.setup();
+    mockSetUser.mockReset();
+    mockCurrentUser = makeUser({ totp_enabled: false, has_local_password: false });
+
+    const { container } = render(
+      <main>
+        <Settings />
+      </main>
+    );
+
+    expect(screen.getByRole('heading', { name: 'Set Local Password' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Current Password')).not.toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(
+      /recent SSO sign-in within the last 10 minutes/i
+    );
+
+    await user.type(screen.getByLabelText('New Password'), 'FirstLocalPass!2026');
+    await user.type(screen.getByLabelText('Confirm New Password'), 'FirstLocalPass!2026');
+    await user.click(screen.getByRole('button', { name: 'Set Local Password' }));
+
+    await waitFor(() => {
+      expect(authService.changePassword).toHaveBeenCalledWith(
+        undefined,
+        'FirstLocalPass!2026',
+        true,
+        undefined
+      );
+      expect(mockSetUser).toHaveBeenCalledWith(
+        expect.objectContaining({ has_local_password: true })
+      );
+      expect(mockRefreshUser).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAddToast).toHaveBeenCalledWith('Local password set successfully', 'success');
+
+    await expectNoAxeViolations(container);
   });
 });

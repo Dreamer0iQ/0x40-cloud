@@ -488,11 +488,11 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 	}
 }
 
-// --- v2.11.0 Hardening Tests ---
+// --- v2.12.0 Hardening Tests ---
 
-func TestVersionIs2110(t *testing.T) {
-	if Version != "2.11.0" {
-		t.Fatalf("Version = %q, want 2.11.0", Version)
+func TestVersionIs2120(t *testing.T) {
+	if Version != "2.12.0" {
+		t.Fatalf("Version = %q, want 2.12.0", Version)
 	}
 }
 

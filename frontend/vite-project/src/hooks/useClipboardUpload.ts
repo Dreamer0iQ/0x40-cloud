@@ -75,6 +75,7 @@ export function useClipboardUpload({
     const { addToast } = useToast();
     const onUploadedRef = useRef(onUploaded);
     const currentPathRef = useRef(currentPath);
+    const uploadingRef = useRef(false);
 
     useEffect(() => {
         onUploadedRef.current = onUploaded;
@@ -122,6 +123,12 @@ export function useClipboardUpload({
 
             e.preventDefault();
 
+            if (uploadingRef.current) {
+                addToast('Clipboard upload already in progress', 'info', undefined, 2000);
+                return;
+            }
+
+            uploadingRef.current = true;
             const preparedFiles = extractedFiles.map((f, idx) =>
                 normalizeClipboardFile(f, idx, extractedFiles.length)
             );
@@ -192,6 +199,8 @@ export function useClipboardUpload({
                     (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                     'Failed to upload pasted file';
                 addToast(msg, 'error');
+            } finally {
+                uploadingRef.current = false;
             }
         };
 

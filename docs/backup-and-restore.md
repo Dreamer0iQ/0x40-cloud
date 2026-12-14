@@ -154,7 +154,11 @@ docker run --rm \
    ```bash
    DATA_VOL="$(docker volume ls -q --filter name=0x40_data | head -n 1)"
    DATA_VOL="${DATA_VOL:-0x40-cloud_0x40_data}"
-   docker volume create "$DATA_VOL" >/dev/null
+   docker volume inspect "$DATA_VOL" >/dev/null 2>&1 || \
+     docker volume create \
+       --label com.docker.compose.project=0x40-cloud \
+       --label com.docker.compose.volume=0x40_data \
+       "$DATA_VOL" >/dev/null
    docker run --rm \
      -e "PUID=${PUID:-1000}" \
      -e "PGID=${PGID:-1000}" \

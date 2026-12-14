@@ -40,6 +40,7 @@ var (
 	ErrSharePreviewDisabled = errors.New("preview is disabled for this share")
 	ErrShareBurnInProgress  = errors.New("burn-after-read download is already in progress")
 	ErrShareBurnUnavailable = errors.New("burn-after-read download coordination is temporarily unavailable, please retry")
+	ErrBurnLeaseLost        = fmt.Errorf("%w: distributed lease lost", ErrShareBurnUnavailable)
 )
 
 // PublicShareTarget describes the resolved target for a public share download or preview request.
@@ -1145,6 +1146,7 @@ func (s *ShareService) AcquireBurnDownloadLeaseWithContext(ctx context.Context, 
 			leaseVal = fmt.Sprintf("%d", time.Now().UnixNano())
 		}
 		redisKey = burnDownloadLeasePrefix + token
+		acquireStart := time.Now()
 		acquired, err := rdb.SetNX(ctx, redisKey, leaseVal, leaseTTL).Result()
 		if err != nil {
 			// P1-1: Fail closed when distributed Redis lease coordination is unavailable
@@ -1165,9 +1167,9 @@ func (s *ShareService) AcquireBurnDownloadLeaseWithContext(ctx context.Context, 
 
 		// Background lease-TTL heartbeat so >15m burn-after-read downloads keep strict
 		// distributed mutual exclusion via Lua fencing-token check until release().
-		// If the fencing token is lost (renewed == 0) or renewal fails past expiry,
-		// cancel leaseCtx immediately so prepared.StreamTo halts and two replicas can
-		// never concurrently serve the same one-time payload (P1-2).
+		// Track conservative expiresAt (acquireStart/reqStart + leaseTTL) with a dedicated
+		// pre-expiry deadlineTimer so leaseCtx ALWAYS cancels with ErrBurnLeaseLost strictly
+		// before Redis TTL expiry if fencing is lost (renewed == 0), renewal fails, or Redis stalls.
 		var hbCtx context.Context
 		hbCtx, hbCancel = context.WithCancel(context.Background())
 		hbDone = make(chan struct{})
@@ -1175,13 +1177,34 @@ func (s *ShareService) AcquireBurnDownloadLeaseWithContext(ctx context.Context, 
 		if hbInterval < 10*time.Millisecond {
 			hbInterval = 10 * time.Millisecond
 		}
+		preExpiryMargin := leaseTTL / 4
+		if preExpiryMargin > 30*time.Second {
+			preExpiryMargin = 30 * time.Second
+		}
+		if preExpiryMargin < time.Millisecond {
+			preExpiryMargin = time.Millisecond
+		}
 		ttlMs := leaseTTL.Milliseconds()
 		if ttlMs < 1 {
 			ttlMs = 1
 		}
-		leaseExpiresAt := time.Now().Add(leaseTTL)
-		go func(key, val string, interval, ttl time.Duration, ms int64, expiresAt time.Time) {
+		leaseExpiresAt := acquireStart.Add(leaseTTL)
+		go func(key, val string, interval, ttl, margin time.Duration, ms int64, expiresAt time.Time) {
 			defer close(hbDone)
+			cancelOnLoss := func(msg string) {
+				if hbCtx.Err() != nil {
+					return
+				}
+				log.Printf("%s", msg)
+				leaseCancel(ErrBurnLeaseLost)
+			}
+			deadlineWait := time.Until(expiresAt) - margin
+			if deadlineWait <= 0 {
+				cancelOnLoss(fmt.Sprintf("Error: burn download lease for %s expired before heartbeat start; canceling stream", token))
+				return
+			}
+			deadlineTimer := time.NewTimer(deadlineWait)
+			defer deadlineTimer.Stop()
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			ttlMsArg := strconv.FormatInt(ms, 10)
@@ -1191,14 +1214,23 @@ func (s *ShareService) AcquireBurnDownloadLeaseWithContext(ctx context.Context, 
 					return
 				case <-leaseCtx.Done():
 					return
+				case <-deadlineTimer.C:
+					cancelOnLoss(fmt.Sprintf("Error: burn download lease for %s approaching expiry; canceling stream", token))
+					return
 				case <-ticker.C:
+					if hbCtx.Err() != nil {
+						return
+					}
+					rem := time.Until(expiresAt)
+					if rem <= margin {
+						cancelOnLoss(fmt.Sprintf("Error: burn download lease for %s approaching expiry; canceling stream", token))
+						return
+					}
 					callTimeout := 5 * time.Second
-					if rem := time.Until(expiresAt); rem > 0 && rem < callTimeout {
-						callTimeout = rem
+					if budget := rem - margin; budget < callTimeout {
+						callTimeout = budget
 					}
-					if callTimeout < 50*time.Millisecond {
-						callTimeout = 50 * time.Millisecond
-					}
+					reqStart := time.Now()
 					rCtx, rCancel := context.WithTimeout(hbCtx, callTimeout)
 					renewed, renewErr := burnDownloadLeaseRenewScript.Run(rCtx, rdb, []string{key}, val, ttlMsArg).Int64()
 					rCancel()
@@ -1207,22 +1239,26 @@ func (s *ShareService) AcquireBurnDownloadLeaseWithContext(ctx context.Context, 
 					}
 					if renewErr != nil {
 						log.Printf("Warning: failed to renew burn download lease for %s: %v", token, renewErr)
-						if time.Until(expiresAt) <= interval/2 {
-							log.Printf("Error: burn download lease for %s expired during Redis outage; canceling stream", token)
-							leaseCancel(fmt.Errorf("%w: %w", ErrShareBurnUnavailable, context.Canceled))
+						if time.Until(expiresAt) <= margin {
+							cancelOnLoss(fmt.Sprintf("Error: burn download lease for %s approaching expiry during Redis outage; canceling stream", token))
 							return
 						}
 						continue
 					}
 					if renewed == 0 {
-						log.Printf("Error: burn download lease fencing token lost for %s; canceling stream", token)
-						leaseCancel(fmt.Errorf("%w: %w", ErrShareBurnUnavailable, context.Canceled))
+						cancelOnLoss(fmt.Sprintf("Error: burn download lease fencing token lost for %s; canceling stream", token))
 						return
 					}
-					expiresAt = time.Now().Add(ttl)
+					expiresAt = reqStart.Add(ttl)
+					nextWait := time.Until(expiresAt) - margin
+					if nextWait <= 0 {
+						cancelOnLoss(fmt.Sprintf("Error: burn download lease renewal for %s exceeded lease lifetime; canceling stream", token))
+						return
+					}
+					deadlineTimer.Reset(nextWait)
 				}
 			}
-		}(redisKey, leaseVal, hbInterval, leaseTTL, ttlMs, leaseExpiresAt)
+		}(redisKey, leaseVal, hbInterval, leaseTTL, preExpiryMargin, ttlMs, leaseExpiresAt)
 	}
 
 	var once sync.Once
@@ -1333,7 +1369,15 @@ func (s *ShareService) BurnIfRequired(token string) error {
 		}
 	} else if s.repo != nil {
 		unlock := s.lockZKObjectKey("burn:" + token)
-		if share, err := s.repo.GetByToken(token); err == nil && share != nil && share.BurnAfterRead {
+		share, err := s.repo.GetByToken(token)
+		if err != nil {
+			unlock()
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if share != nil && share.BurnAfterRead {
 			burnedShare = share
 			if share.IsZK {
 				zkKeyToDelete = share.ZKObjectKey
@@ -1576,12 +1620,13 @@ func (cr *ctxCheckReader) Read(p []byte) (int, error) {
 }
 
 type shareDownstreamTracker struct {
-	ctx          context.Context
-	dst          io.Writer
-	onFirstWrite func()
-	firstWritten bool
-	writtenBytes int64
-	writeErr     error
+	ctx           context.Context
+	dst           io.Writer
+	onFirstWrite  func() error
+	firstWritten  bool
+	firstWriteErr error
+	writtenBytes  int64
+	writeErr      error
 }
 
 func (w *shareDownstreamTracker) Write(p []byte) (int, error) {
@@ -1593,11 +1638,17 @@ func (w *shareDownstreamTracker) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	if w.firstWriteErr != nil {
+		return 0, w.firstWriteErr
+	}
 	if len(p) > 0 && !w.firstWritten {
-		w.firstWritten = true
 		if w.onFirstWrite != nil {
-			w.onFirstWrite()
+			if err := w.onFirstWrite(); err != nil {
+				w.firstWriteErr = err
+				return 0, err
+			}
 		}
+		w.firstWritten = true
 	}
 	n, err := w.dst.Write(p)
 	if n > 0 {
@@ -1613,7 +1664,8 @@ func (w *shareDownstreamTracker) Write(p []byte) (int, error) {
 // or arming burn-after-read destruction (P0), ignores byte ranges on burn-after-read shares,
 // cancels streaming immediately if the Redis burn lease fencing token is lost, preserves the
 // share if upstream fails before any byte is written, and atomically consumes/burns synchronously
-// on the first authenticated payload byte BEFORE writing byte 1 to dst (P1-2).
+// on the first authenticated payload byte BEFORE writing byte 1 to dst — failing closed with
+// ZERO bytes written if ConsumeDownloadSlot or BurnIfRequired returns an error (Security P1-1).
 func (s *ShareService) StreamPublicShare(
 	ctx context.Context,
 	token string,
@@ -1667,11 +1719,23 @@ func (s *ShareService) StreamPublicShare(
 		burnedOnce sync.Once
 		burnErr    error
 	)
-	burnNow := func() {
+	burnNow := func() error {
 		burnedOnce.Do(func() {
-			_ = s.ConsumeDownloadSlot(token)
-			burnErr = s.BurnIfRequired(token)
+			if slotErr := s.ConsumeDownloadSlot(token); slotErr != nil {
+				if errors.Is(slotErr, ErrShareExpired) ||
+					errors.Is(slotErr, ErrShareLimitReached) ||
+					errors.Is(slotErr, ErrShareNotFound) {
+					burnErr = slotErr
+				} else {
+					burnErr = fmt.Errorf("%w: %w", ErrShareBurnUnavailable, slotErr)
+				}
+				return
+			}
+			if bErr := s.BurnIfRequired(token); bErr != nil {
+				burnErr = fmt.Errorf("%w: %w", ErrShareBurnUnavailable, bErr)
+			}
 		})
+		return burnErr
 	}
 
 	tracker := &shareDownstreamTracker{
@@ -1683,12 +1747,14 @@ func (s *ShareService) StreamPublicShare(
 	}
 
 	streamErr := prepared.StreamTo(tracker)
+	if tracker.firstWriteErr != nil {
+		return tracker.firstWriteErr
+	}
 
 	if isDownload && isBurn && (streamErr == nil || tracker.writtenBytes > 0 || tracker.firstWritten) {
 		// Handles 0-byte empty files where Write was never called; no-op when already burned in onFirstWrite.
-		burnNow()
-		if burnErr != nil && streamErr == nil {
-			return burnErr
+		if bErr := burnNow(); bErr != nil && streamErr == nil {
+			return bErr
 		}
 	}
 	return streamErr

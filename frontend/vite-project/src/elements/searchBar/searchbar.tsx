@@ -48,6 +48,7 @@ export default function SearchBar() {
 
     const containerRef = useRef<HTMLDivElement>(null)
     const inputRef = useRef<HTMLInputElement>(null)
+    const suppressNextFocusOpenRef = useRef(false)
     const accountMenuRef = useRef<HTMLDivElement>(null)
     const accountTriggerRef = useRef<HTMLButtonElement>(null)
     const accountDropdownRef = useRef<HTMLDivElement>(null)
@@ -57,13 +58,18 @@ export default function SearchBar() {
     const { theme, toggleTheme } = useTheme()
     const { user, logout } = useAuth()
 
-    const closePalette = useCallback(() => {
+    const closePalette = useCallback((restoreInputFocus = false) => {
         setShowDropdown(false)
         setQuery('')
         setResults([])
         setIsExpanded(false)
         setActiveIndex(0)
-        inputRef.current?.blur()
+        if (restoreInputFocus) {
+            suppressNextFocusOpenRef.current = true
+            inputRef.current?.focus()
+        } else {
+            inputRef.current?.blur()
+        }
     }, [])
 
     const closeAccountMenu = useCallback((restoreFocus = false) => {
@@ -353,14 +359,28 @@ export default function SearchBar() {
         closePalette()
     }, [closePalette])
 
+    const handleContainerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+        if (e.key === 'Escape' && (isExpanded || showDropdown)) {
+            e.preventDefault();
+            e.stopPropagation();
+            const focusedChildOutsideInput =
+                document.activeElement instanceof HTMLElement &&
+                document.activeElement !== inputRef.current &&
+                Boolean(containerRef.current?.contains(document.activeElement));
+            closePalette(focusedChildOutsideInput);
+        }
+    }
+
     const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
         if (e.key === 'Escape') {
             e.preventDefault();
-            closePalette();
+            e.stopPropagation();
+            closePalette(false);
             return;
         }
         if (e.key === 'ArrowDown') {
             e.preventDefault();
+            setIsExpanded(true);
             setShowDropdown(true);
             if (!loading && activeEntries.length > 0) {
                 setActiveIndex((prev) => (prev + 1) % activeEntries.length);
@@ -369,6 +389,7 @@ export default function SearchBar() {
         }
         if (e.key === 'ArrowUp') {
             e.preventDefault();
+            setIsExpanded(true);
             setShowDropdown(true);
             if (!loading && activeEntries.length > 0) {
                 setActiveIndex((prev) => (prev - 1 + activeEntries.length) % activeEntries.length);
@@ -450,6 +471,7 @@ export default function SearchBar() {
                 <div
                     ref={containerRef}
                     className={`${styles.searchContainer} ${isExpanded ? styles.expanded : ''}`}
+                    onKeyDown={handleContainerKeyDown}
                 >
                     <svg
                         className={styles.searchIcon}
@@ -485,13 +507,26 @@ export default function SearchBar() {
                         value={query}
                         onChange={(e) => {
                             setQuery(e.target.value)
+                            setIsExpanded(true)
                             setShowDropdown(true)
                             setActiveIndex(0)
                         }}
-                        onFocus={() => {
+                        onClick={() => {
                             setIsExpanded(true)
                             setShowDropdown(true)
                             setAccountMenuOpen(false)
+                        }}
+                        onFocus={() => {
+                            if (suppressNextFocusOpenRef.current) {
+                                suppressNextFocusOpenRef.current = false
+                                return
+                            }
+                            setIsExpanded(true)
+                            setShowDropdown(true)
+                            setAccountMenuOpen(false)
+                        }}
+                        onBlur={() => {
+                            suppressNextFocusOpenRef.current = false
                         }}
                         onKeyDown={handleInputKeyDown}
                     />

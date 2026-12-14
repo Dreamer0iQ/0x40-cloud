@@ -71,7 +71,7 @@ function isElementFocusableVisible(el: HTMLElement, container: HTMLElement): boo
 
 const DIALOG_SELECTOR = '[role="dialog"], [role="alertdialog"]';
 
-function isTopMostDialog(container: HTMLElement): boolean {
+export function isTopMostDialog(container: HTMLElement): boolean {
   const dialogs = Array.from(document.querySelectorAll<HTMLElement>(DIALOG_SELECTOR));
   if (dialogs.length === 0) return true;
   const selfIsDialog = container.matches(DIALOG_SELECTOR);

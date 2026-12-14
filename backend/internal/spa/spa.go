@@ -17,7 +17,7 @@ import (
 
 // SPASecurityCSP permits self-hosted SPA assets and the in-browser 0x40-crypto.wasm
 // (X25519 + ML-KEM-768) module via 'wasm-unsafe-eval' without allowing unsafe-eval or unsafe-inline scripts.
-const SPASecurityCSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+const SPASecurityCSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // RegisterRoutes mounts the embedded (when built with -tags embedspa) or directory-backed
 // frontend SPA on r and reports whether an SPA bundle was mounted. If neither an embedded

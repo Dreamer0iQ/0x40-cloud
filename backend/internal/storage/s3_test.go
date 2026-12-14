@@ -796,3 +796,127 @@ func TestS3Backend_InvalidRangeMappingAndNonSeekableSizeCheck(t *testing.T) {
 	}
 }
 
+func TestS3Backend_ProbeSemaphoreReleasedBeforeMultipartUpload(t *testing.T) {
+	ctx := context.Background()
+
+	inMultipartCh := make(chan struct{}, 1)
+	allowContinueCh := make(chan struct{})
+	var (
+		mu              sync.Mutex
+		multipartBytes  int64
+		singleShotCalls int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			// Inside b.uploader.Upload CreateMultipartUpload: pause so the test can assert
+			// probeSem is already free and run a concurrent unknown-size Put while Upload runs.
+			select {
+			case inMultipartCh <- struct{}{}:
+			default:
+			}
+			select {
+			case <-allowContinueCh:
+			case <-r.Context().Done():
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+				`<InitiateMultipartUploadResult><Bucket>mybucket</Bucket><Key>`+strings.TrimPrefix(r.URL.Path, "/mybucket/")+`</Key><UploadId>up-probe-1</UploadId></InitiateMultipartUploadResult>`)
+
+		case r.Method == http.MethodPut && q.Get("uploadId") != "":
+			n, _ := io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			multipartBytes += n
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag-part-`+q.Get("partNumber")+`"`)
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && q.Get("uploadId") != "":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+				`<CompleteMultipartUploadResult><Bucket>mybucket</Bucket><Key>`+strings.TrimPrefix(r.URL.Path, "/mybucket/")+`</Key><ETag>"etag-final"</ETag></CompleteMultipartUploadResult>`)
+
+		case r.Method == http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			singleShotCalls++
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag-single"`)
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	b, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     srv.URL,
+		Bucket:       "mybucket",
+		Region:       "us-east-1",
+		AccessKey:    "test-ak",
+		SecretKey:    "test-sk",
+		UsePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+	// Restrict probeSem capacity to 1 so holding it across uploader.Upload would deadlock any concurrent probe.
+	b.probeSem = make(chan struct{}, 1)
+
+	// Use 9 MiB (> 5 MiB probe limit AND > 8 MiB uploader PartSize) so b.uploader.Upload
+	// executes a true multipart upload (POST ?uploads -> UploadPart -> CompleteMultipartUpload).
+	largePayload := bytes.Repeat([]byte("M"), 9<<20)
+	largeErrCh := make(chan error, 1)
+	go func() {
+		largeErrCh <- b.Put(ctx, "users/1/large-unknown.enc", io.NopCloser(bytes.NewReader(largePayload)), -1)
+	}()
+
+	select {
+	case <-inMultipartCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for multipart Upload to start")
+	}
+
+	if held := len(b.probeSem); held != 0 {
+		close(allowContinueCh)
+		t.Fatalf("expected probeSem to be released before b.uploader.Upload runs, got len(probeSem)=%d", held)
+	}
+
+	// Prove a concurrent unknown-size small upload acquires probeSem and completes immediately
+	// while the >5 MiB multipart upload is still paused inside b.uploader.Upload!
+	smallCtx, smallCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer smallCancel()
+	if err := b.Put(smallCtx, "users/1/small-concurrent.enc", io.NopCloser(bytes.NewReader([]byte("concurrent-small"))), -1); err != nil {
+		close(allowContinueCh)
+		t.Fatalf("concurrent unknown-size small Put blocked or failed while multipart Upload in flight: %v", err)
+	}
+
+	close(allowContinueCh)
+	if err := <-largeErrCh; err != nil {
+		t.Fatalf("large unknown-size Put failed: %v", err)
+	}
+
+	mu.Lock()
+	gotMultipartBytes := multipartBytes
+	gotSingle := singleShotCalls
+	mu.Unlock()
+	if gotMultipartBytes != int64(len(largePayload)) {
+		t.Fatalf("multipart uploaded bytes = %d, want %d", gotMultipartBytes, len(largePayload))
+	}
+	if gotSingle != 1 {
+		t.Fatalf("singleShotCalls = %d, want 1", gotSingle)
+	}
+	if held := len(b.probeSem); held != 0 {
+		t.Fatalf("probeSem leaked after Put completion: len=%d", held)
+	}
+}
+
+

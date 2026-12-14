@@ -143,6 +143,8 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
             '/admin/crypto/pq-recovery/public-key',
             '/admin/crypto/manifest/sync',
             '/admin/crypto/rotate-kek',
+            '/admin/maintenance/janitor',
+            '/api/admin/maintenance/janitor',
             '/admin/users/7',
             '/admin/users/7/delete',
             '/api/admin/users/7/delete',
@@ -176,6 +178,54 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
         expect(
             shouldClearAuthOn401('/admin/users', { error: 'current password is incorrect' })
         ).toBe(true);
+    });
+
+    it('omits password fields on passwordless SSO disable2FA, changePassword, and createToken requests', async () => {
+        const captured: Array<{ url?: string; body: Record<string, unknown> }> = [];
+        api.defaults.adapter = async (config: InternalAxiosRequestConfig) => {
+            captured.push({
+                url: config.url,
+                body: typeof config.data === 'string' ? JSON.parse(config.data) : config.data,
+            });
+            return {
+                status: 200,
+                statusText: 'OK',
+                headers: {},
+                config,
+                data: { enabled: false, message: 'ok', raw_token: 'tok', token: { id: '1' } },
+            };
+        };
+
+        await authService.disable2FA(undefined, '654321');
+        await authService.changePassword(undefined, 'FreshPass!2026', true, '123456');
+        await authService.createToken({
+            name: 'SSO CLI',
+            scopes: ['files:read'],
+            expires_in_days: 30,
+            totp_code: ' 999888 ',
+        });
+
+        expect(captured[0]).toEqual({
+            url: '/auth/2fa/disable',
+            body: { code: '654321' },
+        });
+        expect(captured[1]).toEqual({
+            url: '/auth/change-password',
+            body: {
+                new_password: 'FreshPass!2026',
+                revoke_other_sessions: true,
+                totp_code: '123456',
+            },
+        });
+        expect(captured[2]).toEqual({
+            url: '/auth/tokens',
+            body: {
+                name: 'SSO CLI',
+                scopes: ['files:read'],
+                expires_in_days: 30,
+                totp_code: '999888',
+            },
+        });
     });
 
     it('revokes passkeys via POST /auth/passkeys/:id/revoke with JSON body and zero X-Step-Up headers (UTF-8 safe)', async () => {

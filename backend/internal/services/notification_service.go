@@ -188,8 +188,9 @@ func (s *NotificationService) CloseWithContext(ctx context.Context) error {
 }
 
 // DrainAndCloseWithContext stops accepting new notifications, drains already-queued deliveries
-// until ctx expires (canceling in-flight outbound HTTP requests immediately if ctx times out),
-// and closes idle outbound HTTP connections.
+// until ctx expires (canceling in-flight outbound HTTP requests immediately if ctx times out
+// and bounding the post-cancel wait so a hung config lookup cannot stall shutdown), and closes
+// idle outbound HTTP connections.
 func (s *NotificationService) DrainAndCloseWithContext(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -208,7 +209,12 @@ func (s *NotificationService) DrainAndCloseWithContext(ctx context.Context) erro
 			if s.baseCancel != nil {
 				s.baseCancel()
 			}
-			<-s.doneCh
+			graceTimer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-s.doneCh:
+			case <-graceTimer.C:
+			}
+			graceTimer.Stop()
 		}
 	}
 	if s.baseCancel != nil {

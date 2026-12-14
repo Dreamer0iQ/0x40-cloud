@@ -128,12 +128,13 @@ func TestDisable2FA_ConsumesBackupCodeAndRateLimits(t *testing.T) {
 	}
 
 	userStore := newMemAuthUserStore(&models.User{
-		ID:       1,
-		Username: "alice",
-		Email:    "alice@example.com",
-		Password: pwHash,
-		Role:     models.RoleUser,
-		IsActive: true,
+		ID:               1,
+		Username:         "alice",
+		Email:            "alice@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
 	})
 	cfg := &config.Config{
 		Storage: config.StorageConfig{
@@ -231,12 +232,13 @@ func TestBackupCode_PreviousEncryptionKeyAndCryptoServiceFallback(t *testing.T) 
 
 	// Step 1: User enables 2FA under masterKey1 (TOTP secret + HMAC backup codes).
 	userStore := newMemAuthUserStore(&models.User{
-		ID:       1,
-		Username: "bob",
-		Email:    "bob@example.com",
-		Password: pwHash,
-		Role:     models.RoleUser,
-		IsActive: true,
+		ID:               1,
+		Username:         "bob",
+		Email:            "bob@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
 	})
 	authV1 := newAuthServiceWithStore(userStore, nil, nil, nil, &config.Config{
 		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey1},

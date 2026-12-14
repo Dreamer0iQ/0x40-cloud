@@ -239,4 +239,32 @@ describe('SearchBar ARIA combobox/listbox, stale loading guard, account menu key
     });
     expect(accountBtn).toHaveFocus();
   });
+
+  it('closes Spotlight and returns focus cleanly to combobox when pressing Escape on a filter chip', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MemoryRouter>
+        <SearchBar />
+      </MemoryRouter>
+    );
+
+    const combobox = screen.getByRole('combobox', {
+      name: /Search files, folders, or quick actions/i,
+    });
+    await user.click(combobox);
+
+    const pdfChip = await screen.findByRole('button', { name: 'type:pdf' });
+    pdfChip.focus();
+    expect(pdfChip).toHaveFocus();
+    expect(combobox).toHaveAttribute('aria-expanded', 'true');
+
+    fireEvent.keyDown(pdfChip, { key: 'Escape' });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    });
+    expect(combobox).toHaveAttribute('aria-expanded', 'false');
+    expect(combobox).toHaveFocus();
+  });
 });

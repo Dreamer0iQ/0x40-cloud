@@ -356,12 +356,13 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 }
 
 type downstreamTrackingWriter struct {
-	ctx          context.Context
-	dst          io.Writer
-	onFirstWrite func()
-	firstWritten bool
-	writtenBytes int64
-	writeErr     error
+	ctx           context.Context
+	dst           io.Writer
+	onFirstWrite  func() error
+	firstWritten  bool
+	firstWriteErr error
+	writtenBytes  int64
+	writeErr      error
 }
 
 func (w *downstreamTrackingWriter) Write(p []byte) (int, error) {
@@ -373,11 +374,17 @@ func (w *downstreamTrackingWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	if w.firstWriteErr != nil {
+		return 0, w.firstWriteErr
+	}
 	if len(p) > 0 && !w.firstWritten {
-		w.firstWritten = true
 		if w.onFirstWrite != nil {
-			w.onFirstWrite()
+			if err := w.onFirstWrite(); err != nil {
+				w.firstWriteErr = err
+				return 0, err
+			}
 		}
+		w.firstWritten = true
 	}
 	n, err := w.dst.Write(p)
 	if n > 0 {
@@ -596,14 +603,29 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	}
 
 	hasBurnPassword := isBurn && target.Share != nil && target.Share.PasswordHash != ""
-	var burnedOnce sync.Once
-	burnNow := func() {
+	var (
+		burnedOnce sync.Once
+		burnErr    error
+	)
+	burnNow := func() error {
 		burnedOnce.Do(func() {
-			_ = h.service.ConsumeDownloadSlot(token)
-			if burnErr := h.service.BurnIfRequired(token); burnErr != nil {
-				log.Printf("Warning: failed to burn share %s after download: %v", token, burnErr)
+			if slotErr := h.service.ConsumeDownloadSlot(token); slotErr != nil {
+				if errors.Is(slotErr, services.ErrShareExpired) ||
+					errors.Is(slotErr, services.ErrShareLimitReached) ||
+					errors.Is(slotErr, services.ErrShareNotFound) {
+					burnErr = slotErr
+				} else {
+					log.Printf("Warning: failed to consume download slot for burn share %s before first-byte write: %v", token, slotErr)
+					burnErr = fmt.Errorf("%w: %w", services.ErrShareBurnUnavailable, slotErr)
+				}
+				return
+			}
+			if bErr := h.service.BurnIfRequired(token); bErr != nil {
+				log.Printf("Warning: failed to burn share %s before first-byte write: %v", token, bErr)
+				burnErr = fmt.Errorf("%w: %w", services.ErrShareBurnUnavailable, bErr)
 			}
 		})
+		return burnErr
 	}
 
 	tracker := &downstreamTrackingWriter{
@@ -611,15 +633,18 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		dst: c.Writer,
 	}
 	if isBurn {
-		// P1-2: True first-byte atomic burn — runs synchronously on the very first authenticated
-		// payload byte BEFORE writing byte 1 to c.Writer, clearing the unlock cookie before
-		// headers flush so even SIGKILL/OOM or client TCP reset mid-stream leaves the share
-		// burned and ZK blob deleted. Upstream failures before byte 1 never reach this hook.
-		tracker.onFirstWrite = func() {
-			burnNow()
+		// P1-1 / P1-2: Fail-closed first-byte atomic burn — runs synchronously on the very first
+		// authenticated payload byte BEFORE writing byte 1 to c.Writer. If ConsumeDownloadSlot or
+		// BurnIfRequired returns an error, Write aborts immediately with ZERO payload bytes written
+		// and the handler returns 503/410 JSON without clearing the unlock cookie or sending 200 OK.
+		tracker.onFirstWrite = func() error {
+			if err := burnNow(); err != nil {
+				return err
+			}
 			if hasBurnPassword {
 				h.clearShareUnlockCookie(c, token)
 			}
+			return nil
 		}
 	}
 
@@ -678,9 +703,23 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
+	if tracker.firstWriteErr != nil {
+		if tracker.writtenBytes == 0 && !c.Writer.Written() {
+			clearPreparedDownloadHeaders(c)
+			writeShareError(c, tracker.firstWriteErr)
+		}
+		return
+	}
+
 	if isBurn && (streamErr == nil || tracker.writtenBytes > 0 || tracker.firstWritten) {
 		// Handles 0-byte empty files (where Write was never called); no-op when already burned in onFirstWrite.
-		burnNow()
+		if bErr := burnNow(); bErr != nil {
+			if tracker.writtenBytes == 0 && !c.Writer.Written() {
+				clearPreparedDownloadHeaders(c)
+				writeShareError(c, bErr)
+			}
+			return
+		}
 		// For 0-byte empty files (where Write was never called), clear the unlock cookie
 		// after burn fires and before headers are flushed.
 		if hasBurnPassword && !tracker.firstWritten && !c.Writer.Written() {

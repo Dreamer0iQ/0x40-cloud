@@ -94,6 +94,19 @@ if [ "$(id -u)" = "0" ]; then
 		safe_mkdir "$SQLITE_DIR"
 	fi
 
+	# Apply restrictive modes before chown so Phase 1 (which drops CAP_FOWNER) can chmod
+	# root-owned paths before handing ownership to PUID:PGID; Phase 2 re-applies chmod as owner.
+	safe_chmod_dir 700 "$DATA_DIR"
+	safe_chmod_dir 700 "$STORAGE_DIR"
+	safe_chmod_dir 700 "$UPLOAD_DIR"
+	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
+		safe_chmod_dir 700 "$SQLITE_DIR"
+	fi
+	safe_chmod_file 600 "$SECRETS_FILE"
+	safe_chmod_file 600 "$SQLITE_PATH"
+	safe_chmod_file 600 "${SQLITE_PATH}-wal"
+	safe_chmod_file 600 "${SQLITE_PATH}-shm"
+
 	ensure_ownership "$DATA_DIR"
 	ensure_ownership "$STORAGE_DIR"
 	ensure_ownership "$UPLOAD_DIR"
@@ -101,19 +114,9 @@ if [ "$(id -u)" = "0" ]; then
 		ensure_ownership "$SQLITE_DIR"
 	fi
 	ensure_file_ownership "$SECRETS_FILE"
-	safe_chmod_file 600 "$SECRETS_FILE"
 	ensure_file_ownership "$SQLITE_PATH"
 	ensure_file_ownership "${SQLITE_PATH}-wal"
 	ensure_file_ownership "${SQLITE_PATH}-shm"
-	safe_chmod_file 600 "$SQLITE_PATH"
-	safe_chmod_file 600 "${SQLITE_PATH}-wal"
-	safe_chmod_file 600 "${SQLITE_PATH}-shm"
-	safe_chmod_dir 700 "$DATA_DIR"
-	safe_chmod_dir 700 "$STORAGE_DIR"
-	safe_chmod_dir 700 "$UPLOAD_DIR"
-	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
-		safe_chmod_dir 700 "$SQLITE_DIR"
-	fi
 
 	TMPDIR="$UPLOAD_DIR"
 	export PUID PGID TMPDIR
@@ -143,9 +146,40 @@ fi
 # CAP_FOWNER in Phase 1 can never leave a restored .0x40-secrets.env world-readable.
 safe_chmod_file 600 "$SECRETS_FILE"
 
+# Pure POSIX sh decoded-byte entropy check for a 64-char hex key:
+# rejects all-zero keys and requires >= 4 distinct decoded byte values (matches backend, install.sh & management).
+has_min_distinct_hex_bytes() {
+	hex="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+	[ "${#hex}" -eq 64 ] || return 1
+	case "$hex" in
+		*[!0-9a-f]*) return 1 ;;
+	esac
+	rest="$hex"
+	seen=":"
+	count=0
+	non_zero=0
+	while [ -n "$rest" ]; do
+		tail_rest="${rest#??}"
+		byte="${rest%"$tail_rest"}"
+		rest="$tail_rest"
+		if [ "$byte" != "00" ]; then
+			non_zero=1
+		fi
+		case "$seen" in
+			*":${byte}:"*) ;;
+			*)
+				seen="${seen}${byte}:"
+				count=$((count + 1))
+				;;
+		esac
+	done
+	[ "$non_zero" -eq 1 ] && [ "$count" -ge 4 ]
+}
+
 is_valid_encryption_key() {
 	k="$1"
 	case "$k" in
+		''|\
 		'0000000000000000000000000000000000000000000000000000000000000000'|\
 		'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='|\
 		'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'|\
@@ -155,20 +189,30 @@ is_valid_encryption_key() {
 			;;
 	esac
 	if printf '%s' "$k" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-		return 0
+		has_min_distinct_hex_bytes "$k"
+		return $?
 	fi
 	if printf '%s' "$k" | grep -Eq '^[A-Za-z0-9+/]{43}=?$'; then
-		return 0
+		padded="$k"
+		if [ "${#padded}" -eq 43 ]; then
+			padded="${padded}="
+		fi
+		if command -v base64 >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+			decoded_hex="$(printf '%s' "$padded" | base64 -d 2>/dev/null | od -v -An -tx1 2>/dev/null | tr -d '[:space:]' || true)"
+			has_min_distinct_hex_bytes "$decoded_hex"
+			return $?
+		fi
+		return 1
 	fi
 	return 1
 }
 
-# Strict non-executing KEY=VALUE reader (never uses shell `.` / `source` / `eval`).
+# Strict non-executing KEY=VALUE reader (last-wins matching install.sh & Compose; never uses shell `.` / `source` / `eval`).
 read_secret_kv() {
 	file="$1"
 	key="$2"
 	[ -f "$file" ] && [ ! -L "$file" ] || return 0
-	line="$(grep -E "^${key}=" "$file" 2>/dev/null | head -n 1 || true)"
+	line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 || true)"
 	[ -n "$line" ] || return 0
 	val="$(printf '%s' "$line" | cut -d'=' -f2- | tr -d '\r')"
 	case "$val" in
@@ -209,7 +253,7 @@ rand_hex() {
 	if command -v openssl >/dev/null 2>&1; then
 		openssl rand -hex "$bytes"
 	else
-		od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+		od -v -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
 	fi
 }
 

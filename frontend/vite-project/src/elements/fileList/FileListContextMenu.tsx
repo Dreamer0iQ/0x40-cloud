@@ -230,7 +230,7 @@ export default function FileListContextMenu({
               </svg>
             </span>
             <span className={styles.menuLabel}>Inspect</span>
-            <kbd className={styles.menuKbd}>i</kbd>
+            <kbd className={styles.menuKbd} aria-hidden="true">i</kbd>
           </button>
           <button
             type="button"
@@ -307,7 +307,7 @@ export default function FileListContextMenu({
             <span className={styles.menuLabel}>
               {isFolder ? 'Open' : item.is_e2ee ? 'Decrypt in browser' : 'Preview'}
             </span>
-            <kbd className={styles.menuKbd}>↵</kbd>
+            <kbd className={styles.menuKbd} aria-hidden="true">↵</kbd>
           </button>
 
           <button
@@ -352,7 +352,7 @@ export default function FileListContextMenu({
               </svg>
             </span>
             <span className={styles.menuLabel}>Inspect</span>
-            <kbd className={styles.menuKbd}>i</kbd>
+            <kbd className={styles.menuKbd} aria-hidden="true">i</kbd>
           </button>
 
           <div className={styles.menuDivider} role="separator" />
@@ -486,7 +486,7 @@ export default function FileListContextMenu({
               </svg>
             </span>
             <span className={styles.menuLabel}>Rename</span>
-            <kbd className={styles.menuKbd}>F2</kbd>
+            <kbd className={styles.menuKbd} aria-hidden="true">F2</kbd>
           </button>
 
           <button
@@ -536,7 +536,7 @@ export default function FileListContextMenu({
               </svg>
             </span>
             <span className={styles.menuLabel}>Delete</span>
-            <kbd className={styles.menuKbd}>Del</kbd>
+            <kbd className={styles.menuKbd} aria-hidden="true">Del</kbd>
           </button>
         </>
       )}

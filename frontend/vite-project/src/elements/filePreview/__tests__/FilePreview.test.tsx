@@ -402,4 +402,73 @@ describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sa
     expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled();
   });
+
+  it('ignores Escape/Arrow keys when a stacked dialog or menu sits above FilePreview and exposes aria-pressed on Markdown mode toggles', async () => {
+    const user = userEvent.setup();
+    const mdBytes = new TextEncoder().encode('# Architecture\n\nHello **world**');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(mdBytes.byteLength) }),
+      arrayBuffer: async () => mdBytes.buffer,
+    } as Response);
+
+    const mdFile = makeFile({
+      id: 'md-1',
+      original_name: 'README.md',
+      mime_type: 'text/markdown',
+      size: mdBytes.byteLength,
+    });
+    const nextFile = makeFile({ id: 'md-2', original_name: 'CHANGELOG.md' });
+    const onClose = vi.fn();
+    const onNavigate = vi.fn();
+
+    const { rerender } = render(
+      <main>
+        <FilePreview
+          file={mdFile}
+          files={[mdFile, nextFile]}
+          onNavigate={onNavigate}
+          onClose={onClose}
+        />
+        <div role="dialog" aria-modal="true" aria-label="Stacked Overlay">
+          <button type="button">Stacked Action</button>
+        </div>
+      </main>
+    );
+
+    const renderedBtn = await screen.findByRole('button', { name: 'Rendered' });
+    const rawBtn = screen.getByRole('button', { name: 'Raw' });
+    expect(renderedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(rawBtn).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(rawBtn);
+    expect(renderedBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(rawBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Stacked dialog above FilePreview -> FilePreview must ignore Escape and ArrowRight
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // Open menu -> FilePreview must also ignore Escape
+    rerender(
+      <main>
+        <FilePreview
+          file={mdFile}
+          files={[mdFile, nextFile]}
+          onNavigate={onNavigate}
+          onClose={onClose}
+        />
+        <div role="menu" aria-label="Open menu">
+          <button type="button" role="menuitem">
+            Item
+          </button>
+        </div>
+      </main>
+    );
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

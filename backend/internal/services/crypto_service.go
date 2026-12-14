@@ -33,7 +33,7 @@ const (
 
 	manifestFormatVersion           = "0x40-manifest-v1"
 	manifestPrefix                  = "_0x40/"
-	cryptoInstanceVersion           = "2.11.0"
+	cryptoInstanceVersion           = "2.12.0"
 	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)"
 	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName             = "X25519 + ML-KEM-768"

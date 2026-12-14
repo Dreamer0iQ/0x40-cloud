@@ -813,6 +813,10 @@ export default function DownloadPage() {
         }
     };
 
+    const insecureWasmContext =
+        wasmCrypto.isInsecureContext?.() ??
+        (typeof window !== 'undefined' && window.isSecureContext === false);
+
     const burnWarningBanner = share?.burn_after_read ? (
         <div className={styles.burnBanner} role="alert">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -954,6 +958,15 @@ export default function DownloadPage() {
                             </svg>
                             <span>Zero-Knowledge E2EE · Decrypted in browser</span>
                         </div>
+
+                        {insecureWasmContext && (
+                            <div className={styles.insecureContextBanner} role="alert">
+                                <strong>Insecure HTTP connection detected:</strong> Browser{' '}
+                                <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
+                                integrity verification (SRI) of the WebAssembly decryption module cannot be
+                                enforced. Switch to HTTPS before decrypting sensitive shared files.
+                            </div>
+                        )}
 
                         {senderNoteCallout}
 

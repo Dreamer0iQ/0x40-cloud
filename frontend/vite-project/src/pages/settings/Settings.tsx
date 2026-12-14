@@ -49,7 +49,7 @@ function formatRelativeTime(dateStr: string): string {
 
 export default function Settings() {
     const [activeTab, setActiveTab] = useState<SettingsTab>('profile');
-    const { user, loading, refreshUser } = useAuth();
+    const { user, loading, refreshUser, setUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
     const tabsId = useId();
@@ -59,6 +59,7 @@ export default function Settings() {
         sessions: null,
         api: null,
     });
+    const hasLocalPassword = user?.has_local_password !== false;
 
     // Change Password state
     const [currentPassword, setCurrentPassword] = useState('');
@@ -132,6 +133,10 @@ export default function Settings() {
 
     const handleChangePassword = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (hasLocalPassword && !currentPassword) {
+            addToast('Enter your current password', 'error');
+            return;
+        }
         if (newPassword !== confirmPassword) {
             addToast('New passwords do not match', 'error');
             return;
@@ -148,7 +153,7 @@ export default function Settings() {
         try {
             setChangingPassword(true);
             await authService.changePassword(
-                currentPassword,
+                hasLocalPassword ? currentPassword : undefined,
                 newPassword,
                 revokeOtherDevices,
                 user?.totp_enabled ? totpCode.trim() : undefined
@@ -157,7 +162,17 @@ export default function Settings() {
             setNewPassword('');
             setConfirmPassword('');
             setTotpCode('');
-            addToast('Password updated successfully', 'success');
+            if (!hasLocalPassword && user) {
+                const updatedUser = { ...user, has_local_password: true };
+                if (typeof authService.setCachedUser === 'function') {
+                    authService.setCachedUser(updatedUser);
+                }
+                setUser?.(updatedUser);
+                await refreshUser();
+                addToast('Local password set successfully', 'success');
+            } else {
+                addToast('Password updated successfully', 'success');
+            }
         } catch (err: unknown) {
             const errData = (
                 err as { response?: { data?: { error?: string; requires_2fa?: boolean } } }
@@ -165,7 +180,9 @@ export default function Settings() {
             if (errData?.requires_2fa) {
                 void refreshUser();
             }
-            const msg = errData?.error || 'Failed to change password';
+            const msg =
+                errData?.error ||
+                (hasLocalPassword ? 'Failed to change password' : 'Failed to set local password');
             addToast(msg, 'error');
         } finally {
             setChangingPassword(false);
@@ -337,27 +354,37 @@ export default function Settings() {
                         <section className={styles.card}>
                             <div className={styles.cardHeader}>
                                 <div>
-                                    <h2 className={styles.cardTitle}>Change Password</h2>
+                                    <h2 className={styles.cardTitle}>
+                                        {hasLocalPassword ? 'Change Password' : 'Set Local Password'}
+                                    </h2>
                                     <p className={styles.cardDesc}>
-                                        Use a strong password you don&apos;t reuse anywhere else.
+                                        {hasLocalPassword
+                                            ? "Use a strong password you don't reuse anywhere else."
+                                            : 'Set a local password so you can sign in directly or authorize sensitive security actions without relying solely on SSO.'}
                                     </p>
                                 </div>
                             </div>
 
                             <form onSubmit={handleChangePassword}>
                                 <div className={styles.cardBody}>
-                                    <div className={styles.field}>
-                                        <label htmlFor="cur-pw">Current Password</label>
-                                        <input
-                                            id="cur-pw"
-                                            type="password"
-                                            autoComplete="current-password"
-                                            value={currentPassword}
-                                            onChange={(e) => setCurrentPassword(e.target.value)}
-                                            placeholder="••••••••"
-                                            required
-                                        />
-                                    </div>
+                                    {hasLocalPassword ? (
+                                        <div className={styles.field}>
+                                            <label htmlFor="cur-pw">Current Password</label>
+                                            <input
+                                                id="cur-pw"
+                                                type="password"
+                                                autoComplete="current-password"
+                                                value={currentPassword}
+                                                onChange={(e) => setCurrentPassword(e.target.value)}
+                                                placeholder="••••••••"
+                                                required
+                                            />
+                                        </div>
+                                    ) : (
+                                        <div className={styles.infoNote} role="note">
+                                            Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to set a local password.
+                                        </div>
+                                    )}
 
                                     <div className={styles.twoCol}>
                                         <div className={styles.field}>
@@ -410,13 +437,23 @@ export default function Settings() {
                                             checked={revokeOtherDevices}
                                             onChange={(e) => setRevokeOtherDevices(e.target.checked)}
                                         />
-                                        <span>Log out all other devices after changing password</span>
+                                        <span>
+                                            {hasLocalPassword
+                                                ? 'Log out all other devices after changing password'
+                                                : 'Log out all other devices after setting password'}
+                                        </span>
                                     </label>
                                 </div>
 
                                 <div className={styles.cardFooter}>
                                     <button type="submit" className={styles.primaryBtn} disabled={changingPassword}>
-                                        {changingPassword ? 'Updating...' : 'Update Password'}
+                                        {changingPassword
+                                            ? hasLocalPassword
+                                                ? 'Updating...'
+                                                : 'Saving...'
+                                            : hasLocalPassword
+                                              ? 'Update Password'
+                                              : 'Set Local Password'}
                                     </button>
                                 </div>
                             </form>

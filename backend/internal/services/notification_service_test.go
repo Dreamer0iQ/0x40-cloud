@@ -347,3 +347,85 @@ func TestNotificationService_SendTestRequiresChannel(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput when no channels configured, got %v", err)
 	}
 }
+
+type blockingNotificationConfigProvider struct {
+	mu        sync.Mutex
+	calls     int
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+	cfg       NotificationConfig
+}
+
+func (p *blockingNotificationConfigProvider) GetNotificationConfig() NotificationConfig {
+	p.mu.Lock()
+	p.calls++
+	callNum := p.calls
+	p.mu.Unlock()
+
+	// Call #1 comes from Notify(); let it pass so the payload is queued.
+	// Call #2 comes from the background worker's dispatch() and hangs simulating a stalled DB lookup.
+	if callNum >= 2 {
+		select {
+		case p.enteredCh <- struct{}{}:
+		default:
+		}
+		<-p.releaseCh
+	}
+	return p.cfg
+}
+
+func TestNotificationService_DrainAndCloseWithContextBoundedOnHungConfigProvider(t *testing.T) {
+	provider := &blockingNotificationConfigProvider{
+		enteredCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+		cfg: NotificationConfig{
+			InstanceName: "Hung Config Cloud",
+			WebhookURL:   "http://127.0.0.1:1/never-reached",
+		},
+	}
+
+	svc := NewNotificationService(provider)
+	svc.AllowPrivateTargets = true
+	t.Cleanup(func() {
+		select {
+		case <-provider.releaseCh:
+		default:
+			close(provider.releaseCh)
+		}
+		select {
+		case <-svc.doneCh:
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	svc.Notify("share.download", "Title", "Message", nil)
+
+	select {
+	case <-provider.enteredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for worker to enter blocked GetNotificationConfig")
+	}
+
+	drainCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := svc.DrainAndCloseWithContext(drainCtx)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DrainAndCloseWithContext = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("DrainAndCloseWithContext blocked for %v despite expired ctx (want bounded ~150ms)", elapsed)
+	}
+
+	// Unblock the simulated hung DB call and ensure worker terminates cleanly without leaking.
+	close(provider.releaseCh)
+	select {
+	case <-svc.doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("worker did not exit cleanly after config provider unblocked")
+	}
+}
+

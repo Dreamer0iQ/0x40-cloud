@@ -409,8 +409,14 @@ func (a *App) cmdRescue(args []string) error {
 		if a.Now != nil {
 			s3Client.Now = a.Now
 		}
+		if a.Sleep != nil {
+			s3Client.Sleep = a.Sleep
+		}
 		if a.RetryBaseDelay > 0 {
 			s3Client.RetryBaseDelay = a.RetryBaseDelay
+		}
+		if s3Client.cfg.Endpoint != "" {
+			warnInsecureHTTP(a.Stderr, s3Client.cfg.Endpoint)
 		}
 
 		s3Src, err := newS3RescueSource(ctx, s3Client)

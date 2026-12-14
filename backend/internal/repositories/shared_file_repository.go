@@ -19,12 +19,12 @@ type SharedFileRepository struct {
 	db *gorm.DB
 }
 
+// NewSharedFileRepository constructs a SharedFileRepository backed by db.
+// Index creation (including idx_shared_files_zk_object_key declared in models.SharedFile)
+// is owned exclusively by AutoMigrate inside config.RunMigrations under advisory lock 40400004,
+// avoiding unlocked DDL execution during replica startup.
 func NewSharedFileRepository(db *gorm.DB) *SharedFileRepository {
-	repo := &SharedFileRepository{db: db}
-	if db != nil && db.Dialector != nil && db.Migrator().HasTable(&models.SharedFile{}) {
-		_ = repo.EnsureIndexes()
-	}
-	return repo
+	return &SharedFileRepository{db: db}
 }
 
 // WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.

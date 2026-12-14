@@ -1446,3 +1446,158 @@ func TestShareHandler_AtomicFirstByteBurnBeforeClientWrite(t *testing.T) {
 	}
 }
 
+func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("consume_slot_db_failure_returns_503_with_zero_payload_bytes", func(t *testing.T) {
+		router, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+		shareRepo := repositories.NewSharedFileRepository(db)
+
+		secretPayload := []byte("ULTRA-SECRET-BURN-AFTER-READ-PAYLOAD-MUST-NEVER-LEAK-1")
+		uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "secret1.txt", secretPayload))
+		if err != nil {
+			t.Fatalf("UploadFile: %v", err)
+		}
+		burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+			Password:      "BurnFailClosed!1",
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateShare: %v", err)
+		}
+
+		unlockReq := httptest.NewRequest(http.MethodPost, "/api/public/share/"+burnShare.Token+"/unlock", bytes.NewBufferString(`{"password":"BurnFailClosed!1"}`))
+		unlockReq.Header.Set("Content-Type", "application/json")
+		unlockRec := httptest.NewRecorder()
+		router.ServeHTTP(unlockRec, unlockReq)
+		if unlockRec.Code != http.StatusOK {
+			t.Fatalf("UnlockShare: expected 200, got %d", unlockRec.Code)
+		}
+		var unlockCookie *http.Cookie
+		for _, ck := range unlockRec.Result().Cookies() {
+			if ck.Name == shareAccessCookieName(burnShare.Token) {
+				unlockCookie = ck
+			}
+		}
+		if unlockCookie == nil {
+			t.Fatalf("expected share unlock cookie")
+		}
+
+		var failUpdate atomic.Bool
+		failUpdate.Store(true)
+		if err := db.Callback().Update().Before("gorm:update").Register("test:fail_share_slot_update", func(tx *gorm.DB) {
+			if failUpdate.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure during ConsumeDownloadSlot"))
+			}
+		}); err != nil {
+			t.Fatalf("register update callback: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/api/public/share/"+burnShare.Token+"/download", nil)
+		req.AddCookie(unlockCookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable on ConsumeDownloadSlot DB failure, got %d body=%q", rec.Code, rec.Body.String())
+		}
+		if bytes.Contains(rec.Body.Bytes(), secretPayload) || bytes.Contains(rec.Body.Bytes(), []byte("ULTRA-SECRET")) {
+			t.Fatalf("Security P1-1 violation: secret payload bytes leaked into response body: %q", rec.Body.String())
+		}
+		if rec.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("expected prepared download headers cleared on 503, got Content-Disposition=%q", rec.Header().Get("Content-Disposition"))
+		}
+		if len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("failed first-byte burn must NOT clear unlock cookie, got Set-Cookie=%v", rec.Result().Cookies())
+		}
+		var errJSON map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &errJSON); err != nil || errJSON["error"] == "" {
+			t.Fatalf("expected clean JSON error body, got %q", rec.Body.String())
+		}
+
+		failUpdate.Store(false)
+		if persisted, err := shareRepo.GetByToken(burnShare.Token); err != nil || persisted == nil || persisted.Downloads != 0 {
+			t.Fatalf("expected share intact with downloads=0 after failed ConsumeDownloadSlot, got share=%+v err=%v", persisted, err)
+		}
+	})
+
+	t.Run("burn_delete_db_failure_returns_503_with_zero_payload_bytes", func(t *testing.T) {
+		router, db, faulty, _, shareSvc, user := setupShareHandlerTest(t)
+
+		zkPlain := bytes.Repeat([]byte("ULTRA-SECRET-ZK-BURN-PAYLOAD-NEVER-LEAK-"), 16)
+		zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+		zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+		if err != nil {
+			t.Fatalf("EncryptZKBytes: %v", err)
+		}
+		zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, makeHandlerUploadFileHeader(t, "zk-fail.bin", zkCT), "zk-fail.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateZKShare: %v", err)
+		}
+
+		var failDelete atomic.Bool
+		failDelete.Store(true)
+		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_share_burn_delete", func(tx *gorm.DB) {
+			if failDelete.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure during BurnIfRequired"))
+			}
+		}); err != nil {
+			t.Fatalf("register delete callback: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil))
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable on BurnIfRequired DB failure, got %d body=%q", rec.Code, rec.Body.String())
+		}
+		if bytes.Contains(rec.Body.Bytes(), zkCT[:16]) {
+			t.Fatalf("Security P1-1 violation: ZK ciphertext bytes leaked into response body on BurnIfRequired failure")
+		}
+		if rec.Header().Get("X-0x40-ZK") != "" || rec.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("expected prepared ZK headers cleared on 503, got X-0x40-ZK=%q Content-Disposition=%q", rec.Header().Get("X-0x40-ZK"), rec.Header().Get("Content-Disposition"))
+		}
+		var errJSON map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &errJSON); err != nil || errJSON["error"] == "" {
+			t.Fatalf("expected clean JSON error body, got %q", rec.Body.String())
+		}
+
+		failDelete.Store(false)
+		if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
+			t.Fatalf("ZK blob should remain intact when BurnIfRequired DB delete failed, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("zero_byte_burn_db_failure_returns_503", func(t *testing.T) {
+		router, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+
+		emptyFile, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "empty-fail.txt", nil))
+		if err != nil {
+			t.Fatalf("UploadFile(empty): %v", err)
+		}
+		emptyShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, emptyFile.ID, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateShare(empty): %v", err)
+		}
+
+		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_empty_burn_delete", func(tx *gorm.DB) {
+			if tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure on 0-byte burn"))
+			}
+		}); err != nil {
+			t.Fatalf("register delete callback: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/share/"+emptyShare.Token+"/download", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on 0-byte burn DB failure, got %d body=%q", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+

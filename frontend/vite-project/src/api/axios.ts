@@ -16,6 +16,7 @@ function isStepUpEndpoint(apiRelative: string): boolean {
         apiRelative === '/admin/crypto/pq-recovery/public-key' ||
         apiRelative === '/admin/crypto/manifest/sync' ||
         apiRelative === '/admin/crypto/rotate-kek' ||
+        apiRelative === '/admin/maintenance/janitor' ||
         /^\/admin\/users\/[^/]+$/.test(apiRelative) ||
         /^\/admin\/users\/[^/]+\/delete$/.test(apiRelative) ||
         apiRelative === '/admin/settings'

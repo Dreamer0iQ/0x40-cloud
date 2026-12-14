@@ -15,6 +15,7 @@ jobs:
   verify:
     name: Verify Release Artifacts
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -103,6 +104,8 @@ jobs:
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-arm64" ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate-arm64" ./cmd/migrate
           GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-crypto.wasm" ./cmd/wasm-crypto
           cmp -s "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm || {
             echo "ERROR: committed frontend/vite-project/public/0x40-crypto.wasm does not match reproducible go1.26.12 build!" >&2
@@ -130,14 +133,36 @@ jobs:
           go test -race ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40" .
+          for pair in windows/amd64 darwin/arm64 linux/arm64; do
+            goos="${pair%/*}"
+            goarch="${pair#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet ./...
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-${goos}-${goarch}${ext}" .
+          done
 
       - name: Verify management
         working-directory: ./management
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-cloud-management" .
+          for pair in windows/amd64 darwin/arm64 linux/arm64; do
+            goos="${pair%/*}"
+            goarch="${pair#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet ./...
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-cloud-management-${goos}-${goarch}${ext}" .
+          done
 
       - name: Set up Node.js 22
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -195,6 +220,7 @@ jobs:
   postgres-redis-integration:
     name: Release Postgres 16 + Redis 7 Integration
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
@@ -241,11 +267,13 @@ jobs:
           go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
           go test -v -count=1 -race ./internal/services -run TestPostgresServiceIntegration
           go test -v -count=1 -race ./internal/services -run TestRedisIntegration
+          go test -v -count=1 -race ./internal/webdav -run TestWebDAV_RedisLockHoldHeartbeatRenewal
 
   docker-release:
     name: Build & Push Multi-Arch Release (${{ matrix.component }})
     needs: [verify, postgres-redis-integration]
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -506,6 +534,7 @@ jobs:
           [ "$csp_count" -eq 1 ]
           printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
           printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "'wasm-unsafe-eval'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "frame-src 'self';"
           printf '%s\n' "$root_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
 
           mjs_file="$(docker exec "$cname" sh -c 'ls /usr/share/nginx/html/assets/pdf.worker.min-*.mjs | head -n1')"
@@ -660,6 +689,7 @@ jobs:
     name: Build CLI, Migrator & Management Binaries & Publish GitHub Release
     needs: [verify, postgres-redis-integration, docker-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       id-token: write

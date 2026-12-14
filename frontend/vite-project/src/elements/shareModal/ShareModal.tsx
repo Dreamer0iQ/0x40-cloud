@@ -273,6 +273,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
 
     const isBurnResult = !!(createdShare?.burn_after_read ?? burnAfterRead);
     const isZkResult = !!(createdShare?.is_zk ?? (zeroKnowledge && canUseZK));
+    const insecureWasmContext =
+        wasmCrypto.isInsecureContext?.() ??
+        (typeof window !== 'undefined' && window.isSecureContext === false);
 
     return (
         <div
@@ -302,7 +305,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                         disabled={loading}
                         aria-label="Close"
                     >
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -330,6 +333,15 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     />
                                     <span className={`${styles.toggleTrack} ${styles.zkTrack}`} />
                                 </label>
+                            )}
+
+                            {canUseZK && zeroKnowledge && insecureWasmContext && (
+                                <div className={styles.insecureContextBanner} role="alert">
+                                    <strong>Insecure HTTP connection detected:</strong> Browser{' '}
+                                    <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
+                                    integrity verification (SRI) of the WebAssembly encryption module cannot be
+                                    enforced. Switch to HTTPS before creating Zero-Knowledge links.
+                                </div>
                             )}
 
                             <div className={styles.field}>
@@ -469,6 +481,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                     bgColor="#FFFFFF"
                                     fgColor="#1E1E1E"
                                     level="M"
+                                    title={`QR code for share link to ${targetTitle}`}
                                 />
                             </div>
                             <span className={styles.qrHint}>Scan QR code to open link</span>

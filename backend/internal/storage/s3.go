@@ -217,10 +217,18 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 		// Non-seekable or unknown-size stream: probe up to 5 MiB under bounded concurrency
 		// so small streams use single-shot PutObject (with SigV4 + SHA-256 checksum) across
 		// S3/R2/MinIO/B2 while capping concurrent probe memory to maxS3ProbeBuffers * 5 MiB.
+		releaseProbe := func() {}
 		if b.probeSem != nil {
 			select {
 			case b.probeSem <- struct{}{}:
-				defer func() { <-b.probeSem }()
+				released := false
+				releaseProbe = func() {
+					if !released {
+						released = true
+						<-b.probeSem
+					}
+				}
+				defer releaseProbe()
 			case <-ctx.Done():
 				return fmt.Errorf("storage: s3 put %q: %w", key, ctx.Err())
 			}
@@ -249,7 +257,10 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 		if size > 0 {
 			return fmt.Errorf("storage: s3 put %q: payload size mismatch (exceeds declared size %d bytes)", key, size)
 		}
-		// Stream exceeded 5 MiB; stitch buffered prefix back and stream via multipart uploader.
+		// Stream exceeded 5 MiB; release probe slot BEFORE multipart upload so long-running
+		// uploads never hold probeSem across b.uploader.Upload.
+		releaseProbe()
+		// Stitch buffered prefix back and stream via multipart uploader.
 		r = io.MultiReader(bytes.NewReader(buf), r)
 	}
 

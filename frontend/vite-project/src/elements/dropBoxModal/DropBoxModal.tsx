@@ -220,7 +220,7 @@ export default function DropBoxModal({
                         disabled={loading}
                         aria-label="Close"
                     >
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -407,7 +407,7 @@ export default function DropBoxModal({
                         </div>
 
                         <div className={styles.actions}>
-                            <button type="button" className={styles.cancelButton} onClick={onClose}>
+                            <button type="button" className={styles.cancelButton} onClick={onClose} disabled={loading}>
                                 Cancel
                             </button>
                             <button type="submit" className={styles.submitButton} disabled={loading}>
@@ -425,6 +425,7 @@ export default function DropBoxModal({
                                     bgColor="#FFFFFF"
                                     fgColor="#1E1E1E"
                                     level="M"
+                                    title={`QR code for Drop-Box upload link ${title || folderPath}`}
                                 />
                             </div>
                             <span className={styles.qrHint}>Anyone with this link can upload — folder contents stay private</span>

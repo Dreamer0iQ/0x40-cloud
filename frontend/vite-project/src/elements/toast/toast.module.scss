@@ -74,6 +74,10 @@
 
     &.warning {
         color: #E5A00D;
+
+        [data-theme="light"] & {
+            color: #B45309;
+        }
     }
 }
 
