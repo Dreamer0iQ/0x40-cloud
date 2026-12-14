@@ -633,7 +633,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 			ResponseWriter: w,
 			infoFn:         userFS.openedFileInfo,
 		}
-	} else if r.Method == http.MethodPut {
+	} else if r.Method == http.MethodPut || r.Method == "COPY" {
 		outWriter = &davPutErrorResponseWriter{
 			ResponseWriter: w,
 			errFn:          userFS.lastWriteError,
@@ -642,9 +642,10 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 	davHandler.ServeHTTP(outWriter, r)
 }
 
-// davPutErrorResponseWriter translates golang.org/x/net/webdav's generic 405 Method Not Allowed
-// write/close errors into clean HTTP 413 Request Entity Too Large (for ErrFileTooLarge) and
-// 507 Insufficient Storage (for ErrQuotaExceeded) responses on PUT (P1-6).
+// davPutErrorResponseWriter translates golang.org/x/net/webdav's generic 405/500
+// write/close errors into clean HTTP 413 Request Entity Too Large (for ErrFileTooLarge),
+// 507 Insufficient Storage (for ErrQuotaExceeded), and 503 Service Unavailable
+// (for ErrQuotaBusy) responses on PUT and COPY (P1-6, P2).
 type davPutErrorResponseWriter struct {
 	http.ResponseWriter
 	errFn          func() error

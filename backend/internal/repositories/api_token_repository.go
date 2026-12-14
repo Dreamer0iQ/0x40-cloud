@@ -1,6 +1,7 @@
 package repositories
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -78,6 +79,15 @@ func (r *APITokenRepository) RevokeAllForUser(userID uint) error {
 }
 
 func (r *APITokenRepository) DeleteExpired() (int64, error) {
-	res := r.db.Where("expires_at IS NOT NULL AND expires_at < ?", time.Now().UTC()).Delete(&models.APIToken{})
+	return r.DeleteExpiredContext(context.Background())
+}
+
+// DeleteExpiredContext removes expired API tokens while honoring ctx cancellation
+// for clean background shutdown and distributed janitor lease fencing.
+func (r *APITokenRepository) DeleteExpiredContext(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res := r.db.WithContext(ctx).Where("expires_at IS NOT NULL AND expires_at < ?", time.Now().UTC()).Delete(&models.APIToken{})
 	return res.RowsAffected, res.Error
 }

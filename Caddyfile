@@ -21,9 +21,16 @@
 	@https protocol https
 	header @https Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
+	# Block Prometheus /metrics on the public edge (scrape backend:8080/metrics inside 0x40-edge instead).
+	# To expose /metrics externally, remove this block, add /metrics to @api below, AND set a strong METRICS_TOKEN in .env.
+	@metrics {
+		path /metrics /metrics/*
+	}
+	handle @metrics {
+		respond "Forbidden" 403
+	}
+
 	# Backend API, WebDAV gateway & health/readiness probes — streaming enabled, long timeouts for large transfers
-	# Note: /metrics is intentionally kept internal-only (scrape backend:8080/metrics inside 0x40-edge).
-	# To expose /metrics externally, add /metrics to @api below AND set a strong METRICS_TOKEN in .env.
 	@api {
 		path /api /api/* /dav /dav/* /health /readyz
 	}

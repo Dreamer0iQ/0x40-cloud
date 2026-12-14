@@ -321,3 +321,112 @@ func TestWebDAV_RcloneHeaders_GET_HEAD_Range(t *testing.T) {
 		t.Fatalf("404 must not expose OC-Checksum or X-OC-Mtime")
 	}
 }
+
+func TestWebDAV_ExtensionlessFileMIMESniffSingleStreamGet(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	mem := newMemEncryptedBackend(t, 10*1024*1024, 50*1024*1024)
+	counter := &countingStreamBackend{FileBackend: mem}
+
+	authFn := func(_ context.Context, username, password string) (uint, bool, error) {
+		if username == "alice" && password == "0x40_pat_alice_rw" {
+			return 1, true, nil
+		}
+		return 0, false, http.ErrNoCookie
+	}
+	qp := &mockQuotaProvider{userLimit: 50 * 1024 * 1024, maxUploadSize: 10 * 1024 * 1024}
+	h := newHandlerWithBackend(counter, authFn, qp, nil, t.TempDir())
+
+	router := gin.New()
+	h.RegisterRoutes(router)
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	// Upload an extensionless file and clear its stored MimeType so davFileInfo.ContentType returns
+	// ErrNotImplemented, forcing http.ServeContent to read 512 bytes for MIME sniffing and Seek(0)!
+	payload := append([]byte("# 0x40 Cloud Extensionless README\n"), bytes.Repeat([]byte("line of plain text content\n"), 2000)...)
+	stored, err := mem.ReplaceOrUploadStream(ctx, 1, "/", "README", int64(len(payload)), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("ReplaceOrUploadStream(README): %v", err)
+	}
+	mem.mu.Lock()
+	mem.files[stored.ID].MimeType = ""
+	mem.mu.Unlock()
+
+	counter.resetCounts()
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/dav/README", nil)
+	getReq.SetBasicAuth("alice", "0x40_pat_alice_rw")
+	getResp, err := srv.Client().Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /dav/README: %v", err)
+	}
+	body, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /dav/README status=%d, want 200", getResp.StatusCode)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("GET /dav/README body mismatch: got %d bytes, want %d", len(body), len(payload))
+	}
+	if ct := getResp.Header.Get("Content-Type"); ct == "" {
+		t.Fatalf("expected http.ServeContent to sniff Content-Type on extensionless file")
+	}
+	if calls, _ := counter.stats(); calls != 1 {
+		t.Fatalf("P2: extensionless GET with 512B MIME sniff must perform exactly 1 StreamFile call, got %d", calls)
+	}
+
+	// Small (< 512B) extensionless file: MIME sniff + Seek(0) + full body also completes in 1 StreamFile call!
+	smallPayload := []byte("tiny extensionless readme body\n")
+	smallStored, err := mem.ReplaceOrUploadStream(ctx, 1, "/", "LICENSE", int64(len(smallPayload)), bytes.NewReader(smallPayload))
+	if err != nil {
+		t.Fatalf("ReplaceOrUploadStream(LICENSE): %v", err)
+	}
+	mem.mu.Lock()
+	mem.files[smallStored.ID].MimeType = ""
+	mem.mu.Unlock()
+
+	counter.resetCounts()
+	smallReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/dav/LICENSE", nil)
+	smallReq.SetBasicAuth("alice", "0x40_pat_alice_rw")
+	smallResp, err := srv.Client().Do(smallReq)
+	if err != nil {
+		t.Fatalf("GET /dav/LICENSE: %v", err)
+	}
+	smallBody, _ := io.ReadAll(smallResp.Body)
+	smallResp.Body.Close()
+	if smallResp.StatusCode != http.StatusOK || !bytes.Equal(smallBody, smallPayload) {
+		t.Fatalf("GET /dav/LICENSE status=%d body=%q", smallResp.StatusCode, string(smallBody))
+	}
+	if calls, _ := counter.stats(); calls != 1 {
+		t.Fatalf("P2: small (<512B) extensionless GET must perform exactly 1 StreamFile call, got %d", calls)
+	}
+
+	// Direct davReadFile check: 512B sniff + Seek(0) + full ReadAll on a compressed file still uses 1 StreamFile call.
+	compInfo := fileInfoFromModel(stored, false, "/README", stored.UpdatedAt)
+	compCopy := *stored
+	compCopy.IsCompressed = true
+	compInfo.isCompressed = true
+	counter.resetCounts()
+	rf := newDavReadFile(ctx, counter, &compCopy, compInfo)
+	sniff := make([]byte, 512)
+	if _, err := io.ReadFull(rf, sniff); err != nil {
+		t.Fatalf("ReadFull(512): %v", err)
+	}
+	if pos, err := rf.Seek(0, io.SeekStart); err != nil || pos != 0 {
+		t.Fatalf("Seek(0): pos=%d err=%v", pos, err)
+	}
+	fullOut, err := io.ReadAll(rf)
+	if closeErr := rf.Close(); closeErr != nil {
+		t.Fatalf("rf.Close: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("io.ReadAll after sniff Seek(0): %v", err)
+	}
+	if !bytes.Equal(fullOut, payload) {
+		t.Fatalf("buffered-sniff ReadAll mismatch: got %d bytes, want %d", len(fullOut), len(payload))
+	}
+	if calls, _ := counter.stats(); calls != 1 {
+		t.Fatalf("expected 1 StreamFile call after 512B sniff + Seek(0), got %d", calls)
+	}
+}

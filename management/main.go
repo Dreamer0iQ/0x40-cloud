@@ -25,8 +25,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.9.0" .
-var Version = "2.9.0"
+// go build -ldflags "-X main.Version=2.10.0" .
+var Version = "2.10.0"
 
 const (
 	composeProjectName = "0x40-cloud"
@@ -668,21 +668,99 @@ func formatBytes(raw string, fallback int64) string {
 	}
 }
 
-// validateEncryptionKey verifies that encKey decodes to a true 256-bit (32-byte) key
-// via either 64 valid hex characters or 32-byte standard base64 (SEC-73).
+// hasValidKeyEntropy mirrors backend/internal/crypto.validateKeyEntropy:
+// rejects all-zero keys and requires at least 4 distinct byte values.
+func hasValidKeyEntropy(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	allZero := true
+	var seen [256]bool
+	distinct := 0
+	for _, v := range b {
+		if v != 0 {
+			allZero = false
+		}
+		if !seen[v] {
+			seen[v] = true
+			distinct++
+		}
+	}
+	return !allZero && distinct >= 4
+}
+
+// validateEncryptionKey mirrors backend/internal/crypto.ParseKey: verifies that encKey
+// decodes to a true 256-bit (32-byte) key via 64 hex chars, 44-char padded base64, or
+// 43-char unpadded base64, rejecting known weak defaults, all-zero keys, and low-entropy values.
 func validateEncryptionKey(encKey string) (string, bool) {
 	key := strings.TrimSpace(encKey)
+	if key == "" {
+		return "", false
+	}
+	weakKeys := []string{
+		"12345678901234567890123456789012",
+		"a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
+		"0000000000000000000000000000000000000000000000000000000000000000",
+	}
+	for _, weak := range weakKeys {
+		if strings.EqualFold(key, weak) {
+			return "", false
+		}
+	}
 	if len(key) == 64 {
 		if raw, err := hex.DecodeString(key); err == nil && len(raw) == 32 {
+			valid := hasValidKeyEntropy(raw)
 			clear(raw)
-			return "64 hex chars / 256-bit", true
+			if valid {
+				return "64 hex chars / 256-bit", true
+			}
+			return "", false
 		}
 	}
 	if decoded, err := base64.StdEncoding.DecodeString(key); err == nil && len(decoded) == 32 {
+		valid := hasValidKeyEntropy(decoded)
 		clear(decoded)
-		return "32-byte base64 / 256-bit", true
+		if valid {
+			return "32-byte base64 / 256-bit", true
+		}
+		return "", false
+	}
+	if decoded, err := base64.RawStdEncoding.DecodeString(key); err == nil && len(decoded) == 32 {
+		valid := hasValidKeyEntropy(decoded)
+		clear(decoded)
+		if valid {
+			return "32-byte base64 (unpadded) / 256-bit", true
+		}
+		return "", false
 	}
 	return "", false
+}
+
+// validateJWTSecret mirrors backend/internal/config.ValidateJWTSecret: enforces
+// minimum length (>= 32 chars), rejects known placeholder/default strings, and
+// requires at least 4 distinct characters.
+func validateJWTSecret(raw string) error {
+	secret := strings.TrimSpace(raw)
+	lower := strings.ToLower(secret)
+	if len(secret) < 32 ||
+		strings.Contains(lower, "change-this") ||
+		strings.Contains(lower, "must_change") ||
+		lower == "your-secret-key" {
+		return errors.New("must be at least 32 characters and not a default/placeholder value")
+	}
+	var seen [256]bool
+	distinct := 0
+	for i := 0; i < len(secret); i++ {
+		b := secret[i]
+		if !seen[b] {
+			seen[b] = true
+			distinct++
+		}
+	}
+	if distinct < 4 {
+		return errors.New("insufficient entropy (at least 4 distinct characters required)")
+	}
+	return nil
 }
 
 // validateS3Endpoint validates an optional S3-compatible endpoint URL, rejecting
@@ -817,16 +895,16 @@ func showStatus() {
 	if format, ok := validateEncryptionKey(encKey); ok {
 		fmt.Printf("  ENCRYPTION_KEY:  OK (%s, %s)\n", format, maskSecret(encKey))
 	} else {
-		fmt.Printf("  ENCRYPTION_KEY:  WARNING — missing or not valid 256-bit hex/base64!\n")
+		fmt.Printf("  ENCRYPTION_KEY:  WARNING — missing, weak/low-entropy, or not valid 256-bit hex/base64!\n")
 	}
 	if encPrev != "" {
 		fmt.Printf("  ENCRYPTION_KEY_PREVIOUS: SET (%s) — clear after verifying backend /readyz completed KEK re-wrap\n", maskSecret(encPrev))
 	}
 
-	if len(jwtSecret) >= 32 {
+	if err := validateJWTSecret(jwtSecret); err == nil {
 		fmt.Printf("  JWT_SECRET:      OK (%s)\n", maskSecret(jwtSecret))
 	} else {
-		fmt.Printf("  JWT_SECRET:      WARNING — missing or shorter than 32 chars!\n")
+		fmt.Printf("  JWT_SECRET:      WARNING — %v!\n", err)
 	}
 
 	if dbPass != "" && dbPass != "postgres" {

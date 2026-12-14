@@ -47,8 +47,8 @@
 - **File management**: List and grid views, column sorting, keyboard navigation, context menus, slide-over file inspector, move/copy modal, inline text/Markdown editor with copy-on-write version history, operator search (`type:`, `>10mb`, `is:e2ee`, `is:starred`, `in:`), SHA-256 duplicate finder, recursive folder uploads, and trash retention with background garbage collection.
 - **Media**: Pure-Go JPEG EXIF parsing (capture time, camera make/model, dimensions, GPS, orientation auto-rotate), cursor-paginated photo and video timeline, lightbox with EXIF drawer, and multi-select batch actions.
 - **Sharing & file requests**: Password-protected, expiring, download-limited, and burn-after-read links; public folder photo galleries with sender notes and OpenGraph tags; write-only Drop-Boxes with signed delivery receipts; optional Webhook (HMAC-SHA256), ntfy, and Telegram notifications.
-- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes (enforced on password changes when enabled), WebAuthn Passkeys (`UV=1`), OIDC (Discovery + PKCE `S256` + JWKS `RS256/384/512` & `ES256/384/512` for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
-- **Deployment & CLI**: Single-container all-in-one mode (SQLite WAL + in-memory cache + embedded SPA + first-run setup wizard) or Docker Compose with PostgreSQL 16, Redis 7, and Caddy 2.9. Includes a static Go CLI (`0x40`) with two-way sync (`bisync --watch`) and offline S3 recovery (`rescue --s3`).
+- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes, WebAuthn Passkeys (`UV=1`), mandatory step-up re-authentication (current password + live TOTP/backup code when 2FA is enabled) on Passkey registration/deletion, PAT creation, password change, and 2FA disable, per-account login throttling & IPv6 `/64` rate limiting, OIDC (Discovery + PKCE `S256` + JWKS `RS256/384/512` & `ES256/384/512` for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
+- **Deployment & CLI**: Single-container all-in-one mode (SQLite WAL + in-memory cache + embedded SPA + first-run setup wizard) or Docker Compose with PostgreSQL 16, Redis 7 (`noeviction`), and Caddy 2.9. Includes a static Go CLI (`0x40`) with two-way sync (`bisync --watch`) and offline S3 recovery (`rescue --s3`).
 
 ---
 
@@ -70,7 +70,7 @@ Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one 
 One-command launch:
 
 ```bash
-curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/docker-compose.aio.yml
+curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.10.0/docker-compose.aio.yml
 docker compose -f docker-compose.aio.yml up -d
 ```
 
@@ -89,9 +89,9 @@ Open `http://localhost:8080` to create the initial administrator account via `/s
 Interactive installer (configures `.env`, generates secrets, sets up domain/HTTPS and local or S3 storage — pass `--offline` to skip outbound public IP lookup on air-gapped or LAN hosts):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.10.0/install.sh)
 # Air-gapped / LAN install (skips public IP lookup):
-# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.9.0/install.sh) --offline
+# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.10.0/install.sh) --offline
 ```
 
 Or configure manually:
@@ -108,12 +108,12 @@ nano .env
 
 mkdir -p ./backend/storage
 chmod 700 ./backend/storage
-sudo chown -R 1000:1000 ./backend/storage
+sudo chown -R "${PUID:-1000}:${PGID:-1000}" ./backend/storage
 
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=v2.9.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=v2.10.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -228,23 +228,24 @@ Repository layout:
 
 - **Probes**: `GET /health` (liveness) and `GET /readyz` (checks database, storage backend, and Redis/cache).
 - **Metrics**: `GET /metrics` exposes `ox40_*` Prometheus text metrics (restricted to loopback/RFC1918 by default, or authenticated via `METRICS_TOKEN`).
-- **Runtime settings precedence**: Once saved via the First-Run Setup Wizard or **Admin → Settings**, database `system_settings` values take precedence over `.env` defaults for `DISABLE_REGISTRATION`, `STORAGE_LIMIT_BYTES`, `MAX_UPLOAD_SIZE`, `TRASH_RETENTION_DAYS`, and `MAX_VERSIONS_PER_FILE` across restarts.
+- **Runtime settings precedence**: The First-Run Setup Wizard (`/setup`) persists `disable_registration` and `default_storage_limit` into `system_settings`; the remaining runtime policy fields (`max_upload_size`, `trash_retention_days`, `max_versions_per_file`) override `.env` across restarts once saved in **Admin → Overview & Users → Cloud Settings**.
 - **Host TUI**: `0x40-cloud` manages stack status, storage presets, domain/HTTPS, registration lock, quotas, and secret rotation on the host.
 
-### Upgrading from `v2.6.x` – `v2.8.x`
+### Upgrading from `v2.6.x` – `v2.9.x`
 
-Before updating `IMAGE_TAG=v2.9.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
-- `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` default fail-closed (set explicitly in `.env` or Admin Settings if you intentionally rely on open registration or email-based OIDC linking).
-- Multi-container Compose uses two-tier networks (`0x40-edge` + internal-only `0x40-internal`); update any custom Compose override referencing the legacy `0x40-network`.
-- `POST /api/auth/change-password` requires 2FA step-up (TOTP or backup code) whenever TOTP is enabled on the account, and shares unified rate limits/lockouts with `/api/auth/2fa/verify` and `/api/auth/2fa/disable`.
-- Burn-After-Read shares burn once authenticated payload bytes are written to the client and fail closed (`503`) on Redis burn-lease outages.
+Before updating `IMAGE_TAG=v2.10.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
+- `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` default fail-closed (set `DISABLE_REGISTRATION` explicitly in `.env` or **Admin → Overview & Users → Cloud Settings**, and `OIDC_AUTO_LINK_BY_EMAIL` in `.env`, if you intentionally rely on open registration or email-based OIDC linking).
+- Multi-container Compose uses two-tier networks (`0x40-edge` + internal-only `0x40-internal`) and Redis `maxmemory-policy noeviction` (`REDIS_MAXMEMORY=256mb` default); update any custom Compose override referencing the legacy `0x40-network`.
+- Step-up re-authentication (current password + live TOTP or recovery backup code when 2FA is enabled, guarded by `authLimiter` and the shared `twoFAUserScope` per-user lockout) is enforced on Passkey registration/deletion (`POST /api/auth/passkeys/register/begin`, `DELETE /api/auth/passkeys/:id`), PAT creation (`POST /api/auth/tokens`), password change (`POST /api/auth/change-password`), and 2FA disable (`POST /api/auth/2fa/disable`).
+- Burn-After-Read shares enforce atomic pre-first-byte burn, Redis lease fencing-loss stream cancellation, and fail-closed `503` on Redis outages.
+- Drop-Box receipts use canonical JSON HMAC framing (`dropbox-receipt-v2`), with legacy pre-`v2.8` `dropbox-receipt-v1` fallback now opt-in and disabled by default; `MAX_UPLOAD_SIZE <= 0` falls back safely to `5 GiB`.
 - CLI guardrails: `0x40 rescue --verify-only` exits non-zero on missing or corrupted objects, and `0x40 keygen --out` refuses to overwrite existing files without `--force`.
 
 ---
 
 ## Documentation
 
-Browse the full [Documentation Index](docs/README.md) (including CLI quick reference) or jump straight to an operational runbook:
+Browse the full [Documentation Index](docs/README.md) (including [Resource Footprint (AIO vs. Multi-Container)](docs/README.md#resource-footprint-aio-vs-multi-container), [Troubleshooting FAQ](docs/README.md#troubleshooting-faq), and CLI quick reference) or jump straight to an operational runbook:
 - [Backup & Restore](docs/backup-and-restore.md) — secret separation, online SQLite WAL & PostgreSQL backups, local/S3 sync, and restore verification.
 - [External Reverse Proxy](docs/reverse-proxy.md) — running AIO behind external Caddy, Nginx, or Traefik with streaming and WebDAV support.
 - [SSO (OIDC), ForwardAuth & Passkeys](docs/sso-oidc-passkeys.md) — Pocket ID, Authentik, Authelia, Keycloak, `/32` ForwardAuth, and `UV=1` Passkeys.

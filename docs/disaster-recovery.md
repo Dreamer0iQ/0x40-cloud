@@ -152,7 +152,7 @@ Safety guarantees built into `0x40-migrate`:
 - Verifies end-to-end **SHA-256 digests** on both newly copied objects and already-present destination objects (safe, idempotent resume).
 - Restricts empty-prefix scans strictly to `users/`, `thumbs/`, and `_0x40/` (never copies SQLite DBs or stray files).
 - Executes `--delete-source` in a **second pass only if Pass 1 completes with zero failures**.
-- Always execute as unprivileged UID/GID `--user 1000:1000` (matching `PUID:PGID`).
+- Always execute as unprivileged UID/GID `--user "${PUID:-1000}:${PGID:-1000}"`.
 
 ### Migrating Local Disk → S3 (`local-to-s3`)
 
@@ -162,35 +162,35 @@ Safety guarantees built into `0x40-migrate`:
    ```
 2. **Dry run** (scans local objects and verifies connectivity to both backends without copying or modifying the DB):
    ```bash
-   docker compose exec --user 1000:1000 backend \
+   docker compose exec --user "${PUID:-1000}:${PGID:-1000}" backend \
      ./0x40-migrate --direction local-to-s3 --dry-run
    ```
 3. **Copy and SHA-256 verify all ciphertext objects** (adjust `--concurrency` 1–32 as needed):
    ```bash
-   docker compose exec --user 1000:1000 backend \
+   docker compose exec --user "${PUID:-1000}:${PGID:-1000}" backend \
      ./0x40-migrate --direction local-to-s3 --concurrency 4
    ```
 4. **Cut over cleanly** (pause traffic or run a final incremental pass with `--update-db` to catch any objects written during Step 3 and atomically update `files.storage_backend` and `file_versions.storage_backend` in the database):
    ```bash
-   docker compose exec --user 1000:1000 backend \
+   docker compose exec --user "${PUID:-1000}:${PGID:-1000}" backend \
      ./0x40-migrate --direction local-to-s3 --update-db
    ```
 5. **Switch `STORAGE_BACKEND=s3` in `.env` and restart**:
    ```bash
    docker compose up -d backend
    ```
-   Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Manifest** in Admin → Crypto & Maintenance so `_0x40/manifest.enc` is up to date on S3.
+   Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Manifest** in **Admin → Crypto & Maintenance** so `_0x40/manifest.enc` is up to date on S3.
 6. **Optional: Delete verified local source ciphertext** once you have confirmed everything works on S3:
    ```bash
-   docker compose exec --user 1000:1000 backend \
+   docker compose exec --user "${PUID:-1000}:${PGID:-1000}" backend \
      ./0x40-migrate --direction local-to-s3 --delete-source
    ```
 
 ### Migrating S3 → Local Disk (`s3-to-local`)
 
 Follow the exact same sequence with `--direction s3-to-local`:
-1. Ensure `./backend/storage` exists with mode `0700` and owner `1000:1000` and enough free disk space.
+1. Ensure `./backend/storage` exists with mode `0700` and owner `${PUID:-1000}:${PGID:-1000}` and enough free disk space.
 2. Run `--direction s3-to-local --dry-run`, then `--direction s3-to-local`, then `--direction s3-to-local --update-db`.
 3. Switch `STORAGE_BACKEND=local` in `.env`, run `docker compose up -d backend`, verify downloads, and optionally run `--direction s3-to-local --delete-source`.
 
-*(In Single-Container AIO mode, invoke the same flags via `docker compose -f docker-compose.aio.yml exec --user 1000:1000 0x40-cloud /app/0x40-migrate ...`.)*
+*(In Single-Container AIO mode, invoke the same flags via `docker compose -f docker-compose.aio.yml exec --user "${PUID:-1000}:${PGID:-1000}" 0x40-cloud /app/0x40-migrate ...`.)*

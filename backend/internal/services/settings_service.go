@@ -63,6 +63,7 @@ var (
 	_ QuotaProvider              = (*SettingsService)(nil)
 	_ VersionSettingsProvider    = (*SettingsService)(nil)
 	_ NotificationConfigProvider = (*SettingsService)(nil)
+	_ gormDBProvider             = (*repositories.SettingsRepository)(nil)
 )
 
 func NewSettingsService(

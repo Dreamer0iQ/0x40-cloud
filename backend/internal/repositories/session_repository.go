@@ -1,6 +1,7 @@
 package repositories
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -73,6 +74,15 @@ func (r *SessionRepository) RevokeAllForUser(userID uint) error {
 }
 
 func (r *SessionRepository) DeleteExpired() (int64, error) {
-	res := r.db.Where("expires_at < ?", time.Now()).Delete(&models.Session{})
+	return r.DeleteExpiredContext(context.Background())
+}
+
+// DeleteExpiredContext removes expired sessions while honoring ctx cancellation
+// for clean background shutdown and distributed janitor lease fencing.
+func (r *SessionRepository) DeleteExpiredContext(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	res := r.db.WithContext(ctx).Where("expires_at < ?", time.Now()).Delete(&models.Session{})
 	return res.RowsAffected, res.Error
 }

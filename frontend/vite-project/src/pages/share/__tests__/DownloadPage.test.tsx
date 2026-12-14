@@ -231,4 +231,62 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
     unmount();
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it('announces unlockError and zkError with role="alert"', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValueOnce({
+      token: 'locked-1',
+      share_type: 'file',
+      name: 'locked.pdf',
+      size: 64,
+      has_password: true,
+      locked: true,
+      allow_preview: false,
+      burn_after_read: false,
+    });
+    vi.spyOn(shareService, 'unlockShare').mockRejectedValueOnce({
+      response: { data: { error: 'Incorrect share password' } },
+    });
+
+    const { unmount } = renderDownloadRoute('locked-1');
+    await user.type(await screen.findByLabelText('Share password'), 'wrong-pass');
+    await user.click(screen.getByRole('button', { name: 'Unlock' }));
+
+    const unlockAlert = await screen.findByRole('alert');
+    expect(unlockAlert).toHaveTextContent('Incorrect share password');
+    unmount();
+
+    // Now verify zkError uses role="alert"
+    window.history.replaceState(null, '', '/#key=bad-key');
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValueOnce({
+      token: 'zk-err-1',
+      share_type: 'file',
+      name: 'secret.txt',
+      size: 64,
+      has_password: false,
+      locked: false,
+      allow_preview: true,
+      burn_after_read: false,
+      is_zk: true,
+      zk_object_key: 'u1/obj',
+      file: {
+        id: 'f-zk',
+        filename: 'secret.txt',
+        original_name: 'secret.txt',
+        size: 64,
+        mime_type: 'text/plain',
+      },
+    });
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: new Uint8Array([1, 2, 3]).buffer,
+      headers: {},
+    });
+    vi.mocked(wasmCrypto.decryptZKFile).mockRejectedValueOnce(new Error('Authentication tag mismatch'));
+
+    renderDownloadRoute('zk-err-1');
+    await user.click(await screen.findByRole('button', { name: /Decrypt & Download/i }));
+
+    const zkAlert = await screen.findByRole('alert');
+    expect(zkAlert).toHaveTextContent('Authentication tag mismatch');
+  });
 });

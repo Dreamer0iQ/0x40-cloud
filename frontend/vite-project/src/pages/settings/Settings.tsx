@@ -509,6 +509,7 @@ export default function Settings() {
                 {activeTab === 'api' && user && (
                     <SettingsTokensTab
                         user={user}
+                        refreshUser={refreshUser}
                         onCopy={copyText}
                         formatRelativeTime={formatRelativeTime}
                     />

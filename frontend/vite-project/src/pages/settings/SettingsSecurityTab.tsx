@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { authService } from '../../services/authService';
 import type { PasskeyInfo, Setup2FAResponse, User } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
-import { useConfirm } from '../../contexts/confirmContext';
 import styles from './settings.module.scss';
+
+const RESCUE_CMD = '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored';
 
 interface SettingsSecurityTabProps {
     user: User;
@@ -21,7 +23,9 @@ export default function SettingsSecurityTab({
     formatRelativeTime,
 }: SettingsSecurityTabProps) {
     const { addToast } = useToast();
-    const confirm = useConfirm();
+    const revokeTitleId = useId();
+    const revokeDescId = useId();
+    const revokeModalRef = useRef<HTMLDivElement>(null);
 
     // 2FA state
     const [setupData, setSetupData] = useState<Setup2FAResponse | null>(null);
@@ -35,8 +39,29 @@ export default function SettingsSecurityTab({
     const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
     const [passkeysLoading, setPasskeysLoading] = useState(false);
     const [passkeyName, setPasskeyName] = useState('');
+    const [passkeyRegPassword, setPasskeyRegPassword] = useState('');
+    const [passkeyRegTotp, setPasskeyRegTotp] = useState('');
     const [addingPasskey, setAddingPasskey] = useState(false);
+
+    // Step-up revoke passkey modal state
+    const [revokeTarget, setRevokeTarget] = useState<PasskeyInfo | null>(null);
+    const [revokePassword, setRevokePassword] = useState('');
+    const [revokeTotp, setRevokeTotp] = useState('');
     const [revokingPasskeyId, setRevokingPasskeyId] = useState<string | number | null>(null);
+
+    const closeRevokeModal = useCallback(() => {
+        if (revokingPasskeyId !== null) return;
+        setRevokeTarget(null);
+        setRevokePassword('');
+        setRevokeTotp('');
+    }, [revokingPasskeyId]);
+
+    useDialogA11y({
+        isOpen: Boolean(revokeTarget),
+        containerRef: revokeModalRef,
+        onClose: closeRevokeModal,
+        disabled: revokingPasskeyId !== null,
+    });
 
     const loadPasskeys = useCallback(async () => {
         try {
@@ -119,37 +144,76 @@ export default function SettingsSecurityTab({
             addToast('Passkeys require a WebAuthn-capable browser over HTTPS or localhost', 'warning');
             return;
         }
+        if (!passkeyRegPassword) {
+            addToast('Enter your current password to register a passkey', 'error');
+            return;
+        }
+        if (user.totp_enabled && !passkeyRegTotp.trim()) {
+            addToast('Enter your 2FA authenticator or backup code to register a passkey', 'error');
+            return;
+        }
         try {
             setAddingPasskey(true);
-            await authService.registerPasskey(passkeyName.trim() || 'Passkey');
+            await authService.registerPasskey(passkeyName.trim() || 'Passkey', {
+                current_password: passkeyRegPassword,
+                ...(user.totp_enabled ? { totp_code: passkeyRegTotp.trim() } : {}),
+            });
             setPasskeyName('');
+            setPasskeyRegPassword('');
+            setPasskeyRegTotp('');
             await loadPasskeys();
             addToast('Passkey registered', 'success');
         } catch (err: unknown) {
+            const errData = (
+                err as { response?: { data?: { error?: string; requires_2fa?: boolean } } }
+            )?.response?.data;
+            if (errData?.requires_2fa) {
+                void refreshUser();
+            }
             addToast(formatWebAuthnError(err, 'Failed to register passkey'), 'error');
         } finally {
             setAddingPasskey(false);
         }
     };
 
-    const handleDeletePasskey = async (pk: PasskeyInfo) => {
-        const confirmed = await confirm({
-            title: 'Revoke Passkey',
-            message: `Remove passkey "${pk.name}"? You will no longer be able to sign in with this authenticator.`,
-            confirmLabel: 'Revoke Passkey',
-            danger: true,
-        });
-        if (!confirmed) return;
+    const handleOpenRevokePasskey = (pk: PasskeyInfo) => {
+        setRevokeTarget(pk);
+        setRevokePassword('');
+        setRevokeTotp('');
+    };
 
+    const handleConfirmDeletePasskey = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!revokeTarget) return;
+        if (!revokePassword) {
+            addToast('Enter your current password to revoke this passkey', 'error');
+            return;
+        }
+        if (user.totp_enabled && !revokeTotp.trim()) {
+            addToast('Enter your 2FA authenticator or backup code to revoke this passkey', 'error');
+            return;
+        }
+
+        const targetId = revokeTarget.id;
         try {
-            setRevokingPasskeyId(pk.id);
-            await authService.deletePasskey(pk.id);
-            setPasskeys((prev) => prev.filter((item) => item.id !== pk.id));
+            setRevokingPasskeyId(targetId);
+            await authService.deletePasskey(targetId, {
+                current_password: revokePassword,
+                ...(user.totp_enabled ? { totp_code: revokeTotp.trim() } : {}),
+            });
+            setPasskeys((prev) => prev.filter((item) => item.id !== targetId));
+            setRevokeTarget(null);
+            setRevokePassword('');
+            setRevokeTotp('');
             addToast('Passkey revoked', 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to revoke passkey';
+            const errData = (
+                err as { response?: { data?: { error?: string; requires_2fa?: boolean } } }
+            )?.response?.data;
+            if (errData?.requires_2fa) {
+                void refreshUser();
+            }
+            const msg = errData?.error || 'Failed to revoke passkey';
             addToast(msg, 'error');
         } finally {
             setRevokingPasskeyId(null);
@@ -357,7 +421,7 @@ export default function SettingsSecurityTab({
                             <span className={styles.countTag}>{passkeys.length}</span>
                         </div>
                         <p className={styles.cardDesc}>
-                            Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key.
+                            Sign in passwordlessly using Touch ID, Face ID, Windows Hello, or a FIDO2 security key. Confirm your password{user.totp_enabled ? ' and 2FA code' : ''} before enrolling or revoking a passkey.
                         </p>
                     </div>
                 </div>
@@ -368,27 +432,62 @@ export default function SettingsSecurityTab({
                             Passkeys are unavailable in this browser context. Use a modern browser over HTTPS or <code>localhost</code>.
                         </div>
                     ) : (
-                        <form className={styles.passkeyAddForm} onSubmit={handleRegisterPasskey}>
-                            <label htmlFor="passkey-name-input" className="srOnly">
-                                Passkey name
-                            </label>
-                            <input
-                                id="passkey-name-input"
-                                type="text"
-                                maxLength={64}
-                                placeholder="Passkey label (e.g. MacBook Touch ID, YubiKey 5)"
-                                value={passkeyName}
-                                onChange={(e) => setPasskeyName(e.target.value)}
-                                disabled={addingPasskey}
-                                aria-label="Passkey name"
-                            />
-                            <button
-                                type="submit"
-                                className={styles.primaryBtn}
-                                disabled={addingPasskey}
-                            >
-                                {addingPasskey ? 'Waiting for device...' : 'Add passkey'}
-                            </button>
+                        <form className={styles.passkeyStepUpForm} onSubmit={handleRegisterPasskey}>
+                            <div className={styles.field}>
+                                <label htmlFor="passkey-name-input">Passkey Name</label>
+                                <input
+                                    id="passkey-name-input"
+                                    type="text"
+                                    maxLength={64}
+                                    placeholder="Passkey label (e.g. MacBook Touch ID, YubiKey 5)"
+                                    value={passkeyName}
+                                    onChange={(e) => setPasskeyName(e.target.value)}
+                                    disabled={addingPasskey}
+                                />
+                            </div>
+
+                            <div className={user.totp_enabled ? styles.twoCol : undefined}>
+                                <div className={styles.field}>
+                                    <label htmlFor="passkey-reg-password">Current Password</label>
+                                    <input
+                                        id="passkey-reg-password"
+                                        type="password"
+                                        autoComplete="current-password"
+                                        placeholder="••••••••"
+                                        value={passkeyRegPassword}
+                                        onChange={(e) => setPasskeyRegPassword(e.target.value)}
+                                        disabled={addingPasskey}
+                                        required
+                                    />
+                                </div>
+
+                                {user.totp_enabled && (
+                                    <div className={styles.field}>
+                                        <label htmlFor="passkey-reg-totp">2FA Authenticator or Backup Code</label>
+                                        <input
+                                            id="passkey-reg-totp"
+                                            type="text"
+                                            inputMode="text"
+                                            autoComplete="one-time-code"
+                                            placeholder="6-digit code or backup code"
+                                            value={passkeyRegTotp}
+                                            onChange={(e) => setPasskeyRegTotp(e.target.value)}
+                                            disabled={addingPasskey}
+                                            required
+                                        />
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className={styles.formActions}>
+                                <button
+                                    type="submit"
+                                    className={styles.primaryBtn}
+                                    disabled={addingPasskey}
+                                >
+                                    {addingPasskey ? 'Waiting for device...' : 'Add passkey'}
+                                </button>
+                            </div>
                         </form>
                     )}
                 </div>
@@ -436,7 +535,7 @@ export default function SettingsSecurityTab({
                                 <button
                                     type="button"
                                     className={styles.revokeGhostBtn}
-                                    onClick={() => void handleDeletePasskey(pk)}
+                                    onClick={() => handleOpenRevokePasskey(pk)}
                                     disabled={revokingPasskeyId === pk.id}
                                 >
                                     {revokingPasskeyId === pk.id ? 'Revoking...' : 'Revoke'}
@@ -508,26 +607,98 @@ export default function SettingsSecurityTab({
                                 Decrypt &amp; restore storage offline without a running server
                             </span>
                             <div className={styles.snippetRow}>
-                                <code className={styles.snippetCode}>
-                                    0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored
-                                </code>
+                                <code className={styles.snippetCode}>{RESCUE_CMD}</code>
                                 <button
                                     type="button"
                                     className={styles.copyBtnSm}
-                                    onClick={() =>
-                                        void onCopy(
-                                            '0x40 rescue --source ./storage --key recovery-kit.txt --out ./restored',
-                                            'rescue command'
-                                        )
-                                    }
+                                    onClick={() => void onCopy(RESCUE_CMD, 'rescue command')}
                                 >
                                     Copy
                                 </button>
                             </div>
+                            <p className={styles.snippetHint}>
+                                For S3 storage, pass <code>--s3</code> instead of <code>--source</code>; for Docker / All-in-One deployments, point <code>--source</code> to your mounted storage volume.
+                            </p>
                         </div>
                     </div>
                 </div>
             </section>
+
+            {revokeTarget && (
+                <div
+                    className={styles.modalOverlay}
+                    role="presentation"
+                    onClick={closeRevokeModal}
+                >
+                    <div
+                        ref={revokeModalRef}
+                        className={styles.modalDialog}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby={revokeTitleId}
+                        aria-describedby={revokeDescId}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className={styles.modalHeader}>
+                            <h3 id={revokeTitleId}>Revoke Passkey</h3>
+                            <p id={revokeDescId}>
+                                Confirm your current password{user.totp_enabled ? ' and 2FA code' : ''} to remove &ldquo;{revokeTarget.name || 'Passkey'}&rdquo;. You will no longer be able to sign in with this authenticator.
+                            </p>
+                        </div>
+                        <form onSubmit={handleConfirmDeletePasskey}>
+                            <div className={styles.modalBody}>
+                                <div className={styles.field}>
+                                    <label htmlFor="passkey-revoke-password">Current Password</label>
+                                    <input
+                                        id="passkey-revoke-password"
+                                        type="password"
+                                        autoComplete="current-password"
+                                        placeholder="••••••••"
+                                        value={revokePassword}
+                                        onChange={(e) => setRevokePassword(e.target.value)}
+                                        disabled={revokingPasskeyId !== null}
+                                        required
+                                    />
+                                </div>
+
+                                {user.totp_enabled && (
+                                    <div className={styles.field}>
+                                        <label htmlFor="passkey-revoke-totp">2FA Authenticator or Backup Code</label>
+                                        <input
+                                            id="passkey-revoke-totp"
+                                            type="text"
+                                            inputMode="text"
+                                            autoComplete="one-time-code"
+                                            placeholder="6-digit code or backup code"
+                                            value={revokeTotp}
+                                            onChange={(e) => setRevokeTotp(e.target.value)}
+                                            disabled={revokingPasskeyId !== null}
+                                            required
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                            <div className={styles.modalFooter}>
+                                <button
+                                    type="button"
+                                    className={styles.secondaryBtn}
+                                    onClick={closeRevokeModal}
+                                    disabled={revokingPasskeyId !== null}
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="submit"
+                                    className={styles.dangerGhostOutlinedBtn}
+                                    disabled={revokingPasskeyId !== null}
+                                >
+                                    {revokingPasskeyId !== null ? 'Revoking...' : 'Revoke Passkey'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

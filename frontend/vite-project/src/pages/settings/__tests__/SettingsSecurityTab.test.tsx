@@ -42,6 +42,7 @@ vi.mock('../../../services/authService', () => ({
     registerPasskey: vi.fn(),
     deletePasskey: vi.fn(),
     listTokens: vi.fn(),
+    createToken: vi.fn(),
   },
 }));
 
@@ -270,5 +271,160 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     });
 
     await expectNoAxeViolations(container);
+  });
+
+  it('uses --token-stdin in CLI snippet, notes RCLONE_CONFIG_OX40_PASS, and enforces step-up password + 2FA when creating a PAT', async () => {
+    const user = userEvent.setup();
+    const { default: SettingsTokensTab } = await import('../SettingsTokensTab');
+
+    vi.mocked(authService.createToken).mockResolvedValue({
+      raw_token: '0x40_pat_secret_123456',
+      token: {
+        id: 'tok-1',
+        name: 'CI Backup',
+        prefix: '0x40_pat_sec',
+        scopes: ['files:read', 'files:write', 'dav:read', 'dav:write', 'shares:write'],
+        created_at: '2026-12-01T00:00:00Z',
+      },
+    });
+
+    const { container } = render(
+      <main>
+        <SettingsTokensTab
+          user={makeUser({ totp_enabled: true })}
+          refreshUser={mockRefreshUser}
+          onCopy={vi.fn().mockResolvedValue(undefined)}
+          formatRelativeTime={() => 'Just now'}
+        />
+      </main>
+    );
+
+    // Check 0x40 CLI Quick Start uses --token-stdin (never --token argv)
+    await user.click(await screen.findByRole('tab', { name: '0x40 CLI' }));
+    const cliCode = container.querySelector('code[class*="snippetCode"]');
+    expect(cliCode?.textContent).toContain("--token-stdin");
+    expect(cliCode?.textContent).toContain("printf '%s\\n' '<TOKEN>' |");
+    expect(cliCode?.textContent).not.toContain("--token '");
+
+    // Check rclone Quick Start notes RCLONE_CONFIG_OX40_PASS and omits pass='<TOKEN>' argv
+    await user.click(screen.getByRole('tab', { name: 'Linux / rclone' }));
+    expect(screen.getByText(/RCLONE_CONFIG_OX40_PASS/)).toBeInTheDocument();
+    const rcloneCode = container.querySelector('code[class*="snippetCode"]');
+    expect(rcloneCode?.textContent).not.toContain("pass='");
+
+    // Submit Create Personal Access Token with step-up password + 2FA code
+    await user.type(screen.getByLabelText('Token Name'), 'CI Backup');
+    await user.type(screen.getByLabelText('Current Password'), 'VaultPass!2026');
+    await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '654321');
+    await user.click(screen.getByRole('button', { name: 'Generate Token' }));
+
+    await waitFor(() => {
+      expect(authService.createToken).toHaveBeenCalledWith({
+        name: 'CI Backup',
+        scopes: ['files:read', 'files:write', 'dav:read', 'dav:write', 'shares:write'],
+        expires_in_days: 90,
+        current_password: 'VaultPass!2026',
+        totp_code: '654321',
+      });
+    });
+
+    await expectNoAxeViolations(container);
+  });
+
+  it('enforces step-up password + 2FA for Passkey enrollment and revocation and shows ./backend/storage rescue hint', async () => {
+    const user = userEvent.setup();
+    const originalPKC = window.PublicKeyCredential;
+    const originalCredentials = navigator.credentials;
+
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      value: function MockPublicKeyCredential() {},
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      value: { create: vi.fn(), get: vi.fn() },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      vi.mocked(authService.listPasskeys).mockResolvedValue([
+        {
+          id: 'pk-1',
+          name: 'YubiKey 5',
+          created_at: '2026-01-01T00:00:00Z',
+          last_used_at: null,
+        },
+      ]);
+      vi.mocked(authService.registerPasskey).mockResolvedValue({
+        id: 'pk-2',
+        name: 'MacBook Touch ID',
+        created_at: '2026-12-01T00:00:00Z',
+      });
+      vi.mocked(authService.deletePasskey).mockResolvedValue(undefined);
+
+      const { container } = render(
+        <main>
+          <SettingsSecurityTab
+            user={makeUser({ totp_enabled: true })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+          />
+        </main>
+      );
+
+      // Verify offline rescue command uses ./backend/storage with --s3 / Docker volume note
+      expect(
+        await screen.findByText(
+          '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored'
+        )
+      ).toBeInTheDocument();
+      expect(screen.getByText(/Docker \/ All-in-One deployments/i)).toBeInTheDocument();
+
+      // Enroll Passkey with step-up password + 2FA
+      await user.type(screen.getByLabelText('Passkey Name'), 'MacBook Touch ID');
+      await user.type(screen.getByLabelText('Current Password'), 'VaultPass!2026');
+      await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '112233');
+      await user.click(screen.getByRole('button', { name: 'Add passkey' }));
+
+      await waitFor(() => {
+        expect(authService.registerPasskey).toHaveBeenCalledWith('MacBook Touch ID', {
+          current_password: 'VaultPass!2026',
+          totp_code: '112233',
+        });
+      });
+
+      // Click Revoke -> opens accessible step-up modal dialog requiring password + 2FA
+      await user.click(screen.getByRole('button', { name: 'Revoke' }));
+      const revokeDialog = await screen.findByRole('dialog', { name: 'Revoke Passkey' });
+      expect(revokeDialog).toBeInTheDocument();
+
+      const modalPwInput = revokeDialog.querySelector<HTMLInputElement>('#passkey-revoke-password')!;
+      const modalTotpInput = revokeDialog.querySelector<HTMLInputElement>('#passkey-revoke-totp')!;
+      await user.type(modalPwInput, 'VaultPass!2026');
+      await user.type(modalTotpInput, '445566');
+      await user.click(screen.getByRole('button', { name: 'Revoke Passkey' }));
+
+      await waitFor(() => {
+        expect(authService.deletePasskey).toHaveBeenCalledWith('pk-1', {
+          current_password: 'VaultPass!2026',
+          totp_code: '445566',
+        });
+      });
+
+      await expectNoAxeViolations(container);
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        value: originalPKC,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(navigator, 'credentials', {
+        value: originalCredentials,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

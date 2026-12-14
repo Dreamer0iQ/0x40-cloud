@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import { getMaxPreviewBytes, isStreamableFile } from '../../utils/previewSafety';
@@ -7,10 +7,16 @@ import FileContextMenu from '../fileContextMenu/fileContextMenu';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useConfirm } from '../../contexts/confirmContext';
 import { useToast } from '../../contexts/useToast';
-import { emitStorageChanged } from '../../utils/storageEvents';
+import {
+    emitStorageChanged,
+    getLastStorageChangeTimestamp,
+    onStorageChanged,
+} from '../../utils/storageEvents';
 
 const FilePreview = lazy(() => import('../filePreview/filePreview'));
 const PQDecryptModal = lazy(() => import('../pqDecryptModal/PQDecryptModal'));
+
+const STORAGE_EVENT_DEDUPE_MS = 150;
 
 interface RecommendationsProps {
     title?: string;
@@ -75,29 +81,67 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
     const [decryptFile, setDecryptFile] = useState<FileMetadata | null>(null);
 
+    const mountedRef = useRef(true);
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const prevRefreshTriggerRef = useRef(refreshTrigger);
+
     const confirm = useConfirm();
     const { addToast } = useToast();
 
     const loadRecentFiles = useCallback(async () => {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         try {
             setLoading(true);
             let loadedFiles: FileMetadata[] = [];
             if (type === 'suggested') {
-                loadedFiles = await fileService.getSuggestedFiles(limit);
+                loadedFiles = await fileService.getSuggestedFiles(limit, controller.signal);
             } else if (type === 'images') {
-                loadedFiles = await fileService.getImages(limit);
+                loadedFiles = await fileService.getImages(limit, controller.signal);
             } else {
-                loadedFiles = await fileService.getRecentFiles(limit);
+                loadedFiles = await fileService.getRecentFiles(limit, controller.signal);
             }
+            if (!mountedRef.current || controller.signal.aborted) return;
             setFiles(loadedFiles);
         } catch (error) {
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(error)) {
+                return;
+            }
             console.error('Failed to load files:', error);
         } finally {
-            setLoading(false);
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
+            if (mountedRef.current && !controller.signal.aborted) {
+                setLoading(false);
+            }
         }
     }, [limit, type]);
 
     useEffect(() => {
+        mountedRef.current = true;
+        void loadRecentFiles();
+        const unsubscribe = onStorageChanged(() => {
+            void loadRecentFiles();
+        });
+        return () => {
+            mountedRef.current = false;
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
+            unsubscribe();
+        };
+    }, [loadRecentFiles]);
+
+    useEffect(() => {
+        if (prevRefreshTriggerRef.current === refreshTrigger) {
+            return;
+        }
+        prevRefreshTriggerRef.current = refreshTrigger;
+        if (Date.now() - getLastStorageChangeTimestamp() < STORAGE_EVENT_DEDUPE_MS) {
+            return;
+        }
         void loadRecentFiles();
     }, [refreshTrigger, loadRecentFiles]);
 
@@ -206,7 +250,6 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                     targetFile ? `Restored "${targetFile.original_name}"` : 'Restored file',
                                     'success'
                                 );
-                                await loadRecentFiles();
                             } catch (restoreErr) {
                                 console.error('Failed to restore file:', restoreErr);
                                 addToast('Failed to restore file', 'error');
@@ -215,7 +258,6 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                     },
                 }
             );
-            await loadRecentFiles();
         } catch (error) {
             console.error('Failed to delete file:', error);
             addToast('Failed to delete file', 'error');
@@ -232,7 +274,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
             await fileService.renameFile(fileId, newFileName.trim());
             setRenamingFileId(null);
             addToast('File renamed', 'success');
-            await loadRecentFiles();
+            emitStorageChanged();
         } catch (error) {
             console.error('Failed to rename file:', error);
             addToast('Failed to rename file', 'error');

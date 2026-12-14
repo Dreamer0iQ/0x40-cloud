@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { lazy, Suspense, useCallback, type ReactNode } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import ProtectedRoute from './components/ProtectedRoute';
 import AppLayout from './components/AppLayout';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -90,6 +90,11 @@ function AppRoutes() {
   );
 }
 
+function RouterErrorBoundary({ children }: { children: ReactNode }) {
+  const location = useLocation();
+  return <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>;
+}
+
 function App() {
   return (
     <ThemeProvider>
@@ -97,9 +102,9 @@ function App() {
         <ConfirmProvider>
           <AuthProvider>
             <BrowserRouter>
-              <ErrorBoundary>
+              <RouterErrorBoundary>
                 <AppRoutes />
-              </ErrorBoundary>
+              </RouterErrorBoundary>
             </BrowserRouter>
           </AuthProvider>
         </ConfirmProvider>

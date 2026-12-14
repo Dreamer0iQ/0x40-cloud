@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -994,5 +995,241 @@ func TestRedisIntegration_ActivityPipelineAndAsyncFlush(t *testing.T) {
 	}
 	if len(recent) != 10 {
 		t.Fatalf("GetRecentActivity(10) returned %d files, want 10", len(recent))
+	}
+}
+
+func TestRedisIntegration_FailClosedOnUnreachableRedis(t *testing.T) {
+	ctx := context.Background()
+	db, user := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	// Unreachable Redis client (connection refused immediately on port 1).
+	deadRedis := redis.NewClient(&redis.Options{
+		Addr:         "127.0.0.1:1",
+		DialTimeout:  150 * time.Millisecond,
+		ReadTimeout:  150 * time.Millisecond,
+		WriteTimeout: 150 * time.Millisecond,
+		MaxRetries:   0,
+	})
+	defer deadRedis.Close()
+
+	fileRepo := repositories.NewFileRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 10 << 20, MaxUploadSize: 10 << 20},
+	})
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, local, bytes.Repeat([]byte{0x71}, 32), settingsSvc, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	fileSvc.SetRedisClient(deadRedis)
+	fileSvc.SetQuotaLockWait(200 * time.Millisecond)
+
+	// FileService quota checks/reservations MUST fail closed with ErrQuotaBusy when Redis errors!
+	if _, err := fileSvc.ReserveUploadQuotaWithPending(user.ID, 128, 0); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("P1-4: ReserveUploadQuotaWithPending on dead Redis = %v, want ErrQuotaBusy", err)
+	}
+	if err := fileSvc.CheckUploadQuotaWithPending(user.ID, 128, 0); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("P1-4: CheckUploadQuotaWithPending on dead Redis = %v, want ErrQuotaBusy", err)
+	}
+
+	// UploadService.InitUpload MUST fail closed with ErrQuotaBusy when Redis errors!
+	uploadSvc, err := services.NewUploadService(deadRedis, fileSvc, settingsSvc, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetInitLockWait(200 * time.Millisecond)
+
+	if _, err := uploadSvc.InitUpload(ctx, user.ID, services.InitUploadRequest{
+		Filename: "dead-redis.bin",
+		Size:     128,
+	}); !errors.Is(err, services.ErrQuotaBusy) {
+		t.Fatalf("P1-4: InitUpload on dead Redis = %v, want ErrQuotaBusy", err)
+	}
+}
+
+type blockingListBackend struct {
+	storage.Backend
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+	once      sync.Once
+}
+
+func (b *blockingListBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	b.once.Do(func() {
+		close(b.enteredCh)
+	})
+	select {
+	case <-b.releaseCh:
+		return b.Backend.List(ctx, prefix, fn)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRedisIntegration_JanitorLostLeaseCancelsRun(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, _ := newTestSQLiteDB(t)
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	blk := &blockingListBackend{
+		Backend:   local,
+		enteredCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	versionRepo := repositories.NewFileVersionRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
+
+	janitor := services.NewJanitorService(blk, fileRepo, versionRepo, sessionRepo, tokenRepo, func() int { return 0 }, 24*time.Hour)
+	janitor.SetRedisClient(rdb)
+	janitor.SetLeaseTTL(120 * time.Millisecond)
+	janitor.SetTempUploadDir(t.TempDir())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, runErr := janitor.Run(ctx, false)
+		errCh <- runErr
+	}()
+
+	select {
+	case <-blk.enteredCh:
+	case <-time.After(3 * time.Second):
+		close(blk.releaseCh)
+		t.Fatalf("timed out waiting for JanitorService.Run to enter List")
+	}
+
+	// Simulate another pod stealing janitor:run:lease while this run is in progress.
+	const peerToken = "stolen-peer-janitor-token"
+	if err := rdb.Set(ctx, "janitor:run:lease", peerToken, 5*time.Second).Err(); err != nil {
+		close(blk.releaseCh)
+		t.Fatalf("steal janitor lease: %v", err)
+	}
+
+	// Heartbeat (every 40ms) MUST detect renewed == 0, cancel runCtx immediately (unblocking List),
+	// and abort Run with ErrJanitorLeaseLost WITHOUT clobbering the peer's lease token!
+	select {
+	case runErr := <-errCh:
+		if !errors.Is(runErr, services.ErrJanitorLeaseLost) {
+			t.Fatalf("P1-4: JanitorService.Run after lease theft = %v, want ErrJanitorLeaseLost", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(blk.releaseCh)
+		t.Fatalf("P1-4: JanitorService.Run did not cancel promptly on lost distributed lease")
+	}
+
+	if got, err := rdb.Get(ctx, "janitor:run:lease").Result(); err != nil || got != peerToken {
+		t.Fatalf("peer janitor lease token was modified/deleted after lost lease: got=%q err=%v", got, err)
+	}
+}
+
+func TestRedisIntegration_JanitorSweepsAbandonedSharedChunksWithRedis(t *testing.T) {
+	ctx := context.Background()
+	_, rdb := newTestRedis(t)
+	db, _ := newTestSQLiteDB(t)
+
+	storageRoot := t.TempDir()
+	local, err := storage.NewLocalBackend(storageRoot)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	staleTime := time.Now().UTC().Add(-30 * time.Hour)
+	recentTime := time.Now().UTC().Add(-1 * time.Hour)
+
+	abandonedID := uuid.NewString()
+	liveID := uuid.NewString()
+	recentID := uuid.NewString()
+
+	abandonedKey := fmt.Sprintf("_0x40/upload-chunks/%s/0", abandonedID)
+	liveKey := fmt.Sprintf("_0x40/upload-chunks/%s/0", liveID)
+	recentKey := fmt.Sprintf("_0x40/upload-chunks/%s/0", recentID)
+
+	putWithAge := func(key string, payload []byte, mod time.Time) {
+		t.Helper()
+		if err := local.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+			t.Fatalf("Put(%s): %v", key, err)
+		}
+		full := filepath.Join(storageRoot, filepath.FromSlash(key))
+		if err := os.Chtimes(full, mod, mod); err != nil {
+			t.Fatalf("Chtimes(%s): %v", key, err)
+		}
+	}
+
+	abandonedData := bytes.Repeat([]byte("A"), 4096)
+	putWithAge(abandonedKey, abandonedData, staleTime)
+	putWithAge(liveKey, []byte("live-upload-chunk"), staleTime)
+	putWithAge(recentKey, []byte("recent-upload-chunk"), recentTime)
+
+	if err := rdb.Set(ctx, "upload:session:"+liveID, `{"upload_id":"`+liveID+`"}`, time.Hour).Err(); err != nil {
+		t.Fatalf("Set live upload session in Redis: %v", err)
+	}
+
+	janitor := services.NewJanitorService(local, repositories.NewFileRepository(db), nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.SetRedisClient(rdb)
+	janitor.SetTempUploadDir(t.TempDir())
+
+	rep, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("JanitorService.Run: %v", err)
+	}
+	if rep.StaleUploadsDeleted != 1 || rep.BytesReclaimed != int64(len(abandonedData)) {
+		t.Fatalf("unexpected janitor report: %+v (want StaleUploadsDeleted=1 BytesReclaimed=%d)", rep, len(abandonedData))
+	}
+
+	if _, err := local.Stat(ctx, abandonedKey); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected abandoned shared chunk %s deleted, got err=%v", abandonedKey, err)
+	}
+	if _, err := local.Stat(ctx, liveKey); err != nil {
+		t.Fatalf("expected live-session shared chunk %s preserved, got err=%v", liveKey, err)
+	}
+	if _, err := local.Stat(ctx, recentKey); err != nil {
+		t.Fatalf("expected recent shared chunk %s preserved, got err=%v", recentKey, err)
+	}
+}
+
+func TestSettingsService_AutomaticTransactionViaSettingsRepoDB(t *testing.T) {
+	db, _ := newTestSQLiteDB(t)
+
+	settingsRepo := repositories.NewSettingsRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	// Deliberately do NOT call settingsSvc.SetDB(db): SettingsRepository.DB() enables automatic transactions!
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{
+			Limit:         10 << 20,
+			MaxUploadSize: 5 << 20,
+		},
+	})
+
+	newLimit := int64(25 << 20)
+	newMaxUpload := int64(8 << 20)
+	newRetention := 14
+	newName := "0x40 TX Cloud"
+	updated, err := settingsSvc.UpdateSettings(&models.UpdateSystemSettingsRequest{
+		DefaultStorageLimit: &newLimit,
+		MaxUploadSize:       &newMaxUpload,
+		TrashRetentionDays:  &newRetention,
+		InstanceName:        &newName,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+	if updated.DefaultStorageLimit != newLimit || updated.MaxUploadSize != newMaxUpload || updated.TrashRetentionDays != newRetention || updated.InstanceName != newName {
+		t.Fatalf("unexpected updated settings: %+v", updated)
 	}
 }

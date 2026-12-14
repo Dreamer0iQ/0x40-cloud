@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useRef, useState } from 'react';
-import { useDialogA11y } from '../useDialogA11y';
+import { getFocusableElements, useDialogA11y } from '../useDialogA11y';
 
 function DialogHarness({
   closeOnEscape = true,
@@ -154,5 +154,72 @@ describe('useDialogA11y hook', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('allows Tab focus to cycle cleanly into <video controls>, <audio controls>, and <iframe> inside modals', async () => {
+    function MediaDialogHarness() {
+      const dialogRef = useRef<HTMLDivElement>(null);
+      useDialogA11y({
+        isOpen: true,
+        containerRef: dialogRef,
+      });
+
+      return (
+        <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Media preview dialog">
+          <button type="button">Close</button>
+          <video data-testid="no-controls-video" />
+          <video controls data-testid="controls-video" />
+          <audio controls data-testid="controls-audio" />
+          <iframe title="Non-focusable frame" tabIndex={-1} data-testid="unfocusable-iframe" />
+          <iframe title="DOCX preview frame" data-testid="preview-iframe" />
+        </div>
+      );
+    }
+
+    render(<MediaDialogHarness />);
+
+    const dialog = screen.getByRole('dialog', { name: 'Media preview dialog' });
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const noControlsVideo = screen.getByTestId('no-controls-video');
+    const controlsVideo = screen.getByTestId('controls-video');
+    const controlsAudio = screen.getByTestId('controls-audio');
+    const unfocusableIframe = screen.getByTestId('unfocusable-iframe');
+    const previewIframe = screen.getByTestId('preview-iframe');
+
+    const focusables = getFocusableElements(dialog);
+    expect(focusables).toEqual([closeBtn, controlsVideo, controlsAudio, previewIframe]);
+    expect(focusables).not.toContain(noControlsVideo);
+    expect(focusables).not.toContain(unfocusableIframe);
+
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    // Tab from Close button must NOT be intercepted/wrapped back to Close, allowing native Tab to enter <video controls>
+    const tabFromClose = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    window.dispatchEvent(tabFromClose);
+    expect(tabFromClose.defaultPrevented).toBe(false);
+
+    // Shift+Tab from Close button wraps directly to the last focusable element (the DOCX <iframe>)
+    const iframeFocusSpy = vi.spyOn(previewIframe, 'focus');
+    const shiftTabFromClose = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(shiftTabFromClose);
+    expect(shiftTabFromClose.defaultPrevented).toBe(true);
+    expect(iframeFocusSpy).toHaveBeenCalledTimes(1);
+
+    // Tab from the last focusable element (<iframe>) wraps cleanly back to Close button
+    previewIframe.setAttribute('tabindex', '0');
+    previewIframe.focus();
+    expect(previewIframe).toHaveFocus();
+
+    const tabFromIframe = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    window.dispatchEvent(tabFromIframe);
+    expect(tabFromIframe.defaultPrevented).toBe(true);
+    expect(closeBtn).toHaveFocus();
   });
 });

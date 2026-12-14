@@ -15,6 +15,7 @@ import type {
     SetupInitResponse,
     AuthProvidersResponse,
     PasskeyInfo,
+    StepUpCredentials,
 } from '../types/auth';
 import {
     isWebAuthnSupported,
@@ -75,20 +76,41 @@ export const authService = {
         return data?.passkeys || [];
     },
 
-    deletePasskey: async (id: string | number): Promise<void> => {
-        await api.delete(`/auth/passkeys/${encodeURIComponent(String(id))}`);
+    deletePasskey: async (id: string | number, stepUp: StepUpCredentials): Promise<void> => {
+        const trimmedTotp = stepUp.totp_code?.trim();
+        const body = {
+            current_password: stepUp.current_password,
+            ...(trimmedTotp ? { totp_code: trimmedTotp } : {}),
+        };
+        const headers: Record<string, string> = {
+            'X-Step-Up-Password': stepUp.current_password,
+            ...(trimmedTotp ? { 'X-Step-Up-TOTP': trimmedTotp } : {}),
+        };
+        await api.delete(`/auth/passkeys/${encodeURIComponent(String(id))}`, {
+            data: body,
+            headers,
+        });
     },
 
-    registerPasskey: async (name: string): Promise<PasskeyInfo | undefined> => {
+    registerPasskey: async (
+        name: string,
+        stepUp: StepUpCredentials
+    ): Promise<PasskeyInfo | undefined> => {
         if (!isWebAuthnSupported()) {
             throw new Error('Passkeys (WebAuthn) are not supported in this browser context.');
         }
+
+        const trimmedTotp = stepUp.totp_code?.trim();
+        const stepUpBody = {
+            current_password: stepUp.current_password,
+            ...(trimmedTotp ? { totp_code: trimmedTotp } : {}),
+        };
 
         const beginResp = await api.post<
             (CredentialCreationOptionsJSON | { options: CredentialCreationOptionsJSON }) & {
                 ceremony_id?: string;
             }
-        >('/auth/passkeys/register/begin');
+        >('/auth/passkeys/register/begin', stepUpBody);
 
         const ceremonyId = beginResp.data?.ceremony_id;
         const creationOptions = prepareCreationOptions(beginResp.data);

@@ -39,6 +39,7 @@ jobs:
           go test -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -n 1
           go test -run=^$ -fuzz=FuzzDecryptStreamHeader -fuzztime=2s ./internal/crypto
+          go test -run=^$ -fuzz=FuzzDecryptZstdBounded -fuzztime=2s ./internal/crypto
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
@@ -111,6 +112,7 @@ jobs:
           TEST_REDIS_ADDR: 127.0.0.1:6379
         run: |
           go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
+          go test -v -count=1 -race ./internal/services -run TestPostgresServiceIntegration
           go test -v -count=1 -race ./internal/services -run TestRedisIntegration
 
   cli-and-management:
@@ -190,17 +192,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate shell scripts & Docker Compose
+      - name: Validate shell scripts, extracted wrapper & Docker Compose
         env:
           DB_PASSWORD: ci_dummy_db_password_123456
           REDIS_PASSWORD: ci_dummy_redis_password_123456
           JWT_SECRET: ci_dummy_jwt_secret_minimum_32_characters_long
           ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
         run: |
+          set -euo pipefail
+          trap 'rm -f /tmp/0x40-cloud-wrapper.sh' EXIT
           bash -n install.sh
           sh -n backend/entrypoint.sh
           sh -n backend/entrypoint-aio.sh
           shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh
+          {
+            printf '#!/bin/bash\nset -euo pipefail\n'
+            printf 'INSTALL_PATH=/opt/0x40-cloud\n'
+            printf 'DEFAULT_TAG=v2.10.0\n'
+            printf 'DOCKER_CMD=(docker)\n'
+            awk '/^[[:space:]]*cat <<'\''EOF'\''$/{flag=1;next}/^EOF$/{flag=0}flag' install.sh
+          } > /tmp/0x40-cloud-wrapper.sh
+          test -s /tmp/0x40-cloud-wrapper.sh
+          grep -Fq 'exec "${DOCKER_CMD[@]}" run' /tmp/0x40-cloud-wrapper.sh
+          bash -n /tmp/0x40-cloud-wrapper.sh
+          shellcheck -S warning /tmp/0x40-cloud-wrapper.sh
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.aio.yml config -q
@@ -366,7 +381,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.9.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
           echo "$readyz_json"
@@ -374,6 +389,7 @@ jobs:
 
           docker exec --user 1000:1000 "$cname" sh -c '
             set -e
+            ! command -v openssl >/dev/null 2>&1
             uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
             gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
             echo "AIO PID 1 uid:gid=${uid}:${gid}"
@@ -393,6 +409,7 @@ jobs:
           workdir="$(mktemp -d)"
           trap 'rm -rf "$workdir"' EXIT
 
+          # Verify binary lives at /usr/local/bin/0x40-management and is NOT shadowed when mounting INSTALL_PATH=/app.
           ver_out="$(docker run --rm \
             --read-only \
             --cap-drop=ALL \
@@ -402,12 +419,12 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
-            -e OX40_WORKDIR="${workdir}" \
-            -v "${workdir}:${workdir}" \
-            -w "${workdir}" \
+            -e OX40_WORKDIR=/app \
+            --mount "type=bind,source=${workdir},target=/app" \
+            -w /app \
             0x40-cloud-ci/management:ci --version)"
           echo "$ver_out"
-          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.9.0"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.10.0"
 
           # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
           docker run --rm \
@@ -420,7 +437,7 @@ jobs:
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
             -e OX40_WORKDIR="${workdir}" \
-            -v "${workdir}:${workdir}" \
+            --mount "type=bind,source=${workdir},target=${workdir}" \
             -w "${workdir}" \
             0x40-cloud-ci/management:ci --test-env-write "${workdir}/.env"
 
@@ -440,7 +457,7 @@ jobs:
             -e HOST_UID=1000 \
             -e HOST_GID=1000 \
             -e OX40_WORKDIR="${workdir}" \
-            -v "${workdir}:${workdir}" \
+            --mount "type=bind,source=${workdir},target=${workdir}" \
             -w "${workdir}" \
             0x40-cloud-ci/management:ci --test-env-write "${workdir}/.env"
 
@@ -468,7 +485,7 @@ jobs:
             --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e OX40_WORKDIR="${workdir}" \
-            -v "${workdir}:${workdir}" \
+            --mount "type=bind,source=${workdir},target=${workdir}" \
             -w "${workdir}" \
             0x40-cloud-ci/management:ci \
             compose -p 0x40-cloud --project-directory "${workdir}" config -q
@@ -482,7 +499,7 @@ jobs:
             --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
             -e OX40_WORKDIR="${workdir}" \
-            -v "${workdir}:${workdir}" \
+            --mount "type=bind,source=${workdir},target=${workdir}" \
             -w "${workdir}" \
             0x40-cloud-ci/management:ci \
             compose -p 0x40-cloud --project-directory "${workdir}" config)"
@@ -490,7 +507,7 @@ jobs:
           printf '%s\n' "$resolved_cfg" | grep -Fq "source: ${workdir}/backend/storage"
           ! printf '%s\n' "$resolved_cfg" | grep -Fq "/app/workdir"
 
-      - name: Hardened HTTP + .mjs cache smoke test (frontend)
+      - name: Hardened HTTP, CSP & .mjs cache smoke test (frontend)
         if: matrix.component == 'frontend'
         run: |
           set -euo pipefail
@@ -536,15 +553,20 @@ jobs:
             exit 1
           fi
 
-          root_hdrs="$(curl -fsSI http://127.0.0.1:18082/)"
+          root_hdrs="$(curl -fsS -D - -o /dev/null http://127.0.0.1:18082/ | tr -d '\r')"
           echo "$root_hdrs"
           printf '%s\n' "$root_hdrs" | head -n1 | grep -Eq ' 200 '
+          csp_count="$(printf '%s\n' "$root_hdrs" | grep -iEc '^content-security-policy:')"
+          [ "$csp_count" -eq 1 ]
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "'wasm-unsafe-eval'"
+          printf '%s\n' "$root_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
 
           mjs_file="$(docker exec "$cname" sh -c 'ls /usr/share/nginx/html/assets/pdf.worker.min-*.mjs | head -n1')"
           test -n "$mjs_file"
           mjs_url="/assets/$(basename "$mjs_file")"
           echo "Testing immutable cache headers for ${mjs_url}..."
-          mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082${mjs_url}")"
+          mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082${mjs_url}" | tr -d '\r')"
           echo "$mjs_hdrs"
           printf '%s\n' "$mjs_hdrs" | head -n1 | grep -Eq ' 200 '
           cc_lines="$(printf '%s\n' "$mjs_hdrs" | grep -i '^cache-control:')"
@@ -616,7 +638,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18081/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.9.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
           echo "$readyz_json"
@@ -634,3 +656,114 @@ jobs:
             [ "$(stat -c "%u:%g" /app/storage)" = "1000:1000" ]
             [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
           '
+
+  compose-stack-smoke:
+    name: Full Production Compose Stack E2E Smoke
+    needs: [containers]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Load freshly built backend image for Compose stack (from warm cache)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          load: true
+          tags: ghcr.io/dreamer0iq/0x40-cloud/backend:ci-stack
+          cache-from: type=gha,scope=ci-backend
+
+      - name: Load freshly built frontend image for Compose stack (from warm cache)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./frontend/vite-project/Dockerfile
+          load: true
+          tags: ghcr.io/dreamer0iq/0x40-cloud/frontend:ci-stack
+          cache-from: type=gha,scope=ci-frontend
+
+      - name: Boot full production docker-compose.yml stack & verify E2E routing, Redis noeviction, CSP & /metrics 403
+        run: |
+          set -euo pipefail
+          export IMAGE_TAG="ci-stack"
+          export DOMAIN=":80"
+          export HTTP_PORT="18080"
+          export HTTPS_PORT="18443"
+          export PUID="1000"
+          export PGID="1000"
+          export DB_PASSWORD="ci_stack_db_password_0123456789"
+          export REDIS_PASSWORD="ci_stack_redis_password_0123456789"
+          export JWT_SECRET="ci_stack_jwt_secret_high_entropy_0123456789abcdef"
+          export ENCRYPTION_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          export ALLOWED_ORIGINS="http://127.0.0.1:18080,http://localhost:18080"
+
+          mkdir -p ./backend/storage
+          chmod 700 ./backend/storage
+
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker compose ps -a || true
+              docker compose logs --tail=120 || true
+            fi
+            docker compose down -v --remove-orphans >/dev/null 2>&1 || true
+            docker run --rm --entrypoint chown -v "${PWD}/backend/storage:/app/storage" \
+              ghcr.io/dreamer0iq/0x40-cloud/backend:ci-stack -R "$(id -u):$(id -g)" /app/storage >/dev/null 2>&1 || true
+            rm -rf ./backend/storage
+          }
+          trap cleanup EXIT
+
+          docker compose up -d --wait --wait-timeout 120
+
+          # 1. Verify Redis 7 enforces maxmemory-policy=noeviction and default maxmemory=256mb (268435456 bytes).
+          redis_policy="$(docker compose exec -T redis redis-cli --no-auth-warning CONFIG GET maxmemory-policy | tail -n1 | tr -d '\r')"
+          redis_maxmem="$(docker compose exec -T redis redis-cli --no-auth-warning CONFIG GET maxmemory | tail -n1 | tr -d '\r')"
+          echo "Redis maxmemory-policy=${redis_policy} maxmemory=${redis_maxmem}"
+          [ "$redis_policy" = "noeviction" ]
+          [ "$redis_maxmem" = "268435456" ]
+
+          # 2. Verify backend /readyz Docker healthcheck reports healthy.
+          backend_health="$(docker inspect --format '{{.State.Health.Status}}' 0x40-backend)"
+          echo "0x40-backend Docker health=${backend_health}"
+          [ "$backend_health" = "healthy" ]
+
+          # 3. Verify 0x40-edge / 0x40-internal network isolation.
+          pg_nets="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 0x40-postgres)"
+          redis_nets="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 0x40-redis)"
+          fe_nets="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 0x40-frontend)"
+          caddy_nets="$(docker inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' 0x40-caddy)"
+          ! printf '%s' "$pg_nets" | grep -Fq "0x40-edge"
+          ! printf '%s' "$redis_nets" | grep -Fq "0x40-edge"
+          ! printf '%s' "$fe_nets" | grep -Fq "0x40-internal"
+          ! printf '%s' "$caddy_nets" | grep -Fq "0x40-internal"
+
+          # 4. Verify Caddy -> /health returns 2.10.0.
+          health_json="$(curl -fsS http://127.0.0.1:18080/health)"
+          echo "Caddy /health: ${health_json}"
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
+
+          # 5. Verify Caddy -> /readyz returns ready (Postgres + Redis + local storage).
+          readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
+          echo "Caddy /readyz: ${readyz_json}"
+          printf '%s' "$readyz_json" | jq -e '.status == "ready"' >/dev/null
+
+          # 6. Verify Caddy -> SPA GET / returns 200 with SINGLE non-duplicated CSP header and nosniff.
+          spa_hdrs="$(curl -fsS -D - -o /dev/null http://127.0.0.1:18080/ | tr -d '\r')"
+          echo "$spa_hdrs"
+          printf '%s\n' "$spa_hdrs" | head -n1 | grep -Eq ' 200 '
+          csp_count="$(printf '%s\n' "$spa_hdrs" | grep -iEc '^content-security-policy:')"
+          echo "Caddy SPA CSP header count=${csp_count}"
+          [ "$csp_count" -eq 1 ]
+          printf '%s\n' "$spa_hdrs" | grep -iE '^content-security-policy:' | grep -Fq "default-src 'self'"
+          printf '%s\n' "$spa_hdrs" | grep -iE '^x-content-type-options:[[:space:]]*nosniff$'
+
+          # 7. Verify /metrics returns 403 externally through Caddy.
+          metrics_code="$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/metrics)"
+          echo "Caddy external /metrics HTTP status=${metrics_code}"
+          [ "$metrics_code" = "403" ]

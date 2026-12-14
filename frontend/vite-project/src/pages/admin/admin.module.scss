@@ -1202,6 +1202,18 @@
     white-space: nowrap;
 }
 
+.commandHint {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-tertiary);
+
+    code {
+        font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+        color: var(--text-secondary);
+    }
+}
+
 /* Storage janitor report */
 .reportSection {
     display: flex;

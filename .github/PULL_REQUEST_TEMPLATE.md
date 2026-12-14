@@ -23,10 +23,10 @@ Closes #
 
 ## Testing & Verification Checklist (Matches `.github/workflows/ci.yml`)
 
-- [ ] **Backend (`backend/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, builds (`./cmd/server`, `-tags embedspa`, `./cmd/migrate`), and byte-for-byte `cmp -s` verification of both `0x40-crypto.wasm` and `wasm_exec.js`
+- [ ] **Backend (`backend/`)**: `go vet ./...`, `go test -race ./...`, both fuzz targets (`FuzzDecryptStreamHeader` and `FuzzDecryptZstdBounded`, `-fuzztime=2s` in `./internal/crypto`), `govulncheck@v1.11.0 ./...`, builds (`./cmd/server`, `-tags embedspa`, `./cmd/migrate`), and byte-for-byte `cmp -s` verification of both `0x40-crypto.wasm` and `wasm_exec.js`
 - [ ] **CLI (`cli/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, `go build .`
 - [ ] **Management TUI (`management/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, `go build ./...`
 - [ ] **Frontend (`frontend/vite-project/`)**: `npm audit --audit-level=moderate`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, `npm run build`
-- [ ] **Scripts & Compose**: `bash -n install.sh`, `sh -n backend/entrypoint.sh`, `sh -n backend/entrypoint-aio.sh`, `shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh`, and `docker compose config -q` across production, dev, and AIO Compose files
-- [ ] **CI Gates**: Verified live PostgreSQL 16 + live Redis 7 (`TEST_REDIS_ADDR`) integration tests, 2s fuzz smoke check, Phase-1 `root` → `su-exec` privilege-drop smoke tests (`aio` & `backend`), frontend HTTP + `.mjs` immutable cache smoke test, management DooD Compose verification, and Trivy image CVE scans pass on the PR
+- [ ] **Scripts & Compose**: `bash -n install.sh`, `sh -n backend/entrypoint.sh`, `sh -n backend/entrypoint-aio.sh`, `shellcheck -S warning` (including extracted `/usr/local/bin/0x40-cloud` wrapper in CI), and `docker compose config -q` across production, dev, and AIO Compose files
+- [ ] **CI Gates**: Verified live PostgreSQL 16 + live Redis 7 integration tests (`TestPostgresIntegration`, `TestPostgresServiceIntegration`, `TestRedisIntegration` including Burn-After-Read Redis leases), Phase-1 `root` → `su-exec` smoke tests (`aio` & `backend`), frontend HTTP + CSP/security-header + `.mjs` immutable cache smoke test, management DooD Compose check, full production `docker-compose.yml` stack E2E smoke test, and Trivy CVE scans pass on the PR
 - [ ] Documentation / `.env.example` / `CHANGELOG.md` updated where applicable

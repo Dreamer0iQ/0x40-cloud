@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useCallback, useState, useRef } from 'react';
 import styles from './dashboard.module.scss';
 import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Recommendations from '../../elements/recommendations/recommendations';
@@ -13,9 +13,9 @@ export default function Dashboard() {
     const dragCounterRef = useRef(0);
     const manageFilesRef = useRef<ManageFilesHandle | null>(null);
 
-    const handleFileUploaded = () => {
+    const handleFileUploaded = useCallback(() => {
         setRefreshTrigger(prev => prev + 1);
-    };
+    }, []);
 
     useClipboardUpload({
         currentPath: '/',

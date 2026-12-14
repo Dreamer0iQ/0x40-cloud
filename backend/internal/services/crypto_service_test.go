@@ -822,7 +822,7 @@ func TestCryptoService_HonestTLSPQCGroupLabel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCryptoStatus: %v", err)
 	}
-	if status.TLSPQCGroup != "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)" {
+	if status.TLSPQCGroup != "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)" {
 		t.Fatalf("expected honest reverse-proxy TLS PQC label, got %q", status.TLSPQCGroup)
 	}
 }
@@ -1038,8 +1038,8 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	if err := json.Unmarshal(rawManifest, &parsed); err != nil {
 		t.Fatalf("Unmarshal(RescueManifest): %v", err)
 	}
-	if parsed.InstanceVersion != "2.9.0" {
-		t.Fatalf("manifest InstanceVersion = %q, want 2.9.0", parsed.InstanceVersion)
+	if parsed.InstanceVersion != "2.10.0" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.10.0", parsed.InstanceVersion)
 	}
 	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
 		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)
@@ -1055,7 +1055,8 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 		t.Fatalf("Replica B ringB.Active() after periodic refresh = %d (len=%d), want 3", activeID, len(key))
 	}
 
-	// 5. Distributed Redis lease on SyncManifest prevents concurrent peer overwrites and releases cleanly.
+	// 5. Distributed Redis lease on SyncManifest prevents concurrent peer overwrites, releases cleanly,
+	// and fails closed with ErrManifestSyncUnavailable on Redis outage instead of falling back to local memory.
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -1081,6 +1082,13 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	if mr.Exists(manifestSyncLeaseKey) {
 		t.Fatalf("expected SyncManifest to release Redis lease key %s on completion", manifestSyncLeaseKey)
 	}
+
+	// Redis outage MUST fail closed with ErrManifestSyncUnavailable (never fall back to local memory!).
+	mr.Close()
+	if _, err := replicaB.SyncManifest(ctx); !errors.Is(err, ErrManifestSyncUnavailable) {
+		t.Fatalf("SyncManifest during Redis outage: got %v, want ErrManifestSyncUnavailable", err)
+	}
 }
+
 
 

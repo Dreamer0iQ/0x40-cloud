@@ -76,8 +76,8 @@ jobs:
           load: true
           build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-amd64
-          cache-from: type=gha,scope=edge-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}
+          cache-from: type=gha,scope=edge-${{ matrix.component }}-amd64
+          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}-amd64
 
       - name: Trivy CVE scan (${{ matrix.component }} linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -100,8 +100,8 @@ jobs:
           load: true
           build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-arm64
-          cache-from: type=gha,scope=edge-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}
+          cache-from: type=gha,scope=edge-${{ matrix.component }}-arm64
+          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}-arm64
 
       - name: Trivy CVE scan (${{ matrix.component }} linux/arm64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -130,8 +130,9 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:edge
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:sha-${{ env.SHORT_SHA }}
-          cache-from: type=gha,scope=edge-${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}
+          cache-from: |
+            type=gha,scope=edge-${{ matrix.component }}-amd64
+            type=gha,scope=edge-${{ matrix.component }}-arm64
           labels: |
             org.opencontainers.image.source=${{ github.event.repository.html_url }}
             org.opencontainers.image.description=${{ matrix.description }}

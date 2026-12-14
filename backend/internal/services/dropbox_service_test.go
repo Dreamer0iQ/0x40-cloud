@@ -1520,35 +1520,86 @@ func TestDropBox_HKDFv2AndLegacyJWTv1ReceiptFallback(t *testing.T) {
 		t.Fatalf("UploadToDropBox(legacy): %v", err)
 	}
 
-	// v2.9.0 deployment: SetReceiptMasterKey uses crypto.DeriveDropBoxReceiptKey (dropbox-receipt-v2)
-	// for signing, while keeping legacy JWT_SECRET-derived dropbox-receipt-v1 appended as a fallback candidate.
-	v29Svc := NewDropBoxService(store, uploader, nil, jwtSecret)
-	v29Svc.SetReceiptMasterKey(masterKey)
+	// v2.10.0 deployment: SetReceiptMasterKey uses crypto.DeriveDropBoxReceiptKey (dropbox-receipt-v2)
+	// for signing and disables legacy JWT_SECRET-derived dropbox-receipt-v1 verification by default
+	// until explicitly opted in via SetAllowLegacyV1ReceiptVerify(true).
+	v210Svc := NewDropBoxService(store, uploader, nil, jwtSecret)
+	v210Svc.SetReceiptMasterKey(masterKey)
 
-	if !v29Svc.VerifyUploadReceipt(box.Token, legacyReceipt) {
-		t.Fatalf("expected pre-v2.8 dropbox-receipt-v1 receipt to continue verifying under v2.9.0")
+	if v210Svc.VerifyUploadReceipt(box.Token, legacyReceipt) {
+		t.Fatalf("expected pre-v2.8 dropbox-receipt-v1 receipt to be rejected by default once SetReceiptMasterKey is active")
+	}
+
+	v210Svc.SetAllowLegacyV1ReceiptVerify(true)
+	if !v210Svc.VerifyUploadReceipt(box.Token, legacyReceipt) {
+		t.Fatalf("expected pre-v2.8 dropbox-receipt-v1 receipt to verify when SetAllowLegacyV1ReceiptVerify(true) is enabled")
+	}
+
+	v210Svc.SetAllowLegacyV1ReceiptVerify(false)
+	if v210Svc.VerifyUploadReceipt(box.Token, legacyReceipt) {
+		t.Fatalf("expected legacy v1 receipt to be rejected again after SetAllowLegacyV1ReceiptVerify(false)")
 	}
 
 	// Newly issued receipts MUST be signed with HKDF dropbox-receipt-v2 derived from ENCRYPTION_KEY.
-	v2Receipt, err := v29Svc.UploadToDropBox(ctx, box.Token, false, makeMultipartFileHeader(t, "modern.pdf", []byte("modern-v2-receipt")), "ModernSender")
+	v2Receipt, err := v210Svc.UploadToDropBox(ctx, box.Token, false, makeMultipartFileHeader(t, "modern.pdf", []byte("modern-v2-receipt")), "ModernSender")
 	if err != nil {
-		t.Fatalf("UploadToDropBox(v29): %v", err)
+		t.Fatalf("UploadToDropBox(v210): %v", err)
 	}
-	if !v29Svc.VerifyUploadReceipt(box.Token, v2Receipt) {
+	if !v210Svc.VerifyUploadReceipt(box.Token, v2Receipt) {
 		t.Fatalf("expected newly issued v2 receipt to verify on issuing service")
 	}
 	if legacySvc.VerifyUploadReceipt(box.Token, v2Receipt) {
 		t.Fatalf("expected newly issued v2 receipt to be distinct from legacy v1 signature")
 	}
 
-	// New v2 receipt survives JWT_SECRET rotation, while legacy v1 receipt requires matching JWT_SECRET.
+	// New v2 receipt survives JWT_SECRET rotation, while legacy v1 receipt requires matching JWT_SECRET even with opt-in.
 	rotatedJWTSvc := NewDropBoxService(store, uploader, nil, "rotated-jwt-secret-different")
 	rotatedJWTSvc.SetReceiptMasterKey(masterKey)
+	rotatedJWTSvc.SetAllowLegacyV1ReceiptVerify(true)
 	if !rotatedJWTSvc.VerifyUploadReceipt(box.Token, v2Receipt) {
 		t.Fatalf("expected v2 receipt to survive JWT_SECRET rotation")
 	}
 	if rotatedJWTSvc.VerifyUploadReceipt(box.Token, legacyReceipt) {
 		t.Fatalf("expected legacy v1 receipt signed with old JWT_SECRET to fail after JWT_SECRET rotation")
 	}
+
+	// Canonical JSON framing prevents '|' delimiter injection from shifting HMAC field boundaries.
+	now := time.Now().UTC().Truncate(time.Second)
+	id := uuid.New()
+	r1 := &DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:           id,
+			ReceiptID:    "rcpt_a|b",
+			OriginalName: "c.txt",
+			Size:         100,
+			ReceivedAt:   now,
+			SHA256:       "deadbeef",
+		},
+		SHA256Source: "server_verified",
+	}
+	r2 := &DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:           id,
+			ReceiptID:    "rcpt_a",
+			OriginalName: "c.txt",
+			Size:         100,
+			ReceivedAt:   now,
+			SHA256:       "deadbeef",
+		},
+		SHA256Source: "server_verified",
+	}
+	if dropBoxReceiptPayload("tok", r1) == dropBoxReceiptPayload("b|tok", r2) {
+		t.Fatalf("canonical JSON receipt payload collided across '|' field boundary shift")
+	}
+	r3 := *r2
+	r3.OriginalName = "file|100"
+	r3.SHA256 = "abc|def"
+	r4 := *r2
+	r4.OriginalName = "file"
+	r4.SHA256 = "100|abc|def"
+	if v210Svc.signUploadReceipt("tok", &r3) == v210Svc.signUploadReceipt("tok", &r4) {
+		t.Fatalf("canonical JSON receipt HMAC collided across '|' in OriginalName/SHA256")
+	}
 }
+
 

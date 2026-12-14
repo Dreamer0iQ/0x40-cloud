@@ -143,6 +143,8 @@ is_valid_encryption_key() {
 	k="$1"
 	case "$k" in
 		'0000000000000000000000000000000000000000000000000000000000000000'|\
+		'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='|\
+		'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'|\
 		'12345678901234567890123456789012'|\
 		'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6')
 			return 1
@@ -181,8 +183,9 @@ read_secret_kv() {
 			return 0
 		fi
 	else
-		# Strict allowlist matching hex/base64/URL-safe secret characters only.
-		if ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9+/=_-]{32,512}$'; then
+		# Strict allowlist matching hex/base64/URL-safe secret characters only
+		# (length bounds checked in POSIX sh to stay within musl RE_DUP_MAX=255).
+		if [ "${#val}" -lt 32 ] || [ "${#val}" -gt 512 ] || ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9+/=_-]+$'; then
 			echo "Warning: ignoring malformed ${key} entry in ${file}" >&2
 			return 0
 		fi

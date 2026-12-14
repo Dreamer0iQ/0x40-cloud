@@ -1134,3 +1134,79 @@
     min-width: 0;
 }
 
+.passkeyStepUpForm {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.snippetHint {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-tertiary);
+
+    code {
+        font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+        color: var(--text-secondary);
+    }
+}
+
+.modalOverlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1200;
+    background: rgba(0, 0, 0, 0.62);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.modalDialog {
+    width: 100%;
+    max-width: 440px;
+    border-radius: 10px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-secondary);
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+}
+
+.modalHeader {
+    padding: 18px 20px 14px;
+    border-bottom: 1px solid var(--border-primary);
+
+    h3 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+
+    p {
+        margin: 6px 0 0;
+        font-size: 13px;
+        line-height: 1.5;
+        color: var(--text-secondary);
+    }
+}
+
+.modalBody {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.modalFooter {
+    padding: 12px 20px;
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border-primary);
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+

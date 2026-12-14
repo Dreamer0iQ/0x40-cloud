@@ -317,3 +317,182 @@ func TestSecurityHardening_ChangePasswordLockoutAndUnifiedDisable2FAScope(t *tes
 	}
 }
 
+func TestSecurityHardening_StepUpUnifiedLockoutAndPerAccountLoginBackoff(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:sec_hardening_v210_stepup_login?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "sec-hardening-jwt-secret-v210-stepup",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0xC6),
+		},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+
+	pwHash, err := appcrypto.HashPassword("StepUpSecret!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "stepup_alice",
+		Email:    "stepup_alice@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// 1. VerifyStepUpContext without 2FA: empty/oversized/wrong password rejected, valid succeeds.
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "", ""); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("empty password: expected ErrInvalidPassword, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, string(make([]byte, appcrypto.MaxPasswordBytes+1)), ""); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("oversized password: expected ErrPasswordTooLong, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", ""); err != nil {
+		t.Fatalf("valid password (2FA off): %v", err)
+	}
+
+	// 2. Enable 2FA -> VerifyStepUpContext requires live TOTP or single-use backup code.
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	initCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, initCode)
+	if err != nil || len(backupCodes) < 2 {
+		t.Fatalf("VerifyAndEnable2FA: err=%v codes=%d", err, len(backupCodes))
+	}
+
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", ""); !errors.Is(err, Err2FARequired) {
+		t.Fatalf("missing 2FA code: expected Err2FARequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", "000000"); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("wrong 2FA code: expected ErrInvalid2FACode, got %v", err)
+	}
+	// Valid single-use backup code succeeds, resets counter, and cannot be replayed.
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", backupCodes[0]); err != nil {
+		t.Fatalf("valid backup code: %v", err)
+	}
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", backupCodes[0]); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("replayed backup code: expected ErrInvalid2FACode, got %v", err)
+	}
+	// Reset counter with backupCodes[1].
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", backupCodes[1]); err != nil {
+		t.Fatalf("second backup code: %v", err)
+	}
+
+	// 3. P2-1 Unified twoFAUserScope(userID): wrong CurrentPassword in ChangePassword + wrong attempts
+	// in Disable2FA + VerifyStepUpContext ALL share ONE 5-attempt/15m lockout bucket!
+	_, tok, err := authSvc.IssueSessionForUser(user, "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser: %v", err)
+	}
+	claims, _ := authSvc.ValidateSessionToken(ctx, tok)
+
+	// 2 wrong current passwords in ChangePassword...
+	for i := 0; i < 2; i++ {
+		if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+			CurrentPassword: "WrongPW!",
+			NewPassword:     "NextSecret!2026",
+		}, ChangePasswordOptions{}); !errors.Is(err, ErrInvalidPassword) {
+			t.Fatalf("ChangePassword wrong pw #%d: expected ErrInvalidPassword, got %v", i+1, err)
+		}
+	}
+	// ...plus 2 wrong passwords in Disable2FA...
+	for i := 0; i < 2; i++ {
+		if err := authSvc.Disable2FAWithContext(ctx, user.ID, "WrongPW!", "000000"); !errors.Is(err, ErrInvalidPassword) {
+			t.Fatalf("Disable2FA wrong pw #%d: expected ErrInvalidPassword, got %v", i+1, err)
+		}
+	}
+	// ...plus 1 wrong password in VerifyStepUpContext = 5 combined failures -> LOCKED OUT!
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "WrongPW!", ""); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("5th combined failure across ChangePassword+Disable2FA+VerifyStepUp: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpContext(ctx, user.ID, "StepUpSecret!2026", backupCodes[2]); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("valid credentials during unified lockout: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+
+	// 4. P1-3 Per-account progressive login backoff (10 failures / 15m -> ErrTooManyLoginAttempts before Argon2id).
+	otherUser := &models.User{
+		Username: "login_backoff_bob",
+		Email:    "Login_Backoff_Bob@Example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(otherUser); err != nil {
+		t.Fatalf("create otherUser: %v", err)
+	}
+	// Normalize stored email as Register does.
+	otherUser.Email = "login_backoff_bob@example.com"
+	if err := userRepo.Update(otherUser); err != nil {
+		t.Fatalf("update otherUser: %v", err)
+	}
+
+	// 5 failures followed by a valid login resets the per-account counter!
+	for i := 0; i < 5; i++ {
+		if _, err := authSvc.Login(ctx, &models.LoginRequest{
+			Email:    "LOGIN_BACKOFF_BOB@EXAMPLE.COM",
+			Password: "WrongPassword!",
+		}, "UA", "198.51.100.1"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("pre-reset login attempt %d: expected ErrInvalidCredentials, got %v", i+1, err)
+		}
+	}
+	if _, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "login_backoff_bob@example.com",
+		Password: "StepUpSecret!2026",
+	}, "UA", "198.51.100.2"); err != nil {
+		t.Fatalf("valid login before 10 failures should succeed and reset counter: %v", err)
+	}
+
+	// Now 9 wrong passwords across rotating IPs return ErrInvalidCredentials; 10th returns ErrTooManyLoginAttempts!
+	for i := 0; i < loginMaxFailedAttempts-1; i++ {
+		if _, err := authSvc.Login(ctx, &models.LoginRequest{
+			Email:    "login_backoff_bob@example.com",
+			Password: "BruteForceGuess!",
+		}, "UA", "2001:db8:abcd:1234::"+string(rune('1'+i))); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("brute attempt %d: expected ErrInvalidCredentials, got %v", i+1, err)
+		}
+	}
+	if _, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "login_backoff_bob@example.com",
+		Password: "BruteForceGuess!",
+	}, "UA", "2001:db8:abcd:1234::ff"); !errors.Is(err, ErrTooManyLoginAttempts) {
+		t.Fatalf("10th failed login: expected ErrTooManyLoginAttempts, got %v", err)
+	}
+
+	// 11th attempt with the VALID password is STILL blocked with ErrTooManyLoginAttempts (fast-fails before Argon2id!).
+	if _, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "login_backoff_bob@example.com",
+		Password: "StepUpSecret!2026",
+	}, "UA", "198.51.100.99"); !errors.Is(err, ErrTooManyLoginAttempts) {
+		t.Fatalf("valid password during active login backoff: expected ErrTooManyLoginAttempts, got %v", err)
+	}
+
+	// Different email account is completely unaffected.
+	if resp, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    user.Email,
+		Password: "StepUpSecret!2026",
+	}, "UA", "198.51.100.99"); err != nil || !resp.Requires2FA {
+		t.Fatalf("unrelated account login affected by bob backoff: resp=%+v err=%v", resp, err)
+	}
+}
+
+

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -33,6 +34,9 @@ var (
 	// ErrJanitorAlreadyRunning is returned when another replica already holds the
 	// distributed Redis lease for a live JanitorService.Run cycle.
 	ErrJanitorAlreadyRunning = errors.New("janitor: another run is already in progress")
+	// ErrJanitorLeaseLost is returned when the distributed Redis lease held by a live
+	// JanitorService.Run cycle is lost or fails renewal past its TTL.
+	ErrJanitorLeaseLost = errors.New("janitor: distributed lease lost")
 
 	janitorLeaseReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -69,6 +73,10 @@ type JanitorSessionStore interface {
 // JanitorTokenStore defines expired API token cleanup operations required by JanitorService.
 type JanitorTokenStore interface {
 	DeleteExpired() (int64, error)
+}
+
+type contextAwareExpiredCleaner interface {
+	DeleteExpiredContext(ctx context.Context) (int64, error)
 }
 
 // JanitorShareStore defines expired/exhausted share cleanup operations required by JanitorService (SEC-39).
@@ -112,6 +120,8 @@ var (
 	_ JanitorVersionStore           = (*repositories.FileVersionRepository)(nil)
 	_ JanitorSessionStore           = (*repositories.SessionRepository)(nil)
 	_ JanitorTokenStore             = (*repositories.APITokenRepository)(nil)
+	_ contextAwareExpiredCleaner    = (*repositories.SessionRepository)(nil)
+	_ contextAwareExpiredCleaner    = (*repositories.APITokenRepository)(nil)
 	_ JanitorShareStore             = (*repositories.SharedFileRepository)(nil)
 	_ contextAwareShareStore        = (*repositories.SharedFileRepository)(nil)
 	_ sizedZKShareCleaner           = (*repositories.SharedFileRepository)(nil)
@@ -462,7 +472,8 @@ func (s *JanitorService) flushOrphanBatch(
 //  1b. Expired / download-exhausted shares & ZK ciphertext cleanup (SEC-39)
 //  2. Orphaned storage object GC across users/ and thumbs/ (chunked DB lookup, preserving _0x40/ and grace period)
 //  3. Expired session & API token DB cleanup
-//  4. Stale abandoned chunked/WebDAV upload staging cleanup
+//  4. Stale abandoned local chunked/WebDAV upload staging cleanup
+//  5. Stale abandoned shared-storage chunk objects under _0x40/upload-chunks/ cleanup
 func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -471,10 +482,25 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	var (
+		leaseLost     atomic.Bool
+		stopHBOnce    sync.Once
+		stopHeartbeat = func() {}
+	)
+	checkLeaseErr := func(err error) error {
+		if leaseLost.Load() {
+			return ErrJanitorLeaseLost
+		}
+		return err
+	}
+
 	if s.redisClient != nil && !dryRun {
 		leaseToken := uuid.NewString()
 		leaseTTL := s.effectiveLeaseTTL()
-		acquired, err := s.redisClient.SetNX(ctx, janitorLeaseKey, leaseToken, leaseTTL).Result()
+		acquired, err := s.redisClient.SetNX(runCtx, janitorLeaseKey, leaseToken, leaseTTL).Result()
 		if err != nil {
 			return nil, fmt.Errorf("janitor: acquire distributed lease: %w", err)
 		}
@@ -498,23 +524,46 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			defer close(hbDone)
 			ticker := time.NewTicker(hbInterval)
 			defer ticker.Stop()
+			lastRenewed := time.Now()
 			for {
 				select {
 				case <-hbCtx.Done():
 					return
 				case <-ticker.C:
 					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
-					_, renewErr := janitorLeaseRenewScript.Run(rCtx, rc, []string{janitorLeaseKey}, leaseToken, ttlMsArg).Result()
+					renewed, renewErr := janitorLeaseRenewScript.Run(rCtx, rc, []string{janitorLeaseKey}, leaseToken, ttlMsArg).Int64()
 					rCancel()
-					if renewErr != nil && hbCtx.Err() == nil {
+					if hbCtx.Err() != nil {
+						return
+					}
+					if renewErr == nil {
+						if renewed == 0 {
+							log.Printf("Warning: janitor distributed lease lost; cancelling active run")
+							leaseLost.Store(true)
+							runCancel()
+							return
+						}
+						lastRenewed = time.Now()
+					} else {
 						log.Printf("Warning: failed to renew janitor distributed lease: %v", renewErr)
+						if time.Since(lastRenewed) >= leaseTTL {
+							log.Printf("Warning: janitor distributed lease renewal deadline exceeded; cancelling active run")
+							leaseLost.Store(true)
+							runCancel()
+							return
+						}
 					}
 				}
 			}
 		}()
+		stopHeartbeat = func() {
+			stopHBOnce.Do(func() {
+				hbCancel()
+				<-hbDone
+			})
+		}
 		defer func() {
-			hbCancel()
-			<-hbDone
+			stopHeartbeat()
 			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_, _ = janitorLeaseReleaseScript.Run(relCtx, rc, []string{janitorLeaseKey}, leaseToken).Result()
 			relCancel()
@@ -529,16 +578,16 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	}
 
 	fileStore := s.fileStore
-	if cr, ok := fileStore.(contextAwareFileRepo); ok && ctx != nil {
-		fileStore = cr.WithContext(ctx)
+	if cr, ok := fileStore.(contextAwareFileRepo); ok {
+		fileStore = cr.WithContext(runCtx)
 	}
 	versionStore := s.versionStore
-	if cr, ok := versionStore.(contextAwareVersionRepo); ok && ctx != nil {
-		versionStore = cr.WithContext(ctx)
+	if cr, ok := versionStore.(contextAwareVersionRepo); ok {
+		versionStore = cr.WithContext(runCtx)
 	}
 	shareStore := s.shareStore
-	if cr, ok := shareStore.(contextAwareShareStore); ok && ctx != nil {
-		shareStore = cr.WithContext(ctx)
+	if cr, ok := shareStore.(contextAwareShareStore); ok {
+		shareStore = cr.WithContext(runCtx)
 	}
 
 	batchSize := s.effectiveBatchSize()
@@ -556,18 +605,18 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 				afterID        *uuid.UUID
 			)
 			for {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if err := runCtx.Err(); err != nil {
+					return nil, checkLeaseErr(err)
 				}
-				batch, err := batchedFinder.FindTrashedOlderThanBatch(ctx, cutoff, afterDeletedAt, afterID, batchSize)
+				batch, err := batchedFinder.FindTrashedOlderThanBatch(runCtx, cutoff, afterDeletedAt, afterID, batchSize)
 				if err != nil {
-					return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
+					return nil, checkLeaseErr(fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err))
 				}
 				if len(batch) == 0 {
 					break
 				}
-				if err := s.purgeTrashedBatch(ctx, fileStore, versionStore, batch, cutoff, dryRun, report); err != nil {
-					return nil, err
+				if err := s.purgeTrashedBatch(runCtx, fileStore, versionStore, batch, cutoff, dryRun, report); err != nil {
+					return nil, checkLeaseErr(err)
 				}
 				if len(batch) < batchSize {
 					break
@@ -584,15 +633,15 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		} else {
 			expiredFiles, err := fileStore.FindTrashedOlderThan(cutoff)
 			if err != nil {
-				return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err))
 			}
 			for start := 0; start < len(expiredFiles); start += batchSize {
 				end := start + batchSize
 				if end > len(expiredFiles) {
 					end = len(expiredFiles)
 				}
-				if err := s.purgeTrashedBatch(ctx, fileStore, versionStore, expiredFiles[start:end], cutoff, dryRun, report); err != nil {
-					return nil, err
+				if err := s.purgeTrashedBatch(runCtx, fileStore, versionStore, expiredFiles[start:end], cutoff, dryRun, report); err != nil {
+					return nil, checkLeaseErr(err)
 				}
 			}
 		}
@@ -600,10 +649,13 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 
 	// Step 1b: Expired & download-exhausted shares cleanup (including ZK ciphertext blobs) BEFORE Orphan GC (SEC-39).
 	if shareStore != nil {
+		if err := runCtx.Err(); err != nil {
+			return nil, checkLeaseErr(err)
+		}
 		if dryRun {
 			expiredShares, err := shareStore.FindExpiredOrExhaustedShares(now)
 			if err != nil {
-				return nil, fmt.Errorf("janitor: find expired shares: %w", err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: find expired shares: %w", err))
 			}
 			report.ExpiredSharesDeleted = int64(len(expiredShares))
 		} else {
@@ -614,7 +666,7 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			)
 			if sizedCleaner, ok := shareStore.(sizedZKShareCleaner); ok {
 				var blobs []repositories.DeletedZKBlob
-				deletedShares, blobs, err = sizedCleaner.DeleteExpiredOrExhaustedZKSharesWithSizes(ctx, now)
+				deletedShares, blobs, err = sizedCleaner.DeleteExpiredOrExhaustedZKSharesWithSizes(runCtx, now)
 				if err == nil && len(blobs) > 0 {
 					zkTargets = make([]purgeTarget, 0, len(blobs))
 					for _, b := range blobs {
@@ -635,13 +687,13 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 				}
 			}
 			if err != nil {
-				return nil, fmt.Errorf("janitor: delete expired shares: %w", err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: delete expired shares: %w", err))
 			}
 			report.ExpiredSharesDeleted = deletedShares
 			if s.storageBackend != nil && len(zkTargets) > 0 {
-				reclaimed, err := s.batchDeleteAndMeasure(ctx, zkTargets)
+				reclaimed, err := s.batchDeleteAndMeasure(runCtx, zkTargets)
 				if err != nil {
-					return nil, err
+					return nil, checkLeaseErr(err)
 				}
 				report.BytesReclaimed += reclaimed
 			}
@@ -653,11 +705,11 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		if chunkedFinder, ok := fileStore.(chunkedReferencedKeyFinder); ok {
 			candidateBatch := make([]storage.ObjectInfo, 0, batchSize)
 			for _, prefix := range []string{"users/", "thumbs/"} {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if err := runCtx.Err(); err != nil {
+					return nil, checkLeaseErr(err)
 				}
-				err := s.storageBackend.List(ctx, prefix, func(obj storage.ObjectInfo) error {
-					if err := ctx.Err(); err != nil {
+				err := s.storageBackend.List(runCtx, prefix, func(obj storage.ObjectInfo) error {
+					if err := runCtx.Err(); err != nil {
 						return err
 					}
 					if isReservedSystemKey(obj.Key) {
@@ -671,7 +723,7 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 					}
 					candidateBatch = append(candidateBatch, obj)
 					if len(candidateBatch) >= batchSize {
-						if flushErr := s.flushOrphanBatch(ctx, chunkedFinder, candidateBatch, dryRun, report); flushErr != nil {
+						if flushErr := s.flushOrphanBatch(runCtx, chunkedFinder, candidateBatch, dryRun, report); flushErr != nil {
 							return flushErr
 						}
 						candidateBatch = candidateBatch[:0]
@@ -679,27 +731,30 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 					return nil
 				})
 				if err != nil {
-					return nil, fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err)
+					return nil, checkLeaseErr(fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err))
 				}
 			}
 			if len(candidateBatch) > 0 {
-				if err := s.flushOrphanBatch(ctx, chunkedFinder, candidateBatch, dryRun, report); err != nil {
-					return nil, err
+				if err := s.flushOrphanBatch(runCtx, chunkedFinder, candidateBatch, dryRun, report); err != nil {
+					return nil, checkLeaseErr(err)
 				}
 			}
 		} else {
+			if err := runCtx.Err(); err != nil {
+				return nil, checkLeaseErr(err)
+			}
 			referenced, err := fileStore.ListAllReferencedKeys()
 			if err != nil {
-				return nil, fmt.Errorf("janitor: list referenced storage keys: %w", err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: list referenced storage keys: %w", err))
 			}
 
 			var candidates []storage.ObjectInfo
 			for _, prefix := range []string{"users/", "thumbs/"} {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if err := runCtx.Err(); err != nil {
+					return nil, checkLeaseErr(err)
 				}
-				err := s.storageBackend.List(ctx, prefix, func(obj storage.ObjectInfo) error {
-					if err := ctx.Err(); err != nil {
+				err := s.storageBackend.List(runCtx, prefix, func(obj storage.ObjectInfo) error {
+					if err := runCtx.Err(); err != nil {
 						return err
 					}
 					if isReservedSystemKey(obj.Key) {
@@ -718,7 +773,7 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 					return nil
 				})
 				if err != nil {
-					return nil, fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err)
+					return nil, checkLeaseErr(fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err))
 				}
 			}
 
@@ -726,8 +781,8 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			orphanKeys := make([]string, 0, len(candidates))
 			var totalOrphanBytes int64
 			for _, obj := range candidates {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if err := runCtx.Err(); err != nil {
+					return nil, checkLeaseErr(err)
 				}
 				if isReservedSystemKey(obj.Key) {
 					continue
@@ -741,12 +796,15 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 
 			report.OrphansFound += len(validCandidates)
 			if !dryRun && len(orphanKeys) > 0 {
-				deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
+				deletedCount, delErr := storage.DeleteBatch(runCtx, s.storageBackend, orphanKeys)
 				if delErr != nil {
+					if runCtx.Err() != nil {
+						return nil, checkLeaseErr(runCtx.Err())
+					}
 					log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
 					report.OrphansDeleted += deletedCount
 					for _, obj := range validCandidates {
-						if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
+						if _, statErr := s.storageBackend.Stat(runCtx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
 							if obj.Size > 0 {
 								report.BytesReclaimed += obj.Size
 							}
@@ -763,33 +821,74 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	// Step 3: Expired Sessions & API Tokens cleanup
 	if !dryRun {
 		if s.sessionStore != nil {
-			deleted, err := s.sessionStore.DeleteExpired()
+			if err := runCtx.Err(); err != nil {
+				return nil, checkLeaseErr(err)
+			}
+			var (
+				deleted int64
+				err     error
+			)
+			if cleaner, ok := s.sessionStore.(contextAwareExpiredCleaner); ok {
+				deleted, err = cleaner.DeleteExpiredContext(runCtx)
+			} else {
+				deleted, err = s.sessionStore.DeleteExpired()
+			}
 			if err != nil {
-				return nil, fmt.Errorf("janitor: delete expired sessions: %w", err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: delete expired sessions: %w", err))
 			}
 			report.ExpiredSessionsDeleted = deleted
 		}
 		if s.tokenStore != nil {
-			deleted, err := s.tokenStore.DeleteExpired()
+			if err := runCtx.Err(); err != nil {
+				return nil, checkLeaseErr(err)
+			}
+			var (
+				deleted int64
+				err     error
+			)
+			if cleaner, ok := s.tokenStore.(contextAwareExpiredCleaner); ok {
+				deleted, err = cleaner.DeleteExpiredContext(runCtx)
+			} else {
+				deleted, err = s.tokenStore.DeleteExpired()
+			}
 			if err != nil {
-				return nil, fmt.Errorf("janitor: delete expired API tokens: %w", err)
+				return nil, checkLeaseErr(fmt.Errorf("janitor: delete expired API tokens: %w", err))
 			}
 			report.ExpiredTokensDeleted = deleted
 		}
 	}
 
-	// Step 4: Sweep stale abandoned chunked upload session directories older than 24h (live runs only).
+	// Step 4: Sweep stale abandoned local chunked/WebDAV upload staging older than 24h (live runs only).
 	if !dryRun && s.tempUploadDir != "" {
-		sweptCount, sweptBytes, err := s.sweepStaleUploadDirs(ctx, now)
+		sweptCount, sweptBytes, err := s.sweepStaleUploadDirs(runCtx, now)
 		if err != nil {
-			return nil, err
+			return nil, checkLeaseErr(err)
 		}
 		if sweptCount > 0 {
-			report.StaleUploadsDeleted = sweptCount
+			report.StaleUploadsDeleted += sweptCount
 			report.BytesReclaimed += sweptBytes
 			log.Printf("Janitor: swept %d stale abandoned upload session directories (%d bytes) under %s",
 				sweptCount, sweptBytes, s.tempUploadDir)
 		}
+	}
+
+	// Step 5: Sweep stale abandoned shared-storage chunk objects under _0x40/upload-chunks/ (live runs only).
+	if !dryRun && s.storageBackend != nil {
+		sweptChunks, sweptChunkBytes, err := s.sweepStaleSharedChunks(runCtx, now)
+		if err != nil {
+			return nil, checkLeaseErr(err)
+		}
+		if sweptChunks > 0 {
+			report.StaleUploadsDeleted += sweptChunks
+			report.BytesReclaimed += sweptChunkBytes
+			log.Printf("Janitor: swept %d stale shared upload chunk objects (%d bytes) under %s/",
+				sweptChunks, sweptChunkBytes, uploadChunkStoragePrefix)
+		}
+	}
+
+	stopHeartbeat()
+	if leaseLost.Load() {
+		return nil, ErrJanitorLeaseLost
 	}
 
 	report.DurationMs = time.Since(startMono).Milliseconds()
@@ -812,6 +911,117 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	}
 
 	return report, nil
+}
+
+// sweepStaleSharedChunks lists _0x40/upload-chunks/ and deletes staged chunk objects older
+// than defaultStaleUploadAge (24h) whose uploadID no longer has a live Redis session or
+// active completion lock, preventing permanent object leaks on shared S3 storage.
+func (s *JanitorService) sweepStaleSharedChunks(ctx context.Context, now time.Time) (int, int64, error) {
+	if s.storageBackend == nil {
+		return 0, 0, nil
+	}
+	const sharedChunkPrefix = uploadChunkStoragePrefix + "/"
+
+	batchSize := s.effectiveBatchSize()
+	liveSessionCache := make(map[string]bool)
+	batch := make([]storage.ObjectInfo, 0, batchSize)
+
+	var (
+		sweptCount int
+		sweptBytes int64
+	)
+
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(batch))
+		var batchBytes int64
+		for _, obj := range batch {
+			keys = append(keys, obj.Key)
+			if obj.Size > 0 {
+				batchBytes += obj.Size
+			}
+		}
+		deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, keys)
+		if delErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("Warning: janitor batch delete of %d stale shared upload chunks reported errors: %v", len(keys), delErr)
+			sweptCount += deletedCount
+			for _, obj := range batch {
+				if obj.Size > 0 {
+					if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
+						sweptBytes += obj.Size
+					}
+				}
+			}
+		} else {
+			sweptCount += deletedCount
+			sweptBytes += batchBytes
+		}
+		batch = batch[:0]
+		return nil
+	}
+
+	err := s.storageBackend.List(ctx, sharedChunkPrefix, func(obj storage.ObjectInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Defense in depth: strictly restrict sweeping to _0x40/upload-chunks/<uploadID>/<chunkIdx>
+		// so _0x40/manifest.enc or other reserved system objects are never touched.
+		if !strings.HasPrefix(obj.Key, sharedChunkPrefix) {
+			return nil
+		}
+		rel := strings.TrimPrefix(obj.Key, sharedChunkPrefix)
+		uploadID, chunkPart, hasSlash := strings.Cut(rel, "/")
+		if !hasSlash || uploadID == "" || chunkPart == "" || strings.Contains(chunkPart, "/") {
+			return nil
+		}
+		if obj.LastModified.IsZero() || now.Sub(obj.LastModified) < defaultStaleUploadAge {
+			return nil
+		}
+
+		if s.redisClient != nil {
+			live, cached := liveSessionCache[uploadID]
+			if !cached {
+				rCtx, rCancel := context.WithTimeout(ctx, 3*time.Second)
+				exists, rErr := s.redisClient.Exists(rCtx, uploadSessionKey(uploadID), uploadLockKey(uploadID)).Result()
+				rCancel()
+				if rErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					// Fail safe: preserve staged chunks if Redis session liveness cannot be verified.
+					log.Printf("Warning: janitor could not check Redis upload session %s, preserving chunks: %v", uploadID, rErr)
+					live = true
+				} else {
+					live = exists > 0
+				}
+				liveSessionCache[uploadID] = live
+			}
+			if live {
+				return nil
+			}
+		}
+
+		batch = append(batch, obj)
+		if len(batch) >= batchSize {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return sweptCount, sweptBytes, fmt.Errorf("janitor: list shared upload chunks %q: %w", sharedChunkPrefix, err)
+	}
+	if err := flush(); err != nil {
+		return sweptCount, sweptBytes, err
+	}
+	return sweptCount, sweptBytes, nil
 }
 
 func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time) (int, int64, error) {

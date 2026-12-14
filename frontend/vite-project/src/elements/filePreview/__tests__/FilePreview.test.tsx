@@ -366,4 +366,40 @@ describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sa
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('disables Zoom controls, shows "PDF preview unavailable" when PDF load fails, and resets zoom to 100% when data changes', async () => {
+    const user = userEvent.setup();
+    const pdfjs = await import('pdfjs-dist');
+    const { default: PdfViewer } = await import('../PdfViewer');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const firstData = new TextEncoder().encode('%PDF-1.7\nfirst');
+    const { rerender } = render(<PdfViewer data={firstData} title="first.pdf" />);
+
+    expect(await screen.findByText('Page 1 / 3')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(screen.getByRole('button', { name: /Zoom 125%/i })).toBeInTheDocument();
+
+    // Switching to a new PDF must reset zoom scale back to 100%
+    const secondData = new TextEncoder().encode('%PDF-1.7\nsecond');
+    rerender(<PdfViewer data={secondData} title="second.pdf" />);
+    expect(await screen.findByRole('button', { name: /Zoom 100%/i })).toBeInTheDocument();
+
+    // Load failure -> shows "PDF preview unavailable" and disables all Zoom/page controls
+    vi.mocked(pdfjs.getDocument).mockReturnValueOnce({
+      promise: Promise.reject(new Error('Malformed PDF header')),
+      destroy: mockPdfDestroy,
+    } as unknown as ReturnType<typeof pdfjs.getDocument>);
+
+    const brokenData = new TextEncoder().encode('%PDF-1.7\nbroken');
+    rerender(<PdfViewer data={brokenData} title="broken.pdf" />);
+
+    expect(await screen.findByText('PDF preview unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Zoom in' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Zoom out' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Zoom 100%/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled();
+  });
 });

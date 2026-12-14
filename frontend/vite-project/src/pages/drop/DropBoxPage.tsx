@@ -73,6 +73,7 @@ export default function DropBoxPage() {
     const { theme, toggleTheme } = useTheme();
     const consentTitleId = useId();
     const consentDescId = useId();
+    const dropZoneHelperId = useId();
     const [brandName, setBrandName] = useState('0x40 Cloud');
     const [dropBox, setDropBox] = useState<PublicDropBoxInfo | null>(null);
     const [loading, setLoading] = useState(true);
@@ -565,16 +566,54 @@ export default function DropBoxPage() {
 
         const canClientPQ = Boolean(liveDropBox.is_pq_encrypted && liveDropBox.pq_public_key);
         if (canClientPQ) {
+            const maxFileBytes = liveDropBox.max_file_size ?? 0;
+            const maxTotalBytes = liveDropBox.max_total_size ?? 0;
+            const maxFilesLimit = liveDropBox.max_files ?? 0;
+            const queuedBytes = pendingQueueRef.current.reduce(
+                (sum, entry) => sum + entry.file.size,
+                0
+            );
+            const liveRemaining = Math.max(0, (liveDropBox.remaining_bytes ?? 0) - queuedBytes);
+            const liveUploadCount = (liveDropBox.upload_count ?? 0) + pendingQueueRef.current.length;
+
             const underCap: File[] = [];
             const overCap: File[] = [];
-            for (const file of incoming) {
-                if (file.size > MAX_CLIENT_WASM_BYTES) {
-                    overCap.push(file);
-                } else {
-                    underCap.push(file);
-                }
-            }
+            const rejectedItems: QueueItem[] = [];
 
+            incoming.forEach((file, idx) => {
+                if (file.size <= MAX_CLIENT_WASM_BYTES) {
+                    underCap.push(file);
+                    return;
+                }
+
+                // Validate Drop-Box limits BEFORE prompting for >100 MiB server-side PQ consent.
+                let preCheckError: string | null = null;
+                if (maxFileBytes > 0 && file.size > maxFileBytes) {
+                    preCheckError = `Exceeds max file size (${fileService.formatFileSize(maxFileBytes)})`;
+                } else if (maxFilesLimit > 0 && liveUploadCount >= maxFilesLimit) {
+                    preCheckError = 'File upload limit reached for this Drop-Box';
+                } else if (maxTotalBytes > 0 && file.size > liveRemaining) {
+                    preCheckError = `Exceeds remaining quota (${fileService.formatFileSize(liveRemaining)})`;
+                }
+
+                if (preCheckError) {
+                    rejectedItems.push({
+                        id: `${Date.now()}-rej-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+                        name: file.name,
+                        size: file.size,
+                        percent: 0,
+                        status: 'error',
+                        error: preCheckError,
+                    });
+                    return;
+                }
+
+                overCap.push(file);
+            });
+
+            if (rejectedItems.length > 0) {
+                setQueue((prev) => [...rejectedItems, ...prev]);
+            }
             if (underCap.length > 0) {
                 enqueueConfirmedBatch(underCap, false);
             }
@@ -815,7 +854,7 @@ export default function DropBoxPage() {
                                         {pendingLargeConsent.length === 1
                                             ? `"${pendingLargeConsent[0].name}" (${fileService.formatFileSize(pendingLargeConsent[0].size)})`
                                             : `${pendingLargeConsent.length} selected files`}{' '}
-                                        cannot be encrypted in browser RAM. If you continue, the file will be sent over TLS and sealed server-side with the recipient&apos;s PQ public key (the server transiently handles plaintext in memory). For strict offline E2EE on large files, cancel and encrypt locally with the <code>0x40</code> CLI first.
+                                        cannot be encrypted in browser RAM. If you continue, the file will be sent over TLS and sealed server-side with the recipient&apos;s PQ public key (the server transiently handles plaintext in memory). For browser-only client-side encryption, keep files at or under 100 MiB (or encrypt locally before uploading).
                                     </p>
                                 </div>
                                 <div className={styles.consentActions}>
@@ -868,51 +907,51 @@ export default function DropBoxPage() {
                             }}
                         />
 
-                        <div
-                            className={`${styles.dropZone} ${isDragging ? styles.dropZoneDragging : ''} ${quotaExhausted ? styles.dropZoneDisabled : ''}`}
-                            onDragEnter={!quotaExhausted ? handleDragEnter : undefined}
-                            onDragOver={!quotaExhausted ? handleDragOver : undefined}
-                            onDragLeave={!quotaExhausted ? handleDragLeave : undefined}
-                            onDrop={!quotaExhausted ? handleDrop : undefined}
-                            onClick={() => !quotaExhausted && fileInputRef.current?.click()}
-                            role="button"
-                            tabIndex={quotaExhausted ? -1 : 0}
-                            aria-disabled={quotaExhausted || undefined}
-                            onKeyDown={(e) => {
-                                if (!quotaExhausted && (e.key === 'Enter' || e.key === ' ')) {
-                                    e.preventDefault();
-                                    fileInputRef.current?.click();
-                                }
-                            }}
-                        >
-                            <div className={styles.dropZoneIcon} aria-hidden="true">
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
-                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                                    <polyline points="17 8 12 3 7 8" />
-                                    <line x1="12" y1="3" x2="12" y2="15" />
-                                </svg>
+                        <div className={styles.dropZoneGroup}>
+                            <div
+                                className={`${styles.dropZone} ${isDragging ? styles.dropZoneDragging : ''} ${quotaExhausted ? styles.dropZoneDisabled : ''}`}
+                                onDragEnter={!quotaExhausted ? handleDragEnter : undefined}
+                                onDragOver={!quotaExhausted ? handleDragOver : undefined}
+                                onDragLeave={!quotaExhausted ? handleDragLeave : undefined}
+                                onDrop={!quotaExhausted ? handleDrop : undefined}
+                                onClick={() => !quotaExhausted && fileInputRef.current?.click()}
+                                role="button"
+                                aria-label={quotaExhausted ? 'Upload limit reached' : 'Drop files or click to browse'}
+                                aria-describedby={dropZoneHelperId}
+                                tabIndex={quotaExhausted ? -1 : 0}
+                                aria-disabled={quotaExhausted || undefined}
+                                onKeyDown={(e) => {
+                                    if (!quotaExhausted && (e.key === 'Enter' || e.key === ' ')) {
+                                        e.preventDefault();
+                                        fileInputRef.current?.click();
+                                    }
+                                }}
+                            >
+                                <div className={styles.dropZoneIcon} aria-hidden="true">
+                                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                        <polyline points="17 8 12 3 7 8" />
+                                        <line x1="12" y1="3" x2="12" y2="15" />
+                                    </svg>
+                                </div>
+                                <span className={styles.dropZoneTitle}>
+                                    {quotaExhausted
+                                        ? 'Upload limit reached'
+                                        : isDragging
+                                          ? 'Drop files to upload'
+                                          : 'Drop files or click to browse'}
+                                </span>
                             </div>
-                            {quotaExhausted ? (
-                                <>
-                                    <span className={styles.dropZoneTitle}>Upload limit reached</span>
-                                    <span className={styles.dropZoneSub}>
-                                        This file request has reached its quota and cannot accept additional files.
-                                    </span>
-                                </>
-                            ) : (
-                                <>
-                                    <span className={styles.dropZoneTitle}>
-                                        {isDragging ? 'Drop files to upload' : 'Drop files here or click to browse'}
-                                    </span>
-                                    <span className={styles.dropZoneSub}>
-                                        {isClientSidePQ
-                                            ? 'Files <=100 MiB are sealed locally in your browser to the recipient’s offline PQ key; larger files prompt before server-side PQ encapsulation.'
-                                            : dropBox.is_pq_encrypted
-                                              ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
-                                              : 'Files are encrypted immediately. Other uploaded files remain private.'}
-                                    </span>
-                                </>
-                            )}
+
+                            <p id={dropZoneHelperId} className={styles.dropZoneSub}>
+                                {quotaExhausted
+                                    ? 'This file request has reached its quota and cannot accept additional files.'
+                                    : isClientSidePQ
+                                      ? 'Files <=100 MiB are sealed locally in your browser to the recipient’s offline PQ key; larger files prompt before server-side PQ encapsulation.'
+                                      : dropBox.is_pq_encrypted
+                                        ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
+                                        : 'Files are encrypted immediately. Other uploaded files remain private.'}
+                            </p>
                         </div>
 
                         {queue.length > 0 && (

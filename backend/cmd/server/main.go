@@ -303,6 +303,7 @@ func main() {
 	auditHandler := handlers.NewAuditHandler(auditService)
 	authHandler := handlers.NewAuthHandler(authService)
 	passkeyHandler := handlers.NewPasskeyHandler(passkeyService, cfg.Server.CookieSecure, authService.TokenDuration())
+	passkeyHandler.SetStepUpVerifier(authService.VerifyStepUpContext)
 	oidcHandler := handlers.NewOIDCHandler(
 		oidcService,
 		passkeyService.IsEnabled(),
@@ -312,6 +313,7 @@ func main() {
 	)
 	oidcHandler.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
+	tokenHandler.SetStepUpVerifier(authService.VerifyStepUpContext)
 	adminHandler := handlers.NewAdminHandler(adminService)
 	adminHandler.SetNotificationService(notificationService)
 	cryptoAdminHandler := handlers.NewCryptoAdminHandler(cryptoService, janitorService)
@@ -436,21 +438,21 @@ func main() {
 			protected.GET("/auth/sessions", sessionOnly, authHandler.ListSessions)
 			protected.DELETE("/auth/sessions/:id", sessionOnly, authHandler.RevokeSession)
 			protected.DELETE("/auth/sessions", sessionOnly, authHandler.RevokeOtherSessions)
-			protected.POST("/auth/2fa/setup", sessionOnly, authHandler.Setup2FA)
+			protected.POST("/auth/2fa/setup", authLimiter, sessionOnly, authHandler.Setup2FA)
 			protected.POST("/auth/2fa/verify", authLimiter, sessionOnly, authHandler.Verify2FA)
 			protected.POST("/auth/2fa/disable", authLimiter, sessionOnly, authHandler.Disable2FA)
 
 			// Passkeys / WebAuthn management (session-only)
-			protected.POST("/auth/passkeys/register/begin", sessionOnly, passkeyHandler.BeginRegistration)
+			protected.POST("/auth/passkeys/register/begin", authLimiter, sessionOnly, passkeyHandler.BeginRegistration)
 			protected.POST("/auth/passkeys/register/finish", sessionOnly, passkeyHandler.FinishRegistration)
 			protected.GET("/auth/passkeys", sessionOnly, passkeyHandler.ListPasskeys)
-			protected.DELETE("/auth/passkeys/:id", sessionOnly, passkeyHandler.DeletePasskey)
+			protected.DELETE("/auth/passkeys/:id", authLimiter, sessionOnly, passkeyHandler.DeletePasskey)
 
 			// User's own security audit log (session-only)
 			protected.GET("/auth/audit", sessionOnly, auditHandler.ListUserAudit)
 
 			// Scoped Personal Access Tokens (session-only)
-			protected.POST("/auth/tokens", sessionOnly, tokenHandler.CreateToken)
+			protected.POST("/auth/tokens", authLimiter, sessionOnly, tokenHandler.CreateToken)
 			protected.GET("/auth/tokens", sessionOnly, tokenHandler.ListTokens)
 			protected.DELETE("/auth/tokens/:id", sessionOnly, tokenHandler.RevokeToken)
 
@@ -576,12 +578,12 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if deleted, err := sessionRepo.DeleteExpired(); err != nil {
+				if deleted, err := sessionRepo.DeleteExpiredContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					log.Printf("Warning: expired session cleanup failed: %v", err)
 				} else if deleted > 0 {
 					log.Printf("Cleaned up %d expired sessions", deleted)
 				}
-				if deleted, err := tokenRepo.DeleteExpired(); err != nil {
+				if deleted, err := tokenRepo.DeleteExpiredContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 					log.Printf("Warning: expired API token cleanup failed: %v", err)
 				} else if deleted > 0 {
 					log.Printf("Cleaned up %d expired API tokens", deleted)
@@ -619,13 +621,18 @@ func main() {
 		}
 	}()
 
+	// Decouple HTTP request contexts from the SIGTERM signal context so in-flight requests
+	// genuinely drain during srv.Shutdown before cancellation fires.
+	httpReqCtx, httpReqCancel := context.WithCancel(context.Background())
+	defer httpReqCancel()
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Server.Port,
 		Handler:           r,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		BaseContext: func(net.Listener) context.Context {
-			return ctx
+			return httpReqCtx
 		},
 	}
 
@@ -648,31 +655,38 @@ func main() {
 		log.Printf("Forced server shutdown: %v", err)
 	}
 	httpShutdownCancel()
+	httpReqCancel()
 
 	workerShutdownCtx, workerShutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer workerShutdownCancel()
-	if err := thumbnailService.Close(workerShutdownCtx); err != nil {
-		log.Printf("Warning: background thumbnail tasks did not finish before shutdown timeout: %v", err)
+	var drainWG sync.WaitGroup
+	drain := func(name string, fn func(context.Context) error) {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			if err := fn(workerShutdownCtx); err != nil {
+				log.Printf("Warning: %s did not finish before shutdown timeout: %v", name, err)
+			}
+		}()
 	}
-	if err := fileService.WaitBackgroundTasks(workerShutdownCtx); err != nil {
-		log.Printf("Warning: background file tasks did not finish before shutdown timeout: %v", err)
-	}
-	if err := activityService.Close(workerShutdownCtx); err != nil {
-		log.Printf("Warning: background activity worker did not finish before shutdown timeout: %v", err)
-	}
-	if err := notificationService.CloseWithContext(workerShutdownCtx); err != nil {
-		log.Printf("Warning: notification worker did not finish before shutdown timeout: %v", err)
-	}
-	bgDone := make(chan struct{})
-	go func() {
-		bgWG.Wait()
-		close(bgDone)
-	}()
-	select {
-	case <-bgDone:
-	case <-workerShutdownCtx.Done():
-		log.Printf("Warning: background maintenance workers did not stop before shutdown timeout")
-	}
+	drain("background thumbnail tasks", thumbnailService.Close)
+	drain("background file tasks", fileService.WaitBackgroundTasks)
+	drain("background activity worker", activityService.Close)
+	drain("notification worker", notificationService.CloseWithContext)
+	drain("background maintenance workers", func(dCtx context.Context) error {
+		bgDone := make(chan struct{})
+		go func() {
+			bgWG.Wait()
+			close(bgDone)
+		}()
+		select {
+		case <-bgDone:
+			return nil
+		case <-dCtx.Done():
+			return dCtx.Err()
+		}
+	})
+	drainWG.Wait()
 	if closer, ok := storageBackend.(io.Closer); ok {
 		if closeErr := closer.Close(); closeErr != nil {
 			log.Printf("Warning: failed to close storage backend cleanly: %v", closeErr)

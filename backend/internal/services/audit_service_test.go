@@ -2,9 +2,14 @@ package services
 
 import (
 	"fmt"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/glebarez/sqlite"
@@ -476,4 +481,198 @@ func TestAuditService_SnapshotIsolationAndInitializedEmptyTableDetection(t *test
 		t.Fatalf("concurrent snapshot verify failed: %v", err)
 	}
 }
+
+func openPostgresAuditIntegrationDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run PostgreSQL AuditService integration tests")
+	}
+
+	dbCfg := config.DatabaseConfig{
+		Driver:  "postgres",
+		Host:    "localhost",
+		Port:    "5432",
+		User:    "postgres",
+		DBName:  "0x40_cloud",
+		SSLMode: "disable",
+	}
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			t.Fatalf("parse TEST_POSTGRES_DSN URL: %v", err)
+		}
+		if host := u.Hostname(); host != "" {
+			dbCfg.Host = host
+		}
+		if port := u.Port(); port != "" {
+			dbCfg.Port = port
+		}
+		if u.User != nil {
+			if user := u.User.Username(); user != "" {
+				dbCfg.User = user
+			}
+			if pass, ok := u.User.Password(); ok {
+				dbCfg.Password = pass
+			}
+		}
+		if dbName := strings.TrimPrefix(u.Path, "/"); dbName != "" {
+			dbCfg.DBName = dbName
+		}
+		if sslMode := u.Query().Get("sslmode"); sslMode != "" {
+			dbCfg.SSLMode = sslMode
+		}
+	} else {
+		for _, field := range strings.Fields(dsn) {
+			k, v, ok := strings.Cut(field, "=")
+			if !ok {
+				continue
+			}
+			v = strings.Trim(v, "'")
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "host":
+				dbCfg.Host = v
+			case "port":
+				dbCfg.Port = v
+			case "user":
+				dbCfg.User = v
+			case "password":
+				dbCfg.Password = v
+			case "dbname":
+				dbCfg.DBName = v
+			case "sslmode":
+				dbCfg.SSLMode = v
+			}
+		}
+	}
+
+	db, err := config.InitDatabase(&config.Config{
+		Server:   config.ServerConfig{Env: "test"},
+		Database: dbCfg,
+	})
+	if err != nil {
+		t.Fatalf("config.InitDatabase(postgres): %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return db
+}
+
+func TestPostgresServiceIntegration_AuditVerifyRepeatableRead(t *testing.T) {
+	db := openPostgresAuditIntegrationDB(t)
+	if db.Dialector == nil || db.Dialector.Name() != "postgres" {
+		t.Fatalf("expected postgres dialector, got %v", db.Dialector)
+	}
+
+	// Start with a clean audit_logs table and restore it clean on exit.
+	if err := db.Exec("TRUNCATE TABLE audit_logs RESTART IDENTITY").Error; err != nil {
+		t.Fatalf("truncate audit_logs: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Exec("TRUNCATE TABLE audit_logs RESTART IDENTITY").Error
+	})
+
+	repo := repositories.NewAuditRepository(db)
+	svc := NewAuditService(repo)
+	svc.SetDB(db)
+	svc.SetChainKey(makeTestMasterKey(0xC3))
+
+	initialized := true
+	svc.SetInitializedChecker(func() (bool, error) {
+		return initialized, nil
+	})
+
+	// Seed 5 chained audit entries.
+	for i := 0; i < 5; i++ {
+		if err := svc.RecordWithError(1, "pgadmin", "pg.audit.seed", fmt.Sprintf("item-%d", i), "10.0.0.1", map[string]any{"i": i}); err != nil {
+			t.Fatalf("RecordWithError(seed %d): %v", i, err)
+		}
+	}
+
+	// Force multi-batch reads (batch size = 2) and inspect the live PostgreSQL transaction
+	// inside VerifyChain() to prove REPEATABLE READ READ ONLY and true snapshot isolation.
+	origBatch := auditVerifyBatchSize
+	auditVerifyBatchSize = 2
+	defer func() { auditVerifyBatchSize = origBatch }()
+
+	var (
+		gotIsolation string
+		gotReadOnly  string
+		txEntered    = make(chan struct{})
+		releaseTx    = make(chan struct{})
+	)
+	svc.verifyTxObserver = func(tx *gorm.DB) {
+		// Force PostgreSQL to establish the REPEATABLE READ snapshot on the first statement,
+		// then verify SHOW transaction_isolation & SHOW transaction_read_only.
+		var cnt int64
+		_ = tx.Raw("SELECT COUNT(*) FROM audit_logs").Scan(&cnt).Error
+		_ = tx.Raw("SHOW transaction_isolation").Scan(&gotIsolation).Error
+		_ = tx.Raw("SHOW transaction_read_only").Scan(&gotReadOnly).Error
+		close(txEntered)
+		<-releaseTx
+	}
+
+	type verifyOut struct {
+		res *AuditVerifyResult
+		err error
+	}
+	verifyDone := make(chan verifyOut, 1)
+	go func() {
+		r, err := svc.VerifyChain()
+		verifyDone <- verifyOut{res: r, err: err}
+	}()
+
+	select {
+	case <-txEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("VerifyChain did not enter transaction within 5s")
+	}
+
+	// While VerifyChain holds its REPEATABLE READ READ ONLY snapshot, commit 3 new audit entries
+	// on a separate connection. They MUST NOT leak into the in-flight snapshot!
+	for i := 0; i < 3; i++ {
+		if err := svc.RecordWithError(2, "concurrent_writer", "pg.audit.concurrent", fmt.Sprintf("live-%d", i), "10.0.0.2", map[string]any{"live": i}); err != nil {
+			close(releaseTx)
+			t.Fatalf("concurrent RecordWithError(%d): %v", i, err)
+		}
+	}
+	close(releaseTx)
+
+	out := <-verifyDone
+	if out.err != nil {
+		t.Fatalf("VerifyChain(REPEATABLE READ): %v", out.err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotIsolation), "repeatable read") {
+		t.Fatalf("PostgreSQL transaction_isolation = %q, want \"repeatable read\"", gotIsolation)
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotReadOnly), "on") {
+		t.Fatalf("PostgreSQL transaction_read_only = %q, want \"on\"", gotReadOnly)
+	}
+	if !out.res.Valid || out.res.CheckedEntries != 5 || out.res.VerifiedCount != 5 {
+		t.Fatalf("expected REPEATABLE READ snapshot to verify exact 5 pre-commit rows cleanly, got %+v", out.res)
+	}
+
+	// Subsequent VerifyChain sees all 8 rows cleanly.
+	svc.verifyTxObserver = nil
+	resAll, err := svc.VerifyChain()
+	if err != nil || !resAll.Valid || resAll.CheckedEntries != 8 {
+		t.Fatalf("subsequent VerifyChain expected 8 valid entries, got %+v err=%v", resAll, err)
+	}
+
+	// Truncate audit_logs on an initialized PostgreSQL instance -> VerifyChain MUST flag tampering!
+	if err := db.Exec("TRUNCATE TABLE audit_logs RESTART IDENTITY").Error; err != nil {
+		t.Fatalf("truncate audit_logs for tamper test: %v", err)
+	}
+	resTampered, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(truncated): %v", err)
+	}
+	if resTampered.Valid || !resTampered.Empty || resTampered.Error != auditEmptyInitializedTamperText {
+		t.Fatalf("expected Valid=false empty-table tamper alert on initialized Postgres instance, got %+v", resTampered)
+	}
+}
+
 

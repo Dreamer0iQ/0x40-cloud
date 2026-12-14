@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -430,6 +431,20 @@ func uploadChunkObjectPrefix(uploadID string) string {
 	return fmt.Sprintf("%s/%s/", uploadChunkStoragePrefix, uploadID)
 }
 
+func (s *UploadService) chunkStoragePrefix(uploadID string) string {
+	return uploadChunkObjectPrefix(uploadID)
+}
+
+func expectedUploadChunkSize(session *UploadSession, chunkIndex int) int64 {
+	if session.Size == 0 {
+		return 0
+	}
+	if chunkIndex < session.TotalChunks-1 {
+		return session.ChunkSize
+	}
+	return session.Size - int64(chunkIndex)*session.ChunkSize
+}
+
 func (s *UploadService) lockUserInit(ctx context.Context, userID uint) (func(), error) {
 	s.userInitMu.Lock()
 	if s.userInitLocks == nil {
@@ -463,17 +478,25 @@ func (s *UploadService) lockUserInit(ctx context.Context, userID uint) (func(), 
 		lockKey = uploadInitLockKey(userID)
 		lockToken = uuid.NewString()
 		deadline := time.Now().Add(s.getInitLockWait())
+		parentCtx := ctx
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
 		for {
 			if ctx != nil && ctx.Err() != nil {
 				releaseLocal()
 				return nil, ctx.Err()
 			}
-			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			rCtx, rCancel := context.WithTimeout(parentCtx, 2*time.Second)
 			acquired, err := s.redis.SetNX(rCtx, lockKey, lockToken, defaultUploadInitLockTTL).Result()
 			rCancel()
 			if err != nil {
-				log.Printf("Warning: distributed upload init lock unavailable for user %d, falling back to local lock: %v", userID, err)
-				break
+				releaseLocal()
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				log.Printf("Warning: distributed upload init lock unavailable for user %d (failing closed): %v", userID, err)
+				return nil, fmt.Errorf("%w: distributed upload init lock unavailable", ErrQuotaBusy)
 			}
 			if acquired {
 				redisLocked = true
@@ -1080,28 +1103,47 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		chunkReader io.ReadCloser
 	)
 	if cs != nil {
+		prefix := s.chunkStoragePrefix(uploadID)
+		chunkSizes := make(map[int]int64, session.TotalChunks)
+		listErr := cs.List(workCtx, prefix, func(obj storage.ObjectInfo) error {
+			if err := workCtx.Err(); err != nil {
+				return err
+			}
+			if !strings.HasPrefix(obj.Key, prefix) {
+				return nil
+			}
+			rel := strings.TrimPrefix(obj.Key, prefix)
+			if strings.Contains(rel, "/") {
+				return nil
+			}
+			idx, parseErr := strconv.Atoi(rel)
+			if parseErr != nil || idx < 0 || idx >= session.TotalChunks {
+				return nil
+			}
+			chunkSizes[idx] = obj.Size
+			return nil
+		})
+		if listErr != nil {
+			if lockLost.Load() {
+				return nil, ErrUploadLockLost
+			}
+			return nil, fmt.Errorf("failed to list staged chunks: %w", listErr)
+		}
 		for i := 0; i < session.TotalChunks; i++ {
-			chunkSize, statErr := cs.Stat(workCtx, uploadChunkObjectKey(uploadID, i))
-			if statErr != nil {
-				if lockLost.Load() {
-					return nil, ErrUploadLockLost
-				}
-				if errors.Is(statErr, storage.ErrNotFound) {
-					return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
-				}
-				return nil, fmt.Errorf("failed to stat chunk %d: %w", i, statErr)
+			chunkSize, ok := chunkSizes[i]
+			if !ok {
+				return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
+			}
+			expected := expectedUploadChunkSize(session, i)
+			if chunkSize != expected {
+				return nil, fmt.Errorf("%w: chunk %d size %d bytes, expected %d bytes", ErrUploadIncomplete, i, chunkSize, expected)
 			}
 			totalBytes += chunkSize
 		}
 		if totalBytes != session.Size {
 			return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d bytes", ErrUploadIncomplete, totalBytes, session.Size)
 		}
-		chunkReader = &backendSequentialChunkReader{
-			ctx:         workCtx,
-			backend:     cs,
-			uploadID:    uploadID,
-			totalChunks: session.TotalChunks,
-		}
+		chunkReader = newBackendSequentialChunkReader(workCtx, cs, uploadID, session.TotalChunks)
 	} else {
 		dir := s.sessionDir(uploadID)
 		for i := 0; i < session.TotalChunks; i++ {
@@ -1167,7 +1209,9 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		releaseQuota()
 	}()
 
-	if lockLost.Load() {
+	// P1-4: Verify completion lock ownership right BEFORE streaming/committing to storage & DB;
+	// during storeFromReaderWithOptions, the active heartbeat cancels workCtx immediately if lost.
+	if lockLost.Load() || !s.verifyCompletionLock(lockKey, uploadID, lockToken, lockTTL) {
 		return nil, ErrUploadLockLost
 	}
 
@@ -1192,9 +1236,8 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		return nil, err
 	}
 
-	// Stop heartbeat and verify we still own the completion lock BEFORE touching session state.
 	stopHeartbeat()
-	if lockLost.Load() || !s.verifyCompletionLock(lockKey, uploadID, lockToken, lockTTL) {
+	if lockLost.Load() {
 		return nil, ErrUploadLockLost
 	}
 
@@ -1310,15 +1353,87 @@ func (r *sequentialChunkReader) Close() error {
 	return nil
 }
 
+type prefetchedChunk struct {
+	rc  io.ReadCloser
+	err error
+}
+
 // backendSequentialChunkReader streams staged chunks _0x40/upload-chunks/<uploadID>/<index>
-// sequentially from a shared storage.Backend using one open reader at a time.
+// sequentially from a shared storage.Backend with bounded 1-chunk read-ahead prefetching:
+// while chunk i streams into EncryptStream, a background goroutine prefetches chunk i+1
+// into an unbuffered rendezvous channel (strictly capping concurrent open readers to 2)
+// and cancels/closes cleanly on Close() or ctx.Done().
 type backendSequentialChunkReader struct {
 	ctx         context.Context
 	backend     storage.Backend
 	uploadID    string
 	totalChunks int
-	currentIdx  int
+
+	prefetchCtx context.Context
+	cancel      context.CancelFunc
+	prefetched  chan prefetchedChunk
+	done        chan struct{}
+	started     bool
 	currentRC   io.ReadCloser
+	closeOnce   sync.Once
+}
+
+func newBackendSequentialChunkReader(
+	ctx context.Context,
+	backend storage.Backend,
+	uploadID string,
+	totalChunks int,
+) *backendSequentialChunkReader {
+	return &backendSequentialChunkReader{
+		ctx:         ctx,
+		backend:     backend,
+		uploadID:    uploadID,
+		totalChunks: totalChunks,
+	}
+}
+
+func (r *backendSequentialChunkReader) start() {
+	if r.started {
+		return
+	}
+	r.started = true
+
+	parentCtx := r.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	pCtx, cancel := context.WithCancel(parentCtx)
+	r.prefetchCtx = pCtx
+	r.cancel = cancel
+	// Unbuffered channel guarantees strictly bounded 1-chunk read-ahead:
+	// chunk i+1 is fetched in parallel while chunk i streams, and chunk i+2
+	// is never opened until chunk i+1 is handed off to Read().
+	r.prefetched = make(chan prefetchedChunk)
+	r.done = make(chan struct{})
+
+	go func() {
+		defer close(r.done)
+		defer close(r.prefetched)
+		for idx := 0; idx < r.totalChunks; idx++ {
+			if pCtx.Err() != nil {
+				return
+			}
+			rc, _, err := r.backend.Get(pCtx, uploadChunkObjectKey(r.uploadID, idx))
+			if err != nil {
+				select {
+				case r.prefetched <- prefetchedChunk{err: err}:
+				case <-pCtx.Done():
+				}
+				return
+			}
+			select {
+			case r.prefetched <- prefetchedChunk{rc: rc}:
+			case <-pCtx.Done():
+				_ = rc.Close()
+				return
+			}
+		}
+	}()
 }
 
 func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
@@ -1328,15 +1443,31 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		if r.currentRC == nil {
-			if r.currentIdx >= r.totalChunks {
-				return 0, io.EOF
-			}
-			rc, _, err := r.backend.Get(r.ctx, uploadChunkObjectKey(r.uploadID, r.currentIdx))
-			if err != nil {
+		if r.prefetchCtx != nil {
+			if err := r.prefetchCtx.Err(); err != nil {
 				return 0, err
 			}
-			r.currentRC = rc
+		}
+		if r.currentRC == nil {
+			if r.totalChunks <= 0 {
+				return 0, io.EOF
+			}
+			r.start()
+			select {
+			case item, ok := <-r.prefetched:
+				if !ok {
+					if err := r.prefetchCtx.Err(); err != nil {
+						return 0, err
+					}
+					return 0, io.EOF
+				}
+				if item.err != nil {
+					return 0, item.err
+				}
+				r.currentRC = item.rc
+			case <-r.prefetchCtx.Done():
+				return 0, r.prefetchCtx.Err()
+			}
 		}
 
 		n, err := r.currentRC.Read(p)
@@ -1344,7 +1475,6 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 			if errors.Is(err, io.EOF) {
 				_ = r.currentRC.Close()
 				r.currentRC = nil
-				r.currentIdx++
 				return n, nil
 			}
 			return n, err
@@ -1352,7 +1482,6 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 		if errors.Is(err, io.EOF) {
 			_ = r.currentRC.Close()
 			r.currentRC = nil
-			r.currentIdx++
 			continue
 		}
 		return 0, err
@@ -1360,10 +1489,18 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 }
 
 func (r *backendSequentialChunkReader) Close() error {
-	if r.currentRC != nil {
-		err := r.currentRC.Close()
-		r.currentRC = nil
-		return err
-	}
-	return nil
+	var closeErr error
+	r.closeOnce.Do(func() {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		if r.currentRC != nil {
+			closeErr = r.currentRC.Close()
+			r.currentRC = nil
+		}
+		if r.done != nil {
+			<-r.done
+		}
+	})
+	return closeErr
 }

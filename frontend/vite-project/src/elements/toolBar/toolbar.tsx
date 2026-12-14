@@ -5,7 +5,11 @@ import Logo from '../Logo/Logo'
 import { useTheme } from '../../contexts/useTheme'
 import { useAuth } from '../../contexts/useAuth'
 import { fileService } from '../../services/fileService'
-import { onStorageChanged } from '../../utils/storageEvents'
+import {
+    getCachedStorageStats,
+    getSharedStorageStats,
+    subscribeStorageStats,
+} from '../../utils/storageEvents'
 import type { StorageStats } from '../../types/file'
 
 interface ToolBarProps {
@@ -17,22 +21,21 @@ export default function ToolBar({ children }: ToolBarProps) {
     const location = useLocation();
     const { theme, toggleTheme } = useTheme();
     const { user } = useAuth();
-    const [storage, setStorage] = useState<StorageStats | null>(null);
+    const [storage, setStorage] = useState<StorageStats | null>(() => getCachedStorageStats());
     const workspaceLabelId = useId();
 
     useEffect(() => {
         let active = true;
-        const refreshStorage = () => {
-            fileService
-                .getStorageStats()
-                .then((data) => {
-                    if (active) setStorage(data);
-                })
-                .catch(() => {});
-        };
+        const unsubscribe = subscribeStorageStats((data) => {
+            if (active) setStorage(data);
+        });
 
-        refreshStorage();
-        const unsubscribe = onStorageChanged(refreshStorage);
+        void getSharedStorageStats()
+            .then((data) => {
+                if (active) setStorage(data);
+            })
+            .catch(() => {});
+
         return () => {
             active = false;
             unsubscribe();

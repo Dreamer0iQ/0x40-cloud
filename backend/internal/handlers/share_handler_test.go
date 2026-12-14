@@ -940,3 +940,492 @@ func TestHandlers_OIDCAndPasskeyScopedCookiePaths(t *testing.T) {
 		t.Fatalf("expected cleared passkey_login_ceremony cookie Path=/api/auth/passkeys MaxAge<0, got %+v", ck)
 	}
 }
+
+func TestPasskeyHandler_StepUpReAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}, &models.PasskeyCredential{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	passkeyRepo := repositories.NewPasskeyRepository(db)
+
+	masterKey := bytes.Repeat([]byte{0x55}, 32)
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "passkey-stepup-handler-secret-32-chars!!", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey},
+	}
+	authSvc := services.NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+	passkeySvc := services.NewPasskeyService(passkeyRepo, userRepo, authSvc, nil, services.PasskeyConfig{
+		RPDisplayName:  "0x40 Cloud",
+		RPID:           "cloud.example.com",
+		RPOrigins:      []string{"https://cloud.example.com"},
+		AllowedOrigins: []string{"https://cloud.example.com"},
+		DummyIDSecret:  masterKey,
+	})
+	passkeyHandler := NewPasskeyHandler(passkeySvc, "false", time.Hour)
+	passkeyHandler.SetStepUpVerifier(authSvc.VerifyStepUpContext)
+
+	pwHash, err := crypto.HashPassword("PasskeySecret!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "pk_stepup",
+		Email:    "pk_stepup@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// Enable 2FA on account to verify mandatory password + 2FA step-up.
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	initCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, initCode)
+	if err != nil || len(backupCodes) < 4 {
+		t.Fatalf("VerifyAndEnable2FA: err=%v codes=%d", err, len(backupCodes))
+	}
+
+	// Seed two passkey credentials to verify both JSON body and header-based deletion step-up.
+	pk1 := &models.PasskeyCredential{
+		ID:             uuid.New(),
+		UserID:         user.ID,
+		Name:           "YubiKey 1",
+		CredentialID:   "cred-stepup-1",
+		CredentialJSON: "{}",
+	}
+	pk2 := &models.PasskeyCredential{
+		ID:             uuid.New(),
+		UserID:         user.ID,
+		Name:           "YubiKey 2",
+		CredentialID:   "cred-stepup-2",
+		CredentialJSON: "{}",
+	}
+	if err := passkeyRepo.Create(pk1); err != nil {
+		t.Fatalf("create pk1: %v", err)
+	}
+	if err := passkeyRepo.Create(pk2); err != nil {
+		t.Fatalf("create pk2: %v", err)
+	}
+
+	r := gin.New()
+	r.POST("/api/auth/passkeys/register/begin", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		passkeyHandler.BeginRegistration(c)
+	})
+	r.DELETE("/api/auth/passkeys/:id", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		passkeyHandler.DeletePasskey(c)
+	})
+
+	// 1. Stolen session calling BeginRegistration without credentials -> 401 and NO ceremony cookie!
+	reqNoAuth := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewBufferString(`{}`))
+	reqNoAuth.Header.Set("Content-Type", "application/json")
+	reqNoAuth.Header.Set("Origin", "https://cloud.example.com")
+	recNoAuth := httptest.NewRecorder()
+	r.ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("BeginRegistration without password: expected 401, got %d body=%s", recNoAuth.Code, recNoAuth.Body.String())
+	}
+	if len(recNoAuth.Result().Cookies()) != 0 {
+		t.Fatalf("rejected BeginRegistration must not set ceremony cookie, got %+v", recNoAuth.Result().Cookies())
+	}
+
+	// 2. Valid password without totp_code -> 403 {"error":"2FA code is required","requires_2fa":true}.
+	reqNo2FA := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewBufferString(`{"current_password":"PasskeySecret!2026"}`))
+	reqNo2FA.Header.Set("Content-Type", "application/json")
+	reqNo2FA.Header.Set("Origin", "https://cloud.example.com")
+	recNo2FA := httptest.NewRecorder()
+	r.ServeHTTP(recNo2FA, reqNo2FA)
+	if recNo2FA.Code != http.StatusForbidden {
+		t.Fatalf("BeginRegistration without 2FA code: expected 403, got %d body=%s", recNo2FA.Code, recNo2FA.Body.String())
+	}
+	var body403 map[string]any
+	_ = json.Unmarshal(recNo2FA.Body.Bytes(), &body403)
+	if body403["error"] != "2FA code is required" || body403["requires_2fa"] != true {
+		t.Fatalf("unexpected 403 payload: %+v", body403)
+	}
+
+	// 3. Valid password + wrong totp_code -> 401.
+	reqBad2FA := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewBufferString(`{"current_password":"PasskeySecret!2026","totp_code":"000000"}`))
+	reqBad2FA.Header.Set("Content-Type", "application/json")
+	reqBad2FA.Header.Set("Origin", "https://cloud.example.com")
+	recBad2FA := httptest.NewRecorder()
+	r.ServeHTTP(recBad2FA, reqBad2FA)
+	if recBad2FA.Code != http.StatusUnauthorized {
+		t.Fatalf("BeginRegistration wrong 2FA: expected 401, got %d body=%s", recBad2FA.Code, recBad2FA.Body.String())
+	}
+
+	// 4. Valid password + valid backup code -> 200 OK + ceremony cookie!
+	validRegBody, _ := json.Marshal(map[string]string{
+		"current_password": "PasskeySecret!2026",
+		"totp_code":        backupCodes[0],
+	})
+	reqOK := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewReader(validRegBody))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Origin", "https://cloud.example.com")
+	recOK := httptest.NewRecorder()
+	r.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("BeginRegistration with valid step-up: expected 200, got %d body=%s", recOK.Code, recOK.Body.String())
+	}
+
+	// 5. DeletePasskey without credentials -> 401 and passkey remains intact!
+	recDelNoAuth := httptest.NewRecorder()
+	r.ServeHTTP(recDelNoAuth, httptest.NewRequest(http.MethodDelete, "/api/auth/passkeys/"+pk1.ID.String(), nil))
+	if recDelNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("DeletePasskey without credentials: expected 401, got %d body=%s", recDelNoAuth.Code, recDelNoAuth.Body.String())
+	}
+	if list, err := passkeyRepo.ListByUserID(user.ID); err != nil || len(list) != 2 {
+		t.Fatalf("passkeys must remain intact after rejected delete: len=%d err=%v", len(list), err)
+	}
+
+	// 6. DeletePasskey via JSON body {current_password, totp_code} -> 200 OK!
+	delJSON, _ := json.Marshal(map[string]string{
+		"current_password": "PasskeySecret!2026",
+		"totp_code":        backupCodes[1],
+	})
+	reqDelJSON := httptest.NewRequest(http.MethodDelete, "/api/auth/passkeys/"+pk1.ID.String(), bytes.NewReader(delJSON))
+	reqDelJSON.Header.Set("Content-Type", "application/json")
+	recDelJSON := httptest.NewRecorder()
+	r.ServeHTTP(recDelJSON, reqDelJSON)
+	if recDelJSON.Code != http.StatusOK {
+		t.Fatalf("DeletePasskey with JSON step-up: expected 200, got %d body=%s", recDelJSON.Code, recDelJSON.Body.String())
+	}
+
+	// 7. DeletePasskey via X-Step-Up-Password + X-Step-Up-TOTP headers -> 200 OK!
+	reqDelHdr := httptest.NewRequest(http.MethodDelete, "/api/auth/passkeys/"+pk2.ID.String(), nil)
+	reqDelHdr.Header.Set("X-Step-Up-Password", "PasskeySecret!2026")
+	reqDelHdr.Header.Set("X-Step-Up-TOTP", backupCodes[2])
+	recDelHdr := httptest.NewRecorder()
+	r.ServeHTTP(recDelHdr, reqDelHdr)
+	if recDelHdr.Code != http.StatusOK {
+		t.Fatalf("DeletePasskey with header step-up: expected 200, got %d body=%s", recDelHdr.Code, recDelHdr.Body.String())
+	}
+
+	// 8. 5 wrong step-up attempts trigger 429 Too Many Requests.
+	for i := 1; i <= 5; i++ {
+		reqWrong := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewBufferString(`{"current_password":"WrongPassword!"}`))
+		reqWrong.Header.Set("Content-Type", "application/json")
+		reqWrong.Header.Set("Origin", "https://cloud.example.com")
+		recWrong := httptest.NewRecorder()
+		r.ServeHTTP(recWrong, reqWrong)
+		wantCode := http.StatusUnauthorized
+		if i == 5 {
+			wantCode = http.StatusTooManyRequests
+		}
+		if recWrong.Code != wantCode {
+			t.Fatalf("step-up wrong attempt %d: expected %d, got %d body=%s", i, wantCode, recWrong.Code, recWrong.Body.String())
+		}
+	}
+}
+
+func TestTokenHandler_StepUpReAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}, &models.APIToken{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
+
+	masterKey := bytes.Repeat([]byte{0x66}, 32)
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "token-stepup-handler-secret-32-chars!!!!", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey},
+	}
+	authSvc := services.NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+	tokenSvc, err := services.NewTokenService(tokenRepo, userRepo, masterKey)
+	if err != nil {
+		t.Fatalf("NewTokenService: %v", err)
+	}
+	tokenHandler := NewTokenHandler(tokenSvc)
+	tokenHandler.SetStepUpVerifier(authSvc.VerifyStepUpContext)
+
+	pwHash, err := crypto.HashPassword("TokenSecret!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "pat_stepup",
+		Email:    "pat_stepup@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	initCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, initCode)
+	if err != nil || len(backupCodes) == 0 {
+		t.Fatalf("VerifyAndEnable2FA: err=%v", err)
+	}
+
+	r := gin.New()
+	r.POST("/api/auth/tokens", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		tokenHandler.CreateToken(c)
+	})
+
+	// 1. Stolen session attempting PAT creation without current_password -> 401 (zero tokens created!).
+	reqNoPW := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", bytes.NewBufferString(`{"name":"stolen-pat","scopes":["files:read"]}`))
+	reqNoPW.Header.Set("Content-Type", "application/json")
+	recNoPW := httptest.NewRecorder()
+	r.ServeHTTP(recNoPW, reqNoPW)
+	if recNoPW.Code != http.StatusUnauthorized {
+		t.Fatalf("CreateToken without password: expected 401, got %d body=%s", recNoPW.Code, recNoPW.Body.String())
+	}
+
+	// 2. Valid password without 2FA code -> 403 {"error":"2FA code is required","requires_2fa":true}.
+	reqNo2FA := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", bytes.NewBufferString(`{"name":"stolen-pat","scopes":["files:read"],"current_password":"TokenSecret!2026"}`))
+	reqNo2FA.Header.Set("Content-Type", "application/json")
+	recNo2FA := httptest.NewRecorder()
+	r.ServeHTTP(recNo2FA, reqNo2FA)
+	if recNo2FA.Code != http.StatusForbidden {
+		t.Fatalf("CreateToken without 2FA: expected 403, got %d body=%s", recNo2FA.Code, recNo2FA.Body.String())
+	}
+	var resp403 map[string]any
+	_ = json.Unmarshal(recNo2FA.Body.Bytes(), &resp403)
+	if resp403["error"] != "2FA code is required" || resp403["requires_2fa"] != true {
+		t.Fatalf("unexpected 403 response: %+v", resp403)
+	}
+
+	// 3. Valid password + wrong 2FA code -> 401.
+	reqBad2FA := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", bytes.NewBufferString(`{"name":"stolen-pat","scopes":["files:read"],"current_password":"TokenSecret!2026","totp_code":"000000"}`))
+	reqBad2FA.Header.Set("Content-Type", "application/json")
+	recBad2FA := httptest.NewRecorder()
+	r.ServeHTTP(recBad2FA, reqBad2FA)
+	if recBad2FA.Code != http.StatusUnauthorized {
+		t.Fatalf("CreateToken wrong 2FA: expected 401, got %d body=%s", recBad2FA.Code, recBad2FA.Body.String())
+	}
+	if tokens, err := tokenRepo.FindActiveByUserID(user.ID); err != nil || len(tokens) != 0 {
+		t.Fatalf("no PAT should have been minted before valid step-up: count=%d err=%v", len(tokens), err)
+	}
+
+	// 4. Valid password + valid backup code -> 201 Created + raw_token returned!
+	validPayload, _ := json.Marshal(map[string]any{
+		"name":             "legit-cli",
+		"scopes":           []string{models.ScopeFilesRead},
+		"current_password": "TokenSecret!2026",
+		"totp_code":        backupCodes[0],
+	})
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/auth/tokens", bytes.NewReader(validPayload))
+	reqOK.Header.Set("Content-Type", "application/json")
+	recOK := httptest.NewRecorder()
+	r.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusCreated {
+		t.Fatalf("CreateToken with valid step-up: expected 201, got %d body=%s", recOK.Code, recOK.Body.String())
+	}
+	var created map[string]any
+	_ = json.Unmarshal(recOK.Body.Bytes(), &created)
+	if rawTok, _ := created["raw_token"].(string); rawTok == "" {
+		t.Fatalf("expected raw_token in 201 response, got %+v", created)
+	}
+}
+
+func TestAuthHandler_PerAccountLoginBackoffHTTP(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		Server:  config.ServerConfig{CookieSecure: "false"},
+		JWT:     config.JWTConfig{Secret: "login-backoff-handler-secret-32-chars!!!", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: bytes.Repeat([]byte{0x77}, 32)},
+	}
+	authSvc := services.NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+	authHandler := NewAuthHandler(authSvc)
+
+	pwHash, err := crypto.HashPassword("ValidLoginPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if err := userRepo.Create(&models.User{
+		Username: "backoff_user",
+		Email:    "backoff_user@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	r := gin.New()
+	r.POST("/api/auth/login", authHandler.Login)
+
+	for i := 1; i <= 9; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"email":"backoff_user@example.com","password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("login fail #%d: expected 401, got %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 10th failed login triggers HTTP 429 Too Many Requests.
+	req10 := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"email":"backoff_user@example.com","password":"wrong"}`))
+	req10.Header.Set("Content-Type", "application/json")
+	rec10 := httptest.NewRecorder()
+	r.ServeHTTP(rec10, req10)
+	if rec10.Code != http.StatusTooManyRequests {
+		t.Fatalf("10th failed login: expected 429, got %d body=%s", rec10.Code, rec10.Body.String())
+	}
+
+	// 11th attempt even with VALID password stays blocked with 429 Too Many Requests.
+	req11 := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"email":"backoff_user@example.com","password":"ValidLoginPass!2026"}`))
+	req11.Header.Set("Content-Type", "application/json")
+	rec11 := httptest.NewRecorder()
+	r.ServeHTTP(rec11, req11)
+	if rec11.Code != http.StatusTooManyRequests {
+		t.Fatalf("valid password during active login backoff: expected 429, got %d body=%s", rec11.Code, rec11.Body.String())
+	}
+}
+
+type firstByteInspectResponseWriter struct {
+	*httptest.ResponseRecorder
+	onFirstWrite func(header http.Header)
+	sawFirst     bool
+}
+
+func (w *firstByteInspectResponseWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && !w.sawFirst {
+		w.sawFirst = true
+		if w.onFirstWrite != nil {
+			w.onFirstWrite(w.Header())
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestShareHandler_AtomicFirstByteBurnBeforeClientWrite(t *testing.T) {
+	ctx := context.Background()
+	router, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+	shareRepo := repositories.NewSharedFileRepository(db)
+
+	// 1. Password-protected Burn-After-Read file: DB row MUST ALREADY be burned AND unlock
+	// cookie MUST ALREADY be cleared BEFORE byte 1 is written to http.ResponseWriter!
+	payload := []byte("first-byte-atomic-burn-secret-payload-2026")
+	uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "atomic-burn.txt", payload))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+	burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
+		Password:      "BurnPass!2026",
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare(burn): %v", err)
+	}
+
+	unlockReq := httptest.NewRequest(http.MethodPost, "/api/public/share/"+burnShare.Token+"/unlock", bytes.NewBufferString(`{"password":"BurnPass!2026"}`))
+	unlockReq.Header.Set("Content-Type", "application/json")
+	unlockRec := httptest.NewRecorder()
+	router.ServeHTTP(unlockRec, unlockReq)
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("UnlockShare: expected 200, got %d body=%s", unlockRec.Code, unlockRec.Body.String())
+	}
+	var unlockCookie *http.Cookie
+	for _, ck := range unlockRec.Result().Cookies() {
+		if ck.Name == shareAccessCookieName(burnShare.Token) {
+			unlockCookie = ck
+		}
+	}
+	if unlockCookie == nil {
+		t.Fatalf("expected share unlock cookie")
+	}
+
+	var (
+		burnedBeforeByte1  bool
+		clearedBeforeByte1 bool
+	)
+	spyRec := &firstByteInspectResponseWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		onFirstWrite: func(hdr http.Header) {
+			if _, lookupErr := shareRepo.GetByToken(burnShare.Token); errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+				burnedBeforeByte1 = true
+			}
+			for _, sc := range hdr.Values("Set-Cookie") {
+				if len(sc) > 0 && bytes.Contains([]byte(sc), []byte(shareAccessCookieName(burnShare.Token)+"=;")) {
+					clearedBeforeByte1 = true
+				}
+			}
+		},
+	}
+
+	dlReq := httptest.NewRequest(http.MethodGet, "/api/public/share/"+burnShare.Token+"/download", nil)
+	dlReq.AddCookie(unlockCookie)
+	router.ServeHTTP(spyRec, dlReq)
+
+	if spyRec.Code != http.StatusOK {
+		t.Fatalf("DownloadSharedFile(burn): expected 200, got %d body=%s", spyRec.Code, spyRec.Body.String())
+	}
+	if !bytes.Equal(spyRec.Body.Bytes(), payload) {
+		t.Fatalf("DownloadSharedFile(burn): payload mismatch got %q want %q", spyRec.Body.String(), string(payload))
+	}
+	if !burnedBeforeByte1 {
+		t.Fatalf("P1-2 violation: share row was NOT burned synchronously before byte 1 reached c.Writer!")
+	}
+	if !clearedBeforeByte1 {
+		t.Fatalf("P1-2 violation: unlock cookie was NOT cleared before byte 1 flushed headers!")
+	}
+
+	// 2. 0-byte empty Burn-After-Read file still burns cleanly via post-loop fallback.
+	emptyUploaded, err := fileSvc.UploadFile(ctx, user.ID, makeHandlerUploadFileHeader(t, "empty.txt", nil))
+	if err != nil {
+		t.Fatalf("UploadFile(empty): %v", err)
+	}
+	emptyBurnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, emptyUploaded.ID, models.CreateShareRequest{
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateShare(empty burn): %v", err)
+	}
+	recEmpty := httptest.NewRecorder()
+	router.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/api/public/share/"+emptyBurnShare.Token+"/download", nil))
+	if recEmpty.Code != http.StatusOK || recEmpty.Body.Len() != 0 {
+		t.Fatalf("DownloadSharedFile(0-byte burn): expected 200 empty body, got %d len=%d", recEmpty.Code, recEmpty.Body.Len())
+	}
+	if _, lookupErr := shareRepo.GetByToken(emptyBurnShare.Token); !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected 0-byte burn-after-read share to be deleted after download, got err=%v", lookupErr)
+	}
+}
+

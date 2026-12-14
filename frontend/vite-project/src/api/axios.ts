@@ -4,7 +4,25 @@ import type { AxiosResponse } from 'axios';
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
 const USER_UPDATED_EVENT = '0x40-user-updated';
 
-export function shouldClearAuthOn401(requestUrl?: string): boolean {
+function isStepUpEndpoint(apiRelative: string): boolean {
+    return (
+        apiRelative === '/auth/tokens' ||
+        apiRelative === '/auth/change-password' ||
+        apiRelative === '/auth/passkeys/register/begin' ||
+        /^\/auth\/passkeys\/[^/]+$/.test(apiRelative)
+    );
+}
+
+function isStepUpCredentialMismatch(responseData: unknown): boolean {
+    if (!responseData || typeof responseData !== 'object') return false;
+    const errMsg = (responseData as { error?: unknown }).error;
+    if (typeof errMsg !== 'string') return false;
+    return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code)\b/i.test(
+        errMsg
+    );
+}
+
+export function shouldClearAuthOn401(requestUrl?: string, responseData?: unknown): boolean {
     if (!requestUrl) return true;
     const withoutOrigin = requestUrl.replace(/^https?:\/\/[^/]+/i, '');
     const pathOnly = withoutOrigin.split('?')[0];
@@ -25,6 +43,10 @@ export function shouldClearAuthOn401(requestUrl?: string): boolean {
         return false;
     }
 
+    if (isStepUpEndpoint(apiRelative) && isStepUpCredentialMismatch(responseData)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -40,7 +62,10 @@ export const api = axios.create({
 api.interceptors.response.use(
     (response: AxiosResponse) => response,
     (error: AxiosError) => {
-        if (error.response?.status === 401 && shouldClearAuthOn401(error.config?.url)) {
+        if (
+            error.response?.status === 401 &&
+            shouldClearAuthOn401(error.config?.url, error.response?.data)
+        ) {
             // Токен истек или невалиден — немедленно очищаем состояние AuthContext
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.removeItem('user');
