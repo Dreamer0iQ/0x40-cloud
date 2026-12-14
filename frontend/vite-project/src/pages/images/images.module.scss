@@ -189,14 +189,9 @@
     overflow: hidden;
     background: var(--bg-secondary);
     border: 1px solid var(--border-primary);
-    cursor: pointer;
-    outline: none;
 
-    &:focus-visible {
-        box-shadow: 0 0 0 2px var(--accent-primary);
-    }
-
-    &:hover {
+    &:hover,
+    &:focus-within {
         border-color: var(--border-hover);
 
         .tileImg {
@@ -204,10 +199,23 @@
         }
 
         .tileOverlay,
-        .starBtn {
+        .starBtn,
+        .selectBtn {
             opacity: 1;
         }
     }
+}
+
+.photoTileTrigger {
+    display: block;
+    position: relative;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
 }
 
 .tileImg {

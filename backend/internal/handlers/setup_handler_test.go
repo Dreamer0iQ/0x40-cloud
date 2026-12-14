@@ -160,13 +160,19 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 		t.Fatalf("DefaultStorageLimit = %d, want %d", gotLimit, customLimit)
 	}
 
-	// 4. After setup: needs_setup == false.
+	// 4. After setup: needs_setup == false AND internal db_driver/storage_backend are omitted.
 	wStatus2 := httptest.NewRecorder()
 	r.ServeHTTP(wStatus2, httptest.NewRequest(http.MethodGet, "/api/setup/status", nil))
 	var statusAfter map[string]any
 	_ = json.Unmarshal(wStatus2.Body.Bytes(), &statusAfter)
 	if statusAfter["needs_setup"] != false {
 		t.Fatalf("expected needs_setup=false after init, got %+v", statusAfter)
+	}
+	if _, leaked := statusAfter["db_driver"]; leaked {
+		t.Fatalf("post-setup /api/setup/status must omit db_driver, got %+v", statusAfter)
+	}
+	if _, leaked := statusAfter["storage_backend"]; leaked {
+		t.Fatalf("post-setup /api/setup/status must omit storage_backend, got %+v", statusAfter)
 	}
 
 	// 5. Re-running POST /api/setup/init MUST return 409 Conflict!
@@ -217,8 +223,8 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 
 	// 7. SEC-67: Even if all users are deleted later, setup_completed keeps /api/setup/status
 	// and /api/setup/init permanently locked (409 Conflict).
-	if AppVersion != "2.6.3" {
-		t.Fatalf("AppVersion = %q, want 2.6.3", AppVersion)
+	if AppVersion != "2.7.0" {
+		t.Fatalf("AppVersion = %q, want 2.7.0", AppVersion)
 	}
 	if err := db.Unscoped().Where("1 = 1").Delete(&models.User{}).Error; err != nil {
 		t.Fatalf("delete all users: %v", err)
@@ -263,24 +269,36 @@ func TestHealthHandler_HealthAndReadyz(t *testing.T) {
 	if wHealth.Code != http.StatusOK {
 		t.Fatalf("GET /health: expected 200, got %d", wHealth.Code)
 	}
+	var healthResp map[string]any
+	if err := json.Unmarshal(wHealth.Body.Bytes(), &healthResp); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if healthResp["status"] != "ok" || healthResp["version"] != AppVersion {
+		t.Fatalf("unexpected /health payload: %+v", healthResp)
+	}
+	for _, forbidden := range []string{"db_driver", "cache_mode", "storage_backend"} {
+		if _, leaked := healthResp[forbidden]; leaked {
+			t.Fatalf("/health leaked internal field %q: %+v", forbidden, healthResp)
+		}
+	}
 
 	wReady := httptest.NewRecorder()
 	r.ServeHTTP(wReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if wReady.Code != http.StatusOK {
 		t.Fatalf("GET /readyz: expected 200, got %d (%s)", wReady.Code, wReady.Body.String())
 	}
-	var readyResp struct {
-		Status string            `json:"status"`
-		Checks map[string]string `json:"checks"`
-	}
+	var readyResp map[string]any
 	if err := json.Unmarshal(wReady.Body.Bytes(), &readyResp); err != nil {
 		t.Fatalf("unmarshal readyz: %v", err)
 	}
-	if readyResp.Status != "ready" || readyResp.Checks["database"] != "ok" || readyResp.Checks["storage"] != "ok" || readyResp.Checks["cache"] != "memory" {
+	if readyResp["status"] != "ready" {
 		t.Fatalf("unexpected readyz payload: %+v", readyResp)
 	}
+	if _, leaked := readyResp["checks"]; leaked {
+		t.Fatalf("/readyz must not leak internal checks/driver details: %+v", readyResp)
+	}
 
-	// Missing storage backend causes 503 Service Unavailable.
+	// Missing storage backend causes 503 Service Unavailable with minimal payload.
 	hBroken := NewHealthHandler(db, nil, nil, cfg)
 	rBroken := gin.New()
 	rBroken.GET("/readyz", hBroken.Readyz)
@@ -288,5 +306,9 @@ func TestHealthHandler_HealthAndReadyz(t *testing.T) {
 	rBroken.ServeHTTP(wBroken, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if wBroken.Code != http.StatusServiceUnavailable {
 		t.Fatalf("GET /readyz (broken storage): expected 503, got %d", wBroken.Code)
+	}
+	var brokenResp map[string]any
+	if err := json.Unmarshal(wBroken.Body.Bytes(), &brokenResp); err != nil || brokenResp["status"] != "not_ready" {
+		t.Fatalf("unexpected broken /readyz payload: %s", wBroken.Body.String())
 	}
 }

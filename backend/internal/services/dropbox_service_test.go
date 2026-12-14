@@ -3,7 +3,9 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"mime/multipart"
@@ -1220,3 +1222,142 @@ func TestDropBoxService_SecurityHardening(t *testing.T) {
 		t.Fatalf("expected dropbox.delete audit event")
 	}
 }
+
+func TestDropBoxService_ReceiptCiphertextSHA_PQKeyCache_BindingAndLockout(t *testing.T) {
+	ctx := context.Background()
+	fileSvc, _, _, _, _, qp := newTestFileServiceWithVersioning(t, 0)
+	store := newMemDropBoxStore()
+	svc := NewDropBoxService(store, fileSvc, qp, "dropbox-v270-hardening-secret")
+
+	priv, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	// 1. Cached PQ public key parsing: repeated GetPublicDropBoxInfo must NOT re-parse/encapsulate.
+	beforeOps := sharedPQPublicKeyCache.parseOps.Load()
+	box, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:       "Cached PQ Drop",
+		FolderPath:  "/CachedPQ",
+		Password:    "InitialDropPass!1",
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+	afterCreateOps := sharedPQPublicKeyCache.parseOps.Load()
+	if afterCreateOps != beforeOps+1 {
+		t.Fatalf("expected exactly 1 PQ parse on first key seen, got delta=%d", afterCreateOps-beforeOps)
+	}
+	for i := 0; i < 20; i++ {
+		info, infoErr := svc.GetPublicDropBoxInfo(box.Token, true)
+		if infoErr != nil || !info.IsPQEncrypted || info.PQFingerprint != pub.Fingerprint() {
+			t.Fatalf("GetPublicDropBoxInfo(%d): info=%+v err=%v", i, info, infoErr)
+		}
+	}
+	if gotOps := sharedPQPublicKeyCache.parseOps.Load(); gotOps != afterCreateOps {
+		t.Fatalf("expected 0 additional PQ parses across 20 public GETs (cache hit), got %d", gotOps-afterCreateOps)
+	}
+
+	// 2. Server-verified ciphertext_sha256 + client-asserted plaintext_sha256 signed into ReceiptSignature.
+	initResp, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload: %v", err)
+	}
+	plain := []byte("verified ciphertext receipt payload")
+	ct, clientPlainSHA, err := crypto.EncryptPQBytes(pub.String(), initResp.ObjectKey, plain)
+	if err != nil {
+		t.Fatalf("EncryptPQBytes: %v", err)
+	}
+	wantCipherSum := sha256.Sum256(ct)
+	wantCipherHex := hex.EncodeToString(wantCipherSum[:])
+
+	fh := makeMultipartFileHeader(t, "dossier.pdf.enc", ct)
+	receipt, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initResp.UploadToken, fh, "dossier.pdf", "application/pdf", clientPlainSHA, "Alice")
+	if err != nil {
+		t.Fatalf("UploadPreEncryptedToDropBox: %v", err)
+	}
+	if receipt.CiphertextSHA256 != wantCipherHex {
+		t.Fatalf("expected server-verified ciphertext_sha256=%q, got %q", wantCipherHex, receipt.CiphertextSHA256)
+	}
+	if receipt.PlaintextSHA256Asserted != clientPlainSHA || receipt.SHA256Source != "client_asserted" {
+		t.Fatalf("expected client_asserted plaintext_sha256 metadata, got asserted=%q source=%q", receipt.PlaintextSHA256Asserted, receipt.SHA256Source)
+	}
+	if !svc.VerifyUploadReceipt(box.Token, receipt) {
+		t.Fatalf("expected authentic pre-encrypted receipt to verify")
+	}
+
+	// Tampering with CiphertextSHA256 or SHA256Source MUST invalidate signature!
+	badCT := *receipt
+	badCT.CiphertextSHA256 = strings.Repeat("0", 64)
+	if svc.VerifyUploadReceipt(box.Token, &badCT) {
+		t.Fatalf("expected receipt signature verification to reject tampered CiphertextSHA256")
+	}
+	badSrc := *receipt
+	badSrc.SHA256Source = "server_verified"
+	if svc.VerifyUploadReceipt(box.Token, &badSrc) {
+		t.Fatalf("expected receipt signature verification to reject tampered SHA256Source")
+	}
+
+	// 3. Password-rotation invalidates previously issued 24h unlock cookies immediately!
+	oldCookie := svc.SignDropBoxAccess(box.Token)
+	if !svc.VerifyDropBoxAccess(box.Token, oldCookie) {
+		t.Fatalf("expected freshly signed drop-box cookie to verify")
+	}
+	rotatedHash, err := crypto.HashPassword("RotatedDropPass!2")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	storedBox, _ := store.GetByToken(box.Token)
+	storedBox.PasswordHash = rotatedHash
+	if err := store.Update(storedBox); err != nil {
+		t.Fatalf("store.Update: %v", err)
+	}
+	if svc.VerifyDropBoxAccess(box.Token, oldCookie) {
+		t.Fatalf("expected old drop-box unlock cookie to be rejected after password rotation")
+	}
+	newCookie := svc.SignDropBoxAccess(box.Token)
+	if !svc.VerifyDropBoxAccess(box.Token, newCookie) {
+		t.Fatalf("expected newly signed drop-box cookie under rotated password to verify")
+	}
+
+	// 4. Empty jwtSecret MUST produce distinct non-deterministic ephemeral keys across instances.
+	ephA := NewDropBoxService(newMemDropBoxStore(), nil, nil, "")
+	ephB := NewDropBoxService(newMemDropBoxStore(), nil, nil, "")
+	if ephA.SignDropBoxAccess("same-token") == ephB.SignDropBoxAccess("same-token") {
+		t.Fatalf("empty jwtSecret produced deterministic identical drop-box unlock cookies across instances")
+	}
+
+	// 5. Per-token unlock lockout (20 failed attempts) + context cancellation.
+	otherBox, err := svc.CreateDropBox(11, models.CreateDropBoxRequest{
+		Title:      "Other Locked Drop",
+		FolderPath: "/OtherDrop",
+		Password:   "OtherPass!9",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox(other): %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.VerifyDropBoxPasswordContext(canceledCtx, box.Token, "wrong"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	for i := 1; i <= publicUnlockMaxAttempts-1; i++ {
+		if err := svc.VerifyDropBoxPasswordContext(ctx, box.Token, "wrong"); !errors.Is(err, ErrDropBoxInvalidPassword) {
+			t.Fatalf("attempt %d: expected ErrDropBoxInvalidPassword, got %v", i, err)
+		}
+	}
+	if err := svc.VerifyDropBoxPasswordContext(ctx, box.Token, "wrong"); !errors.Is(err, ErrDropBoxTooManyAttempts) {
+		t.Fatalf("20th attempt: expected ErrDropBoxTooManyAttempts, got %v", err)
+	}
+	if err := svc.VerifyDropBoxPasswordContext(ctx, box.Token, "RotatedDropPass!2"); !errors.Is(err, ErrDropBoxTooManyAttempts) {
+		t.Fatalf("expected locked drop-box to block even valid password with ErrDropBoxTooManyAttempts, got %v", err)
+	}
+	if err := svc.VerifyDropBoxPasswordContext(ctx, otherBox.Token, "OtherPass!9"); err != nil {
+		t.Fatalf("expected separate drop-box token to remain unaffected by lockout, got %v", err)
+	}
+}
+

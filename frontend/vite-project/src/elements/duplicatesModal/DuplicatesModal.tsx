@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { DuplicateGroup, FileMetadata } from '../../types/file';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import styles from './duplicatesModal.module.scss';
 
@@ -44,6 +45,7 @@ export function DuplicatesModal({ isOpen, onClose, onCleaned }: DuplicatesModalP
   const [cleaningAll, setCleaningAll] = useState(false);
   const { addToast } = useToast();
   const titleId = useId();
+  const modalRef = useRef<HTMLDivElement>(null);
 
   const loadDuplicates = useCallback(async () => {
     try {
@@ -84,17 +86,12 @@ export function DuplicatesModal({ isOpen, onClose, onCleaned }: DuplicatesModalP
 
   const isBusy = busyHash !== null || cleaningAll;
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isBusy) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, isBusy, onClose]);
+  useDialogA11y({
+    isOpen,
+    containerRef: modalRef,
+    onClose,
+    closeOnEscape: !isBusy,
+  });
 
   const totalReclaimableBytes = useMemo(
     () => groups.reduce((sum, group) => sum + getGroupReclaimableBytes(group), 0),
@@ -171,6 +168,7 @@ export function DuplicatesModal({ isOpen, onClose, onCleaned }: DuplicatesModalP
       role="presentation"
     >
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"

@@ -104,6 +104,7 @@ func (s *FileService) applyVersionedOverwrite(
 			MimeType:       current.MimeType,
 			Size:           current.Size,
 			EncryptedSize:  current.EncryptedSize,
+			IsCompressed:   current.IsCompressed,
 			ThumbnailKey:   current.ThumbnailKey,
 			CreatedAt:      time.Now().UTC(),
 		}
@@ -147,11 +148,14 @@ func (s *FileService) applyVersionedOverwrite(
 
 	var txErr error
 	if db := s.versionGormDB(versionRepo); db != nil {
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
 		txErr = db.Transaction(func(tx *gorm.DB) error {
 			return runOverwrite(tx, repositories.NewFileRepository(tx), repositories.NewFileVersionRepository(tx))
 		})
 	} else {
-		txErr = runOverwrite(nil, s.fileRepo, versionRepo)
+		txErr = runOverwrite(nil, s.repoFor(ctx), versionRepo)
 	}
 
 	if txErr != nil {
@@ -186,7 +190,12 @@ func (s *FileService) applyVersionedOverwrite(
 // ListFileVersions verifies ownership of fileID and returns the current File metadata
 // along with all retained historical FileVersion snapshots (newest first).
 func (s *FileService) ListFileVersions(fileID uuid.UUID, userID uint) (*models.File, []models.FileVersion, error) {
-	file, err := s.GetFile(fileID, userID)
+	return s.ListFileVersionsContext(context.Background(), fileID, userID)
+}
+
+// ListFileVersionsContext is the context-aware counterpart of ListFileVersions.
+func (s *FileService) ListFileVersionsContext(ctx context.Context, fileID uuid.UUID, userID uint) (*models.File, []models.FileVersion, error) {
+	file, err := s.GetFileContext(ctx, fileID, userID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -194,7 +203,7 @@ func (s *FileService) ListFileVersions(fileID uuid.UUID, userID uint) (*models.F
 		return nil, nil, fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
 	}
 
-	versionRepo := s.getVersionRepo()
+	versionRepo := s.versionRepoFor(ctx)
 	if versionRepo == nil {
 		return file, []models.FileVersion{}, nil
 	}
@@ -211,7 +220,12 @@ func (s *FileService) ListFileVersions(fileID uuid.UUID, userID uint) (*models.F
 
 // GetFileVersion verifies ownership of fileID and versionID and ensures versionID belongs to fileID.
 func (s *FileService) GetFileVersion(fileID, versionID uuid.UUID, userID uint) (*models.File, *models.FileVersion, error) {
-	file, err := s.GetFile(fileID, userID)
+	return s.GetFileVersionContext(context.Background(), fileID, versionID, userID)
+}
+
+// GetFileVersionContext is the context-aware counterpart of GetFileVersion.
+func (s *FileService) GetFileVersionContext(ctx context.Context, fileID, versionID uuid.UUID, userID uint) (*models.File, *models.FileVersion, error) {
+	file, err := s.GetFileContext(ctx, fileID, userID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -219,7 +233,7 @@ func (s *FileService) GetFileVersion(fileID, versionID uuid.UUID, userID uint) (
 		return nil, nil, fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
 	}
 
-	versionRepo := s.getVersionRepo()
+	versionRepo := s.versionRepoFor(ctx)
 	if versionRepo == nil {
 		return nil, nil, ErrVersionNotFound
 	}
@@ -331,7 +345,7 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 	versionRepo := s.getVersionRepo()
 	if versionRepo == nil {
 		// Validate file ownership/errors first for consistent error codes.
-		if _, _, err := s.GetFileVersion(fileID, versionID, userID); err != nil {
+		if _, _, err := s.GetFileVersionContext(ctx, fileID, versionID, userID); err != nil {
 			return nil, err
 		}
 		return nil, ErrVersionNotFound
@@ -391,6 +405,7 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 			MimeType:       file.MimeType,
 			Size:           file.Size,
 			EncryptedSize:  file.EncryptedSize,
+			IsCompressed:   file.IsCompressed,
 			ThumbnailKey:   file.ThumbnailKey,
 			CreatedAt:      time.Now().UTC(),
 		}
@@ -405,6 +420,7 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 		file.MimeType = version.MimeType
 		file.Size = version.Size
 		file.EncryptedSize = version.EncryptedSize
+		file.IsCompressed = version.IsCompressed
 		file.ThumbnailKey = version.ThumbnailKey
 		file.HasThumbnail = version.ThumbnailKey != ""
 		file.UpdatedAt = time.Now().UTC()
@@ -442,11 +458,14 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 
 	var txErr error
 	if db := s.versionGormDB(versionRepo); db != nil {
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
 		txErr = db.Transaction(func(tx *gorm.DB) error {
 			return runRestore(tx, repositories.NewFileRepository(tx), repositories.NewFileVersionRepository(tx))
 		})
 	} else {
-		txErr = runRestore(nil, s.fileRepo, versionRepo)
+		txErr = runRestore(nil, s.repoFor(ctx), s.versionRepoFor(ctx))
 	}
 	if txErr != nil {
 		return nil, txErr
@@ -469,7 +488,7 @@ func (s *FileService) RestoreFileVersion(ctx context.Context, fileID, versionID 
 func (s *FileService) DeleteFileVersion(ctx context.Context, fileID, versionID uuid.UUID, userID uint) error {
 	unlock := s.lockFileVersion(fileID)
 
-	file, err := s.GetFile(fileID, userID)
+	file, err := s.GetFileContext(ctx, fileID, userID)
 	if err != nil {
 		unlock()
 		return err
@@ -479,7 +498,7 @@ func (s *FileService) DeleteFileVersion(ctx context.Context, fileID, versionID u
 		return fmt.Errorf("%w: folders do not have version history", ErrInvalidInput)
 	}
 
-	versionRepo := s.getVersionRepo()
+	versionRepo := s.versionRepoFor(ctx)
 	if versionRepo == nil {
 		unlock()
 		return ErrVersionNotFound
@@ -500,7 +519,7 @@ func (s *FileService) DeleteFileVersion(ctx context.Context, fileID, versionID u
 		}
 		deletedVersion = ver
 	} else {
-		_, version, lookupErr := s.GetFileVersion(fileID, versionID, userID)
+		_, version, lookupErr := s.GetFileVersionContext(ctx, fileID, versionID, userID)
 		if lookupErr != nil {
 			unlock()
 			return lookupErr

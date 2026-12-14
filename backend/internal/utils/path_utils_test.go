@@ -259,45 +259,84 @@ func TestDetectSafeMimeType(t *testing.T) {
 	}
 }
 
-func TestShouldUseSecureCookie(t *testing.T) {
+func TestShouldUseSecureCookieAndRequestScheme(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	newCtx := func(withTLS bool, xfProto string) *gin.Context {
+	origProxies := TrustedProxyCIDRs()
+	t.Cleanup(func() {
+		trustedProxyMu.Lock()
+		trustedProxyNets = origProxies
+		trustedProxyMu.Unlock()
+	})
+	SetTrustedProxyCIDRs([]string{"127.0.0.1/8", "::1/128", "172.18.0.0/16"})
+
+	newCtx := func(remoteAddr string, withTLS bool, xfProtos ...string) *gin.Context {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		if remoteAddr != "" {
+			req.RemoteAddr = remoteAddr
+		}
 		if withTLS {
 			req.TLS = &tls.ConnectionState{}
 		}
-		if xfProto != "" {
-			req.Header.Set("X-Forwarded-Proto", xfProto)
+		for _, p := range xfProtos {
+			req.Header.Add("X-Forwarded-Proto", p)
 		}
 		c.Request = req
 		return c
 	}
 
-	if !ShouldUseSecureCookie(newCtx(false, ""), "true") {
+	if !ShouldUseSecureCookie(newCtx("203.0.113.5:1234", false), "true") {
 		t.Fatal("mode=true must return true")
 	}
-	if ShouldUseSecureCookie(newCtx(true, "https"), "false") {
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:1234", true, "https"), "false") {
 		t.Fatal("mode=false must return false")
 	}
-	if ShouldUseSecureCookie(newCtx(false, ""), "auto") {
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:1234", false), "auto") {
 		t.Fatal("mode=auto over plain HTTP must return false")
 	}
-	if !ShouldUseSecureCookie(newCtx(true, ""), "auto") {
-		t.Fatal("mode=auto with TLS must return true")
+	if !ShouldUseSecureCookie(newCtx("203.0.113.5:1234", true), "auto") {
+		t.Fatal("mode=auto with direct TLS must return true even from untrusted peer")
 	}
-	if !ShouldUseSecureCookie(newCtx(false, "https"), "auto") {
-		t.Fatal("mode=auto with X-Forwarded-Proto: https must return true")
+
+	// Trusted proxy peer honors X-Forwarded-Proto.
+	if !ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "https"), "auto") {
+		t.Fatal("mode=auto with trusted loopback proxy and X-Forwarded-Proto: https must return true")
 	}
-	if !ShouldUseSecureCookie(newCtx(false, "HTTPS"), "auto") {
-		t.Fatal("mode=auto with X-Forwarded-Proto: HTTPS must return true")
+	if !ShouldUseSecureCookie(newCtx("[::ffff:172.18.0.5]:43210", false, "HTTPS"), "auto") {
+		t.Fatal("mode=auto with trusted IPv4-mapped Docker proxy and X-Forwarded-Proto: HTTPS must return true")
 	}
-	if !ShouldUseSecureCookie(newCtx(false, "https, http"), "auto") {
-		t.Fatal("mode=auto with X-Forwarded-Proto: https, http must return true")
-	}
-	if ShouldUseSecureCookie(newCtx(false, "http"), "auto") {
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "http"), "auto") {
 		t.Fatal("mode=auto with X-Forwarded-Proto: http must return false")
+	}
+
+	// P1-3: Rightmost hop wins (client spoofed leftmost "https", trusted proxy appended "http").
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "https, http"), "auto") {
+		t.Fatal("mode=auto with X-Forwarded-Proto: https, http must parse rightmost hop (http -> false)")
+	}
+	if !ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "http, https"), "auto") {
+		t.Fatal("mode=auto with X-Forwarded-Proto: http, https must parse rightmost hop (https -> true)")
+	}
+	// Multiple X-Forwarded-Proto headers: last header's rightmost hop wins.
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "https", "http"), "auto") {
+		t.Fatal("mode=auto with duplicate X-Forwarded-Proto headers [https, http] must use rightmost hop (http -> false)")
+	}
+
+	// P1-3: Untrusted direct peer MUST NEVER be allowed to spoof X-Forwarded-Proto: https.
+	if ShouldUseSecureCookie(newCtx("203.0.113.5:5555", false, "https"), "auto") {
+		t.Fatal("mode=auto MUST ignore spoofed X-Forwarded-Proto: https from untrusted peer")
+	}
+	if got := RequestScheme(newCtx("192.0.2.1:1234", false, "https").Request, ParseTrustedProxyCIDRs([]string{"127.0.0.1/8"})); got != "http" {
+		t.Fatalf("RequestScheme(untrusted peer) = %q, want http", got)
+	}
+
+	// Passing nil disables all proxy trust; catch-all wildcards are rejected.
+	if parsed := ParseTrustedProxyCIDRs([]string{"0.0.0.0/0", "::/0", "::ffff:0:0/96"}); len(parsed) != 0 {
+		t.Fatalf("expected catch-all wildcards to be rejected, got %v", parsed)
+	}
+	SetTrustedProxyCIDRs(nil)
+	if ShouldUseSecureCookie(newCtx("127.0.0.1:43210", false, "https"), "auto") {
+		t.Fatal("mode=auto MUST ignore X-Forwarded-Proto when trusted proxies are disabled (nil)")
 	}
 }

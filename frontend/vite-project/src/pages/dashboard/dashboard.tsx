@@ -1,7 +1,5 @@
 import { useState, useRef } from 'react';
 import styles from './dashboard.module.scss';
-import ToolBar from '../../elements/toolBar/toolbar';
-import SearchBar from '../../elements/searchBar/searchbar';
 import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Recommendations from '../../elements/recommendations/recommendations';
 import StorageWidget from '../../elements/StorageWidget/StorageWidget';
@@ -86,32 +84,29 @@ export default function Dashboard() {
                     </div>
                 </div>
             )}
-            <ToolBar>
-                <SearchBar />
-                <div className={styles.container}>
-                    <div style={{ marginBottom: '24px' }}>
-                        <StorageWidget
-                            refreshTrigger={refreshTrigger}
-                            onStorageChanged={handleFileUploaded}
-                        />
-                    </div>
-
-                    <Recommendations
-                        title="Recent files"
-                        type="recent"
+            <div className={styles.container}>
+                <div style={{ marginBottom: '24px' }}>
+                    <StorageWidget
                         refreshTrigger={refreshTrigger}
-                        limit={4}
-                    />
-
-                    <Recommendations
-                        title="Suggested for you"
-                        type="suggested"
-                        refreshTrigger={refreshTrigger}
-                        limit={4}
+                        onStorageChanged={handleFileUploaded}
                     />
                 </div>
-                <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />
-            </ToolBar>
+
+                <Recommendations
+                    title="Recent files"
+                    type="recent"
+                    refreshTrigger={refreshTrigger}
+                    limit={4}
+                />
+
+                <Recommendations
+                    title="Suggested for you"
+                    type="suggested"
+                    refreshTrigger={refreshTrigger}
+                    limit={4}
+                />
+            </div>
+            <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} />
         </div>
     );
 }

@@ -28,7 +28,7 @@ func (h *FileHandler) GetFilesByPath(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetFilesByPath(userID, sanitizedPath)
+	files, err := h.fileService.GetFilesByPathContext(c.Request.Context(), userID, sanitizedPath)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -94,6 +94,14 @@ func (h *FileHandler) DownloadFolder(c *gin.Context) {
 		return
 	}
 
+	// P0-2: Resolve, deduplicate, and limit-check folder ZIP entries BEFORE committing
+	// HTTP 200 / application/zip headers so errors return clean JSON 400/404/413/500.
+	preparedZip, err := h.fileService.PrepareFolderZip(c.Request.Context(), userID, sanitizedPath)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+
 	zipName := "archive.zip"
 	if sanitizedPath != "/" {
 		base := path.Base(strings.TrimSuffix(sanitizedPath, "/"))
@@ -107,7 +115,7 @@ func (h *FileHandler) DownloadFolder(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Status(http.StatusOK)
 
-	if err := h.fileService.DownloadFolderAsZip(c.Request.Context(), sanitizedPath, userID, c.Writer); err != nil {
+	if err := preparedZip.WriteTo(c.Request.Context(), c.Writer); err != nil {
 		log.Printf("Warning: failed to stream folder zip %s: %v", sanitizedPath, err)
 	}
 }

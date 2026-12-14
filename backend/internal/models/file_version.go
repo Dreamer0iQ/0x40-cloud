@@ -18,6 +18,7 @@ type FileVersion struct {
 	MimeType       string    `json:"mime_type"`
 	Size           int64     `gorm:"not null" json:"size"`
 	EncryptedSize  int64     `gorm:"not null" json:"encrypted_size"`
+	IsCompressed   bool      `gorm:"not null;default:false" json:"is_compressed,omitempty"`
 	ThumbnailKey   string    `gorm:"default:''" json:"-"`
 	CreatedAt      time.Time `json:"created_at"`
 }

@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const AppVersion = "2.6.3"
+const AppVersion = "2.7.0"
 
 type SetupInitRequest struct {
 	Username            string `json:"username" binding:"required,min=3,max=50"`
@@ -67,6 +67,8 @@ func (h *SetupHandler) isSetupLocked() (bool, error) {
 }
 
 // Status handles GET /api/setup/status and reports whether initial admin onboarding is required.
+// Internal driver details (db_driver, storage_backend) are exposed only during pre-setup onboarding
+// and omitted once initial setup is locked so unauthenticated probes cannot fingerprint the stack.
 func (h *SetupHandler) Status(c *gin.Context) {
 	locked, err := h.isSetupLocked()
 	if err != nil {
@@ -74,12 +76,15 @@ func (h *SetupHandler) Status(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"needs_setup":     !locked,
-		"storage_backend": h.storageBackendName(),
-		"db_driver":       h.dbDriverName(),
-		"version":         AppVersion,
-	})
+	resp := gin.H{
+		"needs_setup": !locked,
+		"version":     AppVersion,
+	}
+	if !locked {
+		resp["storage_backend"] = h.storageBackendName()
+		resp["db_driver"] = h.dbDriverName()
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // Init handles POST /api/setup/init for first-run administrator creation and initial instance configuration.

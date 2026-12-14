@@ -1,4 +1,4 @@
-# 0x40 Cloud v2.6.3 — Single-Container All-in-One Quickstart
+# 0x40 Cloud v2.7.0 — Single-Container All-in-One Quickstart
 # Zero external database or Redis required (embedded SQLite WAL + in-memory cache + SPA + PQC WASM).
 #
 # Quickstart:
@@ -7,12 +7,12 @@
 
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.6.3}
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.7.0}
     container_name: 0x40-cloud
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     pids_limit: 512
     mem_limit: ${AIO_MEM_LIMIT:-1g}
     security_opt:
@@ -24,6 +24,11 @@ services:
       - SETUID
       - SETGID
       - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${PORT:-8080}:8080"
     environment:
@@ -34,6 +39,7 @@ services:
       - PGID=${PGID:-1000}
       - DB_DRIVER=sqlite
       - DB_SQLITE_PATH=/data/0x40.db
+      - CACHE_DRIVER=${CACHE_DRIVER:-}
       - REDIS_HOST=
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - STORAGE_PATH=/data/storage
@@ -41,7 +47,14 @@ services:
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080}
       - GIN_TRUSTED_PROXIES=${GIN_TRUSTED_PROXIES:-127.0.0.1/8,::1/128}
+      - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
+      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-true}
       - OIDC_AUTO_REGISTER=${OIDC_AUTO_REGISTER:-false}
+      - OIDC_AUTO_LINK_BY_EMAIL=${OIDC_AUTO_LINK_BY_EMAIL:-false}
+      - STORAGE_LIMIT_BYTES=${STORAGE_LIMIT_BYTES:-10737418240}
+      - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-5368709120}
+      - TRASH_RETENTION_DAYS=${TRASH_RETENTION_DAYS:-30}
+      - MAX_VERSIONS_PER_FILE=${MAX_VERSIONS_PER_FILE:-10}
 
       # Optional: Supply explicit secrets (otherwise auto-generated once into /data/.0x40-secrets.env)
       # - JWT_SECRET=

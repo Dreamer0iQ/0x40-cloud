@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
@@ -24,6 +25,7 @@ const (
 	uploadMultipartOverheadBytes int64 = 4 << 20 // 4 MiB for multipart headers & form metadata (SEC-10)
 	maxFileListLimit             int   = 200     // upper cap for ?limit= query parameters (SEC-68)
 	svgSandboxCSP                      = "default-src 'none'; frame-ancestors 'none'; sandbox"
+	activityRecordTimeout              = 5 * time.Second
 )
 
 func (h *FileHandler) Upload(c *gin.Context) {
@@ -75,7 +77,7 @@ func (h *FileHandler) GetUserFiles(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetUserFiles(userID)
+	files, err := h.fileService.GetUserFilesContext(c.Request.Context(), userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -103,7 +105,7 @@ func (h *FileHandler) GetRecentFiles(c *gin.Context) {
 		limit = maxFileListLimit
 	}
 
-	files, err := h.fileService.GetRecentFiles(userID, limit)
+	files, err := h.fileService.GetRecentFilesContext(c.Request.Context(), userID, limit)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -127,7 +129,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		return
 	}
 
-	file, err := h.fileService.GetFile(fileID, userID)
+	file, err := h.fileService.GetFileContext(c.Request.Context(), fileID, userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -150,7 +152,9 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 
 		if h.activityService != nil {
 			go func(uid uint, fid uuid.UUID) {
-				if recErr := h.activityService.RecordActivity(context.Background(), uid, fid, services.ActivityDownload); recErr != nil {
+				actCtx, cancel := context.WithTimeout(context.Background(), activityRecordTimeout)
+				defer cancel()
+				if recErr := h.activityService.RecordActivity(actCtx, uid, fid, services.ActivityDownload); recErr != nil {
 					log.Printf("Warning: failed to record %s activity: %v", services.ActivityDownload, recErr)
 				}
 			}(userID, fileID)
@@ -180,11 +184,20 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		return
 	}
 
-	byteRange, hasRange, rangeErr := utils.ParseRangeHeader(c.GetHeader("Range"), file.Size)
-	if rangeErr != nil {
-		c.Header("Content-Range", fmt.Sprintf("bytes */%d", file.Size))
-		c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
-		return
+	// Ignore Range requests on Zstd-compressed streams so tiny byte-range probes cannot
+	// trigger full-file Zstd decompression amplification (SEC-63 / P1-7).
+	var (
+		byteRange *utils.ByteRange
+		hasRange  bool
+	)
+	if !file.IsCompressed {
+		var rangeErr error
+		byteRange, hasRange, rangeErr = utils.ParseRangeHeader(c.GetHeader("Range"), file.Size)
+		if rangeErr != nil {
+			c.Header("Content-Range", fmt.Sprintf("bytes */%d", file.Size))
+			c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
 	}
 
 	// Open & authenticate the storage stream BEFORE committing HTTP 200/206 headers so
@@ -198,13 +211,15 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 
 	inline := c.Query("inline") == "true" || c.Query("preview") == "true"
 
-	if h.activityService != nil && (!hasRange || (byteRange != nil && byteRange.Start == 0)) {
+	if h.activityService != nil && (!prepared.IsRange() || (byteRange != nil && byteRange.Start == 0)) {
 		actType := services.ActivityDownload
 		if inline {
 			actType = services.ActivityView
 		}
 		go func(uid uint, fid uuid.UUID, t services.ActivityType) {
-			if recErr := h.activityService.RecordActivity(context.Background(), uid, fid, t); recErr != nil {
+			actCtx, cancel := context.WithTimeout(context.Background(), activityRecordTimeout)
+			defer cancel()
+			if recErr := h.activityService.RecordActivity(actCtx, uid, fid, t); recErr != nil {
 				log.Printf("Warning: failed to record %s activity: %v", t, recErr)
 			}
 		}(userID, fileID, actType)
@@ -230,7 +245,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		c.Header("Content-Security-Policy", svgSandboxCSP)
 	}
 
-	if hasRange && byteRange != nil {
+	if hasRange && byteRange != nil && prepared.IsRange() {
 		contentLen := byteRange.End - byteRange.Start + 1
 		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, file.Size))
 		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
@@ -350,7 +365,7 @@ func (h *FileHandler) GetSuggestedFiles(c *gin.Context) {
 		return
 	}
 
-	files, err = h.fileService.EnrichFilesWithStarred(files, userID)
+	files, err = h.fileService.EnrichFilesWithStarredContext(c.Request.Context(), files, userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -393,7 +408,7 @@ func (h *FileHandler) GetStarredFiles(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetStarredFiles(userID)
+	files, err := h.fileService.GetStarredFilesContext(c.Request.Context(), userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -444,7 +459,7 @@ func (h *FileHandler) GetDeletedFiles(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetDeletedFiles(userID)
+	files, err := h.fileService.GetDeletedFilesContext(c.Request.Context(), userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -530,7 +545,7 @@ func (h *FileHandler) GetImages(c *gin.Context) {
 		limit = 500
 	}
 
-	files, err := h.fileService.GetImages(userID, limit)
+	files, err := h.fileService.GetImagesContext(c.Request.Context(), userID, limit)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -564,7 +579,7 @@ func (h *FileHandler) GetMediaTimeline(c *gin.Context) {
 		limit = 200
 	}
 
-	res, err := h.fileService.GetMediaTimeline(userID, mediaType, cursor, limit)
+	res, err := h.fileService.GetMediaTimelineContext(c.Request.Context(), userID, mediaType, cursor, limit)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -608,7 +623,7 @@ func (h *FileHandler) SearchFiles(c *gin.Context) {
 	}
 	limit = repositories.NormalizeSearchLimit(limit)
 
-	files, err := h.fileService.SearchFiles(userID, query, limit)
+	files, err := h.fileService.SearchFilesContext(c.Request.Context(), userID, query, limit)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -626,7 +641,7 @@ func (h *FileHandler) GetDuplicates(c *gin.Context) {
 		return
 	}
 
-	res, err := h.fileService.FindDuplicates(userID)
+	res, err := h.fileService.FindDuplicatesContext(c.Request.Context(), userID)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -785,7 +800,7 @@ func (h *FileHandler) BatchDownload(c *gin.Context) {
 	}
 
 	// SEC-35: Resolve, deduplicate, and limit-check ZIP entries ONCE before writing headers.
-	preparedZip, err := h.fileService.PrepareBatchZip(userID, ids)
+	preparedZip, err := h.fileService.PrepareBatchZipContext(c.Request.Context(), userID, ids)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -830,7 +845,7 @@ func (h *FileHandler) ListVersions(c *gin.Context) {
 		return
 	}
 
-	file, versions, err := h.fileService.ListFileVersions(fileID, userID)
+	file, versions, err := h.fileService.ListFileVersionsContext(c.Request.Context(), fileID, userID)
 	if err != nil {
 		writeVersionServiceError(c, err)
 		return
@@ -869,7 +884,7 @@ func (h *FileHandler) DownloadVersion(c *gin.Context) {
 		return
 	}
 
-	file, version, err := h.fileService.GetFileVersion(fileID, versionID, userID)
+	file, version, err := h.fileService.GetFileVersionContext(c.Request.Context(), fileID, versionID, userID)
 	if err != nil {
 		writeVersionServiceError(c, err)
 		return

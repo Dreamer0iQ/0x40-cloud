@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"strings"
@@ -33,13 +34,20 @@ func (s *FileService) ToggleStarred(fileID uuid.UUID, userID uint) (bool, error)
 		FileID: fileID,
 	}
 	if err := s.starredRepo.Create(starredFile); err != nil {
+		if isUniqueConstraintError(err) {
+			return true, nil
+		}
 		return false, fmt.Errorf("failed to star file: %w", err)
 	}
 	return true, nil
 }
 
 func (s *FileService) GetStarredFiles(userID uint) ([]models.File, error) {
-	files, err := s.starredRepo.FindStarredFilesByUserID(userID)
+	return s.GetStarredFilesContext(context.Background(), userID)
+}
+
+func (s *FileService) GetStarredFilesContext(ctx context.Context, userID uint) ([]models.File, error) {
+	files, err := s.starredRepoFor(ctx).FindStarredFilesByUserID(userID)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +59,7 @@ func (s *FileService) GetStarredFiles(userID uint) ([]models.File, error) {
 		files[i].IsStarred = true
 	}
 
-	starredFolders, err := s.starredFolderRepo.FindStarredFoldersByUserID(userID)
+	starredFolders, err := s.starredFolderRepoFor(ctx).FindStarredFoldersByUserID(userID)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +91,10 @@ func (s *FileService) GetStarredFiles(userID uint) ([]models.File, error) {
 }
 
 func (s *FileService) EnrichFilesWithStarred(files []models.File, userID uint) ([]models.File, error) {
+	return s.EnrichFilesWithStarredContext(context.Background(), files, userID)
+}
+
+func (s *FileService) EnrichFilesWithStarredContext(ctx context.Context, files []models.File, userID uint) ([]models.File, error) {
 	if len(files) == 0 {
 		if files == nil {
 			return []models.File{}, nil
@@ -105,7 +117,7 @@ func (s *FileService) EnrichFilesWithStarred(files []models.File, userID uint) (
 	}
 
 	if len(fileIDs) > 0 && s.starredRepo != nil {
-		starredMap, err := s.starredRepo.GetStarredMap(userID, fileIDs)
+		starredMap, err := s.starredRepoFor(ctx).GetStarredMap(userID, fileIDs)
 		if err != nil {
 			return files, fmt.Errorf("failed to get starred files map: %w", err)
 		}
@@ -118,7 +130,7 @@ func (s *FileService) EnrichFilesWithStarred(files []models.File, userID uint) (
 	}
 
 	if len(folderPaths) > 0 && s.starredFolderRepo != nil {
-		starredFolderMap, err := s.starredFolderRepo.GetStarredMap(userID, folderPaths)
+		starredFolderMap, err := s.starredFolderRepoFor(ctx).GetStarredMap(userID, folderPaths)
 		if err != nil {
 			return files, fmt.Errorf("failed to get starred folders map: %w", err)
 		}
@@ -159,6 +171,9 @@ func (s *FileService) ToggleStarredFolder(virtualPath string, userID uint) (bool
 		FolderPath: normalized,
 	}
 	if err := s.starredFolderRepo.Create(starredFolder); err != nil {
+		if isUniqueConstraintError(err) {
+			return true, nil
+		}
 		return false, err
 	}
 	return true, nil

@@ -93,12 +93,13 @@ type AuthConfig struct {
 }
 
 type OIDCConfig struct {
-	IssuerURL    string
-	ClientID     string
-	ClientSecret string
-	RedirectURL  string
-	DisplayName  string
-	AutoRegister bool
+	IssuerURL       string
+	ClientID        string
+	ClientSecret    string
+	RedirectURL     string
+	DisplayName     string
+	AutoRegister    bool
+	AutoLinkByEmail bool
 }
 
 func (c OIDCConfig) Enabled() bool {
@@ -248,8 +249,8 @@ func Load() *Config {
 		if s3Cfg.Bucket == "" {
 			log.Fatal("CRITICAL: S3_BUCKET is required when STORAGE_BACKEND=s3")
 		}
-		if s3Cfg.AccessKey == "" || s3Cfg.SecretKey == "" {
-			log.Fatal("CRITICAL: S3_ACCESS_KEY and S3_SECRET_KEY are required when STORAGE_BACKEND=s3")
+		if (s3Cfg.AccessKey == "") != (s3Cfg.SecretKey == "") {
+			log.Fatal("CRITICAL: S3_ACCESS_KEY and S3_SECRET_KEY must both be set or both omitted (for IAM/default AWS credentials)")
 		}
 	}
 
@@ -321,15 +322,16 @@ func Load() *Config {
 			CacheDriver: cacheDriver,
 		},
 		Auth: AuthConfig{
-			DisableRegistration: getEnvAsBool("DISABLE_REGISTRATION", false),
+			DisableRegistration: getEnvAsBool("DISABLE_REGISTRATION", true),
 		},
 		OIDC: OIDCConfig{
-			IssuerURL:    strings.TrimSpace(getEnv("OIDC_ISSUER_URL", "")),
-			ClientID:     strings.TrimSpace(getEnv("OIDC_CLIENT_ID", "")),
-			ClientSecret: strings.TrimSpace(getEnv("OIDC_CLIENT_SECRET", "")),
-			RedirectURL:  strings.TrimSpace(getEnv("OIDC_REDIRECT_URL", "")),
-			DisplayName:  strings.TrimSpace(getEnv("OIDC_DISPLAY_NAME", "SSO")),
-			AutoRegister: getEnvAsBool("OIDC_AUTO_REGISTER", false),
+			IssuerURL:       strings.TrimSpace(getEnv("OIDC_ISSUER_URL", "")),
+			ClientID:        strings.TrimSpace(getEnv("OIDC_CLIENT_ID", "")),
+			ClientSecret:    strings.TrimSpace(getEnv("OIDC_CLIENT_SECRET", "")),
+			RedirectURL:     strings.TrimSpace(getEnv("OIDC_REDIRECT_URL", "")),
+			DisplayName:     strings.TrimSpace(getEnv("OIDC_DISPLAY_NAME", "SSO")),
+			AutoRegister:    getEnvAsBool("OIDC_AUTO_REGISTER", false),
+			AutoLinkByEmail: getEnvAsBool("OIDC_AUTO_LINK_BY_EMAIL", false),
 		},
 		ForwardAuth: ForwardAuthConfig{
 			Header:       strings.TrimSpace(getEnv("TRUSTED_PROXY_AUTH_HEADER", "")),

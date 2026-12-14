@@ -1,6 +1,8 @@
 package repositories
 
 import (
+	"context"
+
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"gorm.io/gorm"
 )
@@ -11,6 +13,14 @@ type StarredFolderRepository struct {
 
 func NewStarredFolderRepository(db *gorm.DB) *StarredFolderRepository {
 	return &StarredFolderRepository{db: db}
+}
+
+// WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.
+func (r *StarredFolderRepository) WithContext(ctx context.Context) *StarredFolderRepository {
+	if r == nil || ctx == nil {
+		return r
+	}
+	return &StarredFolderRepository{db: r.db.WithContext(ctx)}
 }
 
 func (r *StarredFolderRepository) Create(starredFolder *models.StarredFolder) error {

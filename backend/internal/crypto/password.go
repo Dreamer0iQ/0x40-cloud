@@ -32,15 +32,18 @@ const (
 	maxParsedArgon2Time   uint32 = 20
 	maxParsedArgon2Thread uint8  = 16
 
-	// Cap concurrent Argon2id derivations to bound peak RAM (~256 MiB max) on small VPSes.
-	maxConcurrentArgon2 = 4
+	// Cap concurrent Argon2id derivations to bound peak RAM on small VPSes while isolating
+	// public share/drop-box unlock traffic (2 slots) from user authentication (4 slots) (P1-4).
+	maxConcurrentAuthArgon2   = 4
+	maxConcurrentPublicArgon2 = 2
 )
 
 var (
 	ErrPasswordTooLong = errors.New("crypto: password exceeds maximum allowed length (1024 bytes)")
 	ErrInvalidHash     = errors.New("crypto: unsupported or malformed password hash")
 
-	argon2Sem = make(chan struct{}, maxConcurrentArgon2)
+	authArgon2Sem   = make(chan struct{}, maxConcurrentAuthArgon2)
+	publicArgon2Sem = make(chan struct{}, maxConcurrentPublicArgon2)
 
 	// Precomputed Argon2id hash used to equalize login response timing for non-existent emails.
 	dummyArgon2Hash string
@@ -54,7 +57,7 @@ func init() {
 	dummyArgon2Hash = hash
 }
 
-func deriveArgon2idContext(ctx context.Context, password, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) ([]byte, error) {
+func deriveArgon2idContextWithSem(ctx context.Context, sem chan struct{}, password, salt []byte, timeCost, memoryKiB uint32, threads uint8, keyLen uint32) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -62,8 +65,8 @@ func deriveArgon2idContext(ctx context.Context, password, salt []byte, timeCost,
 		return nil, err
 	}
 	select {
-	case argon2Sem <- struct{}{}:
-		defer func() { <-argon2Sem }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -73,6 +76,12 @@ func deriveArgon2idContext(ctx context.Context, password, salt []byte, timeCost,
 // HashPassword hashes password with Argon2id (RFC 9106) and returns a standard PHC string:
 // $argon2id$v=19$m=65536,t=3,p=1$<salt>$<hash>.
 func HashPassword(password string) (string, error) {
+	return HashPasswordContext(context.Background(), password)
+}
+
+// HashPasswordContext hashes password with Argon2id (RFC 9106) using the user-auth
+// semaphore pool while honoring ctx.Done() if all concurrent slots are busy.
+func HashPasswordContext(ctx context.Context, password string) (string, error) {
 	if len(password) > MaxPasswordBytes {
 		return "", ErrPasswordTooLong
 	}
@@ -82,7 +91,7 @@ func HashPassword(password string) (string, error) {
 		return "", fmt.Errorf("crypto: generate argon2 salt: %w", err)
 	}
 
-	dk, err := deriveArgon2idContext(context.Background(), []byte(password), salt, Argon2Time, Argon2MemoryKiB, Argon2Threads, Argon2KeyLen)
+	dk, err := deriveArgon2idContextWithSem(ctx, authArgon2Sem, []byte(password), salt, Argon2Time, Argon2MemoryKiB, Argon2Threads, Argon2KeyLen)
 	if err != nil {
 		return "", err
 	}
@@ -109,16 +118,27 @@ func VerifyPassword(encodedHash, password string) (ok bool, needsRehash bool, er
 	return VerifyPasswordContext(context.Background(), encodedHash, password)
 }
 
-// VerifyPasswordContext checks password against encodedHash while honoring ctx.Done()
-// if all concurrent Argon2id derivation slots are busy.
+// VerifyPasswordContext checks password against encodedHash using the user-auth Argon2id
+// semaphore pool (4 slots) while honoring ctx.Done() if all concurrent slots are busy.
 func VerifyPasswordContext(ctx context.Context, encodedHash, password string) (ok bool, needsRehash bool, err error) {
+	return verifyPasswordContextWithSem(ctx, authArgon2Sem, encodedHash, password)
+}
+
+// VerifyPublicPasswordContext checks password against encodedHash using the isolated
+// public Argon2id semaphore pool (2 slots) so unauthenticated share/drop-box unlock
+// traffic can never starve authenticated user logins (P1-4).
+func VerifyPublicPasswordContext(ctx context.Context, encodedHash, password string) (ok bool, needsRehash bool, err error) {
+	return verifyPasswordContextWithSem(ctx, publicArgon2Sem, encodedHash, password)
+}
+
+func verifyPasswordContextWithSem(ctx context.Context, sem chan struct{}, encodedHash, password string) (ok bool, needsRehash bool, err error) {
 	if len(password) > MaxPasswordBytes {
 		return false, false, nil
 	}
 
 	switch {
 	case strings.HasPrefix(encodedHash, "$argon2id$"):
-		return verifyArgon2idContext(ctx, encodedHash, password)
+		return verifyArgon2idContextWithSem(ctx, sem, encodedHash, password)
 	case strings.HasPrefix(encodedHash, "$2a$"),
 		strings.HasPrefix(encodedHash, "$2b$"),
 		strings.HasPrefix(encodedHash, "$2y$"):
@@ -151,11 +171,11 @@ func DummyVerifyPasswordContext(ctx context.Context, password string) error {
 	if len(password) > MaxPasswordBytes {
 		return nil
 	}
-	_, _, err := verifyArgon2idContext(ctx, dummyArgon2Hash, password)
+	_, _, err := verifyArgon2idContextWithSem(ctx, authArgon2Sem, dummyArgon2Hash, password)
 	return err
 }
 
-func verifyArgon2idContext(ctx context.Context, encodedHash, password string) (bool, bool, error) {
+func verifyArgon2idContextWithSem(ctx context.Context, sem chan struct{}, encodedHash, password string) (bool, bool, error) {
 	parts := strings.Split(encodedHash, "$")
 	// Expected: ["", "argon2id", "v=19", "m=...,t=...,p=...", "<salt>", "<hash>"]
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
@@ -218,7 +238,7 @@ func verifyArgon2idContext(ctx context.Context, encodedHash, password string) (b
 		return false, false, ErrInvalidHash
 	}
 
-	derived, err := deriveArgon2idContext(ctx, []byte(password), salt, timeCost, memoryKiB, threads, uint32(len(expectedKey)))
+	derived, err := deriveArgon2idContextWithSem(ctx, sem, []byte(password), salt, timeCost, memoryKiB, threads, uint32(len(expectedKey)))
 	if err != nil {
 		return false, false, err
 	}

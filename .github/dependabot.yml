@@ -3,8 +3,12 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/backend"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "backend"
@@ -14,8 +18,12 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/cli"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "cli"
@@ -25,8 +33,12 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/management"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "management"
@@ -36,8 +48,12 @@ updates:
   - package-ecosystem: "npm"
     directory: "/frontend/vite-project"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "frontend"
@@ -47,8 +63,12 @@ updates:
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "docker"
@@ -58,8 +78,12 @@ updates:
   - package-ecosystem: "docker"
     directory: "/backend"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "docker"
@@ -69,8 +93,12 @@ updates:
   - package-ecosystem: "docker"
     directory: "/frontend/vite-project"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "docker"
@@ -80,8 +108,12 @@ updates:
   - package-ecosystem: "docker"
     directory: "/management"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "docker"
@@ -91,8 +123,12 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
     labels:
       - "dependencies"
       - "ci"

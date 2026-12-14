@@ -1,7 +1,10 @@
 package repositories
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +22,18 @@ func openTestRepoDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB, _ := db.DB()
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.StarredFile{}, &models.FileVersion{}, &models.SharedFile{}); err != nil {
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.File{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.FileVersion{},
+		&models.SharedFile{},
+		&models.APIToken{},
+		&models.Session{},
+		&models.DropBox{},
+		&models.PasskeyCredential{},
+	); err != nil {
 		t.Fatalf("AutoMigrate: %v", err)
 	}
 	return db
@@ -239,5 +253,246 @@ func TestFileRepository_FindExactMatchBySHA256AndSize(t *testing.T) {
 	// Wrong size must not match.
 	if _, err := repo.FindExactMatchBySHA256AndSize(u1.ID, sha, 501); err == nil {
 		t.Fatalf("expected no match when size differs")
+	}
+}
+
+func TestFileRepository_FindMediaTimelinePage_QueryCount(t *testing.T) {
+	db := openTestRepoDB(t)
+	var queryCount atomic.Int32
+	if err := db.Callback().Query().Before("gorm:query").Register("count_timeline_queries", func(_ *gorm.DB) {
+		queryCount.Add(1)
+	}); err != nil {
+		t.Fatalf("register query callback: %v", err)
+	}
+
+	u := &models.User{Username: "qcount", Email: "qc@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(u).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	baseTime := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		if err := db.Create(&models.File{
+			ID: uuid.New(), UserID: u.ID, Filename: fmt.Sprintf("img-%d.jpg", i), OriginalName: fmt.Sprintf("img-%d.jpg", i),
+			ObjectKey: fmt.Sprintf("users/1/img-%d.enc", i), VirtualPath: "/", MimeType: "image/jpeg",
+			Size: 100, EncryptedSize: 244, CreatedAt: baseTime.Add(time.Duration(i) * time.Minute),
+		}).Error; err != nil {
+			t.Fatalf("create file %d: %v", i, err)
+		}
+	}
+
+	repo := NewFileRepository(db)
+	ctx := context.Background()
+
+	// Single-page fetch (limit 10 >= 5): MUST execute strictly 1 SQL query (skips COUNT(*))!
+	queryCount.Store(0)
+	rows, total, hasMore, err := repo.FindMediaTimelinePage(ctx, u.ID, "all", nil, nil, 10)
+	if err != nil {
+		t.Fatalf("FindMediaTimelinePage(single page): %v", err)
+	}
+	if len(rows) != 5 || total != 5 || hasMore {
+		t.Fatalf("single page got len=%d total=%d hasMore=%v, want 5/5/false", len(rows), total, hasMore)
+	}
+	if q := queryCount.Load(); q != 1 {
+		t.Fatalf("P1-7: single-page FindMediaTimelinePage executed %d SQL queries, want 1", q)
+	}
+
+	// Page 1 of multi-page (limit 2): 1 LIMIT+1 query + 1 COUNT(*) = 2 queries total.
+	queryCount.Store(0)
+	p1, total1, hasMore1, err := repo.FindMediaTimelinePage(ctx, u.ID, "all", nil, nil, 2)
+	if err != nil {
+		t.Fatalf("FindMediaTimelinePage(p1): %v", err)
+	}
+	if len(p1) != 2 || total1 != 5 || !hasMore1 {
+		t.Fatalf("p1 got len=%d total=%d hasMore=%v, want 2/5/true", len(p1), total1, hasMore1)
+	}
+	if q := queryCount.Load(); q != 2 {
+		t.Fatalf("P1-7: multi-page p1 executed %d SQL queries, want 2", q)
+	}
+
+	// Page 2 with cursor: 1 LIMIT+1 query + 1 COUNT(*) = 2 queries total (never 4 / 2x COUNT)!
+	last := p1[len(p1)-1]
+	lastT := last.CreatedAt.UTC()
+	lastID := last.ID
+	queryCount.Store(0)
+	p2, total2, hasMore2, err := repo.FindMediaTimelinePage(ctx, u.ID, "all", &lastT, &lastID, 2)
+	if err != nil {
+		t.Fatalf("FindMediaTimelinePage(p2): %v", err)
+	}
+	if len(p2) != 2 || total2 != 5 || !hasMore2 {
+		t.Fatalf("p2 got len=%d total=%d hasMore=%v, want 2/5/true", len(p2), total2, hasMore2)
+	}
+	if q := queryCount.Load(); q != 2 {
+		t.Fatalf("P1-7: multi-page p2 executed %d SQL queries, want 2", q)
+	}
+}
+
+func TestFileRepository_PointLookupSubtreeAndUniqueStarIndexes(t *testing.T) {
+	db := openTestRepoDB(t)
+	repo := NewFileRepository(db)
+	ctx := context.Background()
+
+	u := &models.User{Username: "pluser", Email: "pl@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(u).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	activeFile := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "a.txt", OriginalName: "a.txt",
+		ObjectKey: "users/1/a.enc", VirtualPath: "/Docs/Sub/", MimeType: "text/plain", Size: 10, EncryptedSize: 154,
+	}
+	deletedFile := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "a.txt", OriginalName: "a.txt",
+		ObjectKey: "users/1/a-del.enc", VirtualPath: "/Docs/Sub/", MimeType: "text/plain", Size: 10, EncryptedSize: 154,
+		DeletedAt: gorm.DeletedAt{Time: time.Now().UTC(), Valid: true},
+	}
+	if err := db.Create(activeFile).Error; err != nil {
+		t.Fatalf("create activeFile: %v", err)
+	}
+	if err := db.Create(deletedFile).Error; err != nil {
+		t.Fatalf("create deletedFile: %v", err)
+	}
+
+	// P1-6: O(1) point lookup returns only active row.
+	matches, err := repo.FindActiveByDirAndName(ctx, u.ID, "/Docs/Sub/", "a.txt")
+	if err != nil || len(matches) != 1 || matches[0].ID != activeFile.ID {
+		t.Fatalf("FindActiveByDirAndName: got %+v err=%v", matches, err)
+	}
+
+	// P1-6: HasActiveSubtree detects implicit parent folders (/Docs/ and /Docs/Sub/), rejects missing.
+	if ok, err := repo.HasActiveSubtree(ctx, u.ID, "/Docs/"); err != nil || !ok {
+		t.Fatalf("HasActiveSubtree(/Docs/) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := repo.HasActiveSubtree(ctx, u.ID, "/Docs/Sub/"); err != nil || !ok {
+		t.Fatalf("HasActiveSubtree(/Docs/Sub/) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := repo.HasActiveSubtree(ctx, u.ID, "/Nope/"); err != nil || ok {
+		t.Fatalf("HasActiveSubtree(/Nope/) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// P1-10: Unique composite indexes on starred_files and starred_folders reject duplicates at DB level.
+	sf1 := &models.StarredFile{UserID: u.ID, FileID: activeFile.ID}
+	sf2 := &models.StarredFile{UserID: u.ID, FileID: activeFile.ID}
+	if err := db.Create(sf1).Error; err != nil {
+		t.Fatalf("create starred_file #1: %v", err)
+	}
+	if err := db.Create(sf2).Error; err == nil {
+		t.Fatalf("P1-10: expected unique constraint error on duplicate StarredFile")
+	}
+
+	sfold1 := &models.StarredFolder{UserID: u.ID, FolderPath: "/Docs/"}
+	sfold2 := &models.StarredFolder{UserID: u.ID, FolderPath: "/Docs/"}
+	if err := db.Create(sfold1).Error; err != nil {
+		t.Fatalf("create starred_folder #1: %v", err)
+	}
+	if err := db.Create(sfold2).Error; err == nil {
+		t.Fatalf("P1-10: expected unique constraint error on duplicate StarredFolder")
+	}
+}
+
+func TestFileRepository_DeleteTrashedPermanentlyLastAdminAndEmptyTrashWithKeys(t *testing.T) {
+	db := openTestRepoDB(t)
+	repo := NewFileRepository(db)
+	ctx := context.Background()
+
+	admin1 := &models.User{Username: "admin1", Email: "a1@example.com", Password: "h", Role: models.RoleAdmin, IsActive: true}
+	if err := db.Create(admin1).Error; err != nil {
+		t.Fatalf("create admin1: %v", err)
+	}
+
+	// P0-1: DeleteTrashedPermanently must refuse to delete an active (non-trashed) file.
+	activeF := &models.File{
+		ID: uuid.New(), UserID: admin1.ID, Filename: "keep.bin", OriginalName: "keep.bin",
+		ObjectKey: "users/1/keep.enc", VirtualPath: "/", MimeType: "application/octet-stream", Size: 100, EncryptedSize: 244,
+	}
+	if err := db.Create(activeF).Error; err != nil {
+		t.Fatalf("create activeF: %v", err)
+	}
+	if err := db.Create(&models.StarredFile{UserID: admin1.ID, FileID: activeF.ID}).Error; err != nil {
+		t.Fatalf("create star: %v", err)
+	}
+	deleted, err := repo.DeleteTrashedPermanently(ctx, activeF.ID)
+	if err != nil || deleted {
+		t.Fatalf("P0-1: DeleteTrashedPermanently on active file = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if _, err := repo.FindByID(activeF.ID); err != nil {
+		t.Fatalf("P0-1: active file should still exist: %v", err)
+	}
+	var starCount int64
+	db.Model(&models.StarredFile{}).Where("file_id = ?", activeF.ID).Count(&starCount)
+	if starCount != 1 {
+		t.Fatalf("P0-1: expected starred_file rollback when DeleteTrashedPermanently returned false, got %d", starCount)
+	}
+
+	// P1-10: Global stats and per-user stats bill MAX(size, encrypted_size) and exclude folder markers.
+	_ = db.Create(&models.File{
+		ID: uuid.New(), UserID: admin1.ID, Filename: "dir", OriginalName: "Docs",
+		ObjectKey: "", VirtualPath: "/", MimeType: "inode/directory", Size: 0, EncryptedSize: 0,
+	}).Error
+	totalFiles, totalUsed, err := repo.GetGlobalFileStats()
+	if err != nil || totalFiles != 1 || totalUsed != 244 {
+		t.Fatalf("P1-10: GetGlobalFileStats = (%d, %d, %v), want (1, 244, nil)", totalFiles, totalUsed, err)
+	}
+	perUser, err := repo.GetAllUsersStorageUsage()
+	if err != nil || len(perUser) != 1 || perUser[0].FileCount != 1 || perUser[0].UsedBytes != 244 {
+		t.Fatalf("P1-10: GetAllUsersStorageUsage = (%+v, %v), want 1 file / 244 bytes", perUser, err)
+	}
+
+	// P1-10: EmptyTrashWithKeys collects trashed file + version + ZK share keys inside the same tx.
+	trashedF := &models.File{
+		ID: uuid.New(), UserID: admin1.ID, Filename: "trash.bin", OriginalName: "trash.bin",
+		ObjectKey: "users/1/trash.enc", ThumbnailKey: "thumbs/1/trash.jpg.enc",
+		VirtualPath: "/", MimeType: "application/octet-stream", Size: 50, EncryptedSize: 194,
+		DeletedAt: gorm.DeletedAt{Time: time.Now().UTC(), Valid: true},
+	}
+	_ = db.Create(trashedF).Error
+	_ = db.Create(&models.FileVersion{
+		ID: uuid.New(), FileID: trashedF.ID, UserID: admin1.ID, VersionNumber: 1,
+		ObjectKey: "users/1/trash-v1.enc", ThumbnailKey: "thumbs/1/trash-v1.jpg.enc",
+		Size: 40, EncryptedSize: 184,
+	}).Error
+	_ = db.Create(&models.SharedFile{
+		Token: "tok-trash-zk", UserID: admin1.ID, FileID: &trashedF.ID, ShareType: models.ShareTypeFile,
+		IsZK: true, ZKObjectKey: "users/1/zk/trash-zk.enc",
+	}).Error
+
+	delCount, keys, err := repo.EmptyTrashWithKeys(ctx, admin1.ID)
+	if err != nil || delCount != 1 {
+		t.Fatalf("P1-10: EmptyTrashWithKeys = (%d, %v, %v), want count=1", delCount, keys, err)
+	}
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		keySet[k] = true
+	}
+	for _, want := range []string{
+		"users/1/trash.enc",
+		"thumbs/1/trash.jpg.enc",
+		"users/1/trash-v1.enc",
+		"thumbs/1/trash-v1.jpg.enc",
+		"users/1/zk/trash-zk.enc",
+	} {
+		if !keySet[want] {
+			t.Fatalf("P1-10: EmptyTrashWithKeys missing key %q in %v", want, keys)
+		}
+	}
+
+	// P2-1: DeleteAllUserDataAndAccountUnscoped MUST refuse to delete the last active admin inside tx.
+	if _, err := repo.DeleteAllUserDataAndAccountUnscoped(admin1.ID); !errors.Is(err, ErrCannotDeleteLastAdmin) {
+		t.Fatalf("P2-1: expected ErrCannotDeleteLastAdmin when deleting sole active admin, got %v", err)
+	}
+	if _, err := repo.FindByID(activeF.ID); err != nil {
+		t.Fatalf("P2-1: sole admin's files should remain intact after failed delete: %v", err)
+	}
+
+	// Once a second active admin exists, deleting admin1 succeeds cleanly.
+	admin2 := &models.User{Username: "admin2", Email: "a2@example.com", Password: "h", Role: models.RoleAdmin, IsActive: true}
+	if err := db.Create(admin2).Error; err != nil {
+		t.Fatalf("create admin2: %v", err)
+	}
+	deletedKeys, err := repo.DeleteAllUserDataAndAccountUnscoped(admin1.ID)
+	if err != nil {
+		t.Fatalf("DeleteAllUserDataAndAccountUnscoped(with 2 admins): %v", err)
+	}
+	if len(deletedKeys) != 1 || deletedKeys[0] != "users/1/keep.enc" {
+		t.Fatalf("expected deletedKeys=[users/1/keep.enc], got %v", deletedKeys)
 	}
 }

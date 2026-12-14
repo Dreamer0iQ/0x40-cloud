@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 )
@@ -521,9 +524,159 @@ func DetectSafeMimeType(sample []byte, filename string, clientMime string) strin
 	return neutralizeUnsafeMime(ext)
 }
 
+var (
+	trustedProxyMu   sync.RWMutex
+	trustedProxyNets = ParseTrustedProxyCIDRs([]string{"127.0.0.1/8", "::1/128"})
+)
+
+// ParseTrustedProxyCIDRs parses CIDR ranges or bare IP addresses into []*net.IPNet.
+// Catch-all wildcards (0.0.0.0/0, ::/0, ::ffff:0:0/96) and malformed entries are ignored.
+func ParseTrustedProxyCIDRs(cidrs []string) []*net.IPNet {
+	if len(cidrs) == 0 {
+		return nil
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.EqualFold(trimmed, "none") {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+			addr := prefix.Addr().Unmap()
+			bits := prefix.Bits()
+			if prefix.Addr().Is4In6() && bits >= 96 {
+				bits -= 96
+			}
+			// Reject catch-all wildcards that would trust X-Forwarded-Proto from the entire internet.
+			if bits <= 0 {
+				continue
+			}
+			norm, normErr := addr.Prefix(bits)
+			if normErr != nil {
+				continue
+			}
+			norm = norm.Masked()
+			totalBits := norm.Addr().BitLen()
+			out = append(out, &net.IPNet{
+				IP:   net.IP(norm.Addr().AsSlice()),
+				Mask: net.CIDRMask(norm.Bits(), totalBits),
+			})
+			continue
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			unmapped := addr.Unmap()
+			totalBits := unmapped.BitLen()
+			out = append(out, &net.IPNet{
+				IP:   net.IP(unmapped.AsSlice()),
+				Mask: net.CIDRMask(totalBits, totalBits),
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SetTrustedProxyCIDRs configures the package-level trusted reverse proxy CIDRs used by
+// RequestSchemeDefault and ShouldUseSecureCookie. Passing nil/empty disables trusting
+// X-Forwarded-Proto headers completely.
+func SetTrustedProxyCIDRs(cidrs []string) {
+	parsed := ParseTrustedProxyCIDRs(cidrs)
+	trustedProxyMu.Lock()
+	trustedProxyNets = parsed
+	trustedProxyMu.Unlock()
+}
+
+// TrustedProxyCIDRs returns a copy of the currently configured package-level trusted proxy CIDRs.
+func TrustedProxyCIDRs() []*net.IPNet {
+	trustedProxyMu.RLock()
+	defer trustedProxyMu.RUnlock()
+	if len(trustedProxyNets) == 0 {
+		return nil
+	}
+	cp := make([]*net.IPNet, len(trustedProxyNets))
+	copy(cp, trustedProxyNets)
+	return cp
+}
+
+func isRemoteAddrTrustedProxy(remoteAddr string, trustedProxies []*net.IPNet) bool {
+	if len(trustedProxies) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(remoteAddr)
+	if trimmed == "" {
+		return false
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip := net.IP(addr.Unmap().AsSlice())
+	for _, network := range trustedProxies {
+		if network == nil {
+			continue
+		}
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// rightmostForwardedProto returns the rightmost non-empty hop across all X-Forwarded-Proto
+// header lines, matching the hop appended by our closest trusted reverse proxy.
+func rightmostForwardedProto(headers http.Header) string {
+	vals := headers.Values("X-Forwarded-Proto")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if hop := strings.TrimSpace(parts[j]); hop != "" {
+				return hop
+			}
+		}
+	}
+	return ""
+}
+
+// RequestScheme returns the effective request scheme ("https" or "http").
+// It returns "https" when r.TLS != nil; otherwise it ONLY consults X-Forwarded-Proto
+// when the direct TCP peer r.RemoteAddr matches a CIDR in trustedProxies, reading the
+// rightmost comma-separated hop (closest trusted proxy) so untrusted client-injected
+// leftmost values cannot spoof HTTPS.
+func RequestScheme(r *http.Request, trustedProxies []*net.IPNet) string {
+	if r == nil {
+		return "http"
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	if isRemoteAddrTrustedProxy(r.RemoteAddr, trustedProxies) {
+		proto := rightmostForwardedProto(r.Header)
+		if strings.EqualFold(proto, "https") {
+			return "https"
+		}
+		if strings.EqualFold(proto, "http") {
+			return "http"
+		}
+	}
+	return "http"
+}
+
+// RequestSchemeDefault returns RequestScheme using the package-level TrustedProxyCIDRs
+// (loopback-only by default, or configured from GIN_TRUSTED_PROXIES via SetTrustedProxyCIDRs).
+func RequestSchemeDefault(r *http.Request) string {
+	return RequestScheme(r, TrustedProxyCIDRs())
+}
+
 // ShouldUseSecureCookie determines whether auth/session cookies should set the Secure attribute.
 // Mode "true" always returns true; "false" always returns false; "auto" (default) returns true
-// when the request arrived over TLS or via an HTTPS reverse proxy (X-Forwarded-Proto: https).
+// when the request arrived over TLS or via a trusted HTTPS reverse proxy.
 func ShouldUseSecureCookie(c *gin.Context, cookieSecureMode string) bool {
 	switch strings.ToLower(strings.TrimSpace(cookieSecureMode)) {
 	case "true", "1", "yes":
@@ -534,13 +687,6 @@ func ShouldUseSecureCookie(c *gin.Context, cookieSecureMode string) bool {
 		if c == nil || c.Request == nil {
 			return false
 		}
-		if c.Request.TLS != nil {
-			return true
-		}
-		proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
-		if idx := strings.IndexByte(proto, ','); idx >= 0 {
-			proto = strings.TrimSpace(proto[:idx])
-		}
-		return strings.EqualFold(proto, "https")
+		return RequestSchemeDefault(c.Request) == "https"
 	}
 }

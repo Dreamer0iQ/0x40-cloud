@@ -25,11 +25,11 @@ const (
 	// ManifestObjectKey is the reserved storage key for the post-quantum sealed disaster-recovery manifest.
 	ManifestObjectKey = "_0x40/manifest.enc"
 
-	manifestFormatVersion  = "0x40-manifest-v1"
-	manifestPrefix         = "_0x40/"
-	cryptoInstanceVersion  = "2.3.0"
-	cryptoTLSPQCGroup      = "X25519MLKEM768"
-	cryptoAtRestCipher     = "AES-256-GCM (0X40V2)"
+	manifestFormatVersion = "0x40-manifest-v1"
+	manifestPrefix        = "_0x40/"
+	cryptoInstanceVersion = "2.7.0"
+	cryptoTLSPQCGroup     = "X25519MLKEM768 (TLS 1.3 via reverse proxy)"
+	cryptoAtRestCipher    = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName   = "X25519 + ML-KEM-768"
 	statusFallbackTimeout = 10 * time.Second
 	legacyHMACPeppersAAD  = "0x40-legacy-hmac-peppers-v1"

@@ -116,6 +116,27 @@ type atomicUserDataDeleter interface {
 	DeleteAllUserDataAndAccountUnscoped(userID uint) ([]string, error)
 }
 
+type contextAwareFileRepo interface {
+	WithContext(ctx context.Context) *repositories.FileRepository
+}
+
+type contextAwareVersionRepo interface {
+	WithContext(ctx context.Context) *repositories.FileVersionRepository
+}
+
+type pointLookupFileRepo interface {
+	FindActiveByDirAndName(ctx context.Context, userID uint, dir, name string) ([]models.File, error)
+	HasActiveSubtree(ctx context.Context, userID uint, dirPrefix string) (bool, error)
+}
+
+type mediaTimelinePager interface {
+	FindMediaTimelinePage(ctx context.Context, userID uint, mediaType string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]models.File, int64, bool, error)
+}
+
+type atomicTrashEmptier interface {
+	EmptyTrashWithKeys(ctx context.Context, userID uint) (int64, []string, error)
+}
+
 type gormDBProvider interface {
 	DB() *gorm.DB
 }
@@ -132,6 +153,11 @@ var (
 	_ fileVersionStore         = (*repositories.FileVersionRepository)(nil)
 	_ atomicFileVersionDeleter = (*repositories.FileVersionRepository)(nil)
 	_ atomicUserDataDeleter    = (*repositories.FileRepository)(nil)
+	_ contextAwareFileRepo     = (*repositories.FileRepository)(nil)
+	_ contextAwareVersionRepo  = (*repositories.FileVersionRepository)(nil)
+	_ pointLookupFileRepo      = (*repositories.FileRepository)(nil)
+	_ mediaTimelinePager       = (*repositories.FileRepository)(nil)
+	_ atomicTrashEmptier       = (*repositories.FileRepository)(nil)
 	_ gormDBProvider           = (*repositories.FileRepository)(nil)
 )
 
@@ -157,6 +183,8 @@ type FileService struct {
 	quotaLocksMu  sync.Mutex
 	quotaLocks    map[uint]*fileLockEntry
 	quotaReserved map[uint]int64
+
+	bgWG sync.WaitGroup
 }
 
 func (s *FileService) lockFileVersion(fileID uuid.UUID) func() {
@@ -262,6 +290,59 @@ func (s *FileService) addReservedQuota(userID uint, delta int64) {
 	}
 }
 
+// estimatedBilledEncryptedSize returns the upper-bound billed byte size for a standard
+// 0X40V2 encrypted stream (128-byte header + plaintext + 16-byte GCM tag per chunk),
+// always >= plaintextSize so quota reservations match GetStorageStats's billedSizeExpr (P1-10).
+func estimatedBilledEncryptedSize(plaintextSize int64) int64 {
+	if plaintextSize < 0 {
+		return 0
+	}
+	encSize := crypto.EncryptedSize(plaintextSize, crypto.DefaultChunkSize)
+	if encSize > plaintextSize {
+		return encSize
+	}
+	return plaintextSize
+}
+
+func (s *FileService) repoFor(ctx context.Context) fileRepositoryStore {
+	if ctx != nil {
+		if cr, ok := s.fileRepo.(contextAwareFileRepo); ok {
+			return cr.WithContext(ctx)
+		}
+	}
+	return s.fileRepo
+}
+
+func (s *FileService) versionRepoFor(ctx context.Context) fileVersionStore {
+	vr := s.getVersionRepo()
+	if vr != nil && ctx != nil {
+		if cr, ok := vr.(contextAwareVersionRepo); ok {
+			return cr.WithContext(ctx)
+		}
+	}
+	return vr
+}
+
+func (s *FileService) starredRepoFor(ctx context.Context) *repositories.StarredFileRepository {
+	if s.starredRepo == nil {
+		return nil
+	}
+	if ctx != nil {
+		return s.starredRepo.WithContext(ctx)
+	}
+	return s.starredRepo
+}
+
+func (s *FileService) starredFolderRepoFor(ctx context.Context) *repositories.StarredFolderRepository {
+	if s.starredFolderRepo == nil {
+		return nil
+	}
+	if ctx != nil {
+		return s.starredFolderRepo.WithContext(ctx)
+	}
+	return s.starredFolderRepo
+}
+
 // reserveUserQuota atomically verifies user quota (accounting for currently stored bytes
 // plus all in-flight reservations) and reserves `size` bytes until the returned release callback
 // is invoked post-commit or on rollback (SEC-12).
@@ -305,6 +386,49 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 		once.Do(func() {
 			u := s.lockUserQuota(userID)
 			s.addReservedQuota(userID, -size)
+			u()
+		})
+	}, nil
+}
+
+// ReserveUploadQuotaWithPending atomically verifies max upload size (against plaintext size)
+// and user storage quota (against stored + in-flight reserved + pendingBytes + estimated
+// encrypted size) and reserves the estimated encrypted bytes until the returned callback is
+// invoked (P1-12).
+func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pendingBytes int64) (func(), error) {
+	if size < 0 {
+		return func() {}, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return func() {}, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	billedSize := estimatedBilledEncryptedSize(size)
+
+	unlock := s.lockUserQuota(userID)
+	defer unlock()
+
+	if limit := s.getUserStorageLimit(userID); limit > 0 {
+		stats, err := s.fileRepo.GetStorageStats(userID)
+		if err != nil {
+			return func() {}, fmt.Errorf("failed to check storage quota: %w", err)
+		}
+		if pendingBytes < 0 {
+			pendingBytes = 0
+		}
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+billedSize > limit {
+			return func() {}, ErrQuotaExceeded
+		}
+	}
+
+	if billedSize == 0 {
+		return func() {}, nil
+	}
+	s.addReservedQuota(userID, billedSize)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u := s.lockUserQuota(userID)
+			s.addReservedQuota(userID, -billedSize)
 			u()
 		})
 	}, nil
@@ -472,6 +596,31 @@ func (s *FileService) GetMaxUploadSize() int64 {
 	return s.getMaxUploadSize()
 }
 
+// IsVersioningEnabled reports whether copy-on-write file versioning is currently active.
+func (s *FileService) IsVersioningEnabled() bool {
+	return s.getVersionRepo() != nil && s.getMaxVersionsPerFile() > 0
+}
+
+// WaitBackgroundTasks blocks until all tracked asynchronous FileService goroutines
+// (such as background thumbnail generation) exit or ctx expires (P1-3).
+func (s *FileService) WaitBackgroundTasks(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // StorageBackend returns the underlying object storage backend.
 func (s *FileService) StorageBackend() storage.Backend {
 	return s.storageBackend
@@ -496,7 +645,7 @@ func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *mode
 			log.Printf("Warning: thumbnail generation failed for file %s: %v", file.ID, err)
 			return
 		}
-		if err := s.fileRepo.UpdateThumbnail(file.ID, thumbKey); err != nil {
+		if err := s.repoFor(thumbCtx).UpdateThumbnail(file.ID, thumbKey); err != nil {
 			log.Printf("Warning: failed to persist thumbnail metadata for file %s: %v", file.ID, err)
 			return
 		}
@@ -505,19 +654,7 @@ func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *mode
 		return
 	}
 
-	fileCopy := *file
-	go func() {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		thumbKey, err := s.thumbnailService.GenerateForFile(bgCtx, &fileCopy)
-		if err != nil {
-			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
-			return
-		}
-		if err := s.fileRepo.UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
-			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
-		}
-	}()
+	s.triggerAsyncThumbnailGeneration(file)
 }
 
 func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
@@ -525,7 +662,9 @@ func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
 		return
 	}
 	fileCopy := *file
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		thumbKey, err := s.thumbnailService.GenerateForFile(bgCtx, &fileCopy)
@@ -533,14 +672,18 @@ func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
 			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
 			return
 		}
-		if err := s.fileRepo.UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
+		if err := s.repoFor(bgCtx).UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
 			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
 		}
 	}()
 }
 
 func (s *FileService) GetFile(fileID uuid.UUID, userID uint) (*models.File, error) {
-	file, err := s.fileRepo.FindByID(fileID)
+	return s.GetFileContext(context.Background(), fileID, userID)
+}
+
+func (s *FileService) GetFileContext(ctx context.Context, fileID uuid.UUID, userID uint) (*models.File, error) {
+	file, err := s.repoFor(ctx).FindByID(fileID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrFileNotFound
@@ -561,7 +704,7 @@ func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID
 	if s.thumbnailService == nil {
 		return ErrThumbnailNotFound
 	}
-	file, err := s.GetFile(fileID, userID)
+	file, err := s.GetFileContext(ctx, fileID, userID)
 	if err != nil {
 		return err
 	}
@@ -577,7 +720,7 @@ func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID
 		if genErr != nil {
 			return ErrThumbnailNotFound
 		}
-		if updateErr := s.fileRepo.UpdateThumbnail(file.ID, thumbKey); updateErr != nil {
+		if updateErr := s.repoFor(ctx).UpdateThumbnail(file.ID, thumbKey); updateErr != nil {
 			log.Printf("Warning: failed to persist on-demand thumbnail for file %s: %v", file.ID, updateErr)
 		}
 		file.HasThumbnail = true
@@ -648,7 +791,7 @@ func (s *FileService) deletePhysicalObjects(ctx context.Context, files []models.
 }
 
 func (s *FileService) GetStorageStats(ctx context.Context, userID uint) (*models.StorageStats, error) {
-	stats, err := s.fileRepo.GetStorageStats(userID)
+	stats, err := s.repoFor(ctx).GetStorageStats(userID)
 	if err != nil {
 		return nil, err
 	}
@@ -686,13 +829,14 @@ func (s *FileService) GetAllUsersStorageUsage() (map[uint]UserStorageUsage, erro
 }
 
 func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID uint) error {
-	files, err := s.fileRepo.FindAllByUserIDUnscoped(userID)
+	repo := s.repoFor(ctx)
+	files, err := repo.FindAllByUserIDUnscoped(userID)
 	if err != nil {
 		return fmt.Errorf("failed to list user files for cleanup: %w", err)
 	}
 
 	var allVersions []models.FileVersion
-	if versionRepo := s.getVersionRepo(); versionRepo != nil {
+	if versionRepo := s.versionRepoFor(ctx); versionRepo != nil {
 		for _, f := range files {
 			if vers, verErr := versionRepo.FindByFileID(f.ID); verErr != nil {
 				log.Printf("Warning: failed to list versions for user %d file %s: %v", userID, f.ID, verErr)
@@ -702,7 +846,7 @@ func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID 
 		}
 	}
 
-	if err := s.fileRepo.DeleteAllByUserIDUnscoped(userID); err != nil {
+	if err := repo.DeleteAllByUserIDUnscoped(userID); err != nil {
 		return fmt.Errorf("failed to delete user file records: %w", err)
 	}
 
@@ -715,9 +859,12 @@ func (s *FileService) DeleteAllUserFilesPermanently(ctx context.Context, userID 
 // the user row itself inside a single DB transaction, and deletes collected physical
 // storage objects ONLY after the DB transaction commits (SEC-05).
 func (s *FileService) DeleteAllUserDataAndAccount(ctx context.Context, userID uint) error {
-	if atomicRepo, ok := s.fileRepo.(atomicUserDataDeleter); ok {
+	if atomicRepo, ok := s.repoFor(ctx).(atomicUserDataDeleter); ok {
 		keys, err := atomicRepo.DeleteAllUserDataAndAccountUnscoped(userID)
 		if err != nil {
+			if errors.Is(err, repositories.ErrCannotDeleteLastAdmin) {
+				return ErrCannotDeleteLastAdmin
+			}
 			return fmt.Errorf("failed to delete user data and account atomically: %w", err)
 		}
 		s.deleteStorageKeys(ctx, keys)

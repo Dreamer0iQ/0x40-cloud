@@ -6,6 +6,11 @@ import {
     detectDecryptedPreviewKindHint,
     sanitizeMarkdownHref,
     inspectZipUncompressedSize,
+    detectPreviewKind,
+    isStreamableFile,
+    getMaxPreviewBytes,
+    MAX_PDF_PREVIEW_BYTES,
+    MAX_CLIENT_PARSE_BYTES,
 } from '../previewSafety';
 
 function buildMinimalZipWithDeclaredUncompressedSize(uncompressedSize: number): ArrayBuffer {
@@ -166,3 +171,34 @@ describe('inspectZipUncompressedSize (SEC-44)', () => {
         expect(inspectZipUncompressedSize(garbage, 50 * 1024 * 1024).valid).toBe(false);
     });
 });
+
+describe('detectPreviewKind, isStreamableFile & getMaxPreviewBytes', () => {
+    it('classifies images, videos, audio, pdf, markdown, office, and unsupported files', () => {
+        expect(detectPreviewKind('clip.mp4', 'video/mp4')).toBe('video');
+        expect(detectPreviewKind('song.mp3', 'audio/mpeg')).toBe('audio');
+        expect(detectPreviewKind('photo.png', 'image/png')).toBe('image');
+        expect(detectPreviewKind('report.pdf', 'application/pdf')).toBe('pdf');
+        expect(detectPreviewKind('README.md', 'text/markdown')).toBe('markdown');
+        expect(detectPreviewKind('doc.docx', 'application/octet-stream')).toBe('docx');
+        expect(detectPreviewKind('sheet.xlsx', 'application/octet-stream')).toBe('spreadsheet');
+        expect(detectPreviewKind('archive.bin', 'application/octet-stream')).toBe('none');
+    });
+
+    it('treats video/audio/image as streamable and PDF/Markdown/Office as NOT Range-206 streamable', () => {
+        expect(isStreamableFile('movie.mp4', 'video/mp4')).toBe(true);
+        expect(isStreamableFile('track.flac', 'audio/flac')).toBe(true);
+        expect(isStreamableFile('photo.jpg', 'image/jpeg')).toBe(true);
+        // PDF is fetched as a whole Blob capped at 50 MiB, NOT Range-206 streamed
+        expect(isStreamableFile('manual.pdf', 'application/pdf')).toBe(false);
+        expect(isStreamableFile('notes.md', 'text/markdown')).toBe(false);
+        expect(isStreamableFile('doc.docx', 'application/octet-stream')).toBe(false);
+        expect(isStreamableFile('archive.bin', 'application/octet-stream')).toBe(false);
+    });
+
+    it('enforces 50 MiB cap for PDFs and 25 MiB cap for client-parsed previews', () => {
+        expect(getMaxPreviewBytes('manual.pdf', 'application/pdf')).toBe(MAX_PDF_PREVIEW_BYTES);
+        expect(getMaxPreviewBytes('README.md', 'text/markdown')).toBe(MAX_CLIENT_PARSE_BYTES);
+        expect(getMaxPreviewBytes('data.xlsx', 'application/octet-stream')).toBe(MAX_CLIENT_PARSE_BYTES);
+    });
+});
+

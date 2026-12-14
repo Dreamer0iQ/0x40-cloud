@@ -1,6 +1,8 @@
 package repositories
 
 import (
+	"context"
+
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -12,6 +14,14 @@ type StarredFileRepository struct {
 
 func NewStarredFileRepository(db *gorm.DB) *StarredFileRepository {
 	return &StarredFileRepository{db: db}
+}
+
+// WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.
+func (r *StarredFileRepository) WithContext(ctx context.Context) *StarredFileRepository {
+	if r == nil || ctx == nil {
+		return r
+	}
+	return &StarredFileRepository{db: r.db.WithContext(ctx)}
 }
 
 func (r *StarredFileRepository) Create(starredFile *models.StarredFile) error {

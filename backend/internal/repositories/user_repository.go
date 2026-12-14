@@ -22,32 +22,6 @@ func (r *UserRepository) Create(user *models.User) error {
 	return r.db.Create(user).Error
 }
 
-// CreateWithFirstAdminRole atomically determines whether this is the first user
-// in the database and assigns RoleAdmin iff count == 0 (else RoleUser), serialized
-// via a PostgreSQL transaction-scoped advisory lock to prevent concurrent first-admin races.
-func (r *UserRepository) CreateWithFirstAdminRole(user *models.User) error {
-	return r.db.Transaction(func(tx *gorm.DB) error {
-		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
-			if err := tx.Exec("SELECT pg_advisory_xact_lock(40400001)").Error; err != nil {
-				return err
-			}
-		}
-
-		var count int64
-		if err := tx.Model(&models.User{}).Count(&count).Error; err != nil {
-			return err
-		}
-
-		if count == 0 {
-			user.Role = models.RoleAdmin
-		} else {
-			user.Role = models.RoleUser
-		}
-
-		return tx.Create(user).Error
-	})
-}
-
 var ErrUsersAlreadyExist = errors.New("initial setup already completed")
 
 // CreateFirstAdminIfEmpty atomically creates the first admin user if and only if

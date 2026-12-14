@@ -1,16 +1,21 @@
-import { useCallback, useEffect, useState, useRef, useMemo } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState, useRef, useMemo } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import {
+    detectPreviewKind,
+    getPreviewFileExt,
     hasPdfMagicBytes,
     inspectZipUncompressedSize,
-    sanitizeMarkdownHref,
+    MAX_CLIENT_PARSE_BYTES,
+    MAX_PDF_PREVIEW_BYTES,
 } from '../../utils/previewSafety';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import styles from './filePreview.module.scss';
 import type { Sheet, CellValue } from 'read-excel-file/browser';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+
+const MarkdownViewer = lazy(() => import('./MarkdownViewer'));
 
 export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'> &
     Partial<Pick<FileMetadata, 'is_e2ee'>>;
@@ -26,24 +31,7 @@ export interface FilePreviewProps {
     onFileUpdated?: () => void;
 }
 
-type PreviewKind =
-    | 'image'
-    | 'heic'
-    | 'video'
-    | 'audio'
-    | 'pdf'
-    | 'markdown'
-    | 'spreadsheet'
-    | 'docx'
-    | 'text'
-    | 'none';
-
-const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico']);
-const HEIC_EXTS = new Set(['heic', 'heif']);
-const VIDEO_EXTS = new Set(['mp4', 'webm', 'ogv', 'mov', 'avi', 'mkv', 'm4v']);
-const AUDIO_EXTS = new Set(['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus', 'wma']);
 const MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
-const SPREADSHEET_EXTS = new Set(['xlsx', 'csv', 'tsv']);
 const TEXT_CODE_EXTS = new Set([
     'txt', 'json', 'xml', 'yaml', 'yml', 'log', 'toml', 'ini', 'conf', 'cfg', 'env',
     'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'sass', 'less',
@@ -53,52 +41,11 @@ const TEXT_CODE_EXTS = new Set([
 ]);
 const EDITABLE_EXTS = new Set([...MARKDOWN_EXTS, ...TEXT_CODE_EXTS]);
 
-const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MiB safety cap for in-browser text/spreadsheet/HEIC/DOCX download
 const MAX_UNCOMPRESSED_PARSE_BYTES = 50 * 1024 * 1024; // 50 MiB uncompressed ZIP / rendered DOM safety cap
-const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024; // 50 MiB safety cap for in-browser fetch+Blob PDF preview
 const MAX_EDIT_BYTES = 5 * 1024 * 1024; // 5 MiB limit for inline text/code editing
 const MAX_PREVIEW_ROWS = 1000;
 const MAX_TABLE_LINES = 5000;
 const MAX_PLAIN_PREVIEW_CHARS = 512 * 1024; // 512 KB cap for plain <pre> fallback
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function getExtension(filename: string): string {
-    const base = filename.split('/').pop() || filename;
-    const lower = base.toLowerCase();
-    if (lower === 'dockerfile' || lower === 'makefile') return lower;
-    const dot = lower.lastIndexOf('.');
-    return dot >= 0 ? lower.slice(dot + 1) : '';
-}
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function detectPreviewKind(filename: string, mimeType?: string): PreviewKind {
-    const ext = getExtension(filename);
-    const mime = (mimeType || '').toLowerCase();
-
-    if (HEIC_EXTS.has(ext) || mime === 'image/heic' || mime === 'image/heif') return 'heic';
-    if (IMAGE_EXTS.has(ext) || (mime.startsWith('image/') && !mime.includes('heic') && !mime.includes('heif'))) {
-        return 'image';
-    }
-    if (ext === 'ogg') {
-        return mime.startsWith('video/') ? 'video' : 'audio';
-    }
-    if (AUDIO_EXTS.has(ext) || mime.startsWith('audio/')) return 'audio';
-    if (VIDEO_EXTS.has(ext) || mime.startsWith('video/')) return 'video';
-    if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
-    if (ext === 'docx') return 'docx';
-    if (SPREADSHEET_EXTS.has(ext)) return 'spreadsheet';
-    if (MARKDOWN_EXTS.has(ext) || mime === 'text/markdown') return 'markdown';
-    if (TEXT_CODE_EXTS.has(ext) || mime.startsWith('text/') || mime === 'application/json' || mime === 'application/xml') {
-        return 'text';
-    }
-    return 'none';
-}
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function isStreamableFile(filename: string, mimeType?: string): boolean {
-    const kind = detectPreviewKind(filename, mimeType);
-    return kind === 'video' || kind === 'audio' || kind === 'image' || kind === 'pdf';
-}
 
 function parseCsv(text: string, delimiter: string = ','): string[][] {
     const rows: string[][] = [];
@@ -228,7 +175,7 @@ export default function FilePreview({
         if ((displaySize ?? file.size) > MAX_EDIT_BYTES) return false;
         if (kind !== 'text' && kind !== 'markdown') return false;
         const mime = (file.mime_type || '').toLowerCase();
-        const ext = getExtension(file.original_name);
+        const ext = getPreviewFileExt(file.original_name);
         return mime.startsWith('text/') || EDITABLE_EXTS.has(ext);
     }, [inline, customStreamUrl, file.is_e2ee, file.size, file.mime_type, file.original_name, displaySize, kind]);
 
@@ -325,7 +272,7 @@ export default function FilePreview({
                     }
                     setBlobContent(new Blob([buf]));
                 } else if (kind === 'spreadsheet') {
-                    const ext = getExtension(file.original_name);
+                    const ext = getPreviewFileExt(file.original_name);
                     if (ext === 'csv' || ext === 'tsv') {
                         const buf = await resp.arrayBuffer();
                         if (cancelled || abortController.signal.aborted) return;
@@ -598,6 +545,13 @@ export default function FilePreview({
         handleSaveEdit,
     ]);
 
+    useDialogA11y({
+        isOpen: !inline,
+        containerRef: modalRef,
+        closeOnEscape: false,
+        autoFocus: !isEditing,
+    });
+
     const handleDownload = () => {
         if (customDownloadUrl) {
             const link = document.createElement('a');
@@ -615,27 +569,14 @@ export default function FilePreview({
     const handleCopyText = async () => {
         const valueToCopy = isEditing ? draft : textContent;
         if (valueToCopy === null) return;
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(valueToCopy);
-            } else {
-                const ta = document.createElement('textarea');
-                ta.value = valueToCopy;
-                ta.style.position = 'fixed';
-                ta.style.left = '-9999px';
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            }
+        const ok = await copyTextToClipboard(valueToCopy);
+        if (ok) {
             setCopied(true);
             setTimeout(() => setCopied(false), 1800);
-        } catch {
-            // ignore
         }
     };
 
-    const extLabel = (getExtension(file.original_name) || 'FILE').toUpperCase();
+    const extLabel = (getPreviewFileExt(file.original_name) || 'FILE').toUpperCase();
     const textPreviewInfo = useMemo(() => {
         if (textContent === null) {
             return { lines: [] as string[], isLarge: false, plainText: '', totalLines: 0, truncated: false };
@@ -704,7 +645,7 @@ export default function FilePreview({
             return (
                 <div className={styles.genericPreview}>
                     <p className={styles.errorText}>{error}</p>
-                    <button className={styles.fallbackDownloadBtn} onClick={handleDownload}>
+                    <button type="button" className={styles.fallbackDownloadBtn} onClick={handleDownload}>
                         Download file
                     </button>
                 </div>
@@ -783,11 +724,24 @@ export default function FilePreview({
                 );
             }
             return (
-                <iframe
-                    src={pdfBlobUrl}
-                    title={file.original_name}
-                    className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
-                />
+                <div className={`${styles.pdfWrap} ${inline ? styles.inlineDoc : ''}`}>
+                    <div className={styles.pdfFallbackBar}>
+                        <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download directly.</span>
+                        <button
+                            type="button"
+                            className={styles.pdfDownloadBtn}
+                            onClick={handleDownload}
+                        >
+                            Download PDF
+                        </button>
+                    </div>
+                    <iframe
+                        sandbox=""
+                        src={pdfBlobUrl}
+                        title={file.original_name}
+                        className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
+                    />
+                </div>
             );
         }
 
@@ -821,26 +775,16 @@ export default function FilePreview({
 
             return (
                 <div className={`${styles.markdownPreview} ${inline ? styles.inlineDoc : ''}`}>
-                    <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        disallowedElements={['img']}
-                        unwrapDisallowed
-                        components={{
-                            a: ({ href, children }) => {
-                                const safeHref = sanitizeMarkdownHref(href);
-                                if (!safeHref) {
-                                    return <span>{children}</span>;
-                                }
-                                return (
-                                    <a href={safeHref} target="_blank" rel="noopener noreferrer">
-                                        {children}
-                                    </a>
-                                );
-                            },
-                        }}
+                    <Suspense
+                        fallback={
+                            <div className={styles.genericPreview}>
+                                <div className={styles.spinner} />
+                                <div className={styles.loading}>Loading Markdown renderer...</div>
+                            </div>
+                        }
                     >
-                        {textContent}
-                    </ReactMarkdown>
+                        <MarkdownViewer content={textContent} />
+                    </Suspense>
                 </div>
             );
         }
@@ -865,6 +809,7 @@ export default function FilePreview({
                             {sheets.map((s, idx) => (
                                 <button
                                     key={`${s.name}-${idx}`}
+                                    type="button"
                                     className={`${styles.sheetTab} ${idx === activeSheetIdx ? styles.sheetTabActive : ''}`}
                                     onClick={() => setActiveSheetIdx(idx)}
                                 >
@@ -1038,7 +983,7 @@ export default function FilePreview({
             )}
 
             {!inline && !isEditing && (
-                <button type="button" onClick={handleDownload} title="Download">
+                <button type="button" onClick={handleDownload} title="Download" aria-label="Download file">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                         <path d="M21 15V19C21 19.5304 20.7893 20.0391 20.4142 20.4142C20.0391 20.7893 19.5304 21 19 21H5C4.46957 21 3.96086 20.7893 3.58579 20.4142C3.21071 20.0391 3 19.5304 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -1050,6 +995,7 @@ export default function FilePreview({
                     type="button"
                     onClick={isEditing ? handleCancelEdit : handleClose}
                     title={isEditing ? 'Cancel editing' : 'Close'}
+                    aria-label={isEditing ? 'Cancel editing' : 'Close preview'}
                     disabled={saving}
                 >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -1078,11 +1024,19 @@ export default function FilePreview({
     return (
         <div
             className={`${styles.overlay} ${isExiting ? styles.exiting : ''}`}
+            role="presentation"
             onClick={(e) => {
                 if (e.target === e.currentTarget && !isEditing) handleClose();
             }}
         >
-            <div className={`${styles.modal} ${isExiting ? styles.exiting : ''}`} tabIndex={-1} ref={modalRef}>
+            <div
+                className={`${styles.modal} ${isExiting ? styles.exiting : ''}`}
+                role="dialog"
+                aria-modal="true"
+                aria-label={file.original_name}
+                tabIndex={-1}
+                ref={modalRef}
+            >
                 <div className={styles.header}>
                     <div className={styles.titleBlock}>
                         <div className={styles.title} title={file.original_name}>

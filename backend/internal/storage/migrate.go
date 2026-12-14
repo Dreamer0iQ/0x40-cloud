@@ -157,6 +157,11 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 
 		dstSize, statErr := dst.Stat(ctx, obj.Key)
 		if statErr == nil && dstSize == obj.Size {
+			if opts.DryRun {
+				skipped.Add(1)
+				emitProgress(obj.Key, "skipped", dstSize)
+				return
+			}
 			// Verify SHA-256 of both source and destination before skipping (SEC-42).
 			srcHash, srcReadSize, srcHashErr := hashBackendObject(ctx, src, obj.Key)
 			if srcHashErr != nil {

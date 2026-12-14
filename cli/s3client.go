@@ -239,15 +239,32 @@ func (c *S3Client) now() time.Time {
 	return time.Now()
 }
 
-func (c *S3Client) sleep(d time.Duration) {
+func (c *S3Client) sleepContext(ctx context.Context, d time.Duration) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if d <= 0 {
-		return
+		return nil
 	}
 	if c.Sleep != nil {
 		c.Sleep(d)
-		return
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return nil
 	}
-	time.Sleep(d)
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ctx == nil {
+		<-timer.C
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *S3Client) fullObjectKey(key string) string {
@@ -385,7 +402,9 @@ func (c *S3Client) doSignedGetWithRetry(ctx context.Context, rawKey string, quer
 			if hasRetryAfter && lastRetryAfter > 0 {
 				delay = lastRetryAfter
 			}
-			c.sleep(delay)
+			if err := c.sleepContext(ctx, delay); err != nil {
+				return nil, err
+			}
 		}
 		lastRetryAfter = 0
 		hasRetryAfter = false

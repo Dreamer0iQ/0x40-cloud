@@ -200,7 +200,9 @@ func TestFileService_AdaptiveZstdUploadAndRange206(t *testing.T) {
 		t.Fatalf("full decrypted output mismatch")
 	}
 
-	// Range 206 requests on compressed stream must transparently decompress & slice with 1 GetRange call (header cached!).
+	// P1-7 Security: Range requests on Zstd-compressed streams ignore Range parameters
+	// and return the full stream (IsRange() == false) with 1 GetRange call (warm HeaderCache)
+	// so tiny byte-range probes cannot trigger Zstd decompression amplification.
 	ranges := []utils.ByteRange{
 		{Start: 0, End: 0},
 		{Start: 0, End: 127},
@@ -209,12 +211,26 @@ func TestFileService_AdaptiveZstdUploadAndRange206(t *testing.T) {
 	}
 	for _, br := range ranges {
 		spy.getRangeCalls.Store(0)
-		var part bytes.Buffer
-		if err := fileSvc.StreamFile(ctx, f, &br, &part); err != nil {
-			t.Fatalf("StreamFile(compressed range %d-%d): %v", br.Start, br.End, err)
+		prepared, err := fileSvc.PrepareFileStream(ctx, f, &br)
+		if err != nil {
+			t.Fatalf("PrepareFileStream(compressed range %d-%d): %v", br.Start, br.End, err)
 		}
-		if !bytes.Equal(part.Bytes(), plain[br.Start:br.End+1]) {
-			t.Fatalf("compressed range %d-%d mismatch (got %d bytes, want %d)", br.Start, br.End, part.Len(), br.End-br.Start+1)
+		if !prepared.IsCompressed() {
+			prepared.Close()
+			t.Fatalf("expected IsCompressed()=true for compressed stream")
+		}
+		if prepared.IsRange() {
+			prepared.Close()
+			t.Fatalf("expected IsRange()=false when Range requested on compressed stream")
+		}
+		var part bytes.Buffer
+		err = prepared.StreamTo(&part)
+		prepared.Close()
+		if err != nil {
+			t.Fatalf("StreamTo(compressed range %d-%d): %v", br.Start, br.End, err)
+		}
+		if !bytes.Equal(part.Bytes(), plain) {
+			t.Fatalf("compressed range %d-%d expected full stream (%d bytes), got %d bytes", br.Start, br.End, len(plain), part.Len())
 		}
 		if got := spy.getRangeCalls.Load(); got != 1 {
 			t.Fatalf("compressed range %d-%d expected 1 GetRange call with warm HeaderCache, got %d", br.Start, br.End, got)

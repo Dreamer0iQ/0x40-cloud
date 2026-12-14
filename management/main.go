@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +22,12 @@ import (
 
 	"github.com/charmbracelet/huh"
 )
+
+// Version is injected at build time via:
+// go build -ldflags "-X main.Version=2.7.0" .
+var Version = "2.7.0"
+
+const maxEnvFileBytes int64 = 1 << 20 // 1 MiB safety cap for .env reads
 
 type containerSpec struct {
 	label string
@@ -111,6 +118,14 @@ var envValues = map[string]string{}
 var rfc1123HostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--version", "-v", "version":
+			fmt.Printf("0x40-cloud-management %s\n", Version)
+			return
+		}
+	}
+
 	loadEnv()
 
 	for {
@@ -118,7 +133,7 @@ func main() {
 		form := huh.NewForm(
 			huh.NewGroup(
 				huh.NewSelect[string]().
-					Title("0x40 Cloud v2 Management").
+					Title(fmt.Sprintf("0x40 Cloud v%s Management", Version)).
 					Description("Use ↑/↓ and Enter to select.").
 					Options(
 						huh.NewOption("Status & Info", "status"),
@@ -205,10 +220,39 @@ func getEnvOr(key, fallback string) string {
 	return fallback
 }
 
+// readRegularEnvBytes verifies via os.Lstat that path is a regular file (never a symlink)
+// and reads at most maxEnvFileBytes bytes.
+func readRegularEnvBytes(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing to read symlink env file %s", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular env file %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxEnvFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxEnvFileBytes {
+		return nil, fmt.Errorf("env file %s exceeds safety limit of %d bytes", path, maxEnvFileBytes)
+	}
+	return raw, nil
+}
+
 // parseEnvFile reads a Docker Compose .env file into a standalone map without
 // modifying os.Environ() or expanding $VAR references (SEC-20).
 func parseEnvFile(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := readRegularEnvBytes(path)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +403,8 @@ func escapeComposeEnvValue(value string) string {
 }
 
 // cleanComposeEnv returns a minimal environment for `docker` / `docker compose`
-// subprocesses so no application secrets from the TUI process can shadow .env (SEC-20).
+// subprocesses so no application secrets from the TUI process can shadow .env (SEC-20),
+// while preserving standard HTTP/HTTPS proxy variables for corporate/proxied deployments.
 func cleanComposeEnv() []string {
 	allow := []string{
 		"PATH",
@@ -368,6 +413,12 @@ func cleanComposeEnv() []string {
 		"DOCKER_CONFIG",
 		"DOCKER_CERT_PATH",
 		"DOCKER_TLS_VERIFY",
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"NO_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"no_proxy",
 		"TERM",
 		"USER",
 	}
@@ -537,6 +588,70 @@ func validateEncryptionKey(encKey string) (string, bool) {
 	return "", false
 }
 
+// validateS3Endpoint validates an optional S3-compatible endpoint URL, rejecting
+// unreplaced template placeholders (e.g. <ACCOUNT_ID>, <REGION>), whitespace,
+// userinfo, and invalid schemes. Empty string selects AWS S3 regional defaults.
+func validateS3Endpoint(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.ContainsAny(s, "<>") || strings.Contains(strings.ToUpper(s), "ACCOUNT_ID") {
+		return errors.New("replace placeholder values (such as <ACCOUNT_ID>) with your real S3 endpoint URL")
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return errors.New("S3 endpoint URL must not contain whitespace")
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("invalid S3 endpoint URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("S3 endpoint URL must start with https:// or http://")
+	}
+	if u.User != nil {
+		return errors.New("S3 endpoint URL must not include embedded credentials")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("S3 endpoint URL must include a valid host")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
+		return errors.New("S3 endpoint URL must not contain query parameters or fragments")
+	}
+	return nil
+}
+
+// validateS3Bucket validates a target S3 bucket name, rejecting template placeholders,
+// slashes, whitespace, and invalid DNS-style bucket characters.
+func validateS3Bucket(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("bucket name is required")
+	}
+	if strings.ContainsAny(s, "<>") || strings.Contains(strings.ToUpper(s), "ACCOUNT_ID") {
+		return errors.New("replace placeholder values with your real bucket name")
+	}
+	if len(s) < 3 || len(s) > 63 {
+		return errors.New("bucket name must be between 3 and 63 characters")
+	}
+	if strings.Contains(s, "..") {
+		return errors.New("bucket name must not contain consecutive dots")
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(s)-1 {
+			if !isAlphaNum {
+				return errors.New("bucket name must start and end with a lowercase letter or digit")
+			}
+		} else if !isAlphaNum && c != '-' && c != '.' {
+			return errors.New("bucket name may contain only lowercase letters, digits, hyphens, and dots")
+		}
+	}
+	return nil
+}
+
 func showStatus() {
 	loadEnv()
 
@@ -546,7 +661,7 @@ func showStatus() {
 	cookieSecure := getEnvOr("COOKIE_SECURE", "auto")
 	allowedOrigins := getEnvOr("ALLOWED_ORIGINS", "http://localhost")
 	storageBackend := strings.ToLower(getEnvOr("STORAGE_BACKEND", "local"))
-	regDisabled := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "false"))
+	regDisabled := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "true"))
 	diskLimit := getEnv("STORAGE_LIMIT_BYTES")
 	maxUpload := getEnv("MAX_UPLOAD_SIZE")
 
@@ -585,7 +700,7 @@ func showStatus() {
 		fmt.Printf("  Backend:         local (./backend/storage, AES-256-GCM encrypted)\n")
 	}
 
-	fmt.Println("\n=== REGISTRATION & QUOTAS ===")
+	fmt.Println("\n=== REGISTRATION & QUOTAS (.env defaults) ===")
 	if regDisabled == "true" {
 		fmt.Printf("  Registration:    Disabled (private instance)\n")
 	} else {
@@ -593,6 +708,7 @@ func showStatus() {
 	}
 	fmt.Printf("  Storage Limit:   %s\n", formatBytes(diskLimit, 10*1024*1024*1024))
 	fmt.Printf("  Max Upload Size: %s\n", formatBytes(maxUpload, 5*1024*1024*1024))
+	fmt.Printf("  Note:            DB system_settings (Setup Wizard / Admin UI) takes precedence over .env defaults once initialized.\n")
 
 	fmt.Println("\n=== SECRETS HEALTH ===")
 	encKey := strings.TrimSpace(getEnv("ENCRYPTION_KEY"))
@@ -670,8 +786,10 @@ func configureStorage() {
 			return
 		}
 		fmt.Println("✓ Switched STORAGE_BACKEND to local disk.")
-		fmt.Println("🔄 Restarting containers to apply changes...")
-		restartContainer()
+		fmt.Println("🔄 Restarting backend to apply storage changes...")
+		if err := restartServices("backend"); err != nil {
+			fmt.Printf("❌ Backend restart failed: %v\n", err)
+		}
 		return
 	}
 
@@ -711,7 +829,8 @@ func configureStorage() {
 			huh.NewInput().
 				Title("S3 Endpoint URL").
 				Description("Leave blank for standard AWS S3; include https:// for R2, MinIO, B2, Yandex, Selectel.").
-				Value(&endpoint),
+				Value(&endpoint).
+				Validate(validateS3Endpoint),
 			huh.NewInput().
 				Title("S3 Region").
 				Description("e.g. us-east-1, auto (R2), ru-central1 (Yandex), ru-1 (Selectel)").
@@ -726,12 +845,7 @@ func configureStorage() {
 				Title("S3 Bucket Name").
 				Description("Target bucket (must already exist)").
 				Value(&bucket).
-				Validate(func(s string) error {
-					if strings.TrimSpace(s) == "" {
-						return errors.New("bucket name is required")
-					}
-					return nil
-				}),
+				Validate(validateS3Bucket),
 			huh.NewInput().
 				Title("S3 Access Key ID").
 				Value(&accessKey).
@@ -770,6 +884,15 @@ func configureStorage() {
 		return
 	}
 
+	if err := validateS3Endpoint(endpoint); err != nil {
+		fmt.Printf("❌ Invalid S3 endpoint: %v\n", err)
+		return
+	}
+	if err := validateS3Bucket(bucket); err != nil {
+		fmt.Printf("❌ Invalid S3 bucket: %v\n", err)
+		return
+	}
+
 	finalSecret := strings.TrimSpace(secretKey)
 	updates := map[string]string{
 		"STORAGE_BACKEND":   "s3",
@@ -790,8 +913,10 @@ func configureStorage() {
 	}
 
 	fmt.Printf("\n✓ S3 storage configured (%s, bucket: %s).\n", preset.label, strings.TrimSpace(bucket))
-	fmt.Println("🔄 Restarting containers to apply changes...")
-	restartContainer()
+	fmt.Println("🔄 Restarting backend to apply storage changes...")
+	if err := restartServices("backend"); err != nil {
+		fmt.Printf("❌ Backend restart failed: %v\n", err)
+	}
 }
 
 func configureDomain() {
@@ -902,22 +1027,27 @@ func configureDomain() {
 	fmt.Printf("✓ Updated ALLOWED_ORIGINS=%s\n", allowedOrigins)
 	fmt.Printf("✓ Access URL: %s\n", accessURL(finalDomain, httpPort, httpsPort))
 	fmt.Println("🔄 Restarting Caddy and Backend to apply changes...")
-	restartServices("backend", "caddy")
+	if err := restartServices("backend", "caddy"); err != nil {
+		fmt.Printf("❌ Failed to restart services: %v\n", err)
+	}
 }
 
 func toggleRegistration() {
 	loadEnv()
-	current := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "false"))
+	current := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "true"))
 	newVal := "true"
 	if current == "true" {
 		newVal = "false"
 	}
+	fmt.Println("ℹ️  Note: .env DISABLE_REGISTRATION controls the startup default. Once the Setup Wizard has run, DB system_settings (Admin UI -> System Settings) takes precedence over .env.")
 	if err := updateEnv("DISABLE_REGISTRATION", newVal); err != nil {
 		fmt.Printf("❌ Failed to update DISABLE_REGISTRATION in .env: %v\n", err)
 		return
 	}
-	fmt.Printf("DISABLE_REGISTRATION set to %s. Restarting backend...\n", newVal)
-	restartServices("backend")
+	fmt.Printf("DISABLE_REGISTRATION set to %s in .env. Restarting backend...\n", newVal)
+	if err := restartServices("backend"); err != nil {
+		fmt.Printf("❌ Backend restart failed: %v\n", err)
+	}
 }
 
 func generateSecrets() {
@@ -990,7 +1120,10 @@ func generateSecrets() {
 		fmt.Printf("\n✅ New JWT_SECRET generated: %s\n", maskSecret(newJWT))
 		fmt.Println("💾 Saved to .env (chmod 600)")
 		fmt.Println("🔄 Restarting backend...")
-		restartServices("backend")
+		if err := restartServices("backend"); err != nil {
+			fmt.Printf("❌ Backend restart failed: %v\n", err)
+			return
+		}
 		fmt.Println("✓ Done! All users will need to log in again.")
 		return
 	}
@@ -1079,7 +1212,10 @@ func generateSecrets() {
 	}
 	fmt.Println("💾 Secrets saved atomically to .env (chmod 600)")
 	fmt.Println("🔄 Restarting backend to apply O(1) KEK re-wrap...")
-	restartServices("backend")
+	if err := restartServices("backend"); err != nil {
+		fmt.Printf("❌ Backend restart failed: %v\n", err)
+		return
+	}
 	fmt.Println("✓ Done! Verify healthy startup via /readyz, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
 }
 
@@ -1119,6 +1255,8 @@ func editQuotas() {
 	currentStorage := getEnvOr("STORAGE_LIMIT_BYTES", "10737418240")
 	currentUpload := getEnvOr("MAX_UPLOAD_SIZE", "5368709120")
 
+	fmt.Println("\nℹ️  Note: .env quota values set startup defaults. Once initialized via the Setup Wizard, DB system_settings (Admin UI -> System Settings) takes precedence over .env.")
+
 	validateOptionalBytes := func(s string) error {
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -1135,12 +1273,12 @@ func editQuotas() {
 		huh.NewGroup(
 			huh.NewInput().
 				Title("Default Per-User Storage Limit (bytes)").
-				Description(fmt.Sprintf("Current: %s (10GB = 10737418240; leave empty to keep)", formatBytes(currentStorage, 10737418240))).
+				Description(fmt.Sprintf("Current .env default: %s (10GB = 10737418240; leave empty to keep)", formatBytes(currentStorage, 10737418240))).
 				Value(&storageLimit).
 				Validate(validateOptionalBytes),
 			huh.NewInput().
 				Title("Max Single-File Upload Size (bytes)").
-				Description(fmt.Sprintf("Current: %s (5GB = 5368709120; leave empty to keep)", formatBytes(currentUpload, 5368709120))).
+				Description(fmt.Sprintf("Current .env default: %s (5GB = 5368709120; leave empty to keep)", formatBytes(currentUpload, 5368709120))).
 				Value(&maxUpload).
 				Validate(validateOptionalBytes),
 		),
@@ -1169,8 +1307,10 @@ func editQuotas() {
 		fmt.Printf("❌ Failed to update quotas in .env: %v\n", err)
 		return
 	}
-	fmt.Println("✓ Quotas updated. Restarting backend...")
-	restartServices("backend")
+	fmt.Println("✓ Quotas updated in .env (note: DB system_settings takes precedence if already configured in Admin UI). Restarting backend...")
+	if err := restartServices("backend"); err != nil {
+		fmt.Printf("❌ Backend restart failed: %v\n", err)
+	}
 }
 
 func toggleCloud() {
@@ -1254,7 +1394,7 @@ func updateEnvBatch(updates map[string]string) error {
 // backupEnvFileAtomic creates a 0600 atomic snapshot of envPath at <envPath>.bak.<timestamp>
 // before destructive/critical operations like master key rotation (SEC-21).
 func backupEnvFileAtomic(envPath string, now time.Time) (string, error) {
-	raw, err := os.ReadFile(envPath)
+	raw, err := readRegularEnvBytes(envPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
@@ -1339,7 +1479,7 @@ func updateEnvVars(envPath string, updates map[string]string) error {
 	seen := make(map[string]bool, len(updates))
 	var newLines []string
 
-	content, err := os.ReadFile(envPath)
+	content, err := readRegularEnvBytes(envPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1400,6 +1540,17 @@ func envLineKey(line string) (string, bool) {
 }
 
 func writeFileAtomic0600(targetPath string, data []byte) error {
+	if info, err := os.Lstat(targetPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", targetPath)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %s", targetPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	dir := filepath.Dir(targetPath)
 	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
 	if err != nil {
@@ -1417,6 +1568,7 @@ func writeFileAtomic0600(targetPath string, data []byte) error {
 		}
 	}
 
+	preserveOwnerOnTempFile(tmp, targetPath)
 	if err := tmp.Chmod(0o600); err != nil {
 		cleanup()
 		return err
@@ -1443,6 +1595,8 @@ func writeFileAtomic0600(targetPath string, data []byte) error {
 	return nil
 }
 
+var runComposeFn = runCompose
+
 func runCompose(dir string, args ...string) error {
 	fullArgs := append([]string{"compose"}, args...)
 	cmd := exec.Command("docker", fullArgs...)
@@ -1453,25 +1607,32 @@ func runCompose(dir string, args ...string) error {
 	return cmd.Run()
 }
 
-func restartServices(services ...string) {
+func restartServices(services ...string) error {
 	dir := workdirPath()
 	if !isCloudRunning() {
 		fmt.Println("Cloud is currently stopped. Configuration saved and will apply on next start.")
-		return
+		return nil
 	}
 	args := append([]string{"up", "-d", "--force-recreate", "--no-deps"}, services...)
-	if err := runCompose(dir, args...); err != nil {
+	if err := runComposeFn(dir, args...); err != nil {
 		fmt.Printf("⚠️  Partial restart failed (%v), performing full restart...\n", err)
-		restartContainer()
+		return restartContainer()
 	}
+	return nil
 }
 
-func restartContainer() {
+func restartContainer() error {
 	dir := workdirPath()
 	fmt.Println("Recreating containers with updated configuration...")
-	if err := runCompose(dir, "up", "-d", "--force-recreate", "--remove-orphans"); err != nil {
-		fmt.Println("Standard recreate failed; performing clean down & up...")
-		_ = runCompose(dir, "down", "--remove-orphans")
-		_ = runCompose(dir, "up", "-d")
+	if err := runComposeFn(dir, "up", "-d", "--force-recreate", "--remove-orphans"); err != nil {
+		fmt.Printf("⚠️  Standard recreate failed (%v); performing clean down & up...\n", err)
+		if downErr := runComposeFn(dir, "down", "--remove-orphans"); downErr != nil {
+			fmt.Printf("⚠️  docker compose down failed: %v\n", downErr)
+		}
+		if upErr := runComposeFn(dir, "up", "-d"); upErr != nil {
+			fmt.Printf("❌ Failed to start containers with docker compose up -d: %v\n", upErr)
+			return fmt.Errorf("docker compose up -d failed: %w", upErr)
+		}
 	}
+	return nil
 }

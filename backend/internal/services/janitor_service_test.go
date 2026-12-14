@@ -44,13 +44,17 @@ func (m *memJanitorFileStore) FindTrashedOlderThan(cutoff time.Time) ([]models.F
 	return out, nil
 }
 
-func (m *memJanitorFileStore) DeletePermanently(id uuid.UUID) error {
+func (m *memJanitorFileStore) DeleteTrashedPermanently(_ context.Context, id uuid.UUID) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	f, ok := m.files[id]
+	if !ok || !f.DeletedAt.Valid {
+		return false, nil
+	}
 	delete(m.files, id)
 	delete(m.versions, id)
-	return nil
+	return true, nil
 }
 
 func (m *memJanitorFileStore) ListAllReferencedKeys() (map[string]struct{}, error) {
@@ -610,4 +614,246 @@ func TestJanitorService_ExpiredZKSharesAndAuditHook(t *testing.T) {
 	if !audit.hasAction("admin.janitor.run") {
 		t.Fatalf("SEC-28: expected admin.janitor.run audit event")
 	}
+}
+
+// restoringOnDeleteFileStore simulates a user restoring a trashed file concurrently
+// between FindTrashedOlderThan and DeleteTrashedPermanently (P0-1).
+type restoringOnDeleteFileStore struct {
+	repo      *repositories.FileRepository
+	restoreID uuid.UUID
+	restored  bool
+}
+
+func (r *restoringOnDeleteFileStore) FindTrashedOlderThan(cutoff time.Time) ([]models.File, error) {
+	return r.repo.FindTrashedOlderThan(cutoff)
+}
+
+func (r *restoringOnDeleteFileStore) ListAllReferencedKeys() (map[string]struct{}, error) {
+	return r.repo.ListAllReferencedKeys()
+}
+
+func (r *restoringOnDeleteFileStore) DeleteTrashedPermanently(ctx context.Context, id uuid.UUID) (bool, error) {
+	if id == r.restoreID && !r.restored {
+		r.restored = true
+		if err := r.repo.Restore(id); err != nil {
+			return false, err
+		}
+	}
+	return r.repo.DeleteTrashedPermanently(ctx, id)
+}
+
+func TestJanitorService_RestoredFileRaceNeverDeletesActiveBlobs(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	backend, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}, &models.StarredFile{}, &models.SharedFile{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{Username: "race_user", Email: "race@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-45 * 24 * time.Hour)
+
+	fileID := uuid.New()
+	objKey := "users/1/restored-race.enc"
+	thumbKey := "thumbs/1/restored-race.jpg.enc"
+	verKey := "users/1/restored-race-v1.enc"
+	putLocalObjectWithAge(t, baseDir, backend, objKey, []byte("precious-active-data"), oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, thumbKey, []byte("precious-thumb"), oldTime)
+	putLocalObjectWithAge(t, baseDir, backend, verKey, []byte("precious-v1"), oldTime)
+
+	if err := db.Create(&models.File{
+		ID:            fileID,
+		UserID:        user.ID,
+		Filename:      "restored.txt",
+		OriginalName:  "restored.txt",
+		ObjectKey:     objKey,
+		ThumbnailKey:  thumbKey,
+		VirtualPath:   "/",
+		MimeType:      "text/plain",
+		Size:          20,
+		EncryptedSize: 20,
+		DeletedAt:     gorm.DeletedAt{Time: oldTime, Valid: true},
+	}).Error; err != nil {
+		t.Fatalf("create trashed file: %v", err)
+	}
+	if err := db.Create(&models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        fileID,
+		UserID:        user.ID,
+		VersionNumber: 1,
+		ObjectKey:     verKey,
+		Size:          11,
+		EncryptedSize: 11,
+	}).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	verRepo := repositories.NewFileVersionRepository(db)
+	racingStore := &restoringOnDeleteFileStore{
+		repo:      fileRepo,
+		restoreID: fileID,
+	}
+
+	janitor := NewJanitorServiceWithStores(backend, racingStore, verRepo, nil, nil, func() int { return 30 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+
+	report, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("janitor.Run: %v", err)
+	}
+	if report.TrashedPurged != 0 {
+		t.Fatalf("P0-1: expected TrashedPurged=0 when file was restored mid-run, got %d", report.TrashedPurged)
+	}
+
+	// Restored DB row and its historical version MUST still exist.
+	got, err := fileRepo.FindByID(fileID)
+	if err != nil || got.DeletedAt.Valid {
+		t.Fatalf("P0-1: expected restored active file to remain in DB, got file=%+v err=%v", got, err)
+	}
+	vers, err := verRepo.FindByFileID(fileID)
+	if err != nil || len(vers) != 1 {
+		t.Fatalf("P0-1: expected version row preserved after rollback, got len=%d err=%v", len(vers), err)
+	}
+
+	// Physical blobs MUST NOT have been deleted by trash purge OR orphan GC!
+	assertObjectExists(t, backend, objKey, true)
+	assertObjectExists(t, backend, thumbKey, true)
+	assertObjectExists(t, backend, verKey, true)
+}
+
+type statCountingBackend struct {
+	storage.Backend
+	mu        sync.Mutex
+	statCalls int
+}
+
+func (b *statCountingBackend) Stat(ctx context.Context, key string) (int64, error) {
+	b.mu.Lock()
+	b.statCalls++
+	b.mu.Unlock()
+	return b.Backend.Stat(ctx, key)
+}
+
+func (b *statCountingBackend) count() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.statCalls
+}
+
+func TestJanitorService_SkipsStatWhenDBSizesKnown(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	local, err := storage.NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&models.User{}, &models.File{}, &models.FileVersion{}, &models.SharedFile{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{Username: "stat_user", Email: "stat@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	oldTime := now.Add(-40 * 24 * time.Hour)
+	past := now.Add(-1 * time.Hour)
+
+	fileID := uuid.New()
+	fileKey := "users/1/sized-file.enc"
+	verKey := "users/1/sized-ver.enc"
+	zkKey := "users/1/zk/sized-zk.enc"
+
+	fileBytes := bytes.Repeat([]byte("F"), 1500)
+	verBytes := bytes.Repeat([]byte("V"), 900)
+	zkBytes := bytes.Repeat([]byte("Z"), 600)
+
+	putLocalObjectWithAge(t, baseDir, local, fileKey, fileBytes, oldTime)
+	putLocalObjectWithAge(t, baseDir, local, verKey, verBytes, oldTime)
+	putLocalObjectWithAge(t, baseDir, local, zkKey, zkBytes, now.Add(-10*time.Minute))
+
+	if err := db.Create(&models.File{
+		ID:            fileID,
+		UserID:        user.ID,
+		Filename:      "sized.bin",
+		OriginalName:  "sized.bin",
+		ObjectKey:     fileKey,
+		VirtualPath:   "/",
+		MimeType:      "application/octet-stream",
+		Size:          1400,
+		EncryptedSize: int64(len(fileBytes)),
+		DeletedAt:     gorm.DeletedAt{Time: oldTime, Valid: true},
+	}).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	if err := db.Create(&models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        fileID,
+		UserID:        user.ID,
+		VersionNumber: 1,
+		ObjectKey:     verKey,
+		Size:          800,
+		EncryptedSize: int64(len(verBytes)),
+	}).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+	if err := db.Create(&models.SharedFile{
+		Token:       "tok-sized-zk",
+		UserID:      user.ID,
+		ShareType:   models.ShareTypeFile,
+		IsZK:        true,
+		ZKObjectKey: zkKey,
+		ZKSize:      int64(len(zkBytes)),
+		ExpiresAt:   &past,
+	}).Error; err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+
+	spy := &statCountingBackend{Backend: local}
+	fileRepo := repositories.NewFileRepository(db)
+	verRepo := repositories.NewFileVersionRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+
+	janitor := NewJanitorService(spy, fileRepo, verRepo, nil, nil, func() int { return 30 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetShareStore(shareRepo)
+
+	report, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("janitor.Run: %v", err)
+	}
+	if got := spy.count(); got != 0 {
+		t.Fatalf("P1-11: expected 0 storage Stat/HeadObject calls when DB sizes are populated, got %d", got)
+	}
+	wantBytes := int64(len(fileBytes) + len(verBytes) + len(zkBytes))
+	if report.TrashedPurged != 1 || report.ExpiredSharesDeleted != 1 || report.BytesReclaimed != wantBytes {
+		t.Fatalf("unexpected janitor report: %+v (want bytes=%d)", report, wantBytes)
+	}
+	assertObjectExists(t, local, fileKey, false)
+	assertObjectExists(t, local, verKey, false)
+	assertObjectExists(t, local, zkKey, false)
 }

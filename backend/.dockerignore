@@ -3,13 +3,16 @@
 .gitignore
 .gitattributes
 
-# Binaries
+# Binaries & build artifacts
 bin/
 *.exe
 *.dll
 *.so
 *.dylib
 server
+0x40-migrate
+coverage.out
+*.out
 
 # Test files
 *_test.go
@@ -26,13 +29,18 @@ testdata/
 .DS_Store
 Thumbs.db
 
-# Storage (не включаем в образ, монтируем volume)
+# Storage & local data (never bake into image; mount volume)
 storage/*
+data/
+*.db
+*.db*
 
-# Environment files
+# Environment files & backups
 .env
-.env.local
-.env.*.local
+.env.*
+*.env
+*.bak.*
+*.tmp.*
 
 # Documentation
 *.md

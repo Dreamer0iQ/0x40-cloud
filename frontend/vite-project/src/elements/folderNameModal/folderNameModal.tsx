@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import styles from './folderNameModal.module.scss';
 
 interface FolderNameModalProps {
@@ -20,15 +21,25 @@ export default function FolderNameModal({
 }: FolderNameModalProps) {
     const [folderName, setFolderName] = useState(defaultName);
     const inputRef = useRef<HTMLInputElement>(null);
+    const modalRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
+
+    useDialogA11y({
+        isOpen,
+        containerRef: modalRef,
+        onClose: onCancel,
+        autoFocus: false,
+    });
 
     useEffect(() => {
         if (isOpen) {
             setFolderName(defaultName);
             // Фокусируемся на input и выделяем текст
-            setTimeout(() => {
+            const timer = window.setTimeout(() => {
                 inputRef.current?.focus();
                 inputRef.current?.select();
-            }, 100);
+            }, 50);
+            return () => window.clearTimeout(timer);
         }
     }, [isOpen, defaultName]);
 
@@ -39,18 +50,19 @@ export default function FolderNameModal({
         }
     };
 
-    const handleKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key === 'Escape') {
-            onCancel();
-        }
-    };
-
     if (!isOpen) return null;
 
     return (
-        <div className={styles.overlay} onClick={onCancel}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
-                <h2 className={styles.title}>{title}</h2>
+        <div className={styles.overlay} onClick={onCancel} role="presentation">
+            <div
+                ref={modalRef}
+                className={styles.modal}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                onClick={(e) => e.stopPropagation()}
+            >
+                <h2 id={titleId} className={styles.title}>{title}</h2>
                 <form onSubmit={handleSubmit}>
                     <input
                         ref={inputRef}
@@ -58,8 +70,8 @@ export default function FolderNameModal({
                         className={styles.input}
                         value={folderName}
                         onChange={(e) => setFolderName(e.target.value)}
-                        onKeyDown={handleKeyDown}
                         placeholder="Enter folder name..."
+                        aria-label="Folder name"
                         maxLength={100}
                     />
                     <div className={styles.buttons}>
@@ -83,3 +95,4 @@ export default function FolderNameModal({
         </div>
     );
 }
+

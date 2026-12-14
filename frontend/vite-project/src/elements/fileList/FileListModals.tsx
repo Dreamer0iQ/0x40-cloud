@@ -1,18 +1,20 @@
+import { lazy, Suspense } from 'react';
 import type { FileMetadata } from '../../types/file';
 import styles from './fileList.module.scss';
-import FilePreview from '../filePreview/filePreview';
-import ShareModal from '../shareModal/ShareModal';
-import DropBoxModal from '../dropBoxModal/DropBoxModal';
-import VersionHistoryModal from '../versionHistoryModal/VersionHistoryModal';
-import MoveCopyModal from '../moveCopyModal/MoveCopyModal';
 import FileInspector from '../fileInspector/FileInspector';
-import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
 import {
   isFolderItem,
   type FileListMode,
   type MoveCopyState,
   type ShareTarget,
 } from './fileListHelpers';
+
+const FilePreview = lazy(() => import('../filePreview/filePreview'));
+const ShareModal = lazy(() => import('../shareModal/ShareModal'));
+const DropBoxModal = lazy(() => import('../dropBoxModal/DropBoxModal'));
+const VersionHistoryModal = lazy(() => import('../versionHistoryModal/VersionHistoryModal'));
+const MoveCopyModal = lazy(() => import('../moveCopyModal/MoveCopyModal'));
+const PQDecryptModal = lazy(() => import('../pqDecryptModal/PQDecryptModal'));
 
 export interface InlineRenameInputProps {
   value: string;
@@ -243,6 +245,15 @@ export default function FileListModals({
   onCloseDropBox,
   onCloseHistory,
 }: FileListModalsProps) {
+  const hasActiveModal = Boolean(
+    decryptFile ||
+      previewFile ||
+      moveCopyState ||
+      shareTarget ||
+      dropBoxFolderPath ||
+      historyFile
+  );
+
   return (
     <>
       {/* Slide-over File Inspector */}
@@ -261,50 +272,62 @@ export default function FileListModals({
         onToggleStar={mode !== 'trash' ? onToggleStar : undefined}
         onDelete={onDelete}
         onDecryptInBrowser={onOpenDecrypt}
+        isTrash={mode === 'trash'}
+        hasActiveModal={hasActiveModal}
       />
 
-      {decryptFile && <PQDecryptModal file={decryptFile} onClose={onCloseDecrypt} />}
+      <Suspense fallback={null}>
+        {decryptFile && <PQDecryptModal file={decryptFile} onClose={onCloseDecrypt} />}
 
-      {previewFile && (
-        <FilePreview
-          file={previewFile}
-          files={sortedFiles}
-          onNavigate={onNavigatePreview}
-          onFileUpdated={onFilesUpdated}
-          onClose={onClosePreview}
-        />
-      )}
+        {previewFile && (
+          <FilePreview
+            file={previewFile}
+            files={sortedFiles}
+            onNavigate={onNavigatePreview}
+            onFileUpdated={onFilesUpdated}
+            onClose={onClosePreview}
+          />
+        )}
 
-      <MoveCopyModal
-        isOpen={!!moveCopyState}
-        mode={moveCopyState?.mode ?? 'move'}
-        itemCount={moveCopyState?.ids.length ?? 0}
-        itemLabel={moveCopyState?.itemLabel}
-        currentPath={currentPath}
-        onClose={onCloseMoveCopy}
-        onConfirm={onConfirmMoveCopy}
-      />
+        {moveCopyState && (
+          <MoveCopyModal
+            isOpen={true}
+            mode={moveCopyState.mode}
+            itemCount={moveCopyState.ids.length}
+            itemLabel={moveCopyState.itemLabel}
+            currentPath={currentPath}
+            onClose={onCloseMoveCopy}
+            onConfirm={onConfirmMoveCopy}
+          />
+        )}
 
-      <ShareModal
-        isOpen={!!shareTarget}
-        onClose={onCloseShare}
-        file={shareTarget?.file ?? null}
-        folderPath={shareTarget?.folderPath ?? null}
-        folderName={shareTarget?.folderName ?? null}
-      />
+        {shareTarget && (
+          <ShareModal
+            isOpen={true}
+            onClose={onCloseShare}
+            file={shareTarget.file ?? null}
+            folderPath={shareTarget.folderPath ?? null}
+            folderName={shareTarget.folderName ?? null}
+          />
+        )}
 
-      <DropBoxModal
-        isOpen={!!dropBoxFolderPath}
-        onClose={onCloseDropBox}
-        defaultFolderPath={dropBoxFolderPath || '/'}
-      />
+        {dropBoxFolderPath && (
+          <DropBoxModal
+            isOpen={true}
+            onClose={onCloseDropBox}
+            defaultFolderPath={dropBoxFolderPath}
+          />
+        )}
 
-      <VersionHistoryModal
-        isOpen={!!historyFile}
-        onClose={onCloseHistory}
-        file={historyFile}
-        onRestored={onFilesUpdated}
-      />
+        {historyFile && (
+          <VersionHistoryModal
+            isOpen={true}
+            onClose={onCloseHistory}
+            file={historyFile}
+            onRestored={onFilesUpdated}
+          />
+        )}
+      </Suspense>
     </>
   );
 }

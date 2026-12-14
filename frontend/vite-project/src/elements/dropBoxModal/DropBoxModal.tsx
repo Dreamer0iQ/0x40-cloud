@@ -1,9 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { dropboxService } from '../../services/dropboxService';
 import type { DropBox } from '../../services/dropboxService';
 import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import styles from './dropBoxModal.module.scss';
 
@@ -62,6 +64,15 @@ export default function DropBoxModal({
     const [dropUrl, setDropUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
     const { addToast } = useToast();
+    const modalRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
+
+    useDialogA11y({
+        isOpen,
+        containerRef: modalRef,
+        onClose,
+        closeOnEscape: !loading,
+    });
 
     useEffect(() => {
         setPassword('');
@@ -168,36 +179,44 @@ export default function DropBoxModal({
 
     const copyToClipboard = async () => {
         if (!dropUrl) return;
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(dropUrl);
-            } else {
-                const textArea = document.createElement('textarea');
-                textArea.value = dropUrl;
-                textArea.style.position = 'fixed';
-                textArea.style.left = '-9999px';
-                document.body.appendChild(textArea);
-                textArea.select();
-                document.execCommand('copy');
-                document.body.removeChild(textArea);
-            }
+        const ok = await copyTextToClipboard(dropUrl);
+        if (ok) {
             setCopied(true);
             addToast('Drop-Box link copied to clipboard', 'success');
             setTimeout(() => setCopied(false), 2000);
-        } catch {
+        } else {
             addToast('Failed to copy link', 'error');
         }
     };
 
     return (
-        <div className={styles.overlay} onClick={onClose}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
+        <div
+            className={styles.overlay}
+            onClick={() => {
+                if (!loading) onClose();
+            }}
+            role="presentation"
+        >
+            <div
+                ref={modalRef}
+                className={styles.modal}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                onClick={(e) => e.stopPropagation()}
+            >
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
                         <span className={styles.typeBadge}>Drop-Box</span>
-                        <h2>{dropUrl ? 'Drop-Box Ready' : 'New Drop-Box'}</h2>
+                        <h2 id={titleId}>{dropUrl ? 'Drop-Box Ready' : 'New Drop-Box'}</h2>
                     </div>
-                    <button type="button" className={styles.closeButton} onClick={onClose} aria-label="Close">
+                    <button
+                        type="button"
+                        className={styles.closeButton}
+                        onClick={onClose}
+                        disabled={loading}
+                        aria-label="Close"
+                    >
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>

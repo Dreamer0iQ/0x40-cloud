@@ -2,6 +2,8 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import { isVideoMedia } from '../../utils/mediaUtils';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import styles from './photoLightbox.module.scss';
 
@@ -72,6 +74,15 @@ export default function PhotoLightbox({
 
     const panStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+    const dialogRef = useRef<HTMLDivElement>(null);
+
+    useDialogA11y({
+        isOpen: Boolean(photo),
+        containerRef: dialogRef,
+        onClose,
+        closeOnEscape: false,
+        disabled: shortcutsDisabled,
+    });
 
     const hasPrev = currentIndex > 0;
     const hasNext = currentIndex < total - 1;
@@ -120,23 +131,10 @@ export default function PhotoLightbox({
     }, [photo, onDelete, deleting]);
 
     const copyValue = async (text: string, field: 'gps' | 'sha256') => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(text);
-            } else {
-                const ta = document.createElement('textarea');
-                ta.value = text;
-                ta.style.position = 'fixed';
-                ta.style.left = '-9999px';
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            }
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
             setCopiedField(field);
             setTimeout(() => setCopiedField((cur) => (cur === field ? null : cur)), 1800);
-        } catch {
-            // Silent ignore if clipboard permission denied
         }
     };
 
@@ -395,7 +393,7 @@ export default function PhotoLightbox({
         : '';
 
     return (
-        <div className={styles.overlay} role="dialog" aria-modal="true" aria-label={photo.original_name}>
+        <div ref={dialogRef} className={styles.overlay} role="dialog" aria-modal="true" aria-label={photo.original_name}>
             {/* Top Bar */}
             <div className={styles.topBar}>
                 <div className={styles.topLeft}>

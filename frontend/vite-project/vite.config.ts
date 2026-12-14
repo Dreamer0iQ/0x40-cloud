@@ -5,23 +5,25 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-function computeWasmExecSri(): string {
+function computePublicSri(relativePath: string): string {
   try {
     const configDir = path.dirname(fileURLToPath(import.meta.url))
-    const wasmExecBytes = fs.readFileSync(path.resolve(configDir, 'public/wasm_exec.js'))
-    return `sha384-${createHash('sha384').update(wasmExecBytes).digest('base64')}`
+    const bytes = fs.readFileSync(path.resolve(configDir, relativePath))
+    return `sha384-${createHash('sha384').update(bytes).digest('base64')}`
   } catch {
     return ''
   }
 }
 
-const wasmExecSri = computeWasmExecSri()
+const wasmExecSri = computePublicSri('public/wasm_exec.js')
+const wasmBinarySri = computePublicSri('public/0x40-crypto.wasm')
 
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
   define: {
     __WASM_EXEC_SRI__: JSON.stringify(wasmExecSri),
+    __WASM_BINARY_SRI__: JSON.stringify(wasmBinarySri),
   },
   build: {
     rollupOptions: {

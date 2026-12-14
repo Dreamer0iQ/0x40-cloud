@@ -2,9 +2,11 @@ package services
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +40,7 @@ const (
 	dropBoxPreEncryptTokenTTL  = 15 * time.Minute
 	dropBoxPreEncryptMACPrefix = "dropbox-preenc-v1:"
 	maxDropBoxPreEncryptNonces = 50_000
+	dropBoxPQKeyCacheMaxSize   = 1024
 	dropBoxShellUnsafeRunes    = "<>:\"|?*$`;&()'!"
 )
 
@@ -47,7 +51,18 @@ var (
 	ErrDropBoxLimitReached    = errors.New("drop-box upload limit reached")
 	ErrDropBoxLocked          = errors.New("password required to access this drop-box")
 	ErrDropBoxInvalidPassword = errors.New("invalid drop-box password")
+	ErrDropBoxTooManyAttempts = errors.New("too many failed unlock attempts, please try again later")
 )
+
+// DropBoxReceipt wraps models.DropBoxUploadReceipt with server-verified ciphertext
+// SHA-256 integrity metadata and explicit provenance labeling for client-asserted
+// plaintext digests on zero-knowledge pre-encrypted uploads (P2).
+type DropBoxReceipt struct {
+	models.DropBoxUploadReceipt
+	CiphertextSHA256        string `json:"ciphertext_sha256,omitempty"`
+	PlaintextSHA256Asserted string `json:"plaintext_sha256_asserted,omitempty"`
+	SHA256Source            string `json:"sha256_source,omitempty"`
+}
 
 // DropBoxStore defines persistence operations required by DropBoxService.
 type DropBoxStore interface {
@@ -93,14 +108,86 @@ var (
 	_ DropBoxPreEncryptedUploader = (*FileService)(nil)
 )
 
+type pqPublicKeyCacheEntry struct {
+	key string
+	pub *crypto.HybridPublicKey
+}
+
+type pqPublicKeyLRUCache struct {
+	mu       sync.Mutex
+	maxSize  int
+	items    map[string]*list.Element
+	order    *list.List
+	parseOps atomic.Int64
+}
+
+func newPQPublicKeyLRUCache(maxSize int) *pqPublicKeyLRUCache {
+	if maxSize <= 0 {
+		maxSize = dropBoxPQKeyCacheMaxSize
+	}
+	return &pqPublicKeyLRUCache{
+		maxSize: maxSize,
+		items:   make(map[string]*list.Element, maxSize),
+		order:   list.New(),
+	}
+}
+
+func (c *pqPublicKeyLRUCache) parseOrGet(raw string) (*crypto.HybridPublicKey, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty PQ public key")
+	}
+
+	c.mu.Lock()
+	if el, ok := c.items[trimmed]; ok {
+		c.order.MoveToFront(el)
+		pub := el.Value.(*pqPublicKeyCacheEntry).pub
+		c.mu.Unlock()
+		return pub, nil
+	}
+	c.mu.Unlock()
+
+	// Parse and validate outside the cache lock; never cache invalid keys.
+	c.parseOps.Add(1)
+	pub, err := crypto.ParseHybridPublicKey(trimmed)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[trimmed]; ok {
+		c.order.MoveToFront(el)
+		return el.Value.(*pqPublicKeyCacheEntry).pub, nil
+	}
+	if c.order.Len() >= c.maxSize {
+		if back := c.order.Back(); back != nil {
+			evicted := back.Value.(*pqPublicKeyCacheEntry)
+			delete(c.items, evicted.key)
+			c.order.Remove(back)
+		}
+	}
+	el := c.order.PushFront(&pqPublicKeyCacheEntry{key: trimmed, pub: pub})
+	c.items[trimmed] = el
+	return pub, nil
+}
+
+var sharedPQPublicKeyCache = newPQPublicKeyLRUCache(dropBoxPQKeyCacheMaxSize)
+
+func parseCachedHybridPublicKey(raw string) (*crypto.HybridPublicKey, error) {
+	return sharedPQPublicKeyCache.parseOrGet(raw)
+}
+
 type DropBoxService struct {
-	repo          DropBoxStore
-	fileService   DropBoxFileUploader
-	quotaProvider QuotaProvider
-	jwtSecret     string
-	notifier      Notifier
-	auditRecorder AuditRecorder
-	redis         *redis.Client
+	repo            DropBoxStore
+	fileService     DropBoxFileUploader
+	quotaProvider   QuotaProvider
+	jwtSecret       string
+	ephemeralSecret []byte
+	unlockAttempts  *unlockAttemptTracker
+	notifier        Notifier
+	auditRecorder   AuditRecorder
+	redis           *redis.Client
 
 	preEncMu     sync.Mutex
 	preEncNonces map[string]time.Time
@@ -112,12 +199,21 @@ func NewDropBoxService(
 	quotaProvider QuotaProvider,
 	jwtSecret string,
 ) *DropBoxService {
+	var ephemeral []byte
+	if strings.TrimSpace(jwtSecret) == "" {
+		ephemeral = make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			panic("dropbox service: failed to generate ephemeral HMAC secret: " + err.Error())
+		}
+	}
 	return &DropBoxService{
-		repo:          repo,
-		fileService:   fileService,
-		quotaProvider: quotaProvider,
-		jwtSecret:     jwtSecret,
-		preEncNonces:  make(map[string]time.Time),
+		repo:            repo,
+		fileService:     fileService,
+		quotaProvider:   quotaProvider,
+		jwtSecret:       jwtSecret,
+		ephemeralSecret: ephemeral,
+		unlockAttempts:  newUnlockAttemptTracker(nil, "dropbox:unlock:fail:"),
+		preEncNonces:    make(map[string]time.Time),
 	}
 }
 
@@ -132,11 +228,14 @@ func (s *DropBoxService) SetAuditRecorder(recorder AuditRecorder) {
 }
 
 // SetRedisClient attaches an optional Redis client so single-use Drop-Box pre-encrypt
-// nonces are enforced atomically across multiple backend replicas (SEC-15).
+// nonces and per-token unlock lockouts are enforced atomically across replicas (SEC-15, P1-4).
 func (s *DropBoxService) SetRedisClient(client *redis.Client) {
 	s.preEncMu.Lock()
 	s.redis = client
 	s.preEncMu.Unlock()
+	if s.unlockAttempts != nil {
+		s.unlockAttempts.SetRedisClient(client)
+	}
 }
 
 func (s *DropBoxService) recordAudit(ctx context.Context, fallbackUserID uint, action, target string, metadata map[string]any) {
@@ -326,7 +425,7 @@ func (s *DropBoxService) CreateDropBoxWithContext(ctx context.Context, userID ui
 	var pqPublicKey, pqFingerprint string
 	var isPQEncrypted bool
 	if trimmedPQKey := strings.TrimSpace(req.PQPublicKey); trimmedPQKey != "" {
-		pub, parseErr := crypto.ParseHybridPublicKey(trimmedPQKey)
+		pub, parseErr := parseCachedHybridPublicKey(trimmedPQKey)
 		if parseErr != nil {
 			return nil, fmt.Errorf("%w: invalid pq_public_key: %v", ErrInvalidInput, parseErr)
 		}
@@ -395,7 +494,7 @@ func enrichDropBoxPQFields(box *models.DropBox) {
 		return
 	}
 	box.IsPQEncrypted = true
-	if pub, err := crypto.ParseHybridPublicKey(trimmed); err == nil {
+	if pub, err := parseCachedHybridPublicKey(trimmed); err == nil {
 		box.PQFingerprint = pub.Fingerprint()
 	}
 }
@@ -488,11 +587,29 @@ const (
 	dropBoxReceiptHKDFInfo    = "dropbox-receipt-v1"
 )
 
+// keyMaterial returns the HMAC/HKDF root secret, falling back to the per-instance
+// ephemeral 32-byte CSPRNG key whenever jwtSecret is empty (never deterministic).
+func (s *DropBoxService) keyMaterial() []byte {
+	if strings.TrimSpace(s.jwtSecret) != "" {
+		return []byte(s.jwtSecret)
+	}
+	s.preEncMu.Lock()
+	defer s.preEncMu.Unlock()
+	if len(s.ephemeralSecret) == 0 {
+		s.ephemeralSecret = make([]byte, 32)
+		if _, err := rand.Read(s.ephemeralSecret); err != nil {
+			panic("dropbox service: failed to generate ephemeral HMAC secret: " + err.Error())
+		}
+	}
+	return s.ephemeralSecret
+}
+
 // deriveDropBoxSubkey derives a domain-separated 32-byte HKDF-SHA256 subkey from jwtSecret (SEC-61).
 func (s *DropBoxService) deriveDropBoxSubkey(info string) []byte {
-	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(dropBoxAccessHKDFSalt), info, 32)
+	secret := s.keyMaterial()
+	key, err := hkdf.Key(sha256.New, secret, []byte(dropBoxAccessHKDFSalt), info, 32)
 	if err != nil {
-		sum := sha256.Sum256([]byte(info + ":" + s.jwtSecret))
+		sum := sha256.Sum256(append([]byte(info+":"), secret...))
 		return sum[:]
 	}
 	return key
@@ -502,20 +619,42 @@ func (s *DropBoxService) dropBoxAccessSubkey() []byte {
 	return s.deriveDropBoxSubkey(dropBoxAccessHKDFInfo)
 }
 
-func (s *DropBoxService) signDropBoxAccessAt(token string, expUnix int64) string {
+func (s *DropBoxService) dropBoxPasswordBinding(token string) (string, error) {
+	if s.repo == nil {
+		return "", nil
+	}
+	box, err := s.repo.GetByToken(token)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if box == nil {
+		return "", nil
+	}
+	return passwordHashBinding(box.PasswordHash), nil
+}
+
+func (s *DropBoxService) signDropBoxAccessWithBinding(token, pwBinding string, expUnix int64) string {
 	mac := hmac.New(sha256.New, s.dropBoxAccessSubkey())
-	mac.Write([]byte(fmt.Sprintf("%s|%d", token, expUnix)))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d", token, pwBinding, expUnix)))
 	return fmt.Sprintf("%d.%s", expUnix, hex.EncodeToString(mac.Sum(nil)))
 }
 
+func (s *DropBoxService) signDropBoxAccessAt(token string, expUnix int64) string {
+	pwBinding, _ := s.dropBoxPasswordBinding(token)
+	return s.signDropBoxAccessWithBinding(token, pwBinding, expUnix)
+}
+
 // SignDropBoxAccess computes a domain-separated, time-bounded (24h) HMAC-SHA256 cookie value
-// proving the caller unlocked token.
+// proving the caller unlocked token under its current PasswordHash.
 func (s *DropBoxService) SignDropBoxAccess(token string) string {
 	return s.signDropBoxAccessAt(token, time.Now().UTC().Add(dropBoxAccessCookieTTL).Unix())
 }
 
 // VerifyDropBoxAccess verifies a domain-separated, time-bounded HMAC-SHA256 drop-box unlock
-// cookie in constant time.
+// cookie bound to the drop-box's current PasswordHash in constant time.
 func (s *DropBoxService) VerifyDropBoxAccess(token, cookieVal string) bool {
 	if token == "" || cookieVal == "" {
 		return false
@@ -528,7 +667,11 @@ func (s *DropBoxService) VerifyDropBoxAccess(token, cookieVal string) bool {
 	if err != nil || time.Now().UTC().Unix() > expUnix {
 		return false
 	}
-	expected := s.signDropBoxAccessAt(token, expUnix)
+	pwBinding, err := s.dropBoxPasswordBinding(token)
+	if err != nil {
+		return false
+	}
+	expected := s.signDropBoxAccessWithBinding(token, pwBinding, expUnix)
 	return hmac.Equal([]byte(expected), []byte(cookieVal))
 }
 
@@ -566,7 +709,6 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 	if err != nil {
 		return nil, err
 	}
-	enrichDropBoxPQFields(box)
 
 	hasPassword := box.PasswordHash != ""
 	locked := hasPassword && !unlocked
@@ -577,6 +719,8 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 			Locked:      true,
 		}, nil
 	}
+
+	enrichDropBoxPQFields(box)
 
 	var remainingBytes int64
 	if box.MaxTotalSize > 0 {
@@ -612,6 +756,16 @@ func (s *DropBoxService) GetPublicDropBoxInfo(token string, unlocked bool) (*mod
 
 // VerifyDropBoxPassword validates a password against the drop-box Argon2id (or legacy bcrypt) hash.
 func (s *DropBoxService) VerifyDropBoxPassword(token, password string) error {
+	return s.VerifyDropBoxPasswordContext(context.Background(), token, password)
+}
+
+// VerifyDropBoxPasswordContext validates a password against the drop-box Argon2id (or legacy bcrypt)
+// hash using the dedicated public Argon2id semaphore pool, honoring ctx cancellation, and
+// enforcing a per-token brute-force lockout (P1-4).
+func (s *DropBoxService) VerifyDropBoxPasswordContext(ctx context.Context, token, password string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	box, err := s.loadActiveDropBox(token)
 	if err != nil {
 		return err
@@ -619,9 +773,28 @@ func (s *DropBoxService) VerifyDropBoxPassword(token, password string) error {
 	if box.PasswordHash == "" {
 		return nil
 	}
-	ok, _, err := crypto.VerifyPassword(box.PasswordHash, password)
-	if err != nil || !ok {
+	if s.unlockAttempts != nil && s.unlockAttempts.IsLocked(ctx, token) {
+		return ErrDropBoxTooManyAttempts
+	}
+
+	ok, _, err := crypto.VerifyPublicPasswordContext(ctx, box.PasswordHash, password)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if s.unlockAttempts != nil && s.unlockAttempts.RecordFailure(ctx, token) {
+			return ErrDropBoxTooManyAttempts
+		}
 		return ErrDropBoxInvalidPassword
+	}
+	if !ok {
+		if s.unlockAttempts != nil && s.unlockAttempts.RecordFailure(ctx, token) {
+			return ErrDropBoxTooManyAttempts
+		}
+		return ErrDropBoxInvalidPassword
+	}
+	if s.unlockAttempts != nil {
+		s.unlockAttempts.Clear(ctx, token)
 	}
 	return nil
 }
@@ -738,7 +911,7 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	originalMime string,
 	plaintextSHA256 string,
 	senderName string,
-) (*models.DropBoxUploadReceipt, error) {
+) (*DropBoxReceipt, error) {
 	if fileHeader == nil {
 		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
 	}
@@ -835,10 +1008,16 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, s.classifyReservationFailure(token, billedSize)
 	}
 
-	fullCiphertext := io.MultiReader(
-		bytes.NewReader(inspected.RawHeader[:]),
-		bytes.NewReader(inspected.ExtHeaderBytes),
-		rc,
+	// P2: Stream the exact full 0X40V2 ciphertext through SHA-256 so the cryptographic
+	// receipt carries a server-verified ciphertext_sha256 alongside any client-asserted plaintext_sha256.
+	ctHasher := sha256.New()
+	fullCiphertext := io.TeeReader(
+		io.MultiReader(
+			bytes.NewReader(inspected.RawHeader[:]),
+			bytes.NewReader(inspected.ExtHeaderBytes),
+			rc,
+		),
+		ctHasher,
 	)
 
 	uploaded, err := preEncUploader.StorePreEncryptedPQFromReader(
@@ -862,7 +1041,8 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, err
 	}
 
-	receipt := s.buildUploadReceipt(box, uploaded, plaintextSHA256, true, box.PQFingerprint)
+	ciphertextSHA := hex.EncodeToString(ctHasher.Sum(nil))
+	receipt := s.buildUploadReceipt(box, uploaded, plaintextSHA256, ciphertextSHA, true, true, box.PQFingerprint)
 	s.notifyUpload(box, receipt)
 	return receipt, nil
 }
@@ -876,7 +1056,7 @@ func (s *DropBoxService) UploadToDropBox(
 	unlocked bool,
 	fileHeader *multipart.FileHeader,
 	senderName string,
-) (*models.DropBoxUploadReceipt, error) {
+) (*DropBoxReceipt, error) {
 	if fileHeader == nil {
 		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
 	}
@@ -895,7 +1075,7 @@ func (s *DropBoxService) UploadToDropBox(
 
 	var recipientPub *crypto.HybridPublicKey
 	if trimmedPQKey := strings.TrimSpace(box.PQPublicKey); trimmedPQKey != "" {
-		recipientPub, err = crypto.ParseHybridPublicKey(trimmedPQKey)
+		recipientPub, err = parseCachedHybridPublicKey(trimmedPQKey)
 		if err != nil {
 			return nil, fmt.Errorf("drop-box has invalid pq_public_key: %w", err)
 		}
@@ -932,16 +1112,16 @@ func (s *DropBoxService) UploadToDropBox(
 		return nil, err
 	}
 
-	receipt := s.buildUploadReceipt(box, uploaded, uploaded.SHA256, recipientPub != nil, pqFP)
+	receipt := s.buildUploadReceipt(box, uploaded, uploaded.SHA256, "", false, recipientPub != nil, pqFP)
 	s.notifyUpload(box, receipt)
 	return receipt, nil
 }
 
-const dropBoxReceiptMACPrefix = "dropbox-receipt-v1:"
+const dropBoxReceiptMACPrefix = "dropbox-receipt-v2:"
 
-func (s *DropBoxService) signUploadReceipt(boxToken string, r *models.DropBoxUploadReceipt) string {
+func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) string {
 	payload := fmt.Sprintf(
-		"%s|%s|%s|%s|%d|%s|%s|%t|%s",
+		"%s|%s|%s|%s|%d|%s|%s|%s|%s|%s|%t|%s",
 		r.ReceiptID,
 		boxToken,
 		r.ID.String(),
@@ -949,6 +1129,9 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *models.DropBoxUpl
 		r.Size,
 		r.ReceivedAt.UTC().Format(time.RFC3339Nano),
 		r.SHA256,
+		r.CiphertextSHA256,
+		r.PlaintextSHA256Asserted,
+		r.SHA256Source,
 		r.IsPQEncrypted,
 		r.PQFingerprint,
 	)
@@ -958,7 +1141,7 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *models.DropBoxUpl
 }
 
 // VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in constant time.
-func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *models.DropBoxUploadReceipt) bool {
+func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxReceipt) bool {
 	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
 		return false
 	}
@@ -970,18 +1153,37 @@ func (s *DropBoxService) buildUploadReceipt(
 	box *models.DropBox,
 	uploaded *models.File,
 	sha256Hex string,
+	ciphertextSHA256 string,
+	isPreEncrypted bool,
 	isPQ bool,
 	pqFingerprint string,
-) *models.DropBoxUploadReceipt {
+) *DropBoxReceipt {
 	receivedAt := uploaded.CreatedAt.UTC()
 	if receivedAt.IsZero() {
 		receivedAt = time.Now().UTC()
 	}
 
-	sha := strings.TrimSpace(sha256Hex)
+	sha := strings.ToLower(strings.TrimSpace(sha256Hex))
 	if sha == "" {
-		sha = strings.TrimSpace(uploaded.SHA256)
+		sha = strings.ToLower(strings.TrimSpace(uploaded.SHA256))
 	}
+	ctSHA := strings.ToLower(strings.TrimSpace(ciphertextSHA256))
+
+	var (
+		assertedPlainSHA string
+		shaSource        string
+	)
+	if isPreEncrypted {
+		assertedPlainSHA = sha
+		if sha != "" {
+			shaSource = "client_asserted"
+		} else {
+			shaSource = "ciphertext_only"
+		}
+	} else {
+		shaSource = "server_verified"
+	}
+
 	fp := strings.TrimSpace(pqFingerprint)
 	if fp == "" {
 		fp = strings.TrimSpace(uploaded.PQKeyFingerprint)
@@ -996,23 +1198,28 @@ func (s *DropBoxService) buildUploadReceipt(
 		boxToken = box.Token
 	}
 
-	receipt := &models.DropBoxUploadReceipt{
-		ID:            uploaded.ID,
-		ReceiptID:     "rcpt_" + uuid.New().String(),
-		OriginalName:  uploaded.OriginalName,
-		Size:          uploaded.Size,
-		MimeType:      uploaded.MimeType,
-		CreatedAt:     uploaded.CreatedAt,
-		ReceivedAt:    receivedAt,
-		SHA256:        sha,
-		IsPQEncrypted: pqEnabled,
-		PQFingerprint: fp,
+	receipt := &DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:            uploaded.ID,
+			ReceiptID:     "rcpt_" + uuid.New().String(),
+			OriginalName:  uploaded.OriginalName,
+			Size:          uploaded.Size,
+			MimeType:      uploaded.MimeType,
+			CreatedAt:     uploaded.CreatedAt,
+			ReceivedAt:    receivedAt,
+			SHA256:        sha,
+			IsPQEncrypted: pqEnabled,
+			PQFingerprint: fp,
+		},
+		CiphertextSHA256:        ctSHA,
+		PlaintextSHA256Asserted: assertedPlainSHA,
+		SHA256Source:            shaSource,
 	}
 	receipt.ReceiptSignature = s.signUploadReceipt(boxToken, receipt)
 	return receipt
 }
 
-func (s *DropBoxService) notifyUpload(box *models.DropBox, receipt *models.DropBoxUploadReceipt) {
+func (s *DropBoxService) notifyUpload(box *models.DropBox, receipt *DropBoxReceipt) {
 	if s.notifier == nil || box == nil || receipt == nil {
 		return
 	}

@@ -17,6 +17,7 @@ export function shouldClearAuthOn401(requestUrl?: string): boolean {
     if (
         apiRelative === '/auth/login' ||
         apiRelative === '/auth/login/2fa' ||
+        apiRelative === '/auth/forward-login' ||
         apiRelative.startsWith('/auth/login/') ||
         apiRelative.startsWith('/auth/passkeys/login/') ||
         apiRelative.startsWith('/public/')

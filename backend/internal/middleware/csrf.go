@@ -5,12 +5,14 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/gin-gonic/gin"
 )
 
-// CSRFMiddleware enforces Fetch Metadata (Sec-Fetch-Site) and Origin verification
-// on state-changing requests to prevent cross-site request forgery against cookie-based
-// sessions while remaining transparent to safe HTTP methods and Bearer-authenticated API clients.
+// CSRFMiddleware enforces Fetch Metadata (Sec-Fetch-Site), exact Origin verification,
+// and Referer fallback on state-changing requests to prevent cross-site and same-site
+// request forgery against cookie-based sessions and login endpoints while remaining
+// transparent to safe HTTP methods and PAT Bearer-authenticated API clients.
 func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 	allowedSet := make(map[string]struct{}, len(allowedOrigins))
 	for _, raw := range allowedOrigins {
@@ -36,8 +38,19 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
 			return
 		}
+		if fetchSite != "" && fetchSite != "same-origin" && fetchSite != "same-site" && fetchSite != "none" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
+			return
+		}
 
 		rawOrigin := strings.TrimSpace(c.GetHeader("Origin"))
+		// P1-3: Block Sec-Fetch-Site: same-site (e.g. sibling subdomain) unless an explicit
+		// Origin header is present and matches an exact allowlisted or same-host origin.
+		if fetchSite == "same-site" && rawOrigin == "" {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
+			return
+		}
+
 		if rawOrigin != "" {
 			normOrigin, ok := normalizeOrigin(rawOrigin)
 			if !ok {
@@ -49,10 +62,11 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
 				return
 			}
-		} else if fetchSite == "" && hasSessionAuthCookie(c) {
-			// SEC-65: When a browser sends the auth_token session cookie on a state-changing
-			// request without either Sec-Fetch-Site or Origin, require a matching same-origin
-			// or allowlisted Referer to close legacy-browser CSRF gaps.
+		} else if fetchSite == "" && (hasBrowserCookies(c) || isLoginCSRFPath(c)) {
+			// SEC-65 / P1-3: When BOTH Sec-Fetch-Site and Origin are absent on any browser
+			// cookie-bearing request (auth_token, share_access_*, dropbox_access_*, oidc_state,
+			// passkey ceremony cookies, etc.) OR login / forward-login endpoints, require a
+			// matching same-origin or allowlisted Referer.
 			refOrigin, ok := normalizeRefererOrigin(c.GetHeader("Referer"))
 			if !ok {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-site request blocked"})
@@ -70,12 +84,22 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 
 const csrfPATBearerPrefix = "0x40_pat_"
 
-func hasSessionAuthCookie(c *gin.Context) bool {
+func hasBrowserCookies(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	val, err := c.Cookie("auth_token")
-	return err == nil && strings.TrimSpace(val) != ""
+	if strings.TrimSpace(c.GetHeader("Cookie")) != "" {
+		return true
+	}
+	return len(c.Request.Cookies()) > 0
+}
+
+func isLoginCSRFPath(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	p := strings.TrimSuffix(c.Request.URL.Path, "/")
+	return p == "/api/auth/login" || p == "/api/auth/login/2fa" || p == "/api/auth/forward-login"
 }
 
 func hasPATBearerAuth(c *gin.Context) bool {
@@ -145,22 +169,7 @@ func originMatchesRequestHost(c *gin.Context, normalizedOrigin string) bool {
 		return false
 	}
 
-	scheme := "http"
-	if c.Request.TLS != nil {
-		scheme = "https"
-	} else if proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")); proto != "" {
-		if idx := strings.IndexByte(proto, ','); idx >= 0 {
-			proto = strings.TrimSpace(proto[:idx])
-		}
-		if strings.EqualFold(proto, "https") {
-			scheme = "https"
-		} else if strings.EqualFold(proto, "http") {
-			scheme = "http"
-		}
-	} else if c.Request.URL != nil && strings.EqualFold(c.Request.URL.Scheme, "https") {
-		scheme = "https"
-	}
-
+	scheme := utils.RequestSchemeDefault(c.Request)
 	reqOrigin, ok := normalizeOrigin(scheme + "://" + host)
 	return ok && reqOrigin == normalizedOrigin
 }

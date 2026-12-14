@@ -745,17 +745,17 @@
 }
 
 .galleryCard {
+    position: relative;
     display: flex;
     flex-direction: column;
     border: 1px solid var(--border-primary);
     border-radius: 6px;
     background: var(--bg-primary);
     overflow: hidden;
-    cursor: pointer;
-    outline: none;
     transition: border-color 0.15s ease;
 
-    &:hover {
+    &:hover,
+    &:focus-within {
         border-color: var(--border-hover);
 
         .galleryThumbImg {
@@ -766,10 +766,18 @@
             opacity: 1;
         }
     }
+}
 
-    &:focus-visible {
-        box-shadow: 0 0 0 2px #0061FF;
-    }
+.galleryCardTrigger {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
 }
 
 .galleryThumbWrap {
@@ -846,6 +854,7 @@
     position: absolute;
     top: 8px;
     right: 8px;
+    z-index: 2;
     width: 28px;
     height: 28px;
     border-radius: 6px;

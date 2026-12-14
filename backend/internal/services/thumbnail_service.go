@@ -37,12 +37,14 @@ const (
 	maxThumbnailDecodedBytes  = 192 << 20         // 192 MiB per-image decoded pixel buffer cap (SEC-14)
 	minThumbnailBudgetWeight  = 4 << 20           // 4 MiB floor weight per decode to bound tiny-image fan-out
 	approxBiLinearPixelCutoff = 16_000_000        // Switch >16 MP images from CatmullRom to ApproxBiLinear (SEC-14)
+	maxPrePeekConcurrency     = 8                 // Cap concurrent S3/disk FDs, decrypt pipes, and 1 MiB header peeks (P1-8)
 	sharedThumbWorkTimeout    = 60 * time.Second
 )
 
 type ThumbnailService struct {
 	storageBackend storage.Backend
 	keyRing        *crypto.KeyRing
+	prePeekSem     chan struct{}
 	memSem         *semaphore.Weighted
 	sf             singleflight.Group
 }
@@ -62,7 +64,8 @@ func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*Thumbnail
 }
 
 // NewThumbnailServiceWithKeyRing constructs a ThumbnailService backed by a multi-epoch KeyRing
-// with a byte-weighted RAM semaphore and singleflight request coalescing.
+// with a bounded pre-peek concurrency semaphore, a byte-weighted RAM semaphore, and singleflight
+// request coalescing.
 func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *crypto.KeyRing) (*ThumbnailService, error) {
 	if storageBackend == nil {
 		return nil, errors.New("thumbnail: storage backend is nil")
@@ -80,8 +83,28 @@ func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *cry
 	return &ThumbnailService{
 		storageBackend: storageBackend,
 		keyRing:        keyRing,
+		prePeekSem:     make(chan struct{}, maxPrePeekConcurrency),
 		memSem:         semaphore.NewWeighted(thumbnailRAMBudgetBytes),
 	}, nil
+}
+
+func (s *ThumbnailService) acquirePrePeek(ctx context.Context) error {
+	if s.prePeekSem == nil {
+		return nil
+	}
+	select {
+	case s.prePeekSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *ThumbnailService) releasePrePeek() {
+	if s.prePeekSem == nil {
+		return
+	}
+	<-s.prePeekSem
 }
 
 // bytesPerPixel estimates decoded pixel memory footprint from an image.Config ColorModel (SEC-14).
@@ -169,6 +192,10 @@ func (s *ThumbnailService) GenerateThumbnail(ctx context.Context, userID uint, f
 	if src == nil {
 		return "", errors.New("thumbnail: source reader is nil")
 	}
+	if err := s.acquirePrePeek(ctx); err != nil {
+		return "", err
+	}
+	defer s.releasePrePeek()
 	return s.generateThumbnailWithBudget(ctx, userID, fileID, src)
 }
 
@@ -391,6 +418,12 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 	ch := s.sf.DoChan(sfKey, func() (any, error) {
 		workCtx, cancel := context.WithTimeout(context.Background(), sharedThumbWorkTimeout)
 		defer cancel()
+
+		// P1-8: Bound concurrent storage GETs, decrypt pipes, and 1 MiB header peek buffers.
+		if err := s.acquirePrePeek(workCtx); err != nil {
+			return "", err
+		}
+		defer s.releasePrePeek()
 
 		rc, _, err := s.storageBackend.Get(workCtx, file.ObjectKey)
 		if err != nil {

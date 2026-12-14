@@ -59,7 +59,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		switch {
 		case errors.Is(err, services.ErrRegistrationDisabled):
 			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrEmailAlreadyExists), errors.Is(err, services.ErrUsernameAlreadyTaken):
+		case errors.Is(err, services.ErrAccountAlreadyExists):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrPasswordTooLong):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -195,15 +195,27 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 	}
 	sessionID, _ := getContextSessionID(c)
 
-	var req models.ChangePasswordRequest
+	var req struct {
+		models.ChangePasswordRequest
+		RevokeAPITokens *bool  `json:"revoke_api_tokens"`
+		TOTPCode        string `json:"totp_code"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": getValidationError(err)})
 		return
 	}
 
-	if err := h.authService.ChangePassword(c.Request.Context(), userID, sessionID, &req); err != nil {
+	opts := services.ChangePasswordOptions{
+		RevokeAPITokens: req.RevokeAPITokens,
+		TOTPCode:        req.TOTPCode,
+	}
+	if err := h.authService.ChangePasswordWithOptions(c.Request.Context(), userID, sessionID, &req.ChangePasswordRequest, opts); err != nil {
 		switch {
-		case errors.Is(err, services.ErrInvalidPassword), errors.Is(err, services.ErrPasswordTooLong):
+		case errors.Is(err, services.ErrTooMany2FAAttempts):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+		case errors.Is(err, services.ErrInvalidPassword),
+			errors.Is(err, services.ErrPasswordTooLong),
+			errors.Is(err, services.ErrInvalid2FACode):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrUserNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})

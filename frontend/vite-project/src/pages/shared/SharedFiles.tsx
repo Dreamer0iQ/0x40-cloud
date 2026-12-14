@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import { shareService } from '../../services/shareService';
@@ -6,13 +6,14 @@ import type { SharedFile } from '../../services/shareService';
 import { dropboxService } from '../../services/dropboxService';
 import type { DropBox } from '../../services/dropboxService';
 import { fileService } from '../../services/fileService';
-import ToolBar from '../../elements/toolBar/toolbar';
-import SearchBar from '../../elements/searchBar/searchbar';
-import DropBoxModal from '../../elements/dropBoxModal/DropBoxModal';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import styles from './sharedFiles.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+
+const DropBoxModal = lazy(() => import('../../elements/dropBoxModal/DropBoxModal'));
 
 type SharedTab = 'shares' | 'dropboxes';
 
@@ -32,8 +33,17 @@ export default function SharedFiles() {
     const [togglingToken, setTogglingToken] = useState<string | null>(null);
     const [qrTarget, setQrTarget] = useState<QrTarget | null>(null);
     const [dropBoxModalOpen, setDropBoxModalOpen] = useState(false);
+    const qrModalRef = useRef<HTMLDivElement>(null);
+    const qrTitleId = useId();
     const { addToast } = useToast();
     const confirm = useConfirm();
+
+    const closeQrModal = useCallback(() => setQrTarget(null), []);
+    useDialogA11y({
+        isOpen: Boolean(qrTarget),
+        containerRef: qrModalRef,
+        onClose: closeQrModal,
+    });
 
     const loadAll = useCallback(async () => {
         try {
@@ -141,21 +151,10 @@ export default function SharedFiles() {
     };
 
     const copyUrl = async (url: string) => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(url);
-            } else {
-                const textArea = document.createElement('textarea');
-                textArea.value = url;
-                textArea.style.position = 'fixed';
-                textArea.style.left = '-9999px';
-                document.body.appendChild(textArea);
-                textArea.select();
-                document.execCommand('copy');
-                document.body.removeChild(textArea);
-            }
+        const ok = await copyTextToClipboard(url);
+        if (ok) {
             addToast('Link copied to clipboard', 'success');
-        } catch {
+        } else {
             addToast('Failed to copy link', 'error');
         }
     };
@@ -169,9 +168,7 @@ export default function SharedFiles() {
 
     return (
         <div className={styles.wrapper}>
-            <ToolBar>
-                <SearchBar />
-                <div className={styles.container}>
+            <div className={styles.container}>
                     <div className={styles.pageHeader}>
                         <div className={styles.headerTop}>
                             <h1 className={styles.title}>Shared</h1>
@@ -443,23 +440,33 @@ export default function SharedFiles() {
                         </div>
                     )}
                 </div>
-            </ToolBar>
 
-            <DropBoxModal
-                isOpen={dropBoxModalOpen}
-                onClose={() => setDropBoxModalOpen(false)}
-                defaultFolderPath="/"
-                onCreated={(newDropBox) => {
-                    setDropBoxes((prev) => [newDropBox, ...prev]);
-                }}
-            />
+            {dropBoxModalOpen && (
+                <Suspense fallback={null}>
+                    <DropBoxModal
+                        isOpen={true}
+                        onClose={() => setDropBoxModalOpen(false)}
+                        defaultFolderPath="/"
+                        onCreated={(newDropBox) => {
+                            setDropBoxes((prev) => [newDropBox, ...prev]);
+                        }}
+                    />
+                </Suspense>
+            )}
 
             {qrTarget && (
-                <div className={styles.qrOverlay} onClick={() => setQrTarget(null)}>
-                    <div className={styles.qrModal} onClick={(e) => e.stopPropagation()}>
+                <div className={styles.qrOverlay} role="presentation" onClick={closeQrModal}>
+                    <div
+                        ref={qrModalRef}
+                        className={styles.qrModal}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby={qrTitleId}
+                        onClick={(e) => e.stopPropagation()}
+                    >
                         <div className={styles.qrModalHeader}>
-                            <h3 title={qrTarget.title}>{qrTarget.title}</h3>
-                            <button type="button" onClick={() => setQrTarget(null)} aria-label="Close">
+                            <h3 id={qrTitleId} title={qrTarget.title}>{qrTarget.title}</h3>
+                            <button type="button" onClick={closeQrModal} aria-label="Close">
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                                     <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                                 </svg>
@@ -475,8 +482,13 @@ export default function SharedFiles() {
                             />
                         </div>
                         <div className={styles.qrLinkRow}>
-                            <input readOnly value={qrTarget.url} onFocus={(e) => e.currentTarget.select()} />
-                            <button type="button" onClick={() => copyUrl(qrTarget.url)}>Copy</button>
+                            <input
+                                readOnly
+                                aria-label="Share link URL"
+                                value={qrTarget.url}
+                                onFocus={(e) => e.currentTarget.select()}
+                            />
+                            <button type="button" onClick={() => void copyUrl(qrTarget.url)}>Copy</button>
                         </div>
                     </div>
                 </div>

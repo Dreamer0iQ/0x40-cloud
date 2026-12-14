@@ -6,6 +6,7 @@ import {
   isValidPath,
   joinPath,
   normalizePath,
+  resolveSafePostLoginPath,
   sanitizePath,
 } from '../pathUtils';
 
@@ -98,4 +99,29 @@ describe('pathUtils', () => {
       expect(getParentPath('/docs/notes/')).toBe('/docs/');
     });
   });
+
+  describe('resolveSafePostLoginPath', () => {
+    it('preserves safe same-origin deep links with query and hash', () => {
+      expect(
+        resolveSafePostLoginPath({
+          pathname: '/storage',
+          search: '?path=%2FWork%2F',
+          hash: '#top',
+        })
+      ).toBe('/storage?path=%2FWork%2F#top');
+      expect(resolveSafePostLoginPath('/settings')).toBe('/settings');
+    });
+
+    it('rejects protocol-relative, external URLs, backslashes, and login/setup loops', () => {
+      expect(resolveSafePostLoginPath('//evil.example/phish')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath('https://evil.example/phish')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath('/\\evil.example')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath('/login')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath('/register')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath('/setup')).toBe('/dashboard');
+      expect(resolveSafePostLoginPath(null)).toBe('/dashboard');
+      expect(resolveSafePostLoginPath(undefined)).toBe('/dashboard');
+    });
+  });
 });
+

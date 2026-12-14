@@ -62,6 +62,12 @@ func splitFolderPath(inputPath string) (parentPath, folderName, folderPrefix str
 // FindByFullPath resolves a virtual path (e.g. "/", "/Docs", "/Docs/report.pdf") to its
 // file or folder record. For "/", it returns (nil, true, nil).
 func (s *FileService) FindByFullPath(userID uint, fullPath string) (*models.File, bool, error) {
+	return s.FindByFullPathContext(context.Background(), userID, fullPath)
+}
+
+// FindByFullPathContext resolves a virtual path using O(1) indexed point lookups
+// (FindActiveByDirAndName + HasActiveSubtree) instead of hydrating the entire directory (P1-6).
+func (s *FileService) FindByFullPathContext(ctx context.Context, userID uint, fullPath string) (*models.File, bool, error) {
 	cleaned, err := utils.SanitizePath(fullPath)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -74,8 +80,46 @@ func (s *FileService) FindByFullPath(userID uint, fullPath string) (*models.File
 	if baseName == "" {
 		return nil, false, fmt.Errorf("%w: invalid path", ErrInvalidInput)
 	}
+	normParent := normalizeDirPath(parentDir)
 
-	entries, err := s.fileRepo.FindByUserIDAndPath(userID, normalizeDirPath(parentDir))
+	repo := s.repoFor(ctx)
+	if pl, ok := repo.(pointLookupFileRepo); ok {
+		matches, err := pl.FindActiveByDirAndName(ctx, userID, normParent, baseName)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to lookup path %q: %w", cleaned, err)
+		}
+		var matchedFile *models.File
+		for i := range matches {
+			if matches[i].MimeType == "inode/directory" {
+				cp := matches[i]
+				return &cp, true, nil
+			}
+			if matchedFile == nil || matches[i].UpdatedAt.After(matchedFile.UpdatedAt) {
+				cp := matches[i]
+				matchedFile = &cp
+			}
+		}
+		if matchedFile != nil {
+			return matchedFile, false, nil
+		}
+		dirPrefix := joinDirPath(normParent, baseName)
+		hasSubtree, err := pl.HasActiveSubtree(ctx, userID, dirPrefix)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to probe folder %q: %w", cleaned, err)
+		}
+		if hasSubtree {
+			return &models.File{
+				UserID:       userID,
+				OriginalName: baseName,
+				VirtualPath:  normParent,
+				FolderName:   baseName,
+				MimeType:     "inode/directory",
+			}, true, nil
+		}
+		return nil, false, ErrFileNotFound
+	}
+
+	entries, err := repo.FindByUserIDAndPath(userID, normParent)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to lookup path %q: %w", cleaned, err)
 	}
@@ -257,52 +301,72 @@ func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) 
 }
 
 func (s *FileService) GetUserFiles(userID uint) ([]models.File, error) {
-	files, err := s.fileRepo.FindByUserID(userID)
+	return s.GetUserFilesContext(context.Background(), userID)
+}
+
+func (s *FileService) GetUserFilesContext(ctx context.Context, userID uint) ([]models.File, error) {
+	files, err := s.repoFor(ctx).FindByUserID(userID)
 	if err != nil {
 		return nil, err
 	}
-	return s.EnrichFilesWithStarred(files, userID)
+	return s.EnrichFilesWithStarredContext(ctx, files, userID)
 }
 
 func (s *FileService) GetRecentFiles(userID uint, limit int) ([]models.File, error) {
-	files, err := s.fileRepo.FindRecentByUserID(userID, limit)
+	return s.GetRecentFilesContext(context.Background(), userID, limit)
+}
+
+func (s *FileService) GetRecentFilesContext(ctx context.Context, userID uint, limit int) ([]models.File, error) {
+	files, err := s.repoFor(ctx).FindRecentByUserID(userID, limit)
 	if err != nil {
 		return nil, err
 	}
-	return s.EnrichFilesWithStarred(files, userID)
+	return s.EnrichFilesWithStarredContext(ctx, files, userID)
 }
 
 func (s *FileService) GetFilesByPath(userID uint, virtualPath string) ([]models.File, error) {
+	return s.GetFilesByPathContext(context.Background(), userID, virtualPath)
+}
+
+func (s *FileService) GetFilesByPathContext(ctx context.Context, userID uint, virtualPath string) ([]models.File, error) {
 	cleanPath, err := utils.SanitizePath(virtualPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	files, err := s.fileRepo.FindByUserIDAndPath(userID, normalizeDirPath(cleanPath))
+	files, err := s.repoFor(ctx).FindByUserIDAndPath(userID, normalizeDirPath(cleanPath))
 	if err != nil {
 		return nil, err
 	}
-	return s.EnrichFilesWithStarred(files, userID)
+	return s.EnrichFilesWithStarredContext(ctx, files, userID)
 }
 
 func (s *FileService) SearchFiles(userID uint, query string, limit int) ([]models.File, error) {
+	return s.SearchFilesContext(context.Background(), userID, query, limit)
+}
+
+func (s *FileService) SearchFilesContext(ctx context.Context, userID uint, query string, limit int) ([]models.File, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return []models.File{}, nil
 	}
 	limit = repositories.NormalizeSearchLimit(limit)
-	files, err := s.fileRepo.SearchByName(userID, query, limit)
+	files, err := s.repoFor(ctx).SearchByName(userID, query, limit)
 	if err != nil {
 		return nil, err
 	}
-	return s.EnrichFilesWithStarred(files, userID)
+	return s.EnrichFilesWithStarredContext(ctx, files, userID)
 }
 
 func (s *FileService) GetImages(userID uint, limit int) ([]models.File, error) {
-	images, err := s.fileRepo.FindImagesByUserID(userID, limit)
+	return s.GetImagesContext(context.Background(), userID, limit)
+}
+
+func (s *FileService) GetImagesContext(ctx context.Context, userID uint, limit int) ([]models.File, error) {
+	images, err := s.repoFor(ctx).FindImagesByUserID(userID, limit)
 	if err != nil {
 		return nil, err
 	}
-	return s.EnrichFilesWithStarred(images, userID)
+	return s.EnrichFilesWithStarredContext(ctx, images, userID)
 }
 
 func encodeMediaTimelineCursor(t time.Time, id uuid.UUID) string {
@@ -341,6 +405,13 @@ func decodeMediaTimelineCursor(cursor string) (*time.Time, *uuid.UUID, error) {
 // GetMediaTimeline returns cursor-paginated images and/or videos for userID sorted by
 // COALESCE(taken_at, created_at) DESC, id DESC with no total item ceiling.
 func (s *FileService) GetMediaTimeline(userID uint, mediaType, cursor string, limit int) (*models.MediaTimelineResponse, error) {
+	return s.GetMediaTimelineContext(context.Background(), userID, mediaType, cursor, limit)
+}
+
+// GetMediaTimelineContext is the context-aware counterpart of GetMediaTimeline.
+// It fetches limit+1 rows in a single query via FindMediaTimelinePage to determine hasMore
+// cleanly without issuing a second peek query or redundant COUNT(*) (P1-7).
+func (s *FileService) GetMediaTimelineContext(ctx context.Context, userID uint, mediaType, cursor string, limit int) (*models.MediaTimelineResponse, error) {
 	normalizedType := strings.ToLower(strings.TrimSpace(mediaType))
 	switch normalizedType {
 	case "", "all":
@@ -365,12 +436,40 @@ func (s *FileService) GetMediaTimeline(userID uint, mediaType, cursor string, li
 		return nil, err
 	}
 
-	files, total, err := s.fileRepo.FindMediaTimeline(userID, normalizedType, cursorTime, cursorID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch media timeline: %w", err)
+	repo := s.repoFor(ctx)
+	var (
+		files      []models.File
+		total      int64
+		hasMore    bool
+		nextCursor string
+	)
+	if pager, ok := repo.(mediaTimelinePager); ok {
+		files, total, hasMore, err = pager.FindMediaTimelinePage(ctx, userID, normalizedType, cursorTime, cursorID, limit)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch media timeline: %w", err)
+		}
+	} else {
+		files, total, err = repo.FindMediaTimeline(userID, normalizedType, cursorTime, cursorID, limit)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch media timeline: %w", err)
+		}
+		if len(files) == limit {
+			last := files[len(files)-1]
+			lastTime := last.CreatedAt.UTC()
+			if last.TakenAt != nil {
+				lastTime = last.TakenAt.UTC()
+			}
+			lastID := last.ID
+			if cursorTime == nil {
+				hasMore = total > int64(len(files))
+			} else {
+				peek, _, peekErr := repo.FindMediaTimeline(userID, normalizedType, &lastTime, &lastID, 1)
+				hasMore = peekErr == nil && len(peek) > 0
+			}
+		}
 	}
 
-	files, err = s.EnrichFilesWithStarred(files, userID)
+	files, err = s.EnrichFilesWithStarredContext(ctx, files, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -378,26 +477,13 @@ func (s *FileService) GetMediaTimeline(userID uint, mediaType, cursor string, li
 		files = []models.File{}
 	}
 
-	var (
-		hasMore    bool
-		nextCursor string
-	)
-	if len(files) == limit {
+	if hasMore && len(files) > 0 {
 		last := files[len(files)-1]
 		lastTime := last.CreatedAt.UTC()
 		if last.TakenAt != nil {
 			lastTime = last.TakenAt.UTC()
 		}
-		lastID := last.ID
-		if cursorTime == nil {
-			hasMore = total > int64(len(files))
-		} else {
-			peek, _, peekErr := s.fileRepo.FindMediaTimeline(userID, normalizedType, &lastTime, &lastID, 1)
-			hasMore = peekErr == nil && len(peek) > 0
-		}
-		if hasMore {
-			nextCursor = encodeMediaTimelineCursor(lastTime, lastID)
-		}
+		nextCursor = encodeMediaTimelineCursor(lastTime, last.ID)
 	}
 
 	return &models.MediaTimelineResponse{
@@ -438,7 +524,11 @@ func (s *FileService) DeleteFolder(virtualPath string, userID uint) error {
 }
 
 func (s *FileService) GetDeletedFiles(userID uint) ([]models.File, error) {
-	return s.fileRepo.FindDeletedByUserID(userID)
+	return s.GetDeletedFilesContext(context.Background(), userID)
+}
+
+func (s *FileService) GetDeletedFilesContext(ctx context.Context, userID uint) ([]models.File, error) {
+	return s.repoFor(ctx).FindDeletedByUserID(userID)
 }
 
 func (s *FileService) RestoreFile(fileID uuid.UUID, userID uint) error {
@@ -463,7 +553,8 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 	// Serialize permanent deletion with concurrent version operations and in-place edits (SEC-16).
 	unlock := s.lockFileVersion(fileID)
 
-	file, err := s.fileRepo.FindByIDUnscoped(fileID)
+	repo := s.repoFor(ctx)
+	file, err := repo.FindByIDUnscoped(fileID)
 	if err != nil {
 		unlock()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -477,7 +568,7 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 	}
 
 	var versions []models.FileVersion
-	if versionRepo := s.getVersionRepo(); versionRepo != nil {
+	if versionRepo := s.versionRepoFor(ctx); versionRepo != nil {
 		vers, verErr := versionRepo.FindByFileID(fileID)
 		if verErr != nil {
 			log.Printf("Warning: failed to list versions before permanent delete of file %s: %v", fileID, verErr)
@@ -486,7 +577,7 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 		}
 	}
 
-	if err := s.fileRepo.DeletePermanently(fileID); err != nil {
+	if err := repo.DeletePermanently(fileID); err != nil {
 		unlock()
 		return fmt.Errorf("failed to delete file permanently: %w", err)
 	}
@@ -497,9 +588,19 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 }
 
 func (s *FileService) EmptyTrash(ctx context.Context, userID uint) (int64, error) {
+	repo := s.repoFor(ctx)
+	if atomicRepo, ok := repo.(atomicTrashEmptier); ok {
+		deletedCount, keys, err := atomicRepo.EmptyTrashWithKeys(ctx, userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to empty trash: %w", err)
+		}
+		s.deleteStorageKeys(ctx, keys)
+		return deletedCount, nil
+	}
+
 	var versionsByFile map[uuid.UUID][]models.FileVersion
-	if versionRepo := s.getVersionRepo(); versionRepo != nil {
-		trashed, listErr := s.fileRepo.FindDeletedByUserID(userID)
+	if versionRepo := s.versionRepoFor(ctx); versionRepo != nil {
+		trashed, listErr := repo.FindDeletedByUserID(userID)
 		if listErr != nil {
 			log.Printf("Warning: failed to list trashed files before emptying trash for user %d: %v", userID, listErr)
 		} else if len(trashed) > 0 {
@@ -514,7 +615,7 @@ func (s *FileService) EmptyTrash(ctx context.Context, userID uint) (int64, error
 		}
 	}
 
-	deletedFiles, err := s.fileRepo.EmptyTrash(userID)
+	deletedFiles, err := repo.EmptyTrash(userID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to empty trash: %w", err)
 	}
@@ -541,10 +642,11 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 	}
 
 	uniqueIDs := deduplicateUUIDs(fileIDs)
+	repo := s.repoFor(ctx)
 
 	switch action {
 	case "delete":
-		files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+		files, err := repo.FindByIDs(uniqueIDs, userID)
 		if err != nil {
 			return 0, fmt.Errorf("failed to fetch files for batch delete: %w", err)
 		}
@@ -556,7 +658,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 				if splitErr != nil {
 					continue
 				}
-				n, delErr := s.fileRepo.SoftDeleteFolderRecursively(userID, folderPrefix, parentPath, folderName)
+				n, delErr := repo.SoftDeleteFolderRecursively(userID, folderPrefix, parentPath, folderName)
 				if delErr != nil {
 					return affected, fmt.Errorf("failed to delete folder %s: %w", f.OriginalName, delErr)
 				}
@@ -566,7 +668,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 			}
 		}
 		if len(regularIDs) > 0 {
-			n, err := s.fileRepo.DeleteBatch(regularIDs, userID)
+			n, err := repo.DeleteBatch(regularIDs, userID)
 			if err != nil {
 				return affected, fmt.Errorf("failed to batch delete files: %w", err)
 			}
@@ -575,18 +677,18 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		return affected, nil
 
 	case "restore":
-		affected, err := s.fileRepo.RestoreBatch(uniqueIDs, userID)
+		affected, err := repo.RestoreBatch(uniqueIDs, userID)
 		if err != nil {
 			return 0, fmt.Errorf("failed to batch restore files: %w", err)
 		}
 		return affected, nil
 
 	case "permanent_delete":
-		files, err := s.fileRepo.FindByIDsUnscoped(uniqueIDs, userID)
+		files, err := repo.FindByIDsUnscoped(uniqueIDs, userID)
 		if err != nil {
 			return 0, fmt.Errorf("failed to fetch files for permanent delete: %w", err)
 		}
-		versionRepo := s.getVersionRepo()
+		versionRepo := s.versionRepoFor(ctx)
 		var affected int64
 		deleted := make([]models.File, 0, len(files))
 		var deletedVersions []models.FileVersion
@@ -600,7 +702,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 					vers = v
 				}
 			}
-			if err := s.fileRepo.DeletePermanently(f.ID); err != nil {
+			if err := repo.DeletePermanently(f.ID); err != nil {
 				unlock()
 				s.deleteStorageKeys(ctx, collectFileAndVersionKeys(deleted, deletedVersions))
 				return affected, fmt.Errorf("failed to permanently delete file %s: %w", f.ID, err)
@@ -620,7 +722,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		}
 		cleanPath = normalizeDirPath(cleanPath)
 
-		files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+		files, err := repo.FindByIDs(uniqueIDs, userID)
 		if err != nil {
 			return 0, fmt.Errorf("failed to fetch files for batch move: %w", err)
 		}
@@ -637,7 +739,7 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 			}
 		}
 		if len(regularIDs) > 0 {
-			n, err := s.fileRepo.MoveBatch(regularIDs, userID, cleanPath)
+			n, err := repo.MoveBatch(regularIDs, userID, cleanPath)
 			if err != nil {
 				return affected, fmt.Errorf("failed to batch move files: %w", err)
 			}

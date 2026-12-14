@@ -1,12 +1,13 @@
 import styles from './searchbar.module.scss'
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { lazy, Suspense, useState, useEffect, useId, useRef, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { fileService } from '../../services/fileService'
 import { useTheme } from '../../contexts/useTheme'
 import { useAuth } from '../../contexts/useAuth'
 import { normalizePath } from '../../utils/pathUtils'
-import DuplicatesModal from '../duplicatesModal/DuplicatesModal'
 import type { FileMetadata } from '../../types/file'
+
+const DuplicatesModal = lazy(() => import('../duplicatesModal/DuplicatesModal'))
 
 interface QuickAction {
     id: string;
@@ -48,6 +49,7 @@ export default function SearchBar() {
     const containerRef = useRef<HTMLDivElement>(null)
     const inputRef = useRef<HTMLInputElement>(null)
     const accountMenuRef = useRef<HTMLDivElement>(null)
+    const listboxId = useId()
     const navigate = useNavigate()
     const { theme, toggleTheme } = useTheme()
     const { user, logout } = useAuth()
@@ -338,6 +340,8 @@ export default function SearchBar() {
                 ? `Folders (${results.length})`
                 : `Files (${results.length})`;
 
+    const isPaletteOpen = showDropdown && isExpanded;
+
     return (
         <>
             <header className={styles.searchBar}>
@@ -355,6 +359,7 @@ export default function SearchBar() {
                         strokeWidth="2"
                         strokeLinecap="round"
                         strokeLinejoin="round"
+                        aria-hidden="true"
                     >
                         <circle cx="11" cy="11" r="8" />
                         <line x1="21" y1="21" x2="16.65" y2="16.65" />
@@ -364,6 +369,16 @@ export default function SearchBar() {
                         ref={inputRef}
                         className={styles.searchInput}
                         type="text"
+                        role="combobox"
+                        aria-label="Search files, folders, or quick actions"
+                        aria-expanded={isPaletteOpen}
+                        aria-controls={isPaletteOpen ? listboxId : undefined}
+                        aria-autocomplete="list"
+                        aria-activedescendant={
+                            isPaletteOpen && entries[activeIndex]
+                                ? `${listboxId}-opt-${activeIndex}`
+                                : undefined
+                        }
                         placeholder="Search files, folders, or jump to..."
                         value={query}
                         onChange={(e) => {
@@ -385,8 +400,13 @@ export default function SearchBar() {
                         <kbd className={styles.keycap}>⌘K</kbd>
                     )}
 
-                    {showDropdown && isExpanded && (
-                        <div className={styles.resultsDropdown}>
+                    {isPaletteOpen && (
+                        <div
+                            id={listboxId}
+                            role="listbox"
+                            aria-label="Search results and quick actions"
+                            className={styles.resultsDropdown}
+                        >
                             <div className={styles.filterStrip} aria-label="Spotlight search filters">
                                 {SPOTLIGHT_CHIPS.map((chip) => {
                                     const isActive =
@@ -417,7 +437,7 @@ export default function SearchBar() {
 
                             {!loading && results.length > 0 && (
                                 <>
-                                    <div className={styles.resultsHeader}>
+                                    <div className={styles.resultsHeader} role="presentation">
                                         {resultsSectionLabel}
                                     </div>
                                     {results.map((file, idx) => {
@@ -425,6 +445,9 @@ export default function SearchBar() {
                                         return (
                                             <div
                                                 key={file.id}
+                                                id={`${listboxId}-opt-${idx}`}
+                                                role="option"
+                                                aria-selected={activeIndex === idx}
                                                 className={`${styles.resultItem} ${activeIndex === idx ? styles.resultItemActive : ''}`}
                                                 onMouseEnter={() => setActiveIndex(idx)}
                                                 onClick={() => handleResultClick(file)}
@@ -474,7 +497,7 @@ export default function SearchBar() {
 
                             {filteredActions.length > 0 && (
                                 <>
-                                    <div className={styles.resultsHeader}>
+                                    <div className={styles.resultsHeader} role="presentation">
                                         Quick Actions
                                     </div>
                                     {filteredActions.map((action, aIdx) => {
@@ -482,11 +505,14 @@ export default function SearchBar() {
                                         return (
                                             <div
                                                 key={action.id}
+                                                id={`${listboxId}-opt-${entryIdx}`}
+                                                role="option"
+                                                aria-selected={activeIndex === entryIdx}
                                                 className={`${styles.resultItem} ${activeIndex === entryIdx ? styles.resultItemActive : ''}`}
                                                 onMouseEnter={() => setActiveIndex(entryIdx)}
                                                 onClick={() => handleActionClick(action)}
                                             >
-                                                <span className={styles.actionIcon}>→</span>
+                                                <span className={styles.actionIcon} aria-hidden="true">→</span>
                                                 <div className={styles.fileInfo}>
                                                     <span className={styles.fileName}>{action.label}</span>
                                                     <span className={styles.filePath}>{action.hint}</span>
@@ -614,10 +640,14 @@ export default function SearchBar() {
                 </div>
             </header>
 
-            <DuplicatesModal
-                isOpen={duplicatesOpen}
-                onClose={() => setDuplicatesOpen(false)}
-            />
+            <Suspense fallback={null}>
+                {duplicatesOpen && (
+                    <DuplicatesModal
+                        isOpen={true}
+                        onClose={() => setDuplicatesOpen(false)}
+                    />
+                )}
+            </Suspense>
         </>
     )
 }

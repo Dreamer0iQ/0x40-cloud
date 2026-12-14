@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
+import { getMaxPreviewBytes, isStreamableFile } from '../../utils/previewSafety';
 import styles from './recommendations.module.scss';
 import FileContextMenu from '../fileContextMenu/fileContextMenu';
-import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useConfirm } from '../../contexts/confirmContext';
 import { useToast } from '../../contexts/useToast';
+
+const FilePreview = lazy(() => import('../filePreview/filePreview'));
+const PQDecryptModal = lazy(() => import('../pqDecryptModal/PQDecryptModal'));
 
 interface RecommendationsProps {
     title?: string;
@@ -69,6 +72,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     const [renamingFileId, setRenamingFileId] = useState<string | null>(null);
     const [newFileName, setNewFileName] = useState('');
     const [previewFile, setPreviewFile] = useState<FileMetadata | null>(null);
+    const [decryptFile, setDecryptFile] = useState<FileMetadata | null>(null);
 
     const confirm = useConfirm();
     const { addToast } = useToast();
@@ -128,17 +132,14 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
 
     const handlePreview = async (file: FileMetadata) => {
         if (file.is_e2ee) {
-            addToast(
-                'Encrypted with offline PQ key — download & decrypt locally with 0x40 CLI',
-                'info'
-            );
+            setDecryptFile(file);
             return;
         }
-        // Streamable formats (video, audio, images, PDF) stream directly with HTTP Range 206 - no size limit!
-        if (!isStreamableFile(file.original_name, file.mime_type) && file.size > 25 * 1024 * 1024) {
+        const maxPreviewBytes = getMaxPreviewBytes(file.original_name, file.mime_type);
+        if (!isStreamableFile(file.original_name, file.mime_type) && file.size > maxPreviewBytes) {
             const shouldDownload = await confirm({
                 title: 'Large document preview',
-                message: `File is large for inline document preview (${fileService.formatFileSize(file.size)}). Download "${file.original_name}" instead?`,
+                message: `File is large for inline document preview (${fileService.formatFileSize(file.size)}, limit ${fileService.formatFileSize(maxPreviewBytes)}). Download "${file.original_name}" instead?`,
                 confirmLabel: 'Download',
             });
             if (shouldDownload) {
@@ -321,9 +322,10 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                                     <FileThumbnail file={file} getFileIcon={(ext) => getFileIcon(ext, file.is_e2ee)} />
                                 </div>
                                 <button
+                                    type="button"
                                     className={styles.moreButton}
                                     onClick={(e) => handleMenuOpen(e, file.id)}
-                                    aria-label="More options"
+                                    aria-label={`More options for ${file.original_name}`}
                                 >
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                                         <circle cx="12" cy="5" r="2" fill="currentColor" />
@@ -372,12 +374,20 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
                     ))}
                 </div>
             )}
-            {previewFile && (
-                <FilePreview
-                    file={previewFile}
-                    onClose={() => setPreviewFile(null)}
-                />
-            )}
+            <Suspense fallback={null}>
+                {previewFile && (
+                    <FilePreview
+                        file={previewFile}
+                        onClose={() => setPreviewFile(null)}
+                    />
+                )}
+                {decryptFile && (
+                    <PQDecryptModal
+                        file={decryptFile}
+                        onClose={() => setDecryptFile(null)}
+                    />
+                )}
+            </Suspense>
         </section>
     );
 }

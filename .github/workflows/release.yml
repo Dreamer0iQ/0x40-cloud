@@ -31,6 +31,30 @@ jobs:
             cli/go.sum
             management/go.sum
 
+      - name: Verify release tag matches repository versions
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG_NAME#v}"
+          CLI_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' cli/main.go | head -n1)"
+          MGMT_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' management/main.go | head -n1)"
+          INSTALL_TAG="$(sed -n 's/^DEFAULT_IMAGE_TAG="\([^"]*\)"/\1/p' install.sh | head -n1)"
+          if [ "$CLI_VER" != "$TAG_VERSION" ]; then
+            echo "ERROR: tag ${TAG_NAME} does not match cli/main.go Version=${CLI_VER}" >&2
+            exit 1
+          fi
+          if [ "$MGMT_VER" != "$TAG_VERSION" ]; then
+            echo "ERROR: tag ${TAG_NAME} does not match management/main.go Version=${MGMT_VER}" >&2
+            exit 1
+          fi
+          if [ "$INSTALL_TAG" != "$TAG_NAME" ]; then
+            echo "ERROR: tag ${TAG_NAME} does not match install.sh DEFAULT_IMAGE_TAG=${INSTALL_TAG}" >&2
+            exit 1
+          fi
+          if ! grep -Fq "IMAGE_TAG:-${TAG_NAME}" docker-compose.yml || ! grep -Fq "IMAGE_TAG:-${TAG_NAME}" docker-compose.aio.yml; then
+            echo "ERROR: tag ${TAG_NAME} does not match default IMAGE_TAG in docker-compose*.yml" >&2
+            exit 1
+          fi
+
       - name: Verify backend
         working-directory: ./backend
         run: |
@@ -46,6 +70,17 @@ jobs:
           cmp -s "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm || {
             echo "ERROR: committed frontend/vite-project/public/0x40-crypto.wasm does not match reproducible go1.26.12 build!" >&2
             sha256sum "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm >&2
+            exit 1
+          }
+          goroot="$(go env GOROOT)"
+          if [ -f "$goroot/lib/wasm/wasm_exec.js" ]; then
+            wasm_exec_src="$goroot/lib/wasm/wasm_exec.js"
+          else
+            wasm_exec_src="$goroot/misc/wasm/wasm_exec.js"
+          fi
+          cmp -s "$wasm_exec_src" ../frontend/vite-project/public/wasm_exec.js || {
+            echo "ERROR: committed frontend/vite-project/public/wasm_exec.js does not match go1.26.12 GOROOT copy!" >&2
+            sha256sum "$wasm_exec_src" ../frontend/vite-project/public/wasm_exec.js >&2
             exit 1
           }
 
@@ -78,7 +113,7 @@ jobs:
         working-directory: ./frontend/vite-project
         run: |
           npm ci
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=moderate
           npx eslint . --max-warnings 0
           npm test
           npx tsc -b
@@ -94,6 +129,7 @@ jobs:
           bash -n install.sh
           sh -n backend/entrypoint.sh
           sh -n backend/entrypoint-aio.sh
+          shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.aio.yml config -q
@@ -105,6 +141,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -142,9 +180,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Prepare lowercase image prefix
+      - name: Prepare lowercase image prefix & release version
         run: |
           echo "IMAGE_PREFIX=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -170,16 +209,28 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Build and push multi-arch release image
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
+          build-args: |
+            VERSION=${{ env.RELEASE_VERSION }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+          cache-from: type=gha,scope=release-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
+
+      - name: Generate container image SLSA Build Provenance Attestation
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 
   github-release:
     name: Build CLI, Migrator & Management Binaries & Publish GitHub Release
@@ -208,7 +259,7 @@ jobs:
       - name: Cross-compile 0x40 CLI, 0x40-migrate & management binaries
         run: |
           mkdir -p dist
-          VERSION="${GITHUB_REF_NAME}"
+          VERSION="${GITHUB_REF_NAME#v}"
           (
             cd cli
             CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-linux-amd64 .
@@ -226,8 +277,8 @@ jobs:
           )
           (
             cd management
-            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-cloud-management-linux-amd64 .
-            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o ../dist/0x40-cloud-management-linux-arm64 .
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-cloud-management-linux-amd64 .
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o ../dist/0x40-cloud-management-linux-arm64 .
           )
           (
             cd dist

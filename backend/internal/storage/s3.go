@@ -19,7 +19,10 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-const s3MaxDeleteBatchSize = 1000
+const (
+	s3MaxDeleteBatchSize = 1000
+	s3SingleShotMaxSize  = 5 << 20 // 5 MiB single-shot PutObject threshold
+)
 
 var (
 	_ Backend      = (*S3Backend)(nil)
@@ -36,7 +39,9 @@ type S3Backend struct {
 	prefix   string
 }
 
-// NewS3Backend initializes an S3Backend using static credentials and optional custom endpoint / path-style addressing.
+// NewS3Backend initializes an S3Backend using static credentials when configured, or the
+// AWS default credential chain (IAM roles / IRSA / IMDS / shared config) when both
+// AccessKey and SecretKey are empty.
 func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) {
 	bucket := strings.TrimSpace(cfg.Bucket)
 	if bucket == "" {
@@ -51,13 +56,22 @@ func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) 
 	endpoint := strings.TrimSpace(cfg.Endpoint)
 	prefix := strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(
-		ctx,
+	accessKey := strings.TrimSpace(cfg.AccessKey)
+	secretKey := strings.TrimSpace(cfg.SecretKey)
+	if (accessKey == "") != (secretKey == "") {
+		return nil, errors.New("storage: S3_ACCESS_KEY and S3_SECRET_KEY must both be set or both be empty")
+	}
+
+	loadOpts := []func(*awsconfig.LoadOptions) error{
 		awsconfig.WithRegion(region),
-		awsconfig.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, ""),
-		),
-	)
+	}
+	if accessKey != "" && secretKey != "" {
+		loadOpts = append(loadOpts, awsconfig.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+		))
+	}
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("storage: load S3 config: %w", err)
 	}
@@ -148,6 +162,55 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	fullKey, err := b.objectKey(key)
 	if err != nil {
 		return err
+	}
+
+	// Single-shot PutObject fast path for small objects (<= 5 MiB) avoids manager.Uploader's
+	// 8 MiB part buffer allocation and multipart orchestration overhead.
+	if 0 <= size && size <= s3SingleShotMaxSize {
+		if size == 0 {
+			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:        aws.String(b.bucket),
+				Key:           aws.String(fullKey),
+				Body:          bytes.NewReader(nil),
+				ContentLength: aws.Int64(0),
+			})
+			if err != nil {
+				return fmt.Errorf("storage: s3 put %q: %w", key, err)
+			}
+			return nil
+		}
+		if rs, ok := r.(io.ReadSeeker); ok {
+			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:        aws.String(b.bucket),
+				Key:           aws.String(fullKey),
+				Body:          rs,
+				ContentLength: aws.Int64(size),
+			})
+			if err != nil {
+				return fmt.Errorf("storage: s3 put %q: %w", key, err)
+			}
+			return nil
+		}
+		// Non-seekable stream (e.g. io.PipeReader): buffer up to 5 MiB so SigV4 payload
+		// signing and SDK retries work universally across S3/R2/MinIO/B2.
+		buf, readErr := io.ReadAll(io.LimitReader(r, s3SingleShotMaxSize+1))
+		if readErr != nil {
+			return fmt.Errorf("storage: s3 read payload %q: %w", key, readErr)
+		}
+		if int64(len(buf)) <= s3SingleShotMaxSize {
+			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
+				Bucket:        aws.String(b.bucket),
+				Key:           aws.String(fullKey),
+				Body:          bytes.NewReader(buf),
+				ContentLength: aws.Int64(int64(len(buf))),
+			})
+			if err != nil {
+				return fmt.Errorf("storage: s3 put %q: %w", key, err)
+			}
+			return nil
+		}
+		// Stream exceeded 5 MiB despite declared size; fall back to streaming multipart uploader.
+		r = io.MultiReader(bytes.NewReader(buf), r)
 	}
 
 	_, err = b.uploader.Upload(ctx, &s3.PutObjectInput{

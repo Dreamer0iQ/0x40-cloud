@@ -27,7 +27,7 @@ const (
 // JanitorFileStore defines file repository operations required by JanitorService.
 type JanitorFileStore interface {
 	FindTrashedOlderThan(cutoff time.Time) ([]models.File, error)
-	DeletePermanently(id uuid.UUID) error
+	DeleteTrashedPermanently(ctx context.Context, id uuid.UUID) (bool, error)
 	ListAllReferencedKeys() (map[string]struct{}, error)
 }
 
@@ -52,13 +52,28 @@ type JanitorShareStore interface {
 	DeleteExpiredOrExhaustedZKShares(now time.Time) (int64, []string, error)
 }
 
+type contextAwareShareStore interface {
+	WithContext(ctx context.Context) *repositories.SharedFileRepository
+}
+
+type sizedZKShareCleaner interface {
+	DeleteExpiredOrExhaustedZKSharesWithSizes(ctx context.Context, now time.Time) (int64, []repositories.DeletedZKBlob, error)
+}
+
+type purgeTarget struct {
+	key       string
+	knownSize int64
+}
+
 // Compile-time interface satisfaction checks.
 var (
-	_ JanitorFileStore    = (*repositories.FileRepository)(nil)
-	_ JanitorVersionStore = (*repositories.FileVersionRepository)(nil)
-	_ JanitorSessionStore = (*repositories.SessionRepository)(nil)
-	_ JanitorTokenStore   = (*repositories.APITokenRepository)(nil)
-	_ JanitorShareStore   = (*repositories.SharedFileRepository)(nil)
+	_ JanitorFileStore       = (*repositories.FileRepository)(nil)
+	_ JanitorVersionStore    = (*repositories.FileVersionRepository)(nil)
+	_ JanitorSessionStore    = (*repositories.SessionRepository)(nil)
+	_ JanitorTokenStore      = (*repositories.APITokenRepository)(nil)
+	_ JanitorShareStore      = (*repositories.SharedFileRepository)(nil)
+	_ contextAwareShareStore = (*repositories.SharedFileRepository)(nil)
+	_ sizedZKShareCleaner    = (*repositories.SharedFileRepository)(nil)
 )
 
 // JanitorReport summarizes the actions (or dry-run scan findings) of a janitor pass.
@@ -208,19 +223,32 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		RanAt:  now,
 	}
 
+	fileStore := s.fileStore
+	if cr, ok := fileStore.(contextAwareFileRepo); ok && ctx != nil {
+		fileStore = cr.WithContext(ctx)
+	}
+	versionStore := s.versionStore
+	if cr, ok := versionStore.(contextAwareVersionRepo); ok && ctx != nil {
+		versionStore = cr.WithContext(ctx)
+	}
+	shareStore := s.shareStore
+	if cr, ok := shareStore.(contextAwareShareStore); ok && ctx != nil {
+		shareStore = cr.WithContext(ctx)
+	}
+
 	// Step 1: Trash Auto-Purge
 	retentionDays := 0
 	if s.getRetentionDays != nil {
 		retentionDays = s.getRetentionDays()
 	}
-	if retentionDays > 0 && s.fileStore != nil {
+	if retentionDays > 0 && fileStore != nil {
 		cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
-		expiredFiles, err := s.fileStore.FindTrashedOlderThan(cutoff)
+		expiredFiles, err := fileStore.FindTrashedOlderThan(cutoff)
 		if err != nil {
 			return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
 		}
 
-		var purgeKeys []string
+		var purgeTargets []purgeTarget
 		purgeSeen := make(map[string]struct{})
 		for _, f := range expiredFiles {
 			if err := ctx.Err(); err != nil {
@@ -233,32 +261,37 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 			}
 
 			var versions []models.FileVersion
-			if s.versionStore != nil {
-				versions, err = s.versionStore.FindByFileID(f.ID)
+			if versionStore != nil {
+				versions, err = versionStore.FindByFileID(f.ID)
 				if err != nil {
 					return nil, fmt.Errorf("janitor: load versions for trashed file %s: %w", f.ID, err)
 				}
 			}
 
-			if err := s.fileStore.DeletePermanently(f.ID); err != nil {
+			deleted, err := fileStore.DeleteTrashedPermanently(ctx, f.ID)
+			if err != nil {
 				return nil, fmt.Errorf("janitor: permanently delete trashed file %s: %w", f.ID, err)
+			}
+			if !deleted {
+				// P0-1: File was restored (or already deleted) concurrently — never delete its physical objects.
+				continue
 			}
 
 			report.TrashedPurged++
 
 			if s.storageBackend != nil {
-				for _, key := range collectFilePhysicalKeys(f, versions) {
-					if _, dup := purgeSeen[key]; dup {
+				for _, target := range collectFilePurgeTargets(f, versions) {
+					if _, dup := purgeSeen[target.key]; dup {
 						continue
 					}
-					purgeSeen[key] = struct{}{}
-					purgeKeys = append(purgeKeys, key)
+					purgeSeen[target.key] = struct{}{}
+					purgeTargets = append(purgeTargets, target)
 				}
 			}
 		}
 
-		if !dryRun && s.storageBackend != nil && len(purgeKeys) > 0 {
-			reclaimed, err := s.batchDeleteAndMeasure(ctx, purgeKeys)
+		if !dryRun && s.storageBackend != nil && len(purgeTargets) > 0 {
+			reclaimed, err := s.batchDeleteAndMeasure(ctx, purgeTargets)
 			if err != nil {
 				return nil, err
 			}
@@ -267,21 +300,47 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	}
 
 	// Step 1b: Expired & download-exhausted shares cleanup (including ZK ciphertext blobs) BEFORE Orphan GC (SEC-39).
-	if s.shareStore != nil {
+	if shareStore != nil {
 		if dryRun {
-			expiredShares, err := s.shareStore.FindExpiredOrExhaustedShares(now)
+			expiredShares, err := shareStore.FindExpiredOrExhaustedShares(now)
 			if err != nil {
 				return nil, fmt.Errorf("janitor: find expired shares: %w", err)
 			}
 			report.ExpiredSharesDeleted = int64(len(expiredShares))
 		} else {
-			deletedShares, zkKeys, err := s.shareStore.DeleteExpiredOrExhaustedZKShares(now)
+			var (
+				deletedShares int64
+				zkTargets     []purgeTarget
+				err           error
+			)
+			if sizedCleaner, ok := shareStore.(sizedZKShareCleaner); ok {
+				var blobs []repositories.DeletedZKBlob
+				deletedShares, blobs, err = sizedCleaner.DeleteExpiredOrExhaustedZKSharesWithSizes(ctx, now)
+				if err == nil && len(blobs) > 0 {
+					zkTargets = make([]purgeTarget, 0, len(blobs))
+					for _, b := range blobs {
+						zkTargets = append(zkTargets, purgeTarget{
+							key:       b.ObjectKey,
+							knownSize: b.Size,
+						})
+					}
+				}
+			} else {
+				var zkKeys []string
+				deletedShares, zkKeys, err = shareStore.DeleteExpiredOrExhaustedZKShares(now)
+				if err == nil && len(zkKeys) > 0 {
+					zkTargets = make([]purgeTarget, 0, len(zkKeys))
+					for _, k := range zkKeys {
+						zkTargets = append(zkTargets, purgeTarget{key: k})
+					}
+				}
+			}
 			if err != nil {
 				return nil, fmt.Errorf("janitor: delete expired shares: %w", err)
 			}
 			report.ExpiredSharesDeleted = deletedShares
-			if s.storageBackend != nil && len(zkKeys) > 0 {
-				reclaimed, err := s.batchDeleteAndMeasure(ctx, zkKeys)
+			if s.storageBackend != nil && len(zkTargets) > 0 {
+				reclaimed, err := s.batchDeleteAndMeasure(ctx, zkTargets)
 				if err != nil {
 					return nil, err
 				}
@@ -291,8 +350,8 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	}
 
 	// Step 2: Orphaned Object GC (users/ and thumbs/ only; strictly never _0x40/)
-	if s.storageBackend != nil && s.fileStore != nil {
-		referenced, err := s.fileStore.ListAllReferencedKeys()
+	if s.storageBackend != nil && fileStore != nil {
+		referenced, err := fileStore.ListAllReferencedKeys()
 		if err != nil {
 			return nil, fmt.Errorf("janitor: list referenced storage keys: %w", err)
 		}
@@ -555,8 +614,11 @@ func inspectUploadSessionDir(dir string) (latestMod time.Time, totalBytes int64,
 	return latestMod, totalBytes, true
 }
 
-func (s *JanitorService) batchDeleteAndMeasure(ctx context.Context, keys []string) (int64, error) {
-	if len(keys) == 0 {
+// batchDeleteAndMeasure deletes purged objects in batches while skipping redundant
+// storageBackend.Stat (S3 HeadObject) calls whenever knownSize > 0 is already available
+// from the database (P1-11).
+func (s *JanitorService) batchDeleteAndMeasure(ctx context.Context, targets []purgeTarget) (int64, error) {
+	if len(targets) == 0 {
 		return 0, nil
 	}
 
@@ -564,23 +626,35 @@ func (s *JanitorService) batchDeleteAndMeasure(ctx context.Context, keys []strin
 		key  string
 		size int64
 	}
-	toDelete := make([]string, 0, len(keys))
-	measured := make([]measuredKey, 0, len(keys))
+	seen := make(map[string]struct{}, len(targets))
+	toDelete := make([]string, 0, len(targets))
+	measured := make([]measuredKey, 0, len(targets))
 	var totalBytes int64
 
-	for _, key := range keys {
+	for _, t := range targets {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
+		key := strings.TrimSpace(t.key)
 		if key == "" || isReservedSystemKey(key) {
 			continue
 		}
-		size, statErr := s.storageBackend.Stat(ctx, key)
-		if statErr != nil && errors.Is(statErr, storage.ErrNotFound) {
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		if statErr != nil || size < 0 {
-			size = 0
+		seen[key] = struct{}{}
+
+		size := t.knownSize
+		if size <= 0 {
+			stSize, statErr := s.storageBackend.Stat(ctx, key)
+			if statErr != nil && errors.Is(statErr, storage.ErrNotFound) {
+				continue
+			}
+			if statErr != nil || stSize < 0 {
+				size = 0
+			} else {
+				size = stSize
+			}
 		}
 		toDelete = append(toDelete, key)
 		measured = append(measured, measuredKey{key: key, size: size})
@@ -607,10 +681,10 @@ func (s *JanitorService) batchDeleteAndMeasure(ctx context.Context, keys []strin
 	return totalBytes, nil
 }
 
-func collectFilePhysicalKeys(f models.File, versions []models.FileVersion) []string {
+func collectFilePurgeTargets(f models.File, versions []models.FileVersion) []purgeTarget {
 	seen := make(map[string]struct{}, 2+len(versions)*2)
-	keys := make([]string, 0, 2+len(versions)*2)
-	add := func(k string) {
+	targets := make([]purgeTarget, 0, 2+len(versions)*2)
+	add := func(k string, knownSize int64) {
 		k = strings.TrimSpace(k)
 		if k == "" || isReservedSystemKey(k) {
 			return
@@ -619,16 +693,19 @@ func collectFilePhysicalKeys(f models.File, versions []models.FileVersion) []str
 			return
 		}
 		seen[k] = struct{}{}
-		keys = append(keys, k)
+		if knownSize < 0 {
+			knownSize = 0
+		}
+		targets = append(targets, purgeTarget{key: k, knownSize: knownSize})
 	}
 
-	add(f.ObjectKey)
-	add(f.ThumbnailKey)
+	add(f.ObjectKey, f.EncryptedSize)
+	add(f.ThumbnailKey, 0)
 	for _, v := range versions {
-		add(v.ObjectKey)
-		add(v.ThumbnailKey)
+		add(v.ObjectKey, v.EncryptedSize)
+		add(v.ThumbnailKey, 0)
 	}
-	return keys
+	return targets
 }
 
 func isReservedSystemKey(key string) bool {

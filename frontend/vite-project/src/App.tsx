@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
 import Login from './pages/login/login';
 import ProtectedRoute from './components/ProtectedRoute';
+import AppLayout from './components/AppLayout';
 import ErrorBoundary from './components/ErrorBoundary';
 import FullPageLoader from './elements/FullPageLoader/FullPageLoader';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -10,6 +11,7 @@ import { ConfirmProvider } from './contexts/confirmContext';
 import { AuthProvider } from './contexts/AuthContext';
 import { useAuth } from './contexts/useAuth';
 import { authService } from './services/authService';
+import { resolveSafePostLoginPath } from './utils/pathUtils';
 
 const SetupPage = lazy(() => import('./pages/setup/SetupPage'));
 const Dashboard = lazy(() => import('./pages/dashboard/dashboard'));
@@ -27,95 +29,53 @@ function AppRoutes() {
   const navigate = useNavigate();
   const { setUser, refreshUser } = useAuth();
 
-  const handleAuthSuccess = useCallback(async () => {
-    const cached = authService.getCachedUser();
-    if (cached) {
-      setUser(cached);
-    } else {
-      await refreshUser();
-    }
-    navigate('/dashboard', { replace: true });
-  }, [setUser, refreshUser, navigate]);
+  const handleAuthSuccess = useCallback(
+    async (redirectTo?: string) => {
+      const cached = authService.getCachedUser();
+      if (cached) {
+        setUser(cached);
+      } else {
+        await refreshUser();
+      }
+      navigate(resolveSafePostLoginPath(redirectTo), { replace: true });
+    },
+    [setUser, refreshUser, navigate]
+  );
 
   return (
     <Suspense fallback={<FullPageLoader />}>
       <Routes>
         {/* Public routes */}
         <Route path="/setup" element={<SetupPage />} />
-        <Route path="/login" element={<Login onAuthSuccess={() => void handleAuthSuccess()} />} />
-
-        {/* Protected routes */}
         <Route
-          path="/dashboard"
+          path="/login"
+          element={<Login onAuthSuccess={(redirectTo) => void handleAuthSuccess(redirectTo)} />}
+        />
+
+        {/* Authenticated workspace routes sharing persistent AppLayout (ToolBar + SearchBar) */}
+        <Route
           element={
             <ProtectedRoute>
-              <Dashboard />
+              <AppLayout />
             </ProtectedRoute>
           }
-        />
-
-        <Route
-          path="/storage"
-          element={
-            <ProtectedRoute>
-              <Storage />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/favourites"
-          element={
-            <ProtectedRoute>
-              <Favourites />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/images"
-          element={
-            <ProtectedRoute>
-              <Images />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/trash"
-          element={
-            <ProtectedRoute>
-              <Trash />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/shared"
-          element={
-            <ProtectedRoute>
-              <SharedFiles />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/settings"
-          element={
-            <ProtectedRoute>
-              <Settings />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path="/admin"
-          element={
-            <ProtectedRoute requireAdmin>
-              <Admin />
-            </ProtectedRoute>
-          }
-        />
+        >
+          <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/storage" element={<Storage />} />
+          <Route path="/favourites" element={<Favourites />} />
+          <Route path="/images" element={<Images />} />
+          <Route path="/trash" element={<Trash />} />
+          <Route path="/shared" element={<SharedFiles />} />
+          <Route path="/settings" element={<Settings />} />
+          <Route
+            path="/admin"
+            element={
+              <ProtectedRoute requireAdmin>
+                <Admin />
+              </ProtectedRoute>
+            }
+          />
+        </Route>
 
         <Route path="/share/:token" element={<DownloadPage />} />
         <Route path="/drop/:token" element={<DropBoxPage />} />
@@ -136,11 +96,11 @@ function App() {
       <ToastProvider>
         <ConfirmProvider>
           <AuthProvider>
-            <ErrorBoundary>
-              <BrowserRouter>
+            <BrowserRouter>
+              <ErrorBoundary>
                 <AppRoutes />
-              </BrowserRouter>
-            </ErrorBoundary>
+              </ErrorBoundary>
+            </BrowserRouter>
           </AuthProvider>
         </ConfirmProvider>
       </ToastProvider>

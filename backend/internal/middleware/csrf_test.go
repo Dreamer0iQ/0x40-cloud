@@ -145,8 +145,9 @@ func TestCSRFMiddleware(t *testing.T) {
 		}
 	})
 
-	t.Run("same-host HTTPS behind reverse proxy passes", func(t *testing.T) {
+	t.Run("same-host HTTPS behind trusted reverse proxy passes", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodDelete, "http://mycloud.internal/api/test", nil)
+		req.RemoteAddr = "127.0.0.1:43210"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("Origin", "https://mycloud.internal")
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -154,12 +155,38 @@ func TestCSRFMiddleware(t *testing.T) {
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for reverse-proxied same-origin HTTPS request, got %d", rec.Code)
+			t.Fatalf("expected 200 for trusted reverse-proxied same-origin HTTPS request, got %d", rec.Code)
+		}
+	})
+
+	t.Run("untrusted peer spoofing X-Forwarded-Proto blocked 403 (P1-3)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodDelete, "http://mycloud.internal/api/test", nil)
+		req.RemoteAddr = "203.0.113.99:43210" // Untrusted direct client
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("Origin", "https://mycloud.internal")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when untrusted peer spoofs X-Forwarded-Proto: https, got %d", rec.Code)
+		}
+
+		// Rightmost hop from trusted proxy is http -> https Origin must be rejected!
+		reqRightmost := httptest.NewRequest(http.MethodPost, "http://mycloud.internal/api/test", nil)
+		reqRightmost.RemoteAddr = "127.0.0.1:43210"
+		reqRightmost.Header.Set("X-Forwarded-Proto", "https, http")
+		reqRightmost.Header.Set("Origin", "https://mycloud.internal")
+		recRightmost := httptest.NewRecorder()
+		router.ServeHTTP(recRightmost, reqRightmost)
+
+		if recRightmost.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when rightmost X-Forwarded-Proto hop is http, got %d", recRightmost.Code)
 		}
 	})
 
 	t.Run("scheme mismatch against Host blocked 403", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://mycloud.internal/api/test", nil)
+		req.RemoteAddr = "127.0.0.1:43210"
 		req.Header.Set("X-Forwarded-Proto", "https")
 		req.Header.Set("Origin", "http://mycloud.internal")
 		rec := httptest.NewRecorder()
@@ -167,6 +194,47 @@ func TestCSRFMiddleware(t *testing.T) {
 
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 for http Origin against https Host, got %d", rec.Code)
+		}
+	})
+
+	t.Run("Sec-Fetch-Site: same-site blocked unless explicit exact Origin matches (P1-3)", func(t *testing.T) {
+		// same-site without Origin -> 403
+		reqNoOrigin := httptest.NewRequest(http.MethodPost, "http://cloud.example.com/api/test", nil)
+		reqNoOrigin.Header.Set("Sec-Fetch-Site", "same-site")
+		recNoOrigin := httptest.NewRecorder()
+		router.ServeHTTP(recNoOrigin, reqNoOrigin)
+		if recNoOrigin.Code != http.StatusForbidden {
+			t.Fatalf("same-site without Origin: expected 403, got %d", recNoOrigin.Code)
+		}
+
+		// same-site with sibling subdomain Origin not in allowlist -> 403
+		reqSibling := httptest.NewRequest(http.MethodPost, "http://cloud.example.com/api/test", nil)
+		reqSibling.Header.Set("Sec-Fetch-Site", "same-site")
+		reqSibling.Header.Set("Origin", "https://evil-sub.example.com")
+		recSibling := httptest.NewRecorder()
+		router.ServeHTTP(recSibling, reqSibling)
+		if recSibling.Code != http.StatusForbidden {
+			t.Fatalf("same-site with unallowlisted sibling subdomain Origin: expected 403, got %d", recSibling.Code)
+		}
+
+		// same-site with explicit allowlisted Origin -> 200
+		reqAllowed := httptest.NewRequest(http.MethodPost, "http://api.example.com/api/test", nil)
+		reqAllowed.Header.Set("Sec-Fetch-Site", "same-site")
+		reqAllowed.Header.Set("Origin", "https://cloud.example.com")
+		recAllowed := httptest.NewRecorder()
+		router.ServeHTTP(recAllowed, reqAllowed)
+		if recAllowed.Code != http.StatusOK {
+			t.Fatalf("same-site with allowlisted Origin: expected 200, got %d", recAllowed.Code)
+		}
+
+		// same-site with exact same-host Origin -> 200
+		reqSameHost := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+		reqSameHost.Header.Set("Sec-Fetch-Site", "same-site")
+		reqSameHost.Header.Set("Origin", "http://api.local")
+		recSameHost := httptest.NewRecorder()
+		router.ServeHTTP(recSameHost, reqSameHost)
+		if recSameHost.Code != http.StatusOK {
+			t.Fatalf("same-site with exact same-host Origin: expected 200, got %d", recSameHost.Code)
 		}
 	})
 
@@ -185,7 +253,7 @@ func TestCSRFMiddleware(t *testing.T) {
 			t.Fatalf("expected 201 for same-origin drop-box upload, got %d", recSame.Code)
 		}
 
-		// Non-browser client (no Origin or Sec-Fetch-Site)
+		// Non-browser client (no Origin, no Sec-Fetch-Site, no cookies)
 		reqCLI := httptest.NewRequest(http.MethodPost, "http://api.local/api/public/drop/tok123/upload", nil)
 		recCLI := httptest.NewRecorder()
 		router.ServeHTTP(recCLI, reqCLI)
@@ -218,44 +286,87 @@ func TestCSRFMiddleware(t *testing.T) {
 		}
 	})
 
-	t.Run("cookie-authenticated POST without Sec-Fetch-Site or Origin verifies Referer (SEC-65)", func(t *testing.T) {
-		// Missing Referer -> 403
-		reqNoRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
-		reqNoRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
-		recNoRef := httptest.NewRecorder()
-		router.ServeHTTP(recNoRef, reqNoRef)
-		if recNoRef.Code != http.StatusForbidden {
-			t.Fatalf("cookie POST without Origin/Sec-Fetch-Site/Referer: expected 403, got %d", recNoRef.Code)
+	t.Run("all browser cookie-bearing POSTs without Sec-Fetch-Site or Origin verify Referer (SEC-65 / P1-3)", func(t *testing.T) {
+		cookies := []*http.Cookie{
+			{Name: "auth_token", Value: "sess.jwt.token"},
+			{Name: "share_access_abc123", Value: "9999999999.deadbeef"},
+			{Name: "dropbox_access_xyz789", Value: "9999999999.cafebabe"},
+			{Name: "oidc_state", Value: "signed-oidc-state"},
+			{Name: "passkey_login_ceremony", Value: "ceremony-id-123"},
+			{Name: "passkey_reg_ceremony", Value: "reg-ceremony-456"},
 		}
+		for _, ck := range cookies {
+			// Missing Referer -> 403
+			reqNoRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			reqNoRef.AddCookie(ck)
+			recNoRef := httptest.NewRecorder()
+			router.ServeHTTP(recNoRef, reqNoRef)
+			if recNoRef.Code != http.StatusForbidden {
+				t.Fatalf("cookie %s without Origin/Sec-Fetch-Site/Referer: expected 403, got %d", ck.Name, recNoRef.Code)
+			}
 
-		// Cross-site Referer -> 403
-		reqEvilRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
-		reqEvilRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
-		reqEvilRef.Header.Set("Referer", "https://evil.example/csrf.html")
-		recEvilRef := httptest.NewRecorder()
-		router.ServeHTTP(recEvilRef, reqEvilRef)
-		if recEvilRef.Code != http.StatusForbidden {
-			t.Fatalf("cookie POST with cross-site Referer: expected 403, got %d", recEvilRef.Code)
+			// Cross-site Referer -> 403
+			reqEvilRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			reqEvilRef.AddCookie(ck)
+			reqEvilRef.Header.Set("Referer", "https://evil.example/csrf.html")
+			recEvilRef := httptest.NewRecorder()
+			router.ServeHTTP(recEvilRef, reqEvilRef)
+			if recEvilRef.Code != http.StatusForbidden {
+				t.Fatalf("cookie %s with cross-site Referer: expected 403, got %d", ck.Name, recEvilRef.Code)
+			}
+
+			// Allowed origin Referer -> 200
+			reqGoodRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			reqGoodRef.AddCookie(ck)
+			reqGoodRef.Header.Set("Referer", "https://cloud.example.com/settings?tab=security")
+			recGoodRef := httptest.NewRecorder()
+			router.ServeHTTP(recGoodRef, reqGoodRef)
+			if recGoodRef.Code != http.StatusOK {
+				t.Fatalf("cookie %s with allowed Referer: expected 200, got %d", ck.Name, recGoodRef.Code)
+			}
+
+			// Same-host Referer -> 200
+			reqSameRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			reqSameRef.AddCookie(ck)
+			reqSameRef.Header.Set("Referer", "http://api.local/files")
+			recSameRef := httptest.NewRecorder()
+			router.ServeHTTP(recSameRef, reqSameRef)
+			if recSameRef.Code != http.StatusOK {
+				t.Fatalf("cookie %s with same-host Referer: expected 200, got %d", ck.Name, recSameRef.Code)
+			}
 		}
+	})
 
-		// Allowed origin Referer -> 200
-		reqGoodRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
-		reqGoodRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
-		reqGoodRef.Header.Set("Referer", "https://cloud.example.com/settings?tab=security")
-		recGoodRef := httptest.NewRecorder()
-		router.ServeHTTP(recGoodRef, reqGoodRef)
-		if recGoodRef.Code != http.StatusOK {
-			t.Fatalf("cookie POST with allowed Referer: expected 200, got %d", recGoodRef.Code)
-		}
+	t.Run("login and forward-login endpoints require Referer when Origin and Sec-Fetch-Site are absent (P1-3)", func(t *testing.T) {
+		router.POST("/api/auth/login", func(c *gin.Context) { c.Status(http.StatusOK) })
+		router.POST("/api/auth/forward-login", func(c *gin.Context) { c.Status(http.StatusOK) })
 
-		// Same-host Referer -> 200
-		reqSameRef := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
-		reqSameRef.AddCookie(&http.Cookie{Name: "auth_token", Value: "sess.jwt.token"})
-		reqSameRef.Header.Set("Referer", "http://api.local/files")
-		recSameRef := httptest.NewRecorder()
-		router.ServeHTTP(recSameRef, reqSameRef)
-		if recSameRef.Code != http.StatusOK {
-			t.Fatalf("cookie POST with same-host Referer: expected 200, got %d", recSameRef.Code)
+		for _, endpoint := range []string{"/api/auth/login", "/api/auth/forward-login"} {
+			// No cookies, no Origin, no Sec-Fetch-Site, no Referer -> 403
+			reqMissing := httptest.NewRequest(http.MethodPost, "http://api.local"+endpoint, nil)
+			recMissing := httptest.NewRecorder()
+			router.ServeHTTP(recMissing, reqMissing)
+			if recMissing.Code != http.StatusForbidden {
+				t.Fatalf("%s without Origin/Sec-Fetch-Site/Referer: expected 403, got %d", endpoint, recMissing.Code)
+			}
+
+			// Cross-site Referer -> 403
+			reqCrossRef := httptest.NewRequest(http.MethodPost, "http://api.local"+endpoint, nil)
+			reqCrossRef.Header.Set("Referer", "https://attacker.example/login-csrf")
+			recCrossRef := httptest.NewRecorder()
+			router.ServeHTTP(recCrossRef, reqCrossRef)
+			if recCrossRef.Code != http.StatusForbidden {
+				t.Fatalf("%s with cross-site Referer: expected 403, got %d", endpoint, recCrossRef.Code)
+			}
+
+			// Same-origin Referer -> 200
+			reqSameRef := httptest.NewRequest(http.MethodPost, "http://api.local"+endpoint, nil)
+			reqSameRef.Header.Set("Referer", "http://api.local/login")
+			recSameRef := httptest.NewRecorder()
+			router.ServeHTTP(recSameRef, reqSameRef)
+			if recSameRef.Code != http.StatusOK {
+				t.Fatalf("%s with same-origin Referer: expected 200, got %d", endpoint, recSameRef.Code)
+			}
 		}
 	})
 }

@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/spa"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/webdav"
 	"github.com/gin-gonic/gin"
 )
@@ -74,6 +77,7 @@ func main() {
 	if err := r.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
 		log.Fatalf("Failed to configure trusted proxies: %v", err)
 	}
+	utils.SetTrustedProxyCIDRs(cfg.Server.TrustedProxies)
 
 	r.Use(middleware.SecurityHeadersMiddleware())
 	r.Use(middleware.CORSMiddleware(cfg))
@@ -114,9 +118,11 @@ func main() {
 	// Services
 	auditService := services.NewAuditService(auditRepo)
 	auditService.SetChainKey(cfg.Storage.EncryptionKeyBytes)
+	auditService.SetErrorHook(metrics.IncAuditWriteError)
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
 	authService.SetAuditRecorder(auditService)
+	authService.SetAPITokenRevoker(tokenRepo)
 
 	tokenService, err := services.NewTokenService(tokenRepo, userRepo, cfg.Storage.EncryptionKeyBytes)
 	if err != nil {
@@ -193,6 +199,9 @@ func main() {
 	shareService.SetBrandingProvider(settingsService)
 	shareService.SetNotifier(notificationService)
 	shareService.SetAuditRecorder(auditService)
+	if redisClient != nil {
+		shareService.SetRedisClient(redisClient)
+	}
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	dropBoxService.SetNotifier(notificationService)
 	dropBoxService.SetAuditRecorder(auditService)
@@ -235,12 +244,14 @@ func main() {
 		redisClient,
 		cfg.JWT.Secret,
 		services.OIDCConfig{
-			DisplayName:  cfg.OIDC.DisplayName,
-			IssuerURL:    cfg.OIDC.IssuerURL,
-			ClientID:     cfg.OIDC.ClientID,
-			ClientSecret: cfg.OIDC.ClientSecret,
-			RedirectURL:  cfg.OIDC.RedirectURL,
-			AutoRegister: cfg.OIDC.AutoRegister,
+			DisplayName:       cfg.OIDC.DisplayName,
+			IssuerURL:         cfg.OIDC.IssuerURL,
+			ClientID:          cfg.OIDC.ClientID,
+			ClientSecret:      cfg.OIDC.ClientSecret,
+			RedirectURL:       cfg.OIDC.RedirectURL,
+			AutoRegister:      cfg.OIDC.AutoRegister,
+			AutoLinkByEmail:   cfg.OIDC.AutoLinkByEmail,
+			AllowInsecureHTTP: cfg.Server.Env == "development",
 		},
 		services.ForwardAuthConfig{
 			Header:       cfg.ForwardAuth.Header,
@@ -323,7 +334,7 @@ func main() {
 		p := c.Request.URL.Path
 		isDedicatedUpload := p == "/api/files/upload" ||
 			p == "/api/shares/zk" ||
-			strings.HasPrefix(p, "/api/files/uploads/") ||
+			(strings.HasPrefix(p, "/api/files/uploads/") && strings.Contains(p, "/chunks/")) ||
 			(strings.HasPrefix(p, "/api/public/drop/") && strings.HasSuffix(p, "/upload")) ||
 			(strings.HasPrefix(p, "/api/files/") && strings.HasSuffix(p, "/content"))
 		if !isDedicatedUpload && c.Request.Body != nil {
@@ -520,8 +531,12 @@ func main() {
 		spa.RegisterOGCrawlerFallback(r, publicShareLimiter)
 	}
 
+	var bgWG sync.WaitGroup
+
 	// Periodic cleanup of expired sessions and expired API tokens
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -544,7 +559,9 @@ func main() {
 	}()
 
 	// Periodic storage janitor (trash auto-purge + orphan GC + stale upload sweep) & PQ recovery manifest sync
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -595,6 +612,24 @@ func main() {
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Forced server shutdown: %v", err)
+	}
+	if err := fileService.WaitBackgroundTasks(shutdownCtx); err != nil {
+		log.Printf("Warning: background file tasks did not finish before shutdown timeout: %v", err)
+	}
+	bgDone := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-shutdownCtx.Done():
+		log.Printf("Warning: background maintenance workers did not stop before shutdown timeout")
+	}
+	if closer, ok := storageBackend.(io.Closer); ok {
+		if closeErr := closer.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close storage backend cleanly: %v", closeErr)
+		}
 	}
 	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
 		if closeErr := sqlDB.Close(); closeErr != nil {

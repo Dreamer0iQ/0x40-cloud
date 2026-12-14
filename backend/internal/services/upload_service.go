@@ -74,6 +74,13 @@ type ChunkUploadResponse struct {
 	TotalChunks   int `json:"total_chunks"`
 }
 
+var uploadLockReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
 type memUploadSession struct {
 	userID    uint
 	size      int64
@@ -82,16 +89,21 @@ type memUploadSession struct {
 	expiresAt time.Time
 }
 
+type memUploadLock struct {
+	token     string
+	expiresAt time.Time
+}
+
 type memUploadStore struct {
 	mu       sync.Mutex
 	sessions map[string]*memUploadSession
-	locks    map[string]time.Time
+	locks    map[string]memUploadLock
 }
 
 func newMemUploadStore() *memUploadStore {
 	return &memUploadStore{
 		sessions: make(map[string]*memUploadSession),
-		locks:    make(map[string]time.Time),
+		locks:    make(map[string]memUploadLock),
 	}
 }
 
@@ -101,8 +113,8 @@ func (m *memUploadStore) gcLocked(now time.Time) {
 			delete(m.sessions, id)
 		}
 	}
-	for id, exp := range m.locks {
-		if !now.Before(exp) {
+	for id, lk := range m.locks {
+		if !now.Before(lk.expiresAt) {
 			delete(m.locks, id)
 		}
 	}
@@ -191,24 +203,31 @@ func (m *memUploadStore) getChunks(uploadID string) []int {
 }
 
 func (m *memUploadStore) acquireLock(uploadID string, ttl time.Duration) bool {
+	return m.acquireLockWithToken(uploadID, "default", ttl)
+}
+
+func (m *memUploadStore) acquireLockWithToken(uploadID, token string, ttl time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
-	if exp, ok := m.locks[uploadID]; ok && now.Before(exp) {
+	if lk, ok := m.locks[uploadID]; ok && now.Before(lk.expiresAt) {
 		return false
 	}
-	m.locks[uploadID] = now.Add(ttl)
+	m.locks[uploadID] = memUploadLock{
+		token:     token,
+		expiresAt: now.Add(ttl),
+	}
 	return true
 }
 
 func (m *memUploadStore) isLocked(uploadID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	exp, ok := m.locks[uploadID]
+	lk, ok := m.locks[uploadID]
 	if !ok {
 		return false
 	}
-	if !time.Now().Before(exp) {
+	if !time.Now().Before(lk.expiresAt) {
 		delete(m.locks, uploadID)
 		return false
 	}
@@ -221,11 +240,21 @@ func (m *memUploadStore) releaseLock(uploadID string) {
 	delete(m.locks, uploadID)
 }
 
-func (m *memUploadStore) deleteAll(uploadID string) {
+func (m *memUploadStore) releaseLockWithToken(uploadID, token string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.locks[uploadID]
+	if !ok || lk.token != token {
+		return false
+	}
+	delete(m.locks, uploadID)
+	return true
+}
+
+func (m *memUploadStore) deleteSession(uploadID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.sessions, uploadID)
-	delete(m.locks, uploadID)
 }
 
 type UploadService struct {
@@ -421,19 +450,23 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
-	unlockUser := s.lockUserInit(userID)
-	defer unlockUser()
-
-	activeSessions, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.fileService.CheckUploadQuotaWithPending(userID, req.Size, pendingBytes); err != nil {
-		return nil, err
-	}
-
+	// P1-12: Reserve quota atomically under lockUserInit, then RELEASE lockUserInit before
+	// performing potentially multi-GB server-side SHA-256 CoW deduplication so other
+	// concurrent InitUpload requests for the same user are never blocked.
 	if req.SHA256 != "" && req.Size > 0 {
-		dedupFile, matched, dedupErr := s.fileService.DeduplicateUploadBySHA256(
+		unlockInit := s.lockUserInit(userID)
+		_, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
+		if err != nil {
+			unlockInit()
+			return nil, err
+		}
+		releaseQuota, err := s.fileService.ReserveUploadQuotaWithPending(userID, req.Size, pendingBytes)
+		unlockInit()
+		if err != nil {
+			return nil, err
+		}
+
+		dedupFile, matched, dedupErr := s.fileService.DeduplicateUploadBySHA256WithOptions(
 			ctx,
 			userID,
 			req.SHA256,
@@ -442,7 +475,12 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 			req.MimeType,
 			cleanPath,
 			req.FolderName,
+			StoreOptions{
+				CreateVersionOnOverwrite: true,
+				SkipQuotaReservation:     true,
+			},
 		)
+		releaseQuota()
 		if dedupErr != nil {
 			return nil, dedupErr
 		}
@@ -453,6 +491,17 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 				File:           dedupFile,
 			}, nil
 		}
+	}
+
+	unlockUser := s.lockUserInit(userID)
+	defer unlockUser()
+
+	activeSessions, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.fileService.CheckUploadQuotaWithPending(userID, req.Size, pendingBytes); err != nil {
+		return nil, err
 	}
 
 	if activeSessions >= MaxConcurrentUploadSessionsPerUser {
@@ -671,9 +720,10 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		return nil, err
 	}
 
+	lockToken := uuid.NewString()
 	if s.redis != nil {
 		lockKey := uploadLockKey(uploadID)
-		locked, err := s.redis.SetNX(ctx, lockKey, "1", 10*time.Minute).Result()
+		locked, err := s.redis.SetNX(ctx, lockKey, lockToken, 10*time.Minute).Result()
 		if err != nil {
 			return nil, fmt.Errorf("failed to acquire upload lock: %w", err)
 		}
@@ -681,13 +731,13 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 			return nil, ErrUploadInProgress
 		}
 		defer func() {
-			_ = s.redis.Del(context.Background(), lockKey).Err()
+			_, _ = uploadLockReleaseScript.Run(context.Background(), s.redis, []string{lockKey}, lockToken).Result()
 		}()
 	} else {
-		if !s.memStore.acquireLock(uploadID, 10*time.Minute) {
+		if !s.memStore.acquireLockWithToken(uploadID, lockToken, 10*time.Minute) {
 			return nil, ErrUploadInProgress
 		}
-		defer s.memStore.releaseLock(uploadID)
+		defer s.memStore.releaseLockWithToken(uploadID, lockToken)
 	}
 
 	dir := s.sessionDir(uploadID)
@@ -755,7 +805,9 @@ func (s *UploadService) cleanupSession(ctx context.Context, userID uint, uploadI
 	}
 	if s.redis != nil {
 		pipe := s.redis.Pipeline()
-		pipe.Del(ctx, uploadSessionKey(uploadID), uploadChunksKey(uploadID), uploadLockKey(uploadID))
+		// P1-12: Never blindly delete uploadLockKey here; CompleteUpload's defer releases
+		// the lock atomically only if its fencing token still matches.
+		pipe.Del(ctx, uploadSessionKey(uploadID), uploadChunksKey(uploadID))
 		if userID > 0 {
 			pipe.HDel(ctx, uploadUserSessionsKey(userID), uploadID)
 		}
@@ -763,7 +815,7 @@ func (s *UploadService) cleanupSession(ctx context.Context, userID uint, uploadI
 			log.Printf("Warning: failed to clean up redis keys for upload %s: %v", uploadID, err)
 		}
 	} else if s.memStore != nil {
-		s.memStore.deleteAll(uploadID)
+		s.memStore.deleteSession(uploadID)
 	}
 }
 

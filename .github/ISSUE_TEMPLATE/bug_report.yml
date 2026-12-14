@@ -45,8 +45,22 @@ body:
     id: version
     attributes:
       label: Version / Image Tag / Commit SHA
-      description: Release tag (e.g., `v2.0.0`), Docker image tag (`:latest`, `:edge`, `:sha-...`), or commit hash.
-      placeholder: v2.0.0
+      description: Release tag (e.g., `v2.7.0`), Docker image tag (`:v2.7.0`, `:edge`, `:sha-...`), or commit hash.
+      placeholder: v2.7.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment_mode
+    attributes:
+      label: Deployment Mode
+      description: How are you running 0x40 Cloud?
+      options:
+        - Single-Container All-in-One (docker-compose.aio.yml / SQLite WAL)
+        - Multi-Container Production Stack (docker-compose.yml / PostgreSQL + Redis + Caddy)
+        - Local Development Stack (docker-compose.dev.yml)
+        - Standalone Binary / Custom Build
+        - CLI (0x40) / Management TUI (0x40-cloud)
     validations:
       required: true
 
@@ -71,12 +85,12 @@ body:
     id: environment
     attributes:
       label: Deployment Environment
-      description: OS, CPU architecture (`amd64` / `arm64`), Docker & Compose versions, Caddy HTTPS vs HTTP, and browser (if UI-related).
+      description: OS, CPU architecture (`amd64` / `arm64`), Docker & Compose versions, reverse proxy (bundled Caddy vs. external Caddy/Nginx/Traefik), and browser (if UI-related).
       placeholder: |
         - OS & Arch: Ubuntu 24.04 (linux/amd64)
         - Docker / Compose: Docker 27.x / Compose v2.x
-        - Mode: Caddy Auto-HTTPS (DOMAIN=cloud.example.com)
-        - Browser: Firefox 135 / Chrome 133
+        - Proxy: Bundled Caddy Auto-HTTPS / External Nginx
+        - Browser: Firefox / Chrome
     validations:
       required: true
 
@@ -84,7 +98,7 @@ body:
     id: logs
     attributes:
       label: Relevant Logs
-      description: Paste relevant output from `docker compose logs backend caddy` or browser console. **Redact all secrets (`ENCRYPTION_KEY`, `JWT_SECRET`, `DB_PASSWORD`, `REDIS_PASSWORD`, S3 keys)!**
+      description: Paste relevant output from `docker compose logs backend caddy` (or `docker compose -f docker-compose.aio.yml logs 0x40-cloud`) or browser console. **Redact all secrets (`ENCRYPTION_KEY`, `JWT_SECRET`, `DB_PASSWORD`, `REDIS_PASSWORD`, S3 keys, PATs)!**
       render: shell
     validations:
       required: false

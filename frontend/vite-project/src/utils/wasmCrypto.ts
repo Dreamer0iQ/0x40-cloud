@@ -76,9 +76,11 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.6.3';
+export const WASM_ASSET_VERSION = '2.7.0';
 export const WASM_EXEC_SRI: string =
   typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
+export const WASM_BINARY_SRI: string =
+  typeof __WASM_BINARY_SRI__ === 'string' ? __WASM_BINARY_SRI__ : '';
 
 const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
 const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
@@ -96,6 +98,56 @@ const pendingRpc = new Map<number, PendingRpc>();
 function isSriMismatchError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   return (err as CodedError).code === 'SRI_MISMATCH';
+}
+
+function makeSriError(message: string): CodedError {
+  const err: CodedError = new Error(message);
+  err.code = 'SRI_MISMATCH';
+  return err;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function verifyWasmBinarySri(
+  url: string,
+  buffer: ArrayBuffer,
+  expectedSri: string
+): Promise<void> {
+  if (!expectedSri) return;
+  if (!expectedSri.startsWith('sha384-')) {
+    throw makeSriError(`Unsupported SRI digest algorithm for ${url}`);
+  }
+  const subtle = typeof crypto !== 'undefined' ? crypto.subtle : undefined;
+  if (!subtle || typeof subtle.digest !== 'function') {
+    if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+      throw makeSriError(
+        `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
+      );
+    }
+    return;
+  }
+  const digest = await subtle.digest('SHA-384', buffer);
+  const actualSri = `sha384-${bytesToBase64(new Uint8Array(digest))}`;
+  if (!constantTimeEqual(actualSri, expectedSri)) {
+    throw makeSriError(`SRI integrity mismatch for ${url}`);
+  }
 }
 
 function zeroizeBytes(view: Uint8Array): void {
@@ -156,7 +208,17 @@ function sendWorkerRpc<T>(
     const id = nextRpcId++;
     const timer = setTimeout(() => {
       pendingRpc.delete(id);
-      reject(new Error(`WASM worker timed out during ${cmd}`));
+      const timeoutErr = new Error(`WASM worker timed out during ${cmd}`);
+      const isActiveWorker = workerInstance === worker;
+      teardownWorker(timeoutErr);
+      if (!isActiveWorker) {
+        try {
+          worker.terminate();
+        } catch {
+          // ignore terminate errors
+        }
+      }
+      reject(timeoutErr);
     }, timeoutMs);
 
     pendingRpc.set(id, {
@@ -233,7 +295,7 @@ function ensureWorker(): Promise<Worker> {
     await sendWorkerRpc(
       worker,
       'init',
-      { version: WASM_ASSET_VERSION, sri: WASM_EXEC_SRI },
+      { version: WASM_ASSET_VERSION, sri: WASM_EXEC_SRI, wasmSri: WASM_BINARY_SRI },
       [],
       WORKER_INIT_TIMEOUT_MS
     );
@@ -351,18 +413,11 @@ export function loadOx40Crypto(): Promise<RawOx40Crypto> {
       throw new Error(`Failed to fetch ${WASM_BINARY_URL} (HTTP ${resp.status})`);
     }
 
-    let instance: WebAssembly.Instance;
-    if (
-      typeof WebAssembly.instantiateStreaming === 'function' &&
-      resp.headers.get('Content-Type')?.includes('application/wasm')
-    ) {
-      const instantiated = await WebAssembly.instantiateStreaming(resp, go.importObject);
-      instance = instantiated.instance;
-    } else {
-      const bytes = await resp.arrayBuffer();
-      const instantiated = await WebAssembly.instantiate(bytes, go.importObject);
-      instance = instantiated.instance;
-    }
+    // Fetch once, verify SHA-384 over exact bytes, and instantiate that verified buffer (zero TOCTOU).
+    const bytes = await resp.arrayBuffer();
+    await verifyWasmBinarySri(WASM_BINARY_URL, bytes, WASM_BINARY_SRI);
+    const instantiated = await WebAssembly.instantiate(bytes, go.importObject);
+    const instance = instantiated.instance;
 
     // Start the Go runtime (select {} keeps exports alive).
     void go.run(instance);

@@ -556,6 +556,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 <section className={styles.actionBar} aria-label="File actions">
                     <div className={styles.actionGroup}>
                         <button
+                            type="button"
                             className={styles.primaryAction}
                             onClick={handleUploadFilesClick}
                             disabled={isUploading}
@@ -569,6 +570,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                         </button>
 
                         <button
+                            type="button"
                             className={styles.secondaryAction}
                             onClick={handleUploadFolderClick}
                             disabled={isUploading}
@@ -583,6 +585,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
 
                         {canCreateFolder && (
                             <button
+                                type="button"
                                 className={styles.secondaryAction}
                                 disabled={isUploading}
                                 onClick={handleCreateFolderClick}

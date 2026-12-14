@@ -403,8 +403,7 @@ func (a *App) runBisyncPass(
 		return nil, fmt.Errorf("failed to load %s: %w", IgnoreFilename, err)
 	}
 
-	statCachePath := filepath.Join(localAbs, StatCacheFilename)
-	statCache, err := LoadStatCache(statCachePath)
+	statCache, err := LoadStatCacheFromRoot(localRoot, StatCacheFilename)
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +451,7 @@ func (a *App) runBisyncPass(
 		}
 	}
 
-	allRemote, err := client.GetAllFiles()
+	allRemote, err := client.GetAllFilesContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list remote files: %w", err)
 	}
@@ -483,7 +482,7 @@ func (a *App) runBisyncPass(
 	}
 	sort.Strings(allPaths)
 
-	ensureRemoteDir := makeRemoteDirEnsurer(client, existingDirs)
+	ensureRemoteDir := makeRemoteDirEnsurerContext(ctx, client, existingDirs)
 
 	prefixTag := ""
 	if dryRun {
@@ -545,7 +544,7 @@ func (a *App) runBisyncPass(
 			progressFn = pb.Update
 		}
 
-		res, upErr := client.UploadFileWithOptions(f, baseName, targetVirtualDir, lf.size, UploadOptions{
+		res, upErr := client.UploadFileWithOptionsContext(ctx, f, baseName, targetVirtualDir, lf.size, UploadOptions{
 			LocalPath:       lf.absPath,
 			ModTimeUnixNano: lf.modTimeUnixNano,
 			SHA256:          lf.sha256,
@@ -560,7 +559,7 @@ func (a *App) runBisyncPass(
 
 		for _, old := range existingRemotes {
 			if old.ID != "" && old.ID != res.File.ID {
-				if delErr := client.DeleteFile(old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
+				if delErr := client.DeleteFileContext(ctx, old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
 					fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
 				}
 			}
@@ -652,7 +651,11 @@ func (a *App) runBisyncPass(
 			return "", false, fmt.Errorf("failed to stat %s before download: %w", relPath, err)
 		}
 
-		written, actualSHA, err := downloadFileAtomicInRoot(client, rf.ID, localRoot, relOS, hasExistingMode, existingMode, verifyDestUnchanged)
+		expectedSHA := ""
+		if !rf.IsE2EE {
+			expectedSHA = strings.TrimSpace(rf.SHA256)
+		}
+		written, actualSHA, err := downloadFileAtomicInRootContext(ctx, client, rf.ID, expectedSHA, localRoot, relOS, hasExistingMode, existingMode, verifyDestUnchanged)
 		if err != nil {
 			if errors.Is(err, errLocalModifiedConcurrently) {
 				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", sanitizeTerminalString(relPath))
@@ -705,7 +708,7 @@ func (a *App) runBisyncPass(
 				}
 				continue
 			}
-			if err := client.DeleteFile(rf.ID); err != nil && !isAPIStatus(err, http.StatusNotFound) {
+			if err := client.DeleteFileContext(ctx, rf.ID); err != nil && !isAPIStatus(err, http.StatusNotFound) {
 				return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, rf.ID, err)
 			}
 			summary.DeletedRemote++
@@ -984,12 +987,12 @@ func makeConflictRelPathInRoot(root *os.Root, relPath string, now time.Time) (st
 	}
 	ts := now.UTC().Format("20060102-150405")
 	for attempt := 0; attempt < maxConflictAttempts; attempt++ {
-		var candidate string
-		if attempt == 0 {
-			candidate = dir + stem + ".conflict-" + ts + ext
-		} else {
-			candidate = fmt.Sprintf("%s%s.conflict-%s-%d%s", dir, stem, ts, attempt+1, ext)
+		conflictSuffix := ".conflict-" + ts
+		if attempt > 0 {
+			conflictSuffix = fmt.Sprintf(".conflict-%s-%d", ts, attempt+1)
 		}
+		candidateBase := clampFilenameWithSuffix(stem, conflictSuffix, ext, maxFilenameBytes)
+		candidate := dir + candidateBase
 		candOS, err := safeLocalRelPath(candidate)
 		if err != nil {
 			return "", err
@@ -1077,6 +1080,25 @@ func downloadFileAtomicInRoot(
 	existingMode os.FileMode,
 	beforeRename func() error,
 ) (int64, string, error) {
+	return downloadFileAtomicInRootContext(context.Background(), client, fileID, "", root, relOS, hasExistingMode, existingMode, beforeRename)
+}
+
+// downloadFileAtomicInRootContext downloads fileID strictly inside root to relOS atomically
+// with context cancellation and optional SHA-256 verification before renaming into place.
+func downloadFileAtomicInRootContext(
+	ctx context.Context,
+	client *Client,
+	fileID string,
+	expectedSHA256 string,
+	root *os.Root,
+	relOS string,
+	hasExistingMode bool,
+	existingMode os.FileMode,
+	beforeRename func() error,
+) (int64, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parentRel := filepath.Dir(relOS)
 	if parentRel != "" && parentRel != "." {
 		if err := root.MkdirAll(parentRel, 0o777); err != nil {
@@ -1108,9 +1130,14 @@ func downloadFileAtomicInRoot(
 
 	hasher := sha256.New()
 	cw := &countingWriter{w: io.MultiWriter(tmp, hasher)}
-	if err := client.DownloadFile(fileID, cw); err != nil {
+	if err := client.DownloadFileContext(ctx, fileID, cw); err != nil {
 		cleanup()
 		return 0, "", err
+	}
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if exp := strings.TrimSpace(expectedSHA256); exp != "" && !strings.EqualFold(actualSHA, exp) {
+		cleanup()
+		return 0, "", fmt.Errorf("SHA-256 integrity mismatch (expected %s, got %s)", exp, actualSHA)
 	}
 	if hasExistingMode {
 		if err := tmp.Chmod(existingMode); err != nil {
@@ -1139,5 +1166,5 @@ func downloadFileAtomicInRoot(
 		return 0, "", fmt.Errorf("finalize downloaded file %s: %w", relOS, err)
 	}
 	tmpRel = ""
-	return cw.n, hex.EncodeToString(hasher.Sum(nil)), nil
+	return cw.n, actualSHA, nil
 }

@@ -9,22 +9,29 @@ SQLITE_DIR="$(dirname "$SQLITE_PATH")"
 SECRETS_FILE="${DATA_DIR}/.0x40-secrets.env"
 
 normalize_id() {
-	val="$1"
+	name="$1"
+	val="$2"
 	case "$val" in
-		''|0*|*[!0-9]*|??????*)
+		''|0*|*[!0-9]*|???????????*)
+			echo "Warning: invalid ${name}='${val}' (must be integer 1..2147483647 without leading zeros); falling back to 1000" >&2
 			printf '1000'
 			return 0
 			;;
 	esac
-	if [ "$val" -lt 1 ] || [ "$val" -gt 65534 ]; then
-		printf '1000'
-		return 0
+	if [ "${#val}" -eq 10 ]; then
+		hi="${val%?????}"
+		lo="1${val#?????}"
+		if [ "$hi" -gt 21474 ] || { [ "$hi" -eq 21474 ] && [ "$lo" -gt 183647 ]; }; then
+			echo "Warning: invalid ${name}='${val}' (exceeds 2147483647); falling back to 1000" >&2
+			printf '1000'
+			return 0
+		fi
 	fi
 	printf '%s' "$val"
 }
 
-PUID="$(normalize_id "${PUID:-1000}")"
-PGID="$(normalize_id "${PGID:-1000}")"
+PUID="$(normalize_id "PUID" "${PUID:-1000}")"
+PGID="$(normalize_id "PGID" "${PGID:-1000}")"
 
 safe_mkdir() {
 	dir="$1"
@@ -101,6 +108,7 @@ if [ "$(id -u)" = "0" ]; then
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
 
+	export PUID PGID
 	_0X40_DROPPED=1 exec su-exec "${PUID}:${PGID}" "$0" "$@"
 fi
 
@@ -121,6 +129,33 @@ if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ]; then
 	safe_mkdir "$SQLITE_DIR"
 fi
 
+if [ -L "$SECRETS_FILE" ]; then
+	echo "ERROR: refusing to read or overwrite symlink secrets file: ${SECRETS_FILE}" >&2
+	exit 1
+fi
+
+# Enforce 0600 on existing secrets file as the file's owner (PUID:PGID) so missing
+# CAP_FOWNER in Phase 1 can never leave a restored .0x40-secrets.env world-readable.
+safe_chmod_file 600 "$SECRETS_FILE"
+
+is_valid_encryption_key() {
+	k="$1"
+	case "$k" in
+		'0000000000000000000000000000000000000000000000000000000000000000'|\
+		'12345678901234567890123456789012'|\
+		'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6')
+			return 1
+			;;
+	esac
+	if printf '%s' "$k" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+		return 0
+	fi
+	if printf '%s' "$k" | grep -Eq '^[A-Za-z0-9+/]{43}=?$'; then
+		return 0
+	fi
+	return 1
+}
+
 # Strict non-executing KEY=VALUE reader (never uses shell `.` / `source` / `eval`).
 read_secret_kv() {
 	file="$1"
@@ -139,10 +174,17 @@ read_secret_kv() {
 			val="${val%\"}"
 			;;
 	esac
-	# Strict allowlist matching hex/base64/URL-safe secret characters only.
-	if ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9+/=_-]{32,512}$'; then
-		echo "Warning: ignoring malformed ${key} entry in ${file}" >&2
-		return 0
+	if [ "$key" = "ENCRYPTION_KEY" ]; then
+		if ! is_valid_encryption_key "$val"; then
+			echo "Warning: ignoring malformed ${key} entry in ${file}" >&2
+			return 0
+		fi
+	else
+		# Strict allowlist matching hex/base64/URL-safe secret characters only.
+		if ! printf '%s' "$val" | grep -Eq '^[A-Za-z0-9+/=_-]{32,512}$'; then
+			echo "Warning: ignoring malformed ${key} entry in ${file}" >&2
+			return 0
+		fi
 	fi
 	printf '%s' "$val"
 }
@@ -188,6 +230,18 @@ elif [ -n "$FILE_ENCRYPTION_KEY" ]; then
 	ENCRYPTION_KEY="$FILE_ENCRYPTION_KEY"
 	PERSIST_ENCRYPTION_KEY="$FILE_ENCRYPTION_KEY"
 else
+	# Fail closed if a secrets file or SQLite database already exists without a valid ENCRYPTION_KEY.
+	# Silently generating a new master key would make existing encrypted data permanently unrecoverable.
+	if [ -e "$SECRETS_FILE" ] || [ -e "$SQLITE_PATH" ]; then
+		if [ -e "$SECRETS_FILE" ]; then
+			echo "ERROR: ${SECRETS_FILE} already exists but ENCRYPTION_KEY is missing or malformed, and no external ENCRYPTION_KEY env var was supplied." >&2
+		else
+			echo "ERROR: existing database ${SQLITE_PATH} found without a valid ENCRYPTION_KEY in ${SECRETS_FILE} or environment." >&2
+		fi
+		echo "ERROR: refusing to generate a new ENCRYPTION_KEY to prevent permanent data lockout." >&2
+		echo "ERROR: restore ${SECRETS_FILE} from backup or explicitly provide ENCRYPTION_KEY via environment variable." >&2
+		exit 1
+	fi
 	ENCRYPTION_KEY="$(rand_hex 32)"
 	PERSIST_ENCRYPTION_KEY="$ENCRYPTION_KEY"
 	generated_enc=1
@@ -219,6 +273,7 @@ export JWT_SECRET ENCRYPTION_KEY
 safe_chmod_dir 700 "$DATA_DIR"
 safe_chmod_dir 700 "$STORAGE_DIR"
 safe_chmod_dir 700 "$UPLOAD_DIR"
+safe_chmod_file 600 "$SECRETS_FILE"
 safe_chmod_file 600 "$SQLITE_PATH"
 safe_chmod_file 600 "${SQLITE_PATH}-wal"
 safe_chmod_file 600 "${SQLITE_PATH}-shm"

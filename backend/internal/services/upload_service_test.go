@@ -3,7 +3,13 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -143,5 +149,175 @@ func TestUploadService_InMemoryFallbackChunkedUpload(t *testing.T) {
 	}
 	if _, err := uploadSvc.GetUploadStatus(ctx, user.ID, init2.UploadID); err != ErrUploadNotFound {
 		t.Fatalf("expected ErrUploadNotFound after cancel, got %v", err)
+	}
+}
+
+func TestUploadService_CompleteLockFencingTokenPreventsStaleRelease(t *testing.T) {
+	store := newMemUploadStore()
+	uploadID := "11111111-2222-3333-4444-555555555555"
+
+	// Worker A acquires lock with short TTL.
+	if !store.acquireLockWithToken(uploadID, "token-A", 20*time.Millisecond) {
+		t.Fatalf("worker A failed to acquire initial lock")
+	}
+	// Contention while valid fails.
+	if store.acquireLockWithToken(uploadID, "token-B", time.Minute) {
+		t.Fatalf("worker B must not steal active lock")
+	}
+
+	// Wait for Worker A's lock to expire, then Worker B acquires with token-B.
+	time.Sleep(35 * time.Millisecond)
+	if !store.acquireLockWithToken(uploadID, "token-B", time.Minute) {
+		t.Fatalf("worker B failed to acquire expired lock")
+	}
+
+	// Worker A finishes late and calls deleteSession + releaseLockWithToken("token-A"):
+	// neither may release Worker B's lock!
+	store.deleteSession(uploadID)
+	if released := store.releaseLockWithToken(uploadID, "token-A"); released {
+		t.Fatalf("P1-12: stale token-A must NOT release worker B's lock")
+	}
+	if !store.isLocked(uploadID) {
+		t.Fatalf("P1-12: worker B's lock was unexpectedly cleared")
+	}
+
+	// Worker B releases with its matching fencing token.
+	if released := store.releaseLockWithToken(uploadID, "token-B"); !released {
+		t.Fatalf("expected matching token-B to release lock")
+	}
+	if store.isLocked(uploadID) {
+		t.Fatalf("expected lock released after matching token-B")
+	}
+}
+
+type blockingReadBackend struct {
+	storage.Backend
+	once      sync.Once
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+}
+
+func (b *blockingReadBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	b.once.Do(func() {
+		close(b.enteredCh)
+		<-b.releaseCh
+	})
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *blockingReadBackend) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	b.once.Do(func() {
+		close(b.enteredCh)
+		<-b.releaseCh
+	})
+	return b.Backend.GetRange(ctx, key, offset, length)
+}
+
+func TestUploadService_ConcurrentInitNotBlockedByDeduplication(t *testing.T) {
+	ctx := context.Background()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	user := &models.User{Username: "dedup_conc", Email: "dc@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	blocking := &blockingReadBackend{
+		Backend:   local,
+		enteredCh: make(chan struct{}),
+		releaseCh: make(chan struct{}),
+	}
+
+	// Quota allows 2 copies (original ~1144B + dedup ~1144B = ~2288B) plus small 200B session,
+	// but NOT a 2000B session while dedup is in flight!
+	quota := &mockVersionQuotaProvider{userLimit: 2600, maxUploadSize: 10 << 20}
+	fileRepo := repositories.NewFileRepository(db)
+	fileSvc, err := NewFileService(fileRepo, nil, nil, blocking, makeTestMasterKey(0x61), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+
+	// Seed an initial 1000-byte binary file.
+	payload := bytes.Repeat([]byte{0xAB}, 1000)
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+	if _, err := fileSvc.StoreFromReader(ctx, user.ID, "seed.bin", "/", "", int64(len(payload)), "application/octet-stream", bytes.NewReader(payload)); err != nil {
+		t.Fatalf("StoreFromReader(seed): %v", err)
+	}
+
+	// Start Goroutine 1: SHA-256 dedup InitUpload that blocks inside storage read.
+	type dedupRes struct {
+		resp *UploadStatusResponse
+		err  error
+	}
+	resCh := make(chan dedupRes, 1)
+	go func() {
+		resp, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+			Filename:    "dup.bin",
+			Size:        int64(len(payload)),
+			MimeType:    "application/octet-stream",
+			VirtualPath: "/",
+			SHA256:      shaHex,
+		})
+		resCh <- dedupRes{resp: resp, err: err}
+	}()
+
+	select {
+	case <-blocking.enteredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for deduplication read to start")
+	}
+
+	// While Goroutine 1 is blocked inside dedup copy, lockUserInit(user.ID) MUST be free:
+	// 1. A small InitUpload for the SAME user succeeds immediately (not blocked by dedup!).
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+			Filename: "small.bin",
+			Size:     100,
+		})
+		doneCh <- err
+	}()
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			close(blocking.releaseCh)
+			t.Fatalf("P1-12: concurrent small InitUpload failed while dedup active: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(blocking.releaseCh)
+		t.Fatalf("P1-12: concurrent InitUpload was blocked by in-flight deduplication!")
+	}
+
+	// 2. An InitUpload that would exceed quota (given Goroutine 1's reserved dedup bytes) MUST be rejected!
+	if _, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename: "overflow.bin",
+		Size:     1000,
+	}); !errors.Is(err, ErrQuotaExceeded) {
+		close(blocking.releaseCh)
+		t.Fatalf("P1-12: expected ErrQuotaExceeded while dedup reservation is active, got %v", err)
+	}
+
+	close(blocking.releaseCh)
+	d := <-resCh
+	if d.err != nil || d.resp == nil || !d.resp.Deduplicated {
+		t.Fatalf("expected deduplication to succeed after release, got resp=%+v err=%v", d.resp, d.err)
 	}
 }

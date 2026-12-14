@@ -305,3 +305,54 @@ func TestAuditService_KeyRotationEpochVerificationAndBatchedStreaming(t *testing
 		t.Fatalf("expected epoch regression to fail VerifyChain, got %+v", regressed)
 	}
 }
+
+func TestAuditService_ErrorHookAndEmptyWarning(t *testing.T) {
+	db := openAuditTestDB(t)
+	repo := repositories.NewAuditRepository(db)
+	svc := NewAuditService(repo)
+
+	// 1. Empty audit log explicitly reports Empty=true and EmptyWarning while CheckedEntries=0.
+	emptyRes, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(empty): %v", err)
+	}
+	if !emptyRes.Valid || !emptyRes.Empty || emptyRes.EmptyWarning == "" || emptyRes.CheckedEntries != 0 {
+		t.Fatalf("expected Empty=true and non-empty EmptyWarning on empty audit chain, got %+v", emptyRes)
+	}
+
+	// Non-empty audit log clears Empty and EmptyWarning.
+	if err := svc.RecordWithError(1, "admin", "auth.login", "session", "127.0.0.1", nil); err != nil {
+		t.Fatalf("RecordWithError: %v", err)
+	}
+	nonEmptyRes, err := svc.VerifyChain()
+	if err != nil || !nonEmptyRes.Valid || nonEmptyRes.Empty || nonEmptyRes.EmptyWarning != "" || nonEmptyRes.CheckedEntries != 1 {
+		t.Fatalf("expected non-empty chain without EmptyWarning, got %+v err=%v", nonEmptyRes, err)
+	}
+
+	// 2. DB write failure invokes SetErrorHook callback (e.g. metrics.IncAuditWriteError).
+	var hookCalls int
+	var hookMu sync.Mutex
+	svc.SetErrorHook(func() {
+		hookMu.Lock()
+		hookCalls++
+		hookMu.Unlock()
+	})
+
+	// Drop the audit_logs table to force a DB write error.
+	if err := db.Exec("DROP TABLE audit_logs").Error; err != nil {
+		t.Fatalf("drop audit_logs: %v", err)
+	}
+
+	if err := svc.RecordWithError(1, "admin", "auth.login", "fail1", "127.0.0.1", nil); err == nil {
+		t.Fatalf("expected RecordWithError to fail after dropping audit_logs table")
+	}
+	svc.Record(1, "admin", "auth.login", "fail2", "127.0.0.1", nil)
+
+	hookMu.Lock()
+	gotCalls := hookCalls
+	hookMu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("expected SetErrorHook to be invoked twice (RecordWithError + Record), got %d", gotCalls)
+	}
+}
+

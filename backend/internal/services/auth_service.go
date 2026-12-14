@@ -53,8 +53,7 @@ return current
 	ErrRegistrationDisabled = errors.New("registration is disabled")
 	ErrInvalidCredentials   = errors.New("invalid credentials")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
-	ErrEmailAlreadyExists   = errors.New("user with this email already exists")
-	ErrUsernameAlreadyTaken = errors.New("username already taken")
+	ErrAccountAlreadyExists = errors.New("an account with these details already exists")
 	ErrPasswordTooLong      = errors.New("password must be at most 1024 bytes")
 	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
 	ErrInvalid2FACode       = errors.New("invalid 2FA code")
@@ -67,6 +66,13 @@ return current
 	ErrUserNotFound         = errors.New("user not found")
 	ErrInvalidToken         = errors.New("invalid or expired token")
 )
+
+// ChangePasswordOptions carries optional extensions for AuthService.ChangePasswordWithOptions
+// while preserving full compatibility with models.ChangePasswordRequest.
+type ChangePasswordOptions struct {
+	RevokeAPITokens *bool
+	TOTPCode        string
+}
 
 type SessionClaims struct {
 	UserID    uint
@@ -89,8 +95,14 @@ type authUserStore interface {
 	FindByEmail(email string) (*models.User, error)
 	FindByUsername(username string) (*models.User, error)
 	FindByID(id uint) (*models.User, error)
-	CreateWithFirstAdminRole(user *models.User) error
+	Create(user *models.User) error
 	Update(user *models.User) error
+}
+
+// userTokenRevoker is optionally wired (e.g. repositories.APITokenRepository) so password
+// changes can also revoke persistent Personal Access Tokens.
+type userTokenRevoker interface {
+	RevokeAllForUser(userID uint) error
 }
 
 // backupCodeCASStore is optionally implemented by user stores (including repositories.UserRepository)
@@ -102,6 +114,7 @@ type backupCodeCASStore interface {
 var (
 	_ authUserStore      = (*repositories.UserRepository)(nil)
 	_ backupCodeCASStore = (*repositories.UserRepository)(nil)
+	_ userTokenRevoker   = (*repositories.APITokenRepository)(nil)
 )
 
 type twoFAAttemptRecord struct {
@@ -123,6 +136,7 @@ type AuthService struct {
 	totpKey         []byte
 	backupPepper    []byte
 	audit           AuditRecorder
+	tokenRevoker    userTokenRevoker
 
 	pepperMu              sync.RWMutex
 	fallbackBackupPeppers [][]byte
@@ -140,6 +154,12 @@ type AuthService struct {
 // SetAuditRecorder attaches an optional AuditRecorder for authentication & 2FA security events.
 func (s *AuthService) SetAuditRecorder(recorder AuditRecorder) {
 	s.audit = recorder
+}
+
+// SetAPITokenRevoker attaches an optional PAT store (e.g. *repositories.APITokenRepository)
+// so ChangePassword can revoke persistent API tokens alongside interactive sessions.
+func (s *AuthService) SetAPITokenRevoker(revoker userTokenRevoker) {
+	s.tokenRevoker = revoker
 }
 
 func (s *AuthService) recordAudit(actorID uint, actorUsername, action, target, ip string, metadata map[string]any) {
@@ -814,27 +834,25 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	username := strings.TrimSpace(req.Username)
 
-	existingUser, err := s.userRepo.FindByEmail(email)
+	existingByEmail, err := s.userRepo.FindByEmail(email)
 	if err != nil {
 		return nil, err
 	}
-	if existingUser != nil {
-		return nil, ErrEmailAlreadyExists
-	}
-
-	existingUser, err = s.userRepo.FindByUsername(username)
+	existingByUsername, err := s.userRepo.FindByUsername(username)
 	if err != nil {
 		return nil, err
 	}
-	if existingUser != nil {
-		return nil, ErrUsernameAlreadyTaken
+	if existingByEmail != nil || existingByUsername != nil {
+		return nil, ErrAccountAlreadyExists
 	}
 
-	hashedPassword, err := hashPassword(req.Password)
+	hashedPassword, err := hashPasswordContext(ctx, req.Password)
 	if err != nil {
 		return nil, err
 	}
 
+	// P1-6: Self-registration always provisions RoleUser only; initial administrator
+	// bootstrap happens exclusively via /api/setup/init (CreateFirstAdminIfEmpty).
 	user := &models.User{
 		Username:     username,
 		Email:        email,
@@ -844,7 +862,10 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 		StorageLimit: 0,
 	}
 
-	if err := s.userRepo.CreateWithFirstAdminRole(user); err != nil {
+	if err := s.userRepo.Create(user); err != nil {
+		if isUniqueConstraintError(err) {
+			return nil, ErrAccountAlreadyExists
+		}
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
 
@@ -1186,6 +1207,24 @@ func (s *AuthService) RevokeAllUserSessions(ctx context.Context, userID uint) er
 }
 
 func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSessionID uuid.UUID, req *models.ChangePasswordRequest) error {
+	return s.ChangePasswordWithOptions(ctx, userID, currentSessionID, req, ChangePasswordOptions{})
+}
+
+// ChangePasswordWithOptions updates the user's password after verifying their current
+// password (and optional 2FA code if supplied when TOTP is enabled), revoking other
+// sessions by default and revoking Personal Access Tokens when enabled (defaults to
+// matching revoke_other_sessions, overridable via opts.RevokeAPITokens).
+func (s *AuthService) ChangePasswordWithOptions(
+	ctx context.Context,
+	userID uint,
+	currentSessionID uuid.UUID,
+	req *models.ChangePasswordRequest,
+	opts ChangePasswordOptions,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	user, err := s.userRepo.FindByID(userID)
 	if err != nil {
 		return err
@@ -1205,7 +1244,33 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 		return ErrInvalidPassword
 	}
 
-	hashedPassword, err := hashPassword(req.NewPassword)
+	// If the caller supplied a TOTP/backup code on a 2FA-enabled account, verify it
+	// with standard lockout enforcement while staying compatible with clients that
+	// only submit current_password + new_password + revoke_other_sessions.
+	if user.TOTPEnabled && strings.TrimSpace(opts.TOTPCode) != "" {
+		userScope := twoFAUserScope(user.ID)
+		if err := s.Check2FAAttempt(ctx, userScope); err != nil {
+			return err
+		}
+		valid, backupIdx, hashes, err := s.checkTOTPOrBackupCode(ctx, user, opts.TOTPCode)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			if limitErr := s.record2FAFailureWithTTL(ctx, userScope, twoFAUserLockoutTTL); limitErr != nil {
+				return limitErr
+			}
+			return ErrInvalid2FACode
+		}
+		if backupIdx >= 0 {
+			if err := s.consumeBackupCodeAtomic(ctx, user, opts.TOTPCode, backupIdx, hashes); err != nil {
+				return err
+			}
+		}
+		s.clear2FAAttempts(ctx, userScope)
+	}
+
+	hashedPassword, err := hashPasswordContext(ctx, req.NewPassword)
 	if err != nil {
 		return err
 	}
@@ -1222,9 +1287,20 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 		}
 	}
 
+	revokePATs := revokeOthers
+	if opts.RevokeAPITokens != nil {
+		revokePATs = *opts.RevokeAPITokens
+	}
+	if revokePATs && s.tokenRevoker != nil {
+		if err := s.tokenRevoker.RevokeAllForUser(userID); err != nil {
+			return fmt.Errorf("password changed but failed to revoke API tokens: %w", err)
+		}
+	}
+
 	actor := auditActorFromContext(ctx)
 	s.recordAudit(user.ID, user.Username, "auth.password.change", user.Email, actor.IP, map[string]any{
 		"revoke_other_sessions": revokeOthers,
+		"revoke_api_tokens":     revokePATs,
 	})
 
 	return nil
@@ -1685,10 +1761,17 @@ func matchBackupCodeWithPepper(pepper []byte, cleanCode string, hashes []string)
 }
 
 func hashPassword(password string) (string, error) {
-	hashed, err := appcrypto.HashPassword(password)
+	return hashPasswordContext(context.Background(), password)
+}
+
+func hashPasswordContext(ctx context.Context, password string) (string, error) {
+	hashed, err := appcrypto.HashPasswordContext(ctx, password)
 	if err != nil {
 		if errors.Is(err, appcrypto.ErrPasswordTooLong) {
 			return "", ErrPasswordTooLong
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
 		}
 		return "", fmt.Errorf("failed to hash password: %w", err)
 	}

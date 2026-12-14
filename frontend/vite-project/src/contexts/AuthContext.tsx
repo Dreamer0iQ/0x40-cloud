@@ -15,7 +15,7 @@ function isPublicBootstrapPath(): boolean {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const skipInitialFetch = isPublicBootstrapPath();
+  const [skipInitialFetch] = useState<boolean>(() => isPublicBootstrapPath());
   const [user, setUserState] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(() => !skipInitialFetch);
   const [initialized, setInitialized] = useState<boolean>(false);
@@ -67,10 +67,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const customEvent = event as CustomEvent<User | null>;
       const nextUser = customEvent.detail ?? null;
       setUserState(nextUser);
-      if (nextUser) {
-        setInitialized(true);
-        setLoading(false);
-      }
+      setInitialized(true);
+      setLoading(false);
     };
     window.addEventListener(USER_UPDATED_EVENT, onUserUpdated);
     return () => {

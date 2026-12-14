@@ -1,0 +1,171 @@
+# Disaster Recovery, Key Rotation & Storage Migration
+
+This runbook covers three critical lifecycle operations:
+1. **Offline Post-Quantum Disaster Recovery** (`_0x40/manifest.enc` + `0x40 rescue`) — recovering all files from S3 or local disk with **no running server, no database, and no `ENCRYPTION_KEY`**.
+2. **Zero-Downtime O(1) `ENCRYPTION_KEY` Rotation** (`ENCRYPTION_KEY_PREVIOUS`).
+3. **Raw-Ciphertext Storage Migration (`Local ↔ S3`)** via `0x40-migrate`.
+
+---
+
+## 1. Offline Post-Quantum Disaster Recovery (`0x40 rescue`)
+
+When configured, 0x40 Cloud periodically (every 6 hours, plus on demand) writes `_0x40/manifest.enc` to your storage backend. This ~1.2 KiB+ hybrid post-quantum envelope (`X25519 + ML-KEM-768` + `AES-256-GCM`) seals the gzip-compressed directory catalog (users, files, CoW versions) and all KEK epochs under an offline public key (`0x40_pqpub_...`). The corresponding private key (`0x40_pqsec_...`) never touches the server.
+
+### Step 1: Generate an Offline Recovery Keypair (On a Trusted Local Machine)
+
+Download the static `0x40` CLI binary from [GitHub Releases](https://github.com/Dreamer0iQ/0x40-cloud/releases) and generate the keypair **locally** (never on the VPS):
+
+```bash
+0x40 keygen --out recovery-kit.txt
+```
+
+This creates `recovery-kit.txt` with mode `0600` containing:
+- `0x40_pqpub_...` (public encapsulation key — safe to upload to your server)
+- `0x40_pqsec_...` (private decapsulation key — **keep strictly offline** in a password manager, encrypted USB drive, or printed backup)
+
+### Step 2: Register the Public Key & Sync `_0x40/manifest.enc`
+
+1. Sign in to 0x40 Cloud as an administrator and open **Admin → Crypto & Maintenance**.
+2. Paste your `0x40_pqpub_...` public key and save (`PUT /api/admin/crypto/pq-recovery/public-key`).
+3. Click **Sync Recovery Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
+
+### Step 3: Verify Offline Recovery (Dry Check, Zero Plaintext Written)
+
+Test your recovery kit against your live S3 bucket (works even with a read-only `s3:GetObject`-only IAM policy — `0x40 rescue --s3` performs direct `GetObject` fetches and zero `ListObjectsV2` calls):
+
+```bash
+S3_ACCESS_KEY="your-read-only-key" \
+S3_SECRET_KEY="your-read-only-secret" \
+  0x40 rescue --s3 \
+    --s3-bucket my-bucket \
+    --s3-endpoint https://s3.example.com \
+    --s3-region us-east-1 \
+    --key recovery-kit.txt \
+    --verify-only
+```
+
+Notes:
+- For **AWS S3**, omit `--s3-endpoint`.
+- For **MinIO** or path-style endpoints, add `--s3-path-style` (or `S3_USE_PATH_STYLE=true`).
+- If you set `S3_PREFIX`, pass `--s3-prefix <prefix>` (or `S3_PREFIX=...`).
+- Standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION` environment variables are also recognized automatically.
+- For **local disk dumps**, replace `--s3 ...` with `--source ./backend/storage`.
+
+`--verify-only` decrypts `_0x40/manifest.enc`, decrypts and verifies every file's GCM tags and full-file SHA-256 in memory/stream, and exits non-zero if any object is missing or tampered with.
+
+### Step 4: Full Offline Restore to Disk
+
+Reconstruct the entire directory hierarchy locally (created strictly with `0700` directories and `0600` files, rejecting any path traversal or symlink escape):
+
+```bash
+S3_ACCESS_KEY="your-read-only-key" \
+S3_SECRET_KEY="your-read-only-secret" \
+  0x40 rescue --s3 \
+    --s3-bucket my-bucket \
+    --s3-endpoint https://s3.example.com \
+    --s3-region us-east-1 \
+    --key recovery-kit.txt \
+    --out ./restored
+```
+
+Useful optional flags:
+- `--user <username>` — restore only a specific user's files.
+- `--versions` — also restore historical Copy-on-Write file versions.
+- `--json` — emit machine-readable verification/restore summary.
+
+Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypair are decrypted automatically during `rescue` (or individually via `0x40 decrypt --key recovery-kit.txt --object-key <users/uid/uuid.enc> file.0x40enc ./file`).
+
+---
+
+## 2. Zero-Downtime O(1) `ENCRYPTION_KEY` Rotation
+
+0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds while preserving historical `pat-pepper`, `backup-pepper`, and `audit-chain-v1` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
+
+> **Never rotate a second time while `ENCRYPTION_KEY_PREVIOUS` is still set.** Complete Step 5 (cleanup) before performing another rotation.
+
+### Step-by-Step Rotation Procedure
+
+1. **Back up secrets and database first** (see [docs/backup-and-restore.md](backup-and-restore.md)).
+2. **Generate a new 256-bit Master Key**:
+   ```bash
+   openssl rand -hex 32
+   ```
+3. **Update `.env`** (or your AIO environment variables):
+   - Copy the current `ENCRYPTION_KEY` value into `ENCRYPTION_KEY_PREVIOUS`.
+   - Paste the newly generated key into `ENCRYPTION_KEY`.
+   ```env
+   ENCRYPTION_KEY=<new-64-hex-key>
+   ENCRYPTION_KEY_PREVIOUS=<old-64-hex-key>
+   ```
+4. **Restart the backend and verify re-wrap**:
+   ```bash
+   # Multi-container:
+   docker compose up -d backend
+   docker compose logs --tail=50 backend
+
+   # Or AIO:
+   docker compose -f docker-compose.aio.yml up -d
+   docker compose -f docker-compose.aio.yml logs --tail=50 0x40-cloud
+   ```
+   Verify `/readyz` returns `200 OK`, download an existing file, and check **Admin → Audit Log** (`GET /api/admin/audit/verify`) returns `"valid": true`.
+5. **Remove `ENCRYPTION_KEY_PREVIOUS` and restart once more**:
+   Clear `ENCRYPTION_KEY_PREVIOUS=` in `.env` so the retired master key is no longer present in the live container environment, then recreate the container:
+   ```bash
+   docker compose up -d backend
+   ```
+   *(If you use the `0x40-cloud` host TUI on multi-container stacks, its key-rotation flow automates updating `.env` with a `0600` `.env.bak` backup and guards against double-rotation while `ENCRYPTION_KEY_PREVIOUS` is set.)*
+
+> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate Active KEK** in **Admin → Crypto & Maintenance**, then click **Sync Recovery Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
+
+---
+
+## 3. Raw-Ciphertext Storage Migration (`Local ↔ S3` via `0x40-migrate`)
+
+The bundled `/app/0x40-migrate` binary streams raw `0X40V2` ciphertext objects directly between Local Disk and any S3-compatible bucket without ever reading `ENCRYPTION_KEY` or decrypting any file.
+
+Safety guarantees built into `0x40-migrate`:
+- Verifies end-to-end **SHA-256 digests** on both newly copied objects and already-present destination objects (safe, idempotent resume).
+- Restricts empty-prefix scans strictly to `users/`, `thumbs/`, and `_0x40/` (never copies SQLite DBs or stray files).
+- Executes `--delete-source` in a **second pass only if Pass 1 completes with zero failures**.
+- Always execute as unprivileged UID/GID `--user 1000:1000` (matching `PUID:PGID`).
+
+### Migrating Local Disk → S3 (`local-to-s3`)
+
+1. **Add your S3 credentials to `.env`** (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_PATH_STYLE`, `S3_PREFIX`), keeping `STORAGE_BACKEND=local` for now, and recreate `backend` so the container sees the S3 variables:
+   ```bash
+   docker compose up -d backend
+   ```
+2. **Dry run** (scans local objects and verifies connectivity to both backends without copying or modifying the DB):
+   ```bash
+   docker compose exec --user 1000:1000 backend \
+     ./0x40-migrate --direction local-to-s3 --dry-run
+   ```
+3. **Copy and SHA-256 verify all ciphertext objects** (adjust `--concurrency` 1–32 as needed):
+   ```bash
+   docker compose exec --user 1000:1000 backend \
+     ./0x40-migrate --direction local-to-s3 --concurrency 4
+   ```
+4. **Cut over cleanly** (pause traffic or run a final incremental pass with `--update-db` to catch any objects written during Step 3 and atomically update `files.storage_backend` and `file_versions.storage_backend` in the database):
+   ```bash
+   docker compose exec --user 1000:1000 backend \
+     ./0x40-migrate --direction local-to-s3 --update-db
+   ```
+5. **Switch `STORAGE_BACKEND=s3` in `.env` and restart**:
+   ```bash
+   docker compose up -d backend
+   ```
+   Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Recovery Manifest** in Admin → Crypto & Maintenance so `_0x40/manifest.enc` is up to date on S3.
+6. **Optional: Delete verified local source ciphertext** once you have confirmed everything works on S3:
+   ```bash
+   docker compose exec --user 1000:1000 backend \
+     ./0x40-migrate --direction local-to-s3 --delete-source
+   ```
+
+### Migrating S3 → Local Disk (`s3-to-local`)
+
+Follow the exact same sequence with `--direction s3-to-local`:
+1. Ensure `./backend/storage` exists with mode `0700` and owner `1000:1000` and enough free disk space.
+2. Run `--direction s3-to-local --dry-run`, then `--direction s3-to-local`, then `--direction s3-to-local --update-db`.
+3. Switch `STORAGE_BACKEND=local` in `.env`, run `docker compose up -d backend`, verify downloads, and optionally run `--direction s3-to-local --delete-source`.
+
+*(In Single-Container AIO mode, invoke the same flags via `docker compose -f docker-compose.aio.yml exec --user 1000:1000 0x40-cloud /app/0x40-migrate ...`.)*

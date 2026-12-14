@@ -16,8 +16,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.6.3" .
-var Version = "2.6.3"
+// go build -ldflags "-X main.Version=2.7.0" .
+var Version = "2.7.0"
 
 // App encapsulates CLI dependencies for clean execution and race-free testing.
 type App struct {
@@ -115,7 +115,7 @@ func (a *App) newClientFromConfig() (*Client, Config, error) {
 	if err != nil {
 		return nil, Config{}, err
 	}
-	cfg, err := LoadConfig(cfgPath, a.getenv)
+	cfg, err := LoadConfigWithWarn(cfgPath, a.getenv, a.Stderr)
 	if err != nil {
 		return nil, Config{}, err
 	}
@@ -242,8 +242,8 @@ Global Flags:
   --json   Output clean structured JSON on stdout (accepted before or after subcommand)
 
 Commands:
-  login      [--url <url>] [--token <0x40_pat_...>]
-             Validate and save server URL and Personal Access Token
+  login      [--url <url>] [--token <0x40_pat_...> | --token-stdin]
+             Validate and save server URL and Personal Access Token (falls back to OX40_URL / OX40_TOKEN)
 
   whoami     Show authenticated user, server URL, storage quota, and backend
 
@@ -268,9 +268,10 @@ Commands:
                --password <pw>     Protect share link with a password
                --password-stdin    Read share link password from stdin (avoids shell history/argv)
 
-  get        [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -]
+  get        [--pq-key <0x40_pqsec_...|file> | --key-stdin] <remote-path-or-uuid> [local-file | -]
              Download a file to local-file, current directory, or stdout ("-").
-             When --pq-key is supplied for a Post-Quantum E2EE file, decrypts (and Zstd-decompresses) on-the-fly.
+             When --pq-key, --key-stdin, or OX40_PQ_KEY is supplied for a Post-Quantum E2EE file,
+             decrypts (and Zstd-decompresses) on-the-fly.
 
   rm         <remote-path-or-uuid> [--folder]
              Delete a file (or folder when --folder is specified)
@@ -297,10 +298,10 @@ Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required)
   keygen     [--out <file>]
              Generate a hybrid X25519 + ML-KEM-768 keypair locally (writes 0600 Recovery Kit with --out)
 
-  decrypt    --key <0x40_pqsec_...|file> --object-key <key> <input> <output>
-             Decrypt (and auto-decompress Zstd) a .0x40enc Post-Quantum E2EE file locally
+  decrypt    (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output>
+             Decrypt (and auto-decompress Zstd) a .0x40enc Post-Quantum E2EE file locally (also reads OX40_PQ_KEY)
 
-  rescue     (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <name>] [--versions]
+  rescue     (--source <dir> | --s3 [s3-flags]) (--key <0x40_pqsec_...|file> | --key-stdin) [--out <dir>] [--verify-only] [--user <name>] [--versions]
              Offline disaster recovery from local storage dump OR directly from S3 (AWS S3, R2, MinIO, B2, Yandex):
                --s3                      Rescue directly from an S3-compatible bucket
                --s3-bucket <name>        S3 bucket (fallback: S3_BUCKET)
@@ -317,12 +318,13 @@ Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required)
 Environment Variables (override config file):
   OX40_URL          Server base URL (e.g. https://cloud.example.com)
   OX40_TOKEN        Personal Access Token (0x40_pat_...)
+  OX40_PQ_KEY       Post-Quantum private key or Recovery Kit file path (fallback for get/decrypt/rescue)
   XDG_CONFIG_HOME   Config directory override (default: ~/.config)
   S3_BUCKET, S3_ENDPOINT, S3_REGION (AWS_REGION), S3_ACCESS_KEY (AWS_ACCESS_KEY_ID),
   S3_SECRET_KEY (AWS_SECRET_ACCESS_KEY), S3_PREFIX, S3_USE_PATH_STYLE
 
 Examples:
-  0x40 login --url https://cloud.example.com --token 0x40_pat_...
+  0x40 login --url https://cloud.example.com --token-stdin < ./pat.txt
   pg_dump mydb | 0x40 put - /backups/db.sql --share --copy --ttl 1h --burn
   0x40 --json ls /backups
   0x40 sync ./photos /photos --delete

@@ -1,6 +1,7 @@
 package repositories
 
 import (
+	"context"
 	"errors"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -15,6 +16,14 @@ type FileVersionRepository struct {
 
 func NewFileVersionRepository(db *gorm.DB) *FileVersionRepository {
 	return &FileVersionRepository{db: db}
+}
+
+// WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.
+func (r *FileVersionRepository) WithContext(ctx context.Context) *FileVersionRepository {
+	if r == nil || ctx == nil {
+		return r
+	}
+	return &FileVersionRepository{db: r.db.WithContext(ctx)}
 }
 
 func (r *FileVersionRepository) Create(v *models.FileVersion) error {
@@ -175,7 +184,7 @@ func (r *FileVersionRepository) GetTotalSizeByUserID(userID uint) (int64, error)
 		TotalSize int64
 	}
 	err := r.db.Model(&models.FileVersion{}).
-		Select("COALESCE(SUM(size), 0) AS total_size").
+		Select("COALESCE(SUM(" + billedSizeExpr + "), 0) AS total_size").
 		Where("user_id = ?", userID).
 		Scan(&row).Error
 	if err != nil {

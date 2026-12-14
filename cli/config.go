@@ -9,15 +9,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 const (
-	EnvURL   = "OX40_URL"
-	EnvToken = "OX40_TOKEN"
+	EnvURL             = "OX40_URL"
+	EnvToken           = "OX40_TOKEN"
+	EnvPQKey           = "OX40_PQ_KEY"
+	maxConfigFileBytes = int64(1 << 20) // 1 MiB safety cap for config.json reads
 )
 
-// insecureHTTPWarnWriter controls where NormalizeServerURL prints plaintext HTTP warnings (overridable in tests).
+// insecureHTTPWarnWriter controls where NormalizeServerURL and LoadConfig print warnings (overridable in tests).
 var insecureHTTPWarnWriter io.Writer = os.Stderr
 
 // Config holds the persisted CLI authentication settings.
@@ -112,20 +115,48 @@ func NormalizeServerURL(raw string) (string, error) {
 // LoadConfig reads the config file (if present) and applies OX40_URL / OX40_TOKEN
 // environment variable overrides with higher precedence.
 func LoadConfig(path string, getenv func(string) string) (Config, error) {
+	return LoadConfigWithWarn(path, getenv, insecureHTTPWarnWriter)
+}
+
+// LoadConfigWithWarn reads the config file (bounded to 1 MiB, warning if permissions
+// expose group/other bits on Unix) and applies OX40_URL / OX40_TOKEN overrides.
+func LoadConfigWithWarn(path string, getenv func(string) string, warnOut io.Writer) (Config, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 
 	var cfg Config
 	if path != "" {
-		data, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return Config{}, fmt.Errorf("failed to read config %s: %w", path, err)
 			}
-		} else if len(strings.TrimSpace(string(data))) > 0 {
-			if err := json.Unmarshal(data, &cfg); err != nil {
-				return Config{}, fmt.Errorf("failed to parse config %s: %w", path, err)
+		} else {
+			info, stErr := f.Stat()
+			if stErr != nil {
+				_ = f.Close()
+				return Config{}, fmt.Errorf("failed to stat config %s: %w", path, stErr)
+			}
+			if info.IsDir() {
+				_ = f.Close()
+				return Config{}, fmt.Errorf("config path %s is a directory", path)
+			}
+			if runtime.GOOS != "windows" && warnOut != nil && info.Mode().Perm()&0o077 != 0 {
+				fmt.Fprintf(warnOut, "Warning: config file %s has overly permissive permissions (%04o); recommend chmod 600\n", sanitizeTerminalString(path), info.Mode().Perm())
+			}
+			data, readErr := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+			_ = f.Close()
+			if readErr != nil {
+				return Config{}, fmt.Errorf("failed to read config %s: %w", path, readErr)
+			}
+			if int64(len(data)) > maxConfigFileBytes {
+				return Config{}, fmt.Errorf("config file %s exceeds safety limit of %d bytes", path, maxConfigFileBytes)
+			}
+			if len(strings.TrimSpace(string(data))) > 0 {
+				if err := json.Unmarshal(data, &cfg); err != nil {
+					return Config{}, fmt.Errorf("failed to parse config %s: %w", path, err)
+				}
 			}
 		}
 	}

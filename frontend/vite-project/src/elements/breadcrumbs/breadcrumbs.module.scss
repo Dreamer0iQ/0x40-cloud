@@ -12,6 +12,15 @@
     }
 }
 
+.breadcrumbList {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
 .breadcrumbItem {
     display: flex;
     align-items: center;

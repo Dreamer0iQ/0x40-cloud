@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -55,6 +56,12 @@ func writeDropBoxError(c *gin.Context, err error) {
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrDropBoxInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrDropBoxTooManyAttempts):
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+	case errors.Is(err, context.DeadlineExceeded):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
+	case errors.Is(err, context.Canceled):
+		c.JSON(http.StatusRequestTimeout, gin.H{"error": "request canceled"})
 	case errors.Is(err, services.ErrFileTooLarge),
 		errors.Is(err, services.ErrQuotaExceeded):
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
@@ -175,7 +182,7 @@ func (h *DropBoxHandler) UnlockDropBox(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.VerifyDropBoxPassword(token, req.Password); err != nil {
+	if err := h.service.VerifyDropBoxPasswordContext(c.Request.Context(), token, req.Password); err != nil {
 		writeDropBoxError(c, err)
 		return
 	}
@@ -250,7 +257,7 @@ func (h *DropBoxHandler) UploadToDropBox(c *gin.Context) {
 
 	senderName := c.PostForm("sender_name")
 
-	var receipt *models.DropBoxUploadReceipt
+	var receipt *services.DropBoxReceipt
 	if isPreEncrypted {
 		uploadToken := strings.TrimSpace(c.PostForm("upload_token"))
 		if uploadToken == "" {

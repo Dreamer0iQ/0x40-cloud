@@ -2,8 +2,6 @@ import { useCallback, useEffect, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './storage.module.scss';
-import ToolBar from '../../elements/toolBar/toolbar';
-import SearchBar from '../../elements/searchBar/searchbar';
 import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Breadcrumbs from '../../elements/breadcrumbs/breadcrumbs';
 import FileList from '../../elements/fileList/fileList';
@@ -124,20 +122,17 @@ export default function Storage() {
                     </div>
                 </div>
             )}
-            <ToolBar>
-                <SearchBar />
-                <div className={styles.container}>
-                    <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
+            <div className={styles.container}>
+                <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
 
-                    <FileList
-                        refreshTrigger={refreshTrigger}
-                        currentPath={currentPath}
-                        previewFileId={previewFileId}
-                        onPreviewConsumed={handlePreviewConsumed}
-                    />
-                </div>
-                <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} currentPath={currentPath} />
-            </ToolBar>
+                <FileList
+                    refreshTrigger={refreshTrigger}
+                    currentPath={currentPath}
+                    previewFileId={previewFileId}
+                    onPreviewConsumed={handlePreviewConsumed}
+                />
+            </div>
+            <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} currentPath={currentPath} />
         </div>
     );
 }

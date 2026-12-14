@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { fileService } from '../services/fileService';
 import { shareService } from '../services/shareService';
 import { useToast } from '../contexts/useToast';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface UseClipboardUploadOptions {
     currentPath?: string;
@@ -63,21 +64,6 @@ function normalizeClipboardFile(file: File, index: number, total: number): File 
         type: file.type || (ext === 'png' ? 'image/png' : 'application/octet-stream'),
         lastModified: file.lastModified || Date.now(),
     });
-}
-
-async function writeTextToClipboard(text: string): Promise<void> {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        return;
-    }
-    const textArea = document.createElement('textarea');
-    textArea.value = text;
-    textArea.style.position = 'fixed';
-    textArea.style.left = '-9999px';
-    document.body.appendChild(textArea);
-    textArea.select();
-    document.execCommand('copy');
-    document.body.removeChild(textArea);
 }
 
 export function useClipboardUpload({
@@ -172,8 +158,12 @@ export function useClipboardUpload({
                                         expires_at: expiresAt,
                                     });
                                     const shareUrl = `${window.location.origin}/share/${share.token}`;
-                                    await writeTextToClipboard(shareUrl);
-                                    addToast('24h share link copied to clipboard', 'success');
+                                    const copied = await copyTextToClipboard(shareUrl);
+                                    if (copied) {
+                                        addToast('24h share link copied to clipboard', 'success');
+                                    } else {
+                                        addToast('Share link created, but clipboard copy failed', 'warning');
+                                    }
                                 } catch (err: unknown) {
                                     console.error('Failed to create 24h share link:', err);
                                     const msg =

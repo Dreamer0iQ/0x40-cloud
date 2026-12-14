@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -801,12 +802,40 @@ func TestCoWVersioningMultiEpochKeyRingRestoreAndPrune(t *testing.T) {
 		t.Fatalf("expected new immutable ObjectKey for v2")
 	}
 
-	// Verify active stream (full + cross-chunk range) returns v2, and v1 snapshot returns v1.
+	// Verify active stream returns v2 (compressed text ignores Range and returns full stream),
+	// and verify cross-chunk byte range slicing on an uncompressed binary file under KEK epoch 1.
 	if got := mustStreamFileBytes(t, svc, f2, nil); !bytes.Equal(got, v2Data) {
 		t.Fatalf("active v2 plaintext mismatch")
 	}
-	rangeSlice := mustStreamFileBytes(t, svc, f2, &utils.ByteRange{Start: 65000, End: 70000})
-	if !bytes.Equal(rangeSlice, v2Data[65000:70001]) {
+	if f2.IsCompressed {
+		prep, prepErr := svc.PrepareFileStream(ctx, f2, &utils.ByteRange{Start: 65000, End: 70000})
+		if prepErr != nil {
+			t.Fatalf("PrepareFileStream compressed range: %v", prepErr)
+		}
+		if prep.IsRange() {
+			prep.Close()
+			t.Fatalf("expected compressed stream to ignore Range (IsRange=false)")
+		}
+		var fullBuf bytes.Buffer
+		err = prep.StreamTo(&fullBuf)
+		prep.Close()
+		if err != nil || !bytes.Equal(fullBuf.Bytes(), v2Data) {
+			t.Fatalf("compressed stream full fallback mismatch: err=%v len=%d", err, fullBuf.Len())
+		}
+	}
+	binData := make([]byte, 88*1024)
+	if _, err := rand.Read(binData); err != nil {
+		t.Fatalf("rand.Read(binData): %v", err)
+	}
+	binFile, err := svc.StoreFromReader(ctx, 1, "chunked.bin", "/Docs/", "", int64(len(binData)), "application/octet-stream", bytes.NewReader(binData))
+	if err != nil {
+		t.Fatalf("StoreFromReader(chunked.bin): %v", err)
+	}
+	if binFile.IsCompressed {
+		t.Fatalf("expected random binary payload to be stored uncompressed")
+	}
+	rangeSlice := mustStreamFileBytes(t, svc, binFile, &utils.ByteRange{Start: 65000, End: 70000})
+	if !bytes.Equal(rangeSlice, binData[65000:70001]) {
 		t.Fatalf("cross-chunk byte range mismatch under KEK epoch 1")
 	}
 
@@ -1730,5 +1759,95 @@ func TestBatchZip_DeduplicationAndLimits(t *testing.T) {
 	}
 	if _, err := svc.BatchAction(ctx, 1, "delete", tooMany, ""); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("SEC-35: expected ErrInvalidInput for 501 batch action IDs, got %v", err)
+	}
+}
+
+func TestCoWVersioning_IsCompressedPreservedOnRestore(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, _ := newTestFileServiceWithVersioning(t, 5)
+
+	// Upload compressible text v1 -> stored with IsCompressed=true.
+	v1Plain := bytes.Repeat([]byte("compressible-version-one-line-of-text\n"), 200)
+	f1, err := svc.StoreFromReader(ctx, 1, "notes.txt", "/V/", "", int64(len(v1Plain)), "text/plain", bytes.NewReader(v1Plain))
+	if err != nil {
+		t.Fatalf("StoreFromReader v1: %v", err)
+	}
+	if !f1.IsCompressed {
+		t.Fatalf("expected v1 IsCompressed=true")
+	}
+
+	// Overwrite with tiny payload (<1024B -> uncompressed) -> IsCompressed=false.
+	v2Plain := []byte("tiny uncompressed v2")
+	f2, err := svc.StoreFromReader(ctx, 1, "notes.txt", "/V/", "", int64(len(v2Plain)), "text/plain", bytes.NewReader(v2Plain))
+	if err != nil {
+		t.Fatalf("StoreFromReader v2: %v", err)
+	}
+	if f2.IsCompressed {
+		t.Fatalf("expected v2 IsCompressed=false")
+	}
+
+	// Historical v1 snapshot MUST have persisted IsCompressed=true (P1-10).
+	_, versions, err := svc.ListFileVersions(f2.ID, 1)
+	if err != nil || len(versions) != 1 {
+		t.Fatalf("ListFileVersions: len=%d err=%v", len(versions), err)
+	}
+	if !versions[0].IsCompressed {
+		t.Fatalf("P1-10: expected v1 snapshot FileVersion.IsCompressed=true, got false")
+	}
+
+	// Restore v1 -> active file MUST regain IsCompressed=true and newly snapshotted v2 MUST have IsCompressed=false!
+	restored, err := svc.RestoreFileVersion(ctx, f2.ID, versions[0].ID, 1)
+	if err != nil {
+		t.Fatalf("RestoreFileVersion: %v", err)
+	}
+	if !restored.IsCompressed {
+		t.Fatalf("P1-10: expected restored active file IsCompressed=true, got false")
+	}
+	if got := mustStreamFileBytes(t, svc, restored, nil); !bytes.Equal(got, v1Plain) {
+		t.Fatalf("restored v1 stream mismatch")
+	}
+
+	_, afterRestoreVers, err := svc.ListFileVersions(f2.ID, 1)
+	if err != nil || len(afterRestoreVers) != 1 {
+		t.Fatalf("ListFileVersions after restore: len=%d err=%v", len(afterRestoreVers), err)
+	}
+	if afterRestoreVers[0].IsCompressed {
+		t.Fatalf("P1-10: expected snapshotted v2 IsCompressed=false, got true")
+	}
+}
+
+func TestFileService_WaitBackgroundTasksDrainsAsyncThumbnails(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, _ := newTestFileServiceWithVersioning(t, 0)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+
+	// Track a synthetic background task via bgWG (same mechanism as triggerAsyncThumbnailGeneration).
+	svc.bgWG.Add(1)
+	go func() {
+		defer svc.bgWG.Done()
+		close(started)
+		<-release
+		finished.Store(true)
+	}()
+	<-started
+
+	// WaitBackgroundTasks with short timeout must return context.DeadlineExceeded while task is active.
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if err := svc.WaitBackgroundTasks(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while task still running, got %v", err)
+	}
+
+	close(release)
+	drainCtx, cancel2 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel2()
+	if err := svc.WaitBackgroundTasks(drainCtx); err != nil {
+		t.Fatalf("WaitBackgroundTasks failed: %v", err)
+	}
+	if !finished.Load() {
+		t.Fatalf("expected background task to finish before WaitBackgroundTasks returned")
 	}
 }

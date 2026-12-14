@@ -59,12 +59,16 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement by contacting the
-project maintainers via GitHub (`@Dreamer0iQ` / repository security & maintainer
-channels at `https://github.com/Dreamer0iQ/0x40-cloud`).
-All complaints will be reviewed and investigated promptly and fairly.
+reported privately to the project maintainers without opening a public issue:
 
-All community leaders are obligated to respect the privacy and security of the
+* Open a private report via GitHub's private reporting channel at
+  `https://github.com/Dreamer0iQ/0x40-cloud/security/advisories/new` (visible
+  only to repository maintainers — prefix the title with `[Code of Conduct]`).
+* Or reach the project maintainer directly via the contact information listed on
+  `@Dreamer0iQ`'s GitHub profile (`https://github.com/Dreamer0iQ`).
+
+All complaints will be reviewed and investigated promptly and fairly. All
+community leaders are obligated to respect the privacy and security of the
 reporter of any incident.
 
 ## Enforcement Guidelines

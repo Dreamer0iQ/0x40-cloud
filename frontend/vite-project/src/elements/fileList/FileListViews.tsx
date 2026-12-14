@@ -476,13 +476,24 @@ export function FileListTableView({
           <div
             key={folderKey}
             data-item-key={folderKey}
+            role="row"
+            tabIndex={0}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''} ${isDragOver ? styles.dragOverRow : ''}`}
+            onKeyDown={(e) => {
+              if (isRenaming || e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onFocusItem(folderKey);
+                onFolderClick(folder);
+              }
+            }}
             onDragOver={(e) => onDragOverFolder(e, folderKey)}
             onDragLeave={(e) => onDragLeaveFolder(e, folderKey)}
             onDrop={(e) => onDropOnFolder(e, folder)}
             onContextMenu={(e) => onRowContextMenu(e, folder)}
           >
             <div
+              role="cell"
               className={styles.fileInfo}
               onClick={(e) => {
                 if (isRenaming) return;
@@ -535,9 +546,9 @@ export function FileListTableView({
                 )}
               </div>
             </div>
-            <div className={styles.cellModified}>{formatShortDate(folder.updated_at || folder.created_at)}</div>
-            <div className={styles.cellSize}>—</div>
-            <div className={styles.fileActions}>
+            <div role="cell" className={styles.cellModified}>{formatShortDate(folder.updated_at || folder.created_at)}</div>
+            <div role="cell" className={styles.cellSize}>—</div>
+            <div role="cell" className={styles.fileActions}>
               <button
                 type="button"
                 onClick={(e) => {
@@ -557,6 +568,7 @@ export function FileListTableView({
                 type="button"
                 onClick={(e) => onToggleStarred(folder, e)}
                 title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
                 className={folder.is_starred ? styles.starred : ''}
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -594,12 +606,23 @@ export function FileListTableView({
           <div
             key={file.id}
             data-item-key={fileKey}
+            role="row"
+            tabIndex={0}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''}`}
             draggable={!isRenaming}
+            onKeyDown={(e) => {
+              if (isRenaming || e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onFocusItem(fileKey);
+                onPreview(file);
+              }
+            }}
             onDragStart={(e) => onDragStart(e, file)}
             onContextMenu={(e) => onRowContextMenu(e, file)}
           >
             <div
+              role="cell"
               className={styles.fileInfo}
               onClick={(e) => {
                 if (isRenaming) return;
@@ -661,9 +684,9 @@ export function FileListTableView({
                 )}
               </div>
             </div>
-            <div className={styles.cellModified}>{formatShortDate(file.updated_at || file.created_at)}</div>
-            <div className={styles.cellSize}>{fileService.formatFileSize(file.size)}</div>
-            <div className={styles.fileActions}>
+            <div role="cell" className={styles.cellModified}>{formatShortDate(file.updated_at || file.created_at)}</div>
+            <div role="cell" className={styles.cellSize}>{fileService.formatFileSize(file.size)}</div>
+            <div role="cell" className={styles.fileActions}>
               {mode === 'trash' ? (
                 <>
                   <button
@@ -673,6 +696,7 @@ export function FileListTableView({
                       onRestore(file);
                     }}
                     title="Restore"
+                    aria-label={`Restore ${file.original_name}`}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                       <path d="M4 14h6v6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -686,6 +710,7 @@ export function FileListTableView({
                       onDelete(file);
                     }}
                     title="Delete Permanently"
+                    aria-label={`Delete ${file.original_name} permanently`}
                     className={styles.danger}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -735,6 +760,7 @@ export function FileListTableView({
                         onOpenVersionHistory(file);
                       }}
                       title="Version history"
+                      aria-label={`Version history for ${file.original_name}`}
                     >
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <circle cx="12" cy="12" r="9" />
@@ -746,6 +772,7 @@ export function FileListTableView({
                     type="button"
                     onClick={(e) => onToggleStarred(file, e)}
                     title={file.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                    aria-label={file.is_starred ? `Remove ${file.original_name} from favorites` : `Add ${file.original_name} to favorites`}
                     className={file.is_starred ? styles.starred : ''}
                   >
                     <svg width="16" height="16" viewBox="0 0 24 24" fill={file.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -822,7 +849,16 @@ export function FileListGridView({
           <div
             key={folderKey}
             data-item-key={folderKey}
+            tabIndex={0}
             className={`${styles.gridCard} ${isSelected ? styles.gridCardSelected : ''} ${isFocused ? styles.gridCardFocused : ''} ${isMenuOpen ? styles.gridCardMenuOpen : ''} ${isDragOver ? styles.gridCardDragOver : ''}`}
+            onKeyDown={(e) => {
+              if (isRenaming || e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onFocusItem(folderKey);
+                onFolderClick(folder);
+              }
+            }}
             onDragOver={(e) => onDragOverFolder(e, folderKey)}
             onDragLeave={(e) => onDragLeaveFolder(e, folderKey)}
             onDrop={(e) => onDropOnFolder(e, folder)}
@@ -866,6 +902,7 @@ export function FileListGridView({
                   className={`${styles.gridIconBtn} ${folder.is_starred ? styles.gridStarred : ''}`}
                   onClick={(e) => onToggleStarred(folder, e)}
                   title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                  aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
                 >
                   <svg width="13" height="13" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
@@ -926,8 +963,17 @@ export function FileListGridView({
           <div
             key={file.id}
             data-item-key={fileKey}
+            tabIndex={0}
             className={`${styles.gridCard} ${isSelected ? styles.gridCardSelected : ''} ${isFocused ? styles.gridCardFocused : ''} ${isMenuOpen ? styles.gridCardMenuOpen : ''}`}
             draggable={!isRenaming}
+            onKeyDown={(e) => {
+              if (isRenaming || e.target !== e.currentTarget) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onFocusItem(fileKey);
+                onPreview(file);
+              }
+            }}
             onDragStart={(e) => onDragStart(e, file)}
             onContextMenu={(e) => onRowContextMenu(e, file)}
             onClick={(e) => {
@@ -967,6 +1013,7 @@ export function FileListGridView({
                       onOpenVersionHistory(file);
                     }}
                     title="Version history"
+                    aria-label={`Version history for ${file.original_name}`}
                   >
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <circle cx="12" cy="12" r="9" />
@@ -980,6 +1027,7 @@ export function FileListGridView({
                     className={`${styles.gridIconBtn} ${file.is_starred ? styles.gridStarred : ''}`}
                     onClick={(e) => onToggleStarred(file, e)}
                     title={file.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                    aria-label={file.is_starred ? `Remove ${file.original_name} from favorites` : `Add ${file.original_name} to favorites`}
                   >
                     <svg width="13" height="13" viewBox="0 0 24 24" fill={file.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />

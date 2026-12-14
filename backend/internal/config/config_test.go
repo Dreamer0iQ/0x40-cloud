@@ -114,6 +114,8 @@ func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
 	t.Setenv("OIDC_CLIENT_SECRET", "secret-1")
 	t.Setenv("OIDC_REDIRECT_URL", "https://cloud.example.com/api/auth/oidc/callback")
 	t.Setenv("OIDC_AUTO_REGISTER", "")
+	t.Setenv("OIDC_AUTO_LINK_BY_EMAIL", "")
+	t.Setenv("DISABLE_REGISTRATION", "")
 	t.Setenv("TRUSTED_PROXY_AUTH_HEADER", "Remote-User")
 	t.Setenv("TRUSTED_PROXY_EMAIL_HEADER", "Remote-Email")
 	t.Setenv("TRUSTED_PROXY_CIDRS", "127.0.0.1/32, 10.0.0.0/8")
@@ -136,9 +138,13 @@ func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
 	if !slices.Equal(cfg.Server.TrustedProxies, []string{"127.0.0.1/8", "::1/128"}) {
 		t.Fatalf("expected default loopback TrustedProxies, got %v", cfg.Server.TrustedProxies)
 	}
-	// SEC-07: OIDC_AUTO_REGISTER MUST default to false (fail-closed).
-	if !cfg.OIDC.Enabled() || cfg.OIDC.DisplayName != "SSO" || cfg.OIDC.AutoRegister {
-		t.Fatalf("unexpected OIDC config (AutoRegister must default false): %+v", cfg.OIDC)
+	// P1-6: DISABLE_REGISTRATION MUST default to true (fail-closed).
+	if !cfg.Auth.DisableRegistration {
+		t.Fatalf("expected Auth.DisableRegistration to default to true")
+	}
+	// SEC-07 / P1-5: OIDC_AUTO_REGISTER and OIDC_AUTO_LINK_BY_EMAIL MUST default to false (fail-closed).
+	if !cfg.OIDC.Enabled() || cfg.OIDC.DisplayName != "SSO" || cfg.OIDC.AutoRegister || cfg.OIDC.AutoLinkByEmail {
+		t.Fatalf("unexpected OIDC config (AutoRegister & AutoLinkByEmail must default false): %+v", cfg.OIDC)
 	}
 	if !cfg.ForwardAuth.Enabled() || cfg.ForwardAuth.Header != "Remote-User" || cfg.ForwardAuth.EmailHeader != "Remote-Email" || cfg.ForwardAuth.AutoRegister {
 		t.Fatalf("unexpected ForwardAuth config (AutoRegister must default false): %+v", cfg.ForwardAuth)
@@ -159,17 +165,25 @@ func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected SPADir: server=%q spa=%q", cfg.Server.SPADir, cfg.SPA.Dir)
 	}
 
-	// Verify explicit CACHE_DRIVER=memory, OIDC_AUTO_REGISTER=true, GIN_TRUSTED_PROXIES=none, TRUSTED_PROXY_AUTO_REGISTER=true.
+	// Verify explicit overrides: CACHE_DRIVER=memory, DISABLE_REGISTRATION=false, OIDC_AUTO_REGISTER=true, OIDC_AUTO_LINK_BY_EMAIL=true, GIN_TRUSTED_PROXIES=none, TRUSTED_PROXY_AUTO_REGISTER=true.
 	t.Setenv("CACHE_DRIVER", "memory")
+	t.Setenv("DISABLE_REGISTRATION", "false")
 	t.Setenv("OIDC_AUTO_REGISTER", "true")
+	t.Setenv("OIDC_AUTO_LINK_BY_EMAIL", "true")
 	t.Setenv("TRUSTED_PROXY_AUTO_REGISTER", "true")
 	t.Setenv("GIN_TRUSTED_PROXIES", "none")
 	cfg2 := Load()
 	if cfg2.Redis.CacheDriver != "memory" {
 		t.Fatalf("expected Redis.CacheDriver=memory, got %q", cfg2.Redis.CacheDriver)
 	}
+	if cfg2.Auth.DisableRegistration {
+		t.Fatalf("expected Auth.DisableRegistration=false when DISABLE_REGISTRATION=false")
+	}
 	if !cfg2.OIDC.AutoRegister {
 		t.Fatalf("expected OIDC.AutoRegister=true when OIDC_AUTO_REGISTER=true")
+	}
+	if !cfg2.OIDC.AutoLinkByEmail {
+		t.Fatalf("expected OIDC.AutoLinkByEmail=true when OIDC_AUTO_LINK_BY_EMAIL=true")
 	}
 	if !cfg2.ForwardAuth.AutoRegister {
 		t.Fatalf("expected ForwardAuth.AutoRegister=true when TRUSTED_PROXY_AUTO_REGISTER=true")

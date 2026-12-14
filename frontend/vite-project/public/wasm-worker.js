@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const DEFAULT_VERSION = '2.6.3';
+  const DEFAULT_VERSION = '2.7.0';
   const INIT_POLL_INTERVAL_MS = 10;
   const INIT_TIMEOUT_MS = 5000;
 
@@ -61,59 +61,51 @@
     return diff === 0;
   }
 
-  async function verifyScriptSri(wasmExecUrl, expectedSri) {
+  function makeSriError(message) {
+    const err = new Error(message);
+    err.code = 'SRI_MISMATCH';
+    return err;
+  }
+
+  function canRunSubtleDigest(url, expectedSri) {
     if (!expectedSri || typeof expectedSri !== 'string') {
-      return;
+      return false;
     }
     if (!expectedSri.startsWith('sha384-')) {
-      const err = new Error('Unsupported SRI digest algorithm for ' + wasmExecUrl);
-      err.code = 'SRI_MISMATCH';
-      throw err;
+      throw makeSriError('Unsupported SRI digest algorithm for ' + url);
     }
     if (!self.crypto || !self.crypto.subtle || typeof self.crypto.subtle.digest !== 'function') {
+      if (self.location && self.location.protocol === 'https:') {
+        throw makeSriError(
+          'Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ' + url
+        );
+      }
+      return false;
+    }
+    return true;
+  }
+
+  async function verifyBufferSri(url, buffer, expectedSri) {
+    if (!canRunSubtleDigest(url, expectedSri)) {
       return;
     }
+    const digestBuffer = await self.crypto.subtle.digest('SHA-384', buffer);
+    const actualSri = 'sha384-' + bytesToBase64(new Uint8Array(digestBuffer));
+    if (!constantTimeEqual(actualSri, expectedSri)) {
+      throw makeSriError('SRI integrity mismatch for ' + url);
+    }
+  }
 
+  async function verifyScriptSri(wasmExecUrl, expectedSri) {
+    if (!canRunSubtleDigest(wasmExecUrl, expectedSri)) {
+      return;
+    }
     const resp = await fetch(wasmExecUrl, { credentials: 'same-origin' });
     if (!resp.ok) {
       throw new Error('Failed to fetch ' + wasmExecUrl + ' (HTTP ' + resp.status + ')');
     }
     const scriptBytes = await resp.arrayBuffer();
-    const digestBuffer = await self.crypto.subtle.digest('SHA-384', scriptBytes);
-    const actualSri = 'sha384-' + bytesToBase64(new Uint8Array(digestBuffer));
-    if (!constantTimeEqual(actualSri, expectedSri)) {
-      const err = new Error('SRI integrity mismatch for ' + wasmExecUrl);
-      err.code = 'SRI_MISMATCH';
-      throw err;
-    }
-  }
-
-  async function instantiateWasm(resp, importObject) {
-    const contentType =
-      resp.headers && typeof resp.headers.get === 'function'
-        ? resp.headers.get('Content-Type') || ''
-        : '';
-
-    if (
-      typeof WebAssembly.instantiateStreaming === 'function' &&
-      contentType.includes('application/wasm')
-    ) {
-      if (typeof resp.clone === 'function') {
-        try {
-          const streamed = await WebAssembly.instantiateStreaming(resp.clone(), importObject);
-          return streamed.instance;
-        } catch {
-          // Fall back to ArrayBuffer instantiation below
-        }
-      } else {
-        const streamed = await WebAssembly.instantiateStreaming(resp, importObject);
-        return streamed.instance;
-      }
-    }
-
-    const bytes = await resp.arrayBuffer();
-    const instantiated = await WebAssembly.instantiate(bytes, importObject);
-    return instantiated.instance;
+    await verifyBufferSri(wasmExecUrl, scriptBytes, expectedSri);
   }
 
   async function initWasm(payload) {
@@ -136,6 +128,8 @@
       const wasmExecUrl = '/wasm_exec.js?v=' + encodedVersion;
       const wasmBinaryUrl = '/0x40-crypto.wasm?v=' + encodedVersion;
       const expectedSri = payload && typeof payload.sri === 'string' ? payload.sri : '';
+      const expectedWasmSri =
+        payload && typeof payload.wasmSri === 'string' ? payload.wasmSri : '';
 
       if (typeof self.Go !== 'function') {
         await verifyScriptSri(wasmExecUrl, expectedSri);
@@ -151,7 +145,12 @@
         throw new Error('Failed to fetch ' + wasmBinaryUrl + ' (HTTP ' + resp.status + ')');
       }
 
-      const instance = await instantiateWasm(resp, go.importObject);
+      // Fetch once, verify SHA-384 over the exact bytes, and instantiate that verified buffer (zero TOCTOU).
+      const wasmBytes = await resp.arrayBuffer();
+      await verifyBufferSri(wasmBinaryUrl, wasmBytes, expectedWasmSri);
+
+      const instantiated = await WebAssembly.instantiate(wasmBytes, go.importObject);
+      const instance = instantiated.instance;
 
       // Start the Go runtime (select {} keeps exports alive).
       Promise.resolve(go.run(instance)).catch(() => {});
