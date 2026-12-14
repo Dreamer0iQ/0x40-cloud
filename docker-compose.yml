@@ -1,7 +1,7 @@
 services:
   # PostgreSQL 16 (strictly internal network only, SCRAM-SHA-256 auth)
   postgres:
-    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    image: postgres:19-alpine@sha256:5ff02674c0b20dbb699e58729e56619dec69c9f3f691f303b629c0326f552c89
     container_name: 0x40-postgres
     restart: unless-stopped
     stop_grace_period: 25s
@@ -45,7 +45,7 @@ services:
 
   # Redis 7 (strictly internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence)
   redis:
-    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     container_name: 0x40-redis
     restart: unless-stopped
     read_only: true
@@ -237,7 +237,7 @@ services:
 
   # Caddy 2 Reverse Proxy (automatic HTTPS when DOMAIN is configured; edge network only)
   caddy:
-    image: caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: 0x40-caddy
     restart: unless-stopped
     read_only: true
