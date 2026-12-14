@@ -970,7 +970,7 @@ func TestPasskeyHandler_StepUpReAuth(t *testing.T) {
 		DummyIDSecret:  masterKey,
 	})
 	passkeyHandler := NewPasskeyHandler(passkeySvc, "false", time.Hour)
-	passkeyHandler.SetStepUpVerifier(authSvc.VerifyStepUpContext)
+	passkeyHandler.SetStepUpVerifier(authSvc.VerifyStepUpSessionContext)
 
 	pwHash, err := crypto.HashPassword("PasskeySecret!2026")
 	if err != nil {
@@ -1001,7 +1001,7 @@ func TestPasskeyHandler_StepUpReAuth(t *testing.T) {
 		t.Fatalf("VerifyAndEnable2FA: err=%v codes=%d", err, len(backupCodes))
 	}
 
-	// Seed two passkey credentials to verify both JSON body and header-based deletion step-up.
+	// Seed two passkey credentials to verify both DELETE JSON body and POST /revoke JSON body step-up.
 	pk1 := &models.PasskeyCredential{
 		ID:             uuid.New(),
 		UserID:         user.ID,
@@ -1029,6 +1029,10 @@ func TestPasskeyHandler_StepUpReAuth(t *testing.T) {
 		passkeyHandler.BeginRegistration(c)
 	})
 	r.DELETE("/api/auth/passkeys/:id", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		passkeyHandler.DeletePasskey(c)
+	})
+	r.POST("/api/auth/passkeys/:id/revoke", func(c *gin.Context) {
 		c.Set("user_id", user.ID)
 		passkeyHandler.DeletePasskey(c)
 	})
@@ -1108,14 +1112,27 @@ func TestPasskeyHandler_StepUpReAuth(t *testing.T) {
 		t.Fatalf("DeletePasskey with JSON step-up: expected 200, got %d body=%s", recDelJSON.Code, recDelJSON.Body.String())
 	}
 
-	// 7. DeletePasskey via X-Step-Up-Password + X-Step-Up-TOTP headers -> 200 OK!
+	// 7a. X-Step-Up-Password / X-Step-Up-TOTP headers are no longer accepted -> 401!
 	reqDelHdr := httptest.NewRequest(http.MethodDelete, "/api/auth/passkeys/"+pk2.ID.String(), nil)
 	reqDelHdr.Header.Set("X-Step-Up-Password", "PasskeySecret!2026")
 	reqDelHdr.Header.Set("X-Step-Up-TOTP", backupCodes[2])
 	recDelHdr := httptest.NewRecorder()
 	r.ServeHTTP(recDelHdr, reqDelHdr)
-	if recDelHdr.Code != http.StatusOK {
-		t.Fatalf("DeletePasskey with header step-up: expected 200, got %d body=%s", recDelHdr.Code, recDelHdr.Body.String())
+	if recDelHdr.Code != http.StatusUnauthorized {
+		t.Fatalf("DeletePasskey with legacy headers must be rejected with 401, got %d body=%s", recDelHdr.Code, recDelHdr.Body.String())
+	}
+
+	// 7b. POST /api/auth/passkeys/:id/revoke with JSON body -> 200 OK!
+	revokeJSON, _ := json.Marshal(map[string]string{
+		"current_password": "PasskeySecret!2026",
+		"totp_code":        backupCodes[2],
+	})
+	reqRevoke := httptest.NewRequest(http.MethodPost, "/api/auth/passkeys/"+pk2.ID.String()+"/revoke", bytes.NewReader(revokeJSON))
+	reqRevoke.Header.Set("Content-Type", "application/json")
+	recRevoke := httptest.NewRecorder()
+	r.ServeHTTP(recRevoke, reqRevoke)
+	if recRevoke.Code != http.StatusOK {
+		t.Fatalf("POST /passkeys/:id/revoke with JSON step-up: expected 200, got %d body=%s", recRevoke.Code, recRevoke.Body.String())
 	}
 
 	// 8. 5 wrong step-up attempts trigger 429 Too Many Requests.
@@ -1161,7 +1178,7 @@ func TestTokenHandler_StepUpReAuth(t *testing.T) {
 		t.Fatalf("NewTokenService: %v", err)
 	}
 	tokenHandler := NewTokenHandler(tokenSvc)
-	tokenHandler.SetStepUpVerifier(authSvc.VerifyStepUpContext)
+	tokenHandler.SetStepUpVerifier(authSvc.VerifyStepUpSessionContext)
 
 	pwHash, err := crypto.HashPassword("TokenSecret!2026")
 	if err != nil {

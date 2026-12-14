@@ -11,6 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.11.0] - 2026-12-14
+
+Complete step-up re-authentication across 2FA setup, Passkey revocation, and admin/crypto-admin control-plane actions with passwordless OIDC/ForwardAuth 10-minute fresh SSO support, strict pre-expiry Redis lease fencing, IPv6 `/64` rate-limit aggregation across API/WebDAV/OpenGraph limiters, `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` runtime opt-in for legacy pipe-delimited receipts, Compose PostgreSQL pool forwarding, cross-platform CLI/management CI builds, 13-point release version sync, and runbook/contributor fixes.
+
+> **Upgrading / Breaking Notes**
+> - **Expanded step-up re-authentication (User & Admin/Crypto-Admin)**: `POST /api/auth/2fa/setup`, `POST /api/auth/passkeys/:id/revoke` (and JSON-body `DELETE /api/auth/passkeys/:id` — plaintext password headers are not accepted), and high-privilege admin/crypto-admin routes (`PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings`) now require step-up re-authentication alongside `POST /api/auth/2fa/disable`, `POST /api/auth/change-password`, `POST /api/auth/passkeys/register/begin`, and `POST /api/auth/tokens`. Local-password accounts (`has_local_password=true`) supply `current_password` (+ live TOTP/backup code when 2FA is enabled); passwordless OIDC/ForwardAuth accounts (`has_local_password=false`) satisfy step-up with a fresh SSO sign-in within the last 10 minutes (+ live TOTP/backup code when 2FA is enabled).
+> - **Legacy Drop-Box `v1` receipt opt-in (`DROPBOX_ALLOW_LEGACY_V1_RECEIPTS`)**: Disabled by default (`false`). Set `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true` only if you need to authenticate actual legacy pre-`v2.8` pipe-delimited `dropbox-receipt-v1` HMAC receipts.
+> - **PostgreSQL pool forwarding (`docker-compose.yml`)**: `DB_MAX_OPEN_CONNS` (default `25`) and `DB_MAX_IDLE_CONNS` (default `10`) are now forwarded from `.env` to `backend`.
+
+### Security
+- **Complete Step-Up Re-Authentication & Passwordless SSO Freshness (`backend/`, `frontend/`)**:
+  - Extended mandatory step-up re-authentication to `POST /api/auth/2fa/setup`, `POST /api/auth/passkeys/:id/revoke` (plus JSON-body `DELETE /api/auth/passkeys/:id` with no plaintext password headers), and high-privilege admin/crypto-admin control-plane actions (`PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, `PATCH/DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings`).
+  - Added first-class step-up support for passwordless OIDC/ForwardAuth auto-provisioned accounts (`has_local_password=false`), accepting a fresh SSO sign-in within the last 10 minutes (+ live TOTP/backup code when 2FA is enabled) so SSO-only users can enroll/revoke Passkeys (including after domain changes), enable 2FA, mint CLI/WebDAV PATs, and perform admin actions without a local password.
+- **Strict Pre-Expiry Redis Lease Fencing (`backend/`)**:
+  - Enforced strict pre-expiry Redis lease fencing across Burn-After-Read, Janitor, upload completion, and manifest sync to cancel work before lease expiry or upon fencing loss.
+- **Unified IPv6 `/64` Rate-Limit Aggregation (`backend/`)**:
+  - Applied IPv6 `/64` prefix aggregation consistently across API/auth, WebDAV auth, and OpenGraph crawler rate limiters.
+- **Legacy Drop-Box `v1` Receipt Verification (`backend/`, `docker-compose*.yml`)**:
+  - Added runtime opt-in `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` (default `false`); when explicitly set to `true`, authenticates actual legacy pre-`v2.8` pipe-delimited `dropbox-receipt-v1` HMAC receipts alongside canonical JSON `dropbox-receipt-v2` verification.
+
+### Changed & Fixed
+- **Compose Pool Forwarding & CI/Release Parity (`docker-compose.yml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Forwarded `DB_MAX_OPEN_CONNS=25` and `DB_MAX_IDLE_CONNS=10` to `backend` in `docker-compose.yml`.
+  - Added cross-platform (`windows/amd64`, `darwin/arm64`, `linux/arm64`) CLI and Management TUI build checks to CI and expanded `release.yml` to 13-point release version synchronization.
+- **Documentation, Runbooks & Contributor Workflows**:
+  - Synced `DB_MAX_OPEN_CONNS=25`, `DB_MAX_IDLE_CONNS=10`, and `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=false` across `.env.example`, `backend/.env.example`, `README.md`, and `SECURITY.md`.
+  - Documented full `v2.11.0` step-up re-authentication (local password vs. passwordless 10-minute SSO sign-in and admin/crypto-admin routes) in `docs/sso-oidc-passkeys.md`, `SECURITY.md`, `README.md`, `docs/README.md`, and `docs/disaster-recovery.md`.
+  - Clarified `/metrics` auth precedence in `SECURITY.md` (when `METRICS_TOKEN` is set, Bearer auth is required even from loopback/RFC1918; when unset, access is restricted to loopback/RFC1918 peer addresses).
+  - Updated `CONTRIBUTING.md` to bind standalone local Redis tests on `127.0.0.1:16379:6379` (`TEST_REDIS_ADDR="127.0.0.1:16379"`), wrap interactive `trap ... EXIT` snippet blocks in `( ... )` subshells, expand the Codebase Map to 12 rows (`backend/internal/config/`, `backend/internal/utils/`), and sync CI/PR checklists (`CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`) with cross-platform builds and 13-point release sync.
+  - Added fresh-host volume fallback and creation (`DATA_VOL="${DATA_VOL:-0x40-cloud_0x40_data}"` + `docker volume create`) to the AIO restore procedure in `docs/backup-and-restore.md`.
+  - Bumped release/image tags and issue template defaults to `v2.11.0`.
+
+---
+
 ## [2.10.0] - 2026-12-14
 
 Step-up re-authentication across Passkeys and PAT creation, IPv6 `/64` rate-limit aggregation & per-account login throttling, Burn-After-Read atomic pre-first-byte burn with Redis lease fencing-loss cancellation, Redis `noeviction` memory protection, canonical JSON `dropbox-receipt-v2` framing, configurable PostgreSQL connection pool bounds, full `v2.10.0` CI parity, and operational docs polish.
@@ -469,7 +503,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.11.0...HEAD
+[2.11.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.7.0...v2.8.0

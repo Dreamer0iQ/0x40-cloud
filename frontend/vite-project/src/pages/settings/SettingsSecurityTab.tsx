@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { authService } from '../../services/authService';
-import type { PasskeyInfo, Setup2FAResponse, User } from '../../types/auth';
+import type { PasskeyInfo, Setup2FAResponse, StepUpCredentials, User } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
+import StepUpModal from '../../elements/stepUpModal/StepUpModal';
 import styles from './settings.module.scss';
 
 const RESCUE_CMD = '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored';
@@ -27,11 +28,14 @@ export default function SettingsSecurityTab({
     const revokeDescId = useId();
     const revokeModalRef = useRef<HTMLDivElement>(null);
 
+    const hasLocalPassword = user.has_local_password !== false;
+
     // 2FA state
     const [setupData, setSetupData] = useState<Setup2FAResponse | null>(null);
     const [verifyCode, setVerifyCode] = useState('');
     const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
     const [twoFaLoading, setTwoFaLoading] = useState(false);
+    const [twoFaStepUpOpen, setTwoFaStepUpOpen] = useState(false);
     const [disablePassword, setDisablePassword] = useState('');
     const [disableCode, setDisableCode] = useState('');
 
@@ -80,9 +84,13 @@ export default function SettingsSecurityTab({
     }, [loadPasskeys]);
 
     const handleStart2FA = async () => {
+        if (hasLocalPassword) {
+            setTwoFaStepUpOpen(true);
+            return;
+        }
         try {
             setTwoFaLoading(true);
-            const data = await authService.setup2FA();
+            const data = await authService.setup2FA({});
             setSetupData(data);
             setVerifyCode('');
             setBackupCodes(null);
@@ -91,6 +99,21 @@ export default function SettingsSecurityTab({
                 (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                 'Failed to initialize 2FA setup';
             addToast(msg, 'error');
+        } finally {
+            setTwoFaLoading(false);
+        }
+    };
+
+    const handleConfirmStart2FA = async (creds: StepUpCredentials) => {
+        try {
+            setTwoFaLoading(true);
+            const data = await authService.setup2FA(
+                creds.current_password ? { current_password: creds.current_password } : {}
+            );
+            setSetupData(data);
+            setVerifyCode('');
+            setBackupCodes(null);
+            setTwoFaStepUpOpen(false);
         } finally {
             setTwoFaLoading(false);
         }
@@ -288,6 +311,14 @@ export default function SettingsSecurityTab({
                             </button>
                         )}
                     </div>
+
+                    {!setupData && !hasLocalPassword && (
+                        <div className={styles.cardBody}>
+                            <div className={styles.infoNote}>
+                                Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to enable 2FA.
+                            </div>
+                        </div>
+                    )}
 
                     {setupData && (
                         <div className={styles.cardBody}>
@@ -699,6 +730,17 @@ export default function SettingsSecurityTab({
                     </div>
                 </div>
             )}
+            <StepUpModal
+                isOpen={twoFaStepUpOpen}
+                title="Confirm Password to Enable 2FA"
+                description="Enter your current password to generate a new two-factor authentication secret for your account."
+                confirmLabel="Continue"
+                hasLocalPassword={hasLocalPassword}
+                totpEnabled={false}
+                includeTotp={false}
+                onConfirm={handleConfirmStart2FA}
+                onCancel={() => setTwoFaStepUpOpen(false)}
+            />
         </div>
     );
 }

@@ -12,6 +12,7 @@ import (
 type CryptoAdminHandler struct {
 	cryptoService  *services.CryptoService
 	janitorService *services.JanitorService
+	stepUpVerifier StepUpVerifierFunc
 }
 
 func NewCryptoAdminHandler(cryptoService *services.CryptoService, janitorService *services.JanitorService) *CryptoAdminHandler {
@@ -19,6 +20,13 @@ func NewCryptoAdminHandler(cryptoService *services.CryptoService, janitorService
 		cryptoService:  cryptoService,
 		janitorService: janitorService,
 	}
+}
+
+// SetStepUpVerifier attaches a session-aware step-up re-authentication callback
+// (e.g. authService.VerifyStepUpSessionContext) enforced before cryptographic
+// control-plane mutations (RotateKEK, SetPQRecoveryPublicKey, SyncManifest).
+func (h *CryptoAdminHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
+	h.stepUpVerifier = verifier
 }
 
 // GetCryptoStatus handles GET /api/admin/crypto/status.
@@ -42,6 +50,24 @@ func (h *CryptoAdminHandler) RotateKEK(c *gin.Context) {
 	if h.cryptoService == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "crypto service unavailable"})
 		return
+	}
+
+	if h.stepUpVerifier != nil {
+		adminID, ok := getContextUserID(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		var req stepUpCredentialsRequest
+		if err := bindOptionalStepUpJSON(c, &req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
 	}
 
 	res, err := h.cryptoService.RotateActiveKEK(c.Request.Context())
@@ -74,11 +100,26 @@ func (h *CryptoAdminHandler) SetPQRecoveryPublicKey(c *gin.Context) {
 	}
 
 	var req struct {
-		PublicKey string `json:"public_key"`
+		PublicKey       string `json:"public_key"`
+		CurrentPassword string `json:"current_password"`
+		TOTPCode        string `json:"totp_code"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
+	}
+
+	if h.stepUpVerifier != nil {
+		adminID, ok := getContextUserID(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
 	}
 
 	status, err := h.cryptoService.SetPQRecoveryPublicKeyWithContext(c.Request.Context(), req.PublicKey)
@@ -99,6 +140,24 @@ func (h *CryptoAdminHandler) SyncManifest(c *gin.Context) {
 	if h.cryptoService == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "crypto service unavailable"})
 		return
+	}
+
+	if h.stepUpVerifier != nil {
+		adminID, ok := getContextUserID(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		var req stepUpCredentialsRequest
+		if err := bindOptionalStepUpJSON(c, &req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
 	}
 
 	res, err := h.cryptoService.SyncManifest(c.Request.Context())
@@ -140,7 +199,14 @@ func (h *CryptoAdminHandler) RunJanitor(c *gin.Context) {
 
 	report, err := h.janitorService.Run(c.Request.Context(), req.DryRun)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to run storage janitor"})
+		switch {
+		case errors.Is(err, services.ErrJanitorAlreadyRunning):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, services.ErrJanitorLeaseLost):
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to run storage janitor"})
+		}
 		return
 	}
 

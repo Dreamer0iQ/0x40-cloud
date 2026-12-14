@@ -427,4 +427,70 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
       });
     }
   });
+
+  it('prompts for current_password before POST /auth/2fa/setup for local-password accounts and reveals QR setup', async () => {
+    const user = userEvent.setup();
+    vi.mocked(authService.setup2FA).mockResolvedValue({
+      secret: 'JBSWY3DPEHPK3PXP',
+      otpauth_url: 'otpauth://totp/0x40:alice?secret=JBSWY3DPEHPK3PXP',
+    });
+
+    render(
+      <main>
+        <SettingsSecurityTab
+          user={makeUser({ totp_enabled: false, has_local_password: true })}
+          refreshUser={mockRefreshUser}
+          onCopy={vi.fn().mockResolvedValue(undefined)}
+          formatRelativeTime={() => 'Just now'}
+        />
+      </main>
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+    expect(authService.setup2FA).not.toHaveBeenCalled();
+
+    const stepUpDialog = await screen.findByRole('dialog', { name: 'Confirm Password to Enable 2FA' });
+    expect(stepUpDialog).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Current Password'), 'LocalSecret!2026');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+
+    await waitFor(() => {
+      expect(authService.setup2FA).toHaveBeenCalledWith({
+        current_password: 'LocalSecret!2026',
+      });
+    });
+    expect(await screen.findByText('JBSWY3DPEHPK3PXP')).toBeInTheDocument();
+  });
+
+  it('shows recent SSO sign-in note and calls setup2FA({}) without password modal for passwordless SSO accounts', async () => {
+    const user = userEvent.setup();
+    vi.mocked(authService.setup2FA).mockResolvedValue({
+      secret: 'SSOSECRETKEY1234',
+      otpauth_url: 'otpauth://totp/0x40:sso?secret=SSOSECRETKEY1234',
+    });
+
+    render(
+      <main>
+        <SettingsSecurityTab
+          user={makeUser({ totp_enabled: false, has_local_password: false })}
+          refreshUser={mockRefreshUser}
+          onCopy={vi.fn().mockResolvedValue(undefined)}
+          formatRelativeTime={() => 'Just now'}
+        />
+      </main>
+    );
+
+    expect(
+      await screen.findByText(/recent SSO sign-in within the last 10 minutes satisfies step-up verification/i)
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Enable 2FA' }));
+
+    await waitFor(() => {
+      expect(authService.setup2FA).toHaveBeenCalledWith({});
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(await screen.findByText('SSOSECRETKEY1234')).toBeInTheDocument();
+  });
 });

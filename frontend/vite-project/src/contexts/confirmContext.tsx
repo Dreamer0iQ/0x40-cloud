@@ -95,6 +95,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       if (e.key === 'Tab') {
         const modalEl = modalRef.current;
         if (!modalEl) return;
+        e.stopPropagation();
         const focusables = Array.from(
           modalEl.querySelectorAll<HTMLElement>(
             'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'

@@ -183,4 +183,59 @@ describe('ManageFiles concurrent drag-and-drop upload guard', () => {
       'warning'
     );
   });
+
+  it('guards handleFolderNameConfirm against activeUploadRef when an upload starts while the New Folder modal is open', async () => {
+    const user = userEvent.setup();
+    let rejectActiveUpload!: (reason?: unknown) => void;
+
+    vi.mocked(fileService.uploadFileSmart).mockImplementation(
+      () =>
+        new Promise<FileMetadata>((_resolve, reject) => {
+          rejectActiveUpload = reject;
+        })
+    );
+    vi.mocked(fileService.createFolder).mockResolvedValue({
+      id: 'folder-1',
+      filename: 'Reports',
+      original_name: 'Reports',
+      size: 0,
+      mime_type: 'inode/directory',
+      sha256: '',
+      virtual_path: '/',
+      folder_name: 'Reports',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const ref = createRef<ManageFilesHandle>();
+    render(
+      <MemoryRouter initialEntries={['/storage']}>
+        <ManageFiles ref={ref} currentPath="/" />
+      </MemoryRouter>
+    );
+
+    // Open New Folder modal while idle
+    await user.click(screen.getByRole('button', { name: /New Folder/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+    // Start a drop upload so activeUploadRef.current becomes true before user confirms the modal
+    const activeFile = new File(['payload'], 'active.bin', { type: 'application/octet-stream' });
+    act(() => {
+      ref.current?.handleDroppedFiles(makeFileList([activeFile]));
+    });
+    await waitFor(() => {
+      expect(fileService.uploadFileSmart).toHaveBeenCalledTimes(1);
+    });
+
+    // Confirming the folder modal while upload is active MUST bail out without calling createFolder
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+
+    expect(fileService.createFolder).not.toHaveBeenCalled();
+    expect(mockAddToast).toHaveBeenCalledWith(
+      'An upload is already in progress. Wait for it to finish before dropping more files.',
+      'warning'
+    );
+
+    rejectActiveUpload(new DOMException('Upload aborted', 'AbortError'));
+  });
 });

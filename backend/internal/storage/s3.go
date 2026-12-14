@@ -230,6 +230,9 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 			return fmt.Errorf("storage: s3 read payload %q: %w", key, readErr)
 		}
 		if int64(len(buf)) <= s3SingleShotMaxSize {
+			if size > 0 && int64(len(buf)) != size {
+				return fmt.Errorf("storage: s3 put %q: payload size mismatch (read %d bytes, expected %d)", key, len(buf), size)
+			}
 			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
 				Bucket:            aws.String(b.bucket),
 				Key:               aws.String(fullKey),
@@ -242,6 +245,9 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				return fmt.Errorf("storage: s3 put %q: %w", key, err)
 			}
 			return nil
+		}
+		if size > 0 {
+			return fmt.Errorf("storage: s3 put %q: payload size mismatch (exceeds declared size %d bytes)", key, size)
 		}
 		// Stream exceeded 5 MiB; stitch buffered prefix back and stream via multipart uploader.
 		r = io.MultiReader(bytes.NewReader(buf), r)
@@ -549,7 +555,13 @@ func wrapS3Error(op, key string, err error) error {
 		switch apiErr.ErrorCode() {
 		case "NoSuchKey", "NotFound", "404":
 			return fmt.Errorf("%w: s3 %s %q: %v", ErrNotFound, op, key, err)
+		case "InvalidRange", "416":
+			return fmt.Errorf("%w: s3 %s %q: %v", ErrInvalidRange, op, key, err)
 		}
+	}
+	var respErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == 416 {
+		return fmt.Errorf("%w: s3 %s %q: %v", ErrInvalidRange, op, key, err)
 	}
 	return fmt.Errorf("storage: s3 %s %q: %w", op, key, err)
 }

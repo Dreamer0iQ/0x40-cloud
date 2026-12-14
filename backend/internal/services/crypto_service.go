@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -30,7 +33,7 @@ const (
 
 	manifestFormatVersion           = "0x40-manifest-v1"
 	manifestPrefix                  = "_0x40/"
-	cryptoInstanceVersion           = "2.10.0"
+	cryptoInstanceVersion           = "2.11.0"
 	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)"
 	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName             = "X25519 + ML-KEM-768"
@@ -47,10 +50,18 @@ var (
 	ErrKeyRingNotInitialized   = errors.New("encryption keyring is not initialized")
 	ErrManifestSyncInProgress  = errors.New("recovery manifest sync is already in progress on another replica")
 	ErrManifestSyncUnavailable = errors.New("distributed recovery manifest sync coordination is temporarily unavailable")
+	ErrManifestSyncLeaseLost   = fmt.Errorf("%w: distributed lease lost", ErrManifestSyncUnavailable)
 
 	manifestSyncLeaseReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+	manifestSyncLeaseRenewScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
 end
 return 0
 `)
@@ -224,6 +235,7 @@ type CryptoService struct {
 	mu                     sync.Mutex
 	db                     *gorm.DB
 	redisClient            *redis.Client
+	syncManifestLeaseTTL   time.Duration
 	activeRefreshInterval  time.Duration
 	keyRing                *appcrypto.KeyRing
 	wrapKey                []byte
@@ -250,6 +262,27 @@ func (s *CryptoService) SetRedisClient(client *redis.Client) {
 	s.mu.Lock()
 	s.redisClient = client
 	s.mu.Unlock()
+}
+
+// SetManifestSyncLeaseTTL overrides the Redis distributed lease TTL used by SyncManifest
+// (defaults to 5 minutes). Primarily useful for testing lease renewal and loss handling.
+func (s *CryptoService) SetManifestSyncLeaseTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.syncManifestLeaseTTL = ttl
+	s.mu.Unlock()
+}
+
+func (s *CryptoService) effectiveManifestSyncLeaseTTL() time.Duration {
+	s.mu.Lock()
+	ttl := s.syncManifestLeaseTTL
+	s.mu.Unlock()
+	if ttl > 0 {
+		return ttl
+	}
+	return manifestSyncLeaseTTL
 }
 
 // SetActiveRefreshInterval configures the periodic refresh interval used by the
@@ -1026,20 +1059,134 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		return nil, err
 	}
 
+	workCtx, workCancel := context.WithCancelCause(ctx)
+	defer workCancel(nil)
+
+	var (
+		leaseLost     atomic.Bool
+		stopHBOnce    sync.Once
+		stopHeartbeat = func() {}
+	)
+	checkLeaseErr := func(err error) error {
+		if leaseLost.Load() || errors.Is(context.Cause(workCtx), ErrManifestSyncLeaseLost) {
+			return ErrManifestSyncLeaseLost
+		}
+		return err
+	}
+
 	s.mu.Lock()
 	rdb := s.redisClient
 	s.mu.Unlock()
 	if rdb != nil {
 		leaseToken := uuid.NewString()
-		acquired, leaseErr := rdb.SetNX(ctx, manifestSyncLeaseKey, leaseToken, manifestSyncLeaseTTL).Result()
+		leaseTTL := s.effectiveManifestSyncLeaseTTL()
+		acquireStart := time.Now()
+		acquired, leaseErr := rdb.SetNX(workCtx, manifestSyncLeaseKey, leaseToken, leaseTTL).Result()
 		if leaseErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrManifestSyncUnavailable, leaseErr)
 		}
 		if !acquired {
 			return nil, ErrManifestSyncInProgress
 		}
+
+		hbCtx, hbCancel := context.WithCancel(context.Background())
+		hbDone := make(chan struct{})
+		hbInterval := leaseTTL / 3
+		if hbInterval < 10*time.Millisecond {
+			hbInterval = 10 * time.Millisecond
+		}
+		preExpiryMargin := hbInterval / 2
+		if preExpiryMargin < time.Millisecond {
+			preExpiryMargin = time.Millisecond
+		}
+		ttlMs := leaseTTL.Milliseconds()
+		if ttlMs < 1 {
+			ttlMs = 1
+		}
+		ttlMsArg := strconv.FormatInt(ttlMs, 10)
+		leaseExpiresAt := acquireStart.Add(leaseTTL)
+		go func(expiresAt time.Time) {
+			defer close(hbDone)
+			cancelOnLoss := func(msg string) {
+				if hbCtx.Err() != nil {
+					return
+				}
+				log.Printf("%s", msg)
+				leaseLost.Store(true)
+				workCancel(ErrManifestSyncLeaseLost)
+			}
+			deadlineWait := time.Until(expiresAt) - preExpiryMargin
+			if deadlineWait <= 0 {
+				cancelOnLoss("Warning: manifest sync distributed lease expired before heartbeat start; cancelling sync")
+				return
+			}
+			deadlineTimer := time.NewTimer(deadlineWait)
+			defer deadlineTimer.Stop()
+			ticker := time.NewTicker(hbInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-hbCtx.Done():
+					return
+				case <-workCtx.Done():
+					return
+				case <-deadlineTimer.C:
+					cancelOnLoss("Warning: manifest sync distributed lease approaching expiry; cancelling sync")
+					return
+				case <-ticker.C:
+					if hbCtx.Err() != nil {
+						return
+					}
+					rem := time.Until(expiresAt)
+					if rem <= preExpiryMargin {
+						cancelOnLoss("Warning: manifest sync distributed lease approaching expiry; cancelling sync")
+						return
+					}
+					callTimeout := 5 * time.Second
+					if budget := rem - preExpiryMargin; budget < callTimeout {
+						callTimeout = budget
+					}
+					if callTimeout < time.Millisecond {
+						callTimeout = time.Millisecond
+					}
+					reqStart := time.Now()
+					rCtx, rCancel := context.WithTimeout(hbCtx, callTimeout)
+					renewed, renewErr := manifestSyncLeaseRenewScript.Run(rCtx, rdb, []string{manifestSyncLeaseKey}, leaseToken, ttlMsArg).Int64()
+					rCancel()
+					if hbCtx.Err() != nil {
+						return
+					}
+					if renewErr != nil {
+						log.Printf("Warning: failed to renew manifest sync distributed lease: %v", renewErr)
+						if time.Until(expiresAt) <= preExpiryMargin {
+							cancelOnLoss("Warning: manifest sync distributed lease approaching expiry during Redis outage; cancelling sync")
+							return
+						}
+						continue
+					}
+					if renewed == 0 {
+						cancelOnLoss("Warning: manifest sync distributed lease lost; cancelling sync")
+						return
+					}
+					expiresAt = reqStart.Add(leaseTTL)
+					nextWait := time.Until(expiresAt) - preExpiryMargin
+					if nextWait <= 0 {
+						cancelOnLoss("Warning: manifest sync distributed lease renewal exceeded lease lifetime; cancelling sync")
+						return
+					}
+					deadlineTimer.Reset(nextWait)
+				}
+			}
+		}(leaseExpiresAt)
+		stopHeartbeat = func() {
+			stopHBOnce.Do(func() {
+				hbCancel()
+				<-hbDone
+			})
+		}
 		defer func() {
-			relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			stopHeartbeat()
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = manifestSyncLeaseReleaseScript.Run(relCtx, rdb, []string{manifestSyncLeaseKey}, leaseToken).Err()
 		}()
@@ -1047,7 +1194,7 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 
 	setting, err := s.settingsStore.Get(models.SettingPQRecoveryPublicKey)
 	if err != nil {
-		return nil, fmt.Errorf("crypto service: read PQ recovery public key setting: %w", err)
+		return nil, checkLeaseErr(fmt.Errorf("crypto service: read PQ recovery public key setting: %w", err))
 	}
 	if setting == nil || strings.TrimSpace(setting.Value) == "" {
 		return nil, ErrPQRecoveryNotConfigured
@@ -1065,8 +1212,8 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 
 	// Reload KEKs from the backing store BEFORE snapshotting so _0x40/manifest.enc
 	// never omits a KEK rotated on another replica (P0-1).
-	if err := s.reloadKeyRingFromStore(ctx, kr); err != nil {
-		return nil, err
+	if err := s.reloadKeyRingFromStore(workCtx, kr); err != nil {
+		return nil, checkLeaseErr(err)
 	}
 
 	kekSnap := kr.Snapshot()
@@ -1086,17 +1233,20 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		})
 	}
 
+	if err := workCtx.Err(); err != nil {
+		return nil, checkLeaseErr(err)
+	}
 	users, err := s.dataStore.FindAllUsers()
 	if err != nil {
-		return nil, fmt.Errorf("crypto service: load users for manifest: %w", err)
+		return nil, checkLeaseErr(fmt.Errorf("crypto service: load users for manifest: %w", err))
 	}
 	files, err := s.dataStore.FindAllActiveFilesForManifest()
 	if err != nil {
-		return nil, fmt.Errorf("crypto service: load files for manifest: %w", err)
+		return nil, checkLeaseErr(fmt.Errorf("crypto service: load files for manifest: %w", err))
 	}
 	versions, err := s.dataStore.FindAllFileVersions()
 	if err != nil {
-		return nil, fmt.Errorf("crypto service: load file versions for manifest: %w", err)
+		return nil, checkLeaseErr(fmt.Errorf("crypto service: load file versions for manifest: %w", err))
 	}
 
 	userByID := make(map[uint]models.User, len(users))
@@ -1214,8 +1364,16 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		return nil, fmt.Errorf("crypto service: seal rescue manifest: %w", err)
 	}
 
-	if err := s.storageBackend.Put(ctx, ManifestObjectKey, bytes.NewReader(sealed), int64(len(sealed))); err != nil {
-		return nil, fmt.Errorf("crypto service: write %s: %w", ManifestObjectKey, err)
+	if err := workCtx.Err(); err != nil {
+		return nil, checkLeaseErr(err)
+	}
+	if err := s.storageBackend.Put(workCtx, ManifestObjectKey, bytes.NewReader(sealed), int64(len(sealed))); err != nil {
+		return nil, checkLeaseErr(fmt.Errorf("crypto service: write %s: %w", ManifestObjectKey, err))
+	}
+
+	stopHeartbeat()
+	if err := checkLeaseErr(nil); err != nil {
+		return nil, err
 	}
 
 	syncedAt := now

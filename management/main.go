@@ -25,8 +25,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.10.0" .
-var Version = "2.10.0"
+// go build -ldflags "-X main.Version=2.11.0" .
+var Version = "2.11.0"
 
 const (
 	composeProjectName = "0x40-cloud"
@@ -51,6 +51,20 @@ func isTruthyEnv(raw string) bool {
 
 func isIPLookupSkipped() bool {
 	return offlineMode || isTruthyEnv(os.Getenv("SKIP_IP_LOOKUP"))
+}
+
+const maxValidPOSIXID = 2147483647
+
+func parseHostOwnerID(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "0") {
+		return 0, false
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil || v < 1 || v > maxValidPOSIXID {
+		return 0, false
+	}
+	return v, true
 }
 
 type containerSpec struct {

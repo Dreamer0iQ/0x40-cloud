@@ -414,3 +414,35 @@ func TestRegisterOGCrawlerFallback(t *testing.T) {
 		t.Fatalf("expected 404 when OGResolver is nil, got %d", wNilResolver.Code)
 	}
 }
+
+func TestOGRateLimiter_IPv6Prefix64AndMappedIPv4(t *testing.T) {
+	lim := newOGRateLimiter(3, ogRateLimitWindow, 100)
+
+	// Three distinct IPv6 /128 addresses inside the same /64 MUST share one bucket.
+	if !lim.allow("2001:db8:cafe:1111::1") {
+		t.Fatalf("1st /128 in /64 should be allowed")
+	}
+	if !lim.allow("2001:db8:cafe:1111::2") {
+		t.Fatalf("2nd /128 in /64 should be allowed")
+	}
+	if !lim.allow("2001:db8:cafe:1111:dead:beef::ffff") {
+		t.Fatalf("3rd /128 in /64 should be allowed")
+	}
+	if lim.allow("2001:db8:cafe:1111:9999::1") {
+		t.Fatalf("4th /128 in same IPv6 /64 MUST be rejected by shared /64 bucket")
+	}
+
+	// Distinct /64 gets an independent bucket.
+	if !lim.allow("2001:db8:cafe:2222::1") {
+		t.Fatalf("distinct IPv6 /64 should be allowed")
+	}
+
+	// Native IPv4 and IPv4-in-IPv6 mapped address share the exact same bucket.
+	if !lim.allow("198.51.100.99") || !lim.allow("::ffff:198.51.100.99") || !lim.allow("198.51.100.99") {
+		t.Fatalf("first 3 IPv4 / IPv4-in-IPv6 hits should be allowed")
+	}
+	if lim.allow("::ffff:198.51.100.99") {
+		t.Fatalf("4th hit via IPv4-in-IPv6 MUST be rejected by shared IPv4 bucket")
+	}
+}
+

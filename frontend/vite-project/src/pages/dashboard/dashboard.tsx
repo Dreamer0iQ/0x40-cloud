@@ -23,7 +23,12 @@ export default function Dashboard() {
         enabled: !authLoading,
     });
 
+    const hasOpenDialog = () =>
+        typeof document !== 'undefined' &&
+        Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+
     const handleDragEnter = (e: React.DragEvent) => {
+        if (hasOpenDialog()) return;
         e.preventDefault();
         e.stopPropagation();
         if (authLoading) return;
@@ -34,6 +39,11 @@ export default function Dashboard() {
     };
 
     const handleDragLeave = (e: React.DragEvent) => {
+        if (hasOpenDialog()) {
+            dragCounterRef.current = 0;
+            setIsDragging(false);
+            return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (authLoading) return;
@@ -45,11 +55,17 @@ export default function Dashboard() {
     };
 
     const handleDragOver = (e: React.DragEvent) => {
+        if (hasOpenDialog()) return;
         e.preventDefault();
         e.stopPropagation();
     };
 
     const handleDrop = (e: React.DragEvent) => {
+        if (hasOpenDialog()) {
+            setIsDragging(false);
+            dragCounterRef.current = 0;
+            return;
+        }
         e.preventDefault();
         e.stopPropagation();
         setIsDragging(false);
@@ -75,7 +91,7 @@ export default function Dashboard() {
             {isDragging && (
                 <div className={styles.dropOverlay}>
                     <div className={styles.dropMessage}>
-                        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                             <path d="M7 10L12 15L17 10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                             <path d="M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                             <path d="M20 21H4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />

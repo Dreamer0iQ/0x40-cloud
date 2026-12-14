@@ -201,7 +201,13 @@ func main() {
 	if redisClient != nil {
 		fileService.SetRedisClient(redisClient)
 	}
-	fileService.SetBaseContext(ctx)
+	// Decouple request-triggered background work (notifications, async file tasks) from the
+	// SIGTERM signal context so draining HTTP requests during srv.Shutdown can still enqueue
+	// and complete notifications/tasks cleanly before worker shutdown completes.
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	defer workerCancel()
+
+	fileService.SetBaseContext(workerCtx)
 
 	uploadService, err := services.NewUploadService(redisClient, fileService, settingsService, cfg.Storage.TempUploadDir)
 	if err != nil {
@@ -211,7 +217,7 @@ func main() {
 		uploadService.SetChunkStorage(storageBackend)
 	}
 
-	notificationService := services.NewNotificationServiceWithContext(ctx, settingsService)
+	notificationService := services.NewNotificationServiceWithContext(workerCtx, settingsService)
 
 	activityService := services.NewActivityService(redisClient, fileRepo)
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
@@ -230,6 +236,7 @@ func main() {
 		dropBoxService.SetPreviousReceiptMasterKey(cfg.Storage.PreviousEncryptionKeyBytes)
 	}
 	dropBoxService.AddFallbackReceiptKeys(cryptoService.FallbackDropBoxReceiptKeys())
+	dropBoxService.SetAllowLegacyV1ReceiptVerify(cfg.DropBox.AllowLegacyV1Receipts)
 	if redisClient != nil {
 		dropBoxService.SetRedisClient(redisClient)
 	}
@@ -251,7 +258,7 @@ func main() {
 		janitorService.SetRedisClient(redisClient)
 	}
 	if swept, bytes := janitorService.SweepOrphanedMultipartSpills(0); swept > 0 {
-		log.Printf("✓ Startup swept %d orphaned multipart spill files (%d bytes)", swept, bytes)
+		log.Printf("✓ Startup swept %d orphaned temp upload spill files (%d bytes)", swept, bytes)
 	}
 
 	passkeyService := services.NewPasskeyService(
@@ -303,7 +310,7 @@ func main() {
 	auditHandler := handlers.NewAuditHandler(auditService)
 	authHandler := handlers.NewAuthHandler(authService)
 	passkeyHandler := handlers.NewPasskeyHandler(passkeyService, cfg.Server.CookieSecure, authService.TokenDuration())
-	passkeyHandler.SetStepUpVerifier(authService.VerifyStepUpContext)
+	passkeyHandler.SetStepUpVerifier(authService.VerifyStepUpSessionContext)
 	oidcHandler := handlers.NewOIDCHandler(
 		oidcService,
 		passkeyService.IsEnabled(),
@@ -313,10 +320,12 @@ func main() {
 	)
 	oidcHandler.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
-	tokenHandler.SetStepUpVerifier(authService.VerifyStepUpContext)
+	tokenHandler.SetStepUpVerifier(authService.VerifyStepUpSessionContext)
 	adminHandler := handlers.NewAdminHandler(adminService)
 	adminHandler.SetNotificationService(notificationService)
+	adminHandler.SetStepUpVerifier(authService.VerifyStepUpSessionContext)
 	cryptoAdminHandler := handlers.NewCryptoAdminHandler(cryptoService, janitorService)
+	cryptoAdminHandler.SetStepUpVerifier(authService.VerifyStepUpSessionContext)
 	fileHandler := handlers.NewFileHandler(fileService, activityService)
 	uploadHandler := handlers.NewUploadHandler(uploadService)
 	shareHandler := handlers.NewShareHandler(shareService, cfg.Server.CookieSecure)
@@ -447,6 +456,7 @@ func main() {
 			protected.POST("/auth/passkeys/register/finish", sessionOnly, passkeyHandler.FinishRegistration)
 			protected.GET("/auth/passkeys", sessionOnly, passkeyHandler.ListPasskeys)
 			protected.DELETE("/auth/passkeys/:id", authLimiter, sessionOnly, passkeyHandler.DeletePasskey)
+			protected.POST("/auth/passkeys/:id/revoke", authLimiter, sessionOnly, passkeyHandler.DeletePasskey)
 
 			// User's own security audit log (session-only)
 			protected.GET("/auth/audit", sessionOnly, auditHandler.ListUserAudit)
@@ -514,16 +524,17 @@ func main() {
 			protected.POST("/files/:id/versions/:version_id/restore", filesWrite, fileHandler.RestoreVersion)
 			protected.DELETE("/files/:id/versions/:version_id", filesWrite, fileHandler.DeleteVersion)
 
-			// Admin routes (session-only + admin role)
+			// Admin routes (session-only + admin role; control-plane mutations also enforce authLimiter + step-up)
 			admin := protected.Group("/admin")
 			admin.Use(sessionOnly, middleware.AdminMiddleware())
 			{
 				admin.GET("/stats", adminHandler.GetStats)
 				admin.GET("/users", adminHandler.ListUsers)
-				admin.PATCH("/users/:id", adminHandler.UpdateUser)
-				admin.DELETE("/users/:id", adminHandler.DeleteUser)
+				admin.PATCH("/users/:id", authLimiter, adminHandler.UpdateUser)
+				admin.DELETE("/users/:id", authLimiter, adminHandler.DeleteUser)
+				admin.POST("/users/:id/delete", authLimiter, adminHandler.DeleteUser)
 				admin.GET("/settings", adminHandler.GetSettings)
-				admin.PATCH("/settings", adminHandler.UpdateSettings)
+				admin.PATCH("/settings", authLimiter, adminHandler.UpdateSettings)
 				admin.POST("/notifications/test", adminHandler.SendTestNotification)
 
 				// Tamper-evident hash-chained Audit Log
@@ -532,9 +543,9 @@ func main() {
 
 				// Cryptography, O(1) KEK rotation, PQ Disaster Recovery & Storage Janitor
 				admin.GET("/crypto/status", cryptoAdminHandler.GetCryptoStatus)
-				admin.POST("/crypto/rotate-kek", cryptoAdminHandler.RotateKEK)
-				admin.PUT("/crypto/pq-recovery/public-key", cryptoAdminHandler.SetPQRecoveryPublicKey)
-				admin.POST("/crypto/manifest/sync", cryptoAdminHandler.SyncManifest)
+				admin.POST("/crypto/rotate-kek", authLimiter, cryptoAdminHandler.RotateKEK)
+				admin.PUT("/crypto/pq-recovery/public-key", authLimiter, cryptoAdminHandler.SetPQRecoveryPublicKey)
+				admin.POST("/crypto/manifest/sync", authLimiter, cryptoAdminHandler.SyncManifest)
 				admin.POST("/maintenance/janitor", cryptoAdminHandler.RunJanitor)
 			}
 		}
@@ -653,6 +664,9 @@ func main() {
 	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := srv.Shutdown(httpShutdownCtx); err != nil {
 		log.Printf("Forced server shutdown: %v", err)
+		if closeErr := srv.Close(); closeErr != nil {
+			log.Printf("Warning: forced server close failed: %v", closeErr)
+		}
 	}
 	httpShutdownCancel()
 	httpReqCancel()
@@ -672,7 +686,7 @@ func main() {
 	drain("background thumbnail tasks", thumbnailService.Close)
 	drain("background file tasks", fileService.WaitBackgroundTasks)
 	drain("background activity worker", activityService.Close)
-	drain("notification worker", notificationService.CloseWithContext)
+	drain("notification worker", notificationService.DrainAndCloseWithContext)
 	drain("background maintenance workers", func(dCtx context.Context) error {
 		bgDone := make(chan struct{})
 		go func() {
@@ -687,6 +701,7 @@ func main() {
 		}
 	})
 	drainWG.Wait()
+	workerCancel()
 	if closer, ok := storageBackend.(io.Closer); ok {
 		if closeErr := closer.Close(); closeErr != nil {
 			log.Printf("Warning: failed to close storage backend cleanly: %v", closeErr)

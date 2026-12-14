@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1034,3 +1037,245 @@ func TestJanitorService_SweepsStaleSharedUploadChunks(t *testing.T) {
 	assertObjectExists(t, local, recent0, true)
 	assertObjectExists(t, local, ManifestObjectKey, true)
 }
+
+func TestJanitorService_SweepMultipartSpillsAndChunkPartFiles(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	now := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+
+	staleMultipart := filepath.Join(tempDir, "multipart-stale-111")
+	freshMultipart := filepath.Join(tempDir, "multipart-fresh-222")
+	staleChunkPart := filepath.Join(tempDir, "chunk_0-ab12cd.part")
+	freshChunkPart := filepath.Join(tempDir, "chunk_7-ef34gh.part")
+	nonMatchingTmp := filepath.Join(tempDir, "chunk_0-keep.tmp")
+	nonMatchingPart := filepath.Join(tempDir, "other-keep.part")
+	outsideTarget := filepath.Join(t.TempDir(), "outside-secret.part")
+	symlinkChunk := filepath.Join(tempDir, "chunk_9-sym.part")
+
+	files := map[string]int{
+		staleMultipart:  1500,
+		freshMultipart:  700,
+		staleChunkPart:  2500,
+		freshChunkPart:  900,
+		nonMatchingTmp:  128,
+		nonMatchingPart: 128,
+		outsideTarget:   64,
+	}
+	for p, sz := range files {
+		if err := os.WriteFile(p, bytes.Repeat([]byte("X"), sz), 0600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	if err := os.Symlink(outsideTarget, symlinkChunk); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	oldMod := now.Add(-30 * time.Hour)
+	freshMod := now.Add(-2 * time.Hour)
+	for _, p := range []string{staleMultipart, staleChunkPart, nonMatchingTmp, nonMatchingPart} {
+		_ = os.Chtimes(p, oldMod, oldMod)
+	}
+	for _, p := range []string{freshMultipart, freshChunkPart} {
+		_ = os.Chtimes(p, freshMod, freshMod)
+	}
+
+	janitor := NewJanitorServiceWithStores(nil, nil, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+	janitor.nowFunc = func() time.Time { return now }
+	janitor.SetTempUploadDir(tempDir)
+
+	// 1. Live Run sweeps stale (>24h) multipart-* and chunk_*.part files while keeping fresh & unrelated files.
+	rep, err := janitor.Run(ctx, false)
+	if err != nil {
+		t.Fatalf("janitor.Run: %v", err)
+	}
+	if rep.StaleUploadsDeleted != 2 || rep.BytesReclaimed != 4000 {
+		t.Fatalf("unexpected janitor report: %+v (want StaleUploadsDeleted=2 BytesReclaimed=4000)", rep)
+	}
+	for _, removed := range []string{staleMultipart, staleChunkPart} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected stale temp file %s removed, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{freshMultipart, freshChunkPart, nonMatchingTmp, nonMatchingPart, outsideTarget} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s preserved during live run, stat err=%v", kept, err)
+		}
+	}
+	if _, err := os.Lstat(symlinkChunk); err != nil {
+		t.Fatalf("expected chunk symlink preserved, lstat err=%v", err)
+	}
+
+	// 2. Startup SweepOrphanedMultipartSpills(0) purges remaining fresh multipart-* and chunk_*.part files.
+	sweptCount, sweptBytes := janitor.SweepOrphanedMultipartSpills(0)
+	if sweptCount != 2 || sweptBytes != 1600 {
+		t.Fatalf("SweepOrphanedMultipartSpills(0) = (%d, %d), want (2, 1600)", sweptCount, sweptBytes)
+	}
+	for _, removed := range []string{freshMultipart, freshChunkPart} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected fresh temp file %s purged on startup sweep, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{nonMatchingTmp, nonMatchingPart, outsideTarget} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected unrelated file %s preserved on startup sweep, stat err=%v", kept, err)
+		}
+	}
+	if _, err := os.Lstat(symlinkChunk); err != nil {
+		t.Fatalf("expected chunk symlink skipped on startup sweep, lstat err=%v", err)
+	}
+}
+
+type janitorRenewTestHook struct {
+	failRenew       atomic.Bool
+	hangRenew       atomic.Bool
+	observedTimeout atomic.Int64
+}
+
+func (h *janitorRenewTestHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *janitorRenewTestHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		name := strings.ToLower(cmd.Name())
+		if name == "evalsha" || name == "eval" {
+			args := cmd.Args()
+			if len(args) >= 2 {
+				arg1, _ := args[1].(string)
+				if arg1 == janitorLeaseRenewScript.Hash() || strings.Contains(arg1, "PEXPIRE") {
+					if dl, ok := ctx.Deadline(); ok {
+						h.observedTimeout.Store(int64(time.Until(dl)))
+					}
+					if h.hangRenew.Load() {
+						<-ctx.Done()
+						cmd.SetErr(ctx.Err())
+						return ctx.Err()
+					}
+					if h.failRenew.Load() {
+						err := errors.New("simulated redis renewal failure")
+						cmd.SetErr(err)
+						return err
+					}
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *janitorRenewTestHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		return next(ctx, cmds)
+	}
+}
+
+type blockingListJanitorBackend struct {
+	storage.Backend
+	enteredCh chan struct{}
+	cancelAt  atomic.Int64
+	causeMu   sync.Mutex
+	cause     error
+}
+
+func (b *blockingListJanitorBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	select {
+	case b.enteredCh <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	b.cancelAt.Store(time.Now().UnixNano())
+	b.causeMu.Lock()
+	b.cause = context.Cause(ctx)
+	b.causeMu.Unlock()
+	return ctx.Err()
+}
+
+func TestJanitorService_PreExpiryLeaseCancellationOnRenewalFailure(t *testing.T) {
+	const leaseTTL = 360 * time.Millisecond
+
+	cases := []struct {
+		name      string
+		hangRenew bool
+	}{
+		{name: "fast_renewal_error", hangRenew: false},
+		{name: "hanging_renewal_rpc_clamped", hangRenew: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+
+			hook := &janitorRenewTestHook{}
+			rdb.AddHook(hook)
+
+			local, err := storage.NewLocalBackend(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewLocalBackend: %v", err)
+			}
+			defer local.Close()
+
+			blk := &blockingListJanitorBackend{
+				Backend:   local,
+				enteredCh: make(chan struct{}, 1),
+			}
+			store := newMemJanitorFileStore()
+			janitor := NewJanitorServiceWithStores(blk, store, nil, nil, nil, func() int { return 0 }, 24*time.Hour)
+			janitor.SetRedisClient(rdb)
+			janitor.SetLeaseTTL(leaseTTL)
+
+			if tc.hangRenew {
+				hook.hangRenew.Store(true)
+			} else {
+				hook.failRenew.Store(true)
+			}
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				_, runErr := janitor.Run(context.Background(), false)
+				errCh <- runErr
+			}()
+
+			select {
+			case <-blk.enteredCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for JanitorService.Run to enter List")
+			}
+
+			select {
+			case runErr := <-errCh:
+				if !errors.Is(runErr, ErrJanitorLeaseLost) {
+					t.Fatalf("JanitorService.Run = %v, want ErrJanitorLeaseLost", runErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("JanitorService.Run did not cancel before lease expiry")
+			}
+
+			cancelNano := blk.cancelAt.Load()
+			if cancelNano == 0 {
+				t.Fatalf("expected blocking List context to be canceled")
+			}
+			cancelElapsed := time.Unix(0, cancelNano).Sub(start)
+			if cancelElapsed >= leaseTTL {
+				t.Fatalf("expected strict pre-expiry cancellation (< %v), got %v", leaseTTL, cancelElapsed)
+			}
+			blk.causeMu.Lock()
+			gotCause := blk.cause
+			blk.causeMu.Unlock()
+			if !errors.Is(gotCause, ErrJanitorLeaseLost) {
+				t.Fatalf("context.Cause(runCtx) = %v, want ErrJanitorLeaseLost", gotCause)
+			}
+			if tc.hangRenew {
+				obs := time.Duration(hook.observedTimeout.Load())
+				if obs <= 0 || obs >= leaseTTL {
+					t.Fatalf("expected renewal RPC timeout clamped below leaseTTL (%v), got %v", leaseTTL, obs)
+				}
+			}
+		})
+	}
+}
+

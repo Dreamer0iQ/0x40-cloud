@@ -8,8 +8,17 @@ function isStepUpEndpoint(apiRelative: string): boolean {
     return (
         apiRelative === '/auth/tokens' ||
         apiRelative === '/auth/change-password' ||
+        apiRelative === '/auth/2fa/setup' ||
+        apiRelative === '/auth/2fa/disable' ||
         apiRelative === '/auth/passkeys/register/begin' ||
-        /^\/auth\/passkeys\/[^/]+$/.test(apiRelative)
+        /^\/auth\/passkeys\/[^/]+$/.test(apiRelative) ||
+        /^\/auth\/passkeys\/[^/]+\/revoke$/.test(apiRelative) ||
+        apiRelative === '/admin/crypto/pq-recovery/public-key' ||
+        apiRelative === '/admin/crypto/manifest/sync' ||
+        apiRelative === '/admin/crypto/rotate-kek' ||
+        /^\/admin\/users\/[^/]+$/.test(apiRelative) ||
+        /^\/admin\/users\/[^/]+\/delete$/.test(apiRelative) ||
+        apiRelative === '/admin/settings'
     );
 }
 
@@ -17,7 +26,7 @@ function isStepUpCredentialMismatch(responseData: unknown): boolean {
     if (!responseData || typeof responseData !== 'object') return false;
     const errMsg = (responseData as { error?: unknown }).error;
     if (typeof errMsg !== 'string') return false;
-    return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code)\b/i.test(
+    return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code|step-up|re-auth|recent\s+(?:sso\s+)?(?:sign-?in|login|authentication))\b/i.test(
         errMsg
     );
 }

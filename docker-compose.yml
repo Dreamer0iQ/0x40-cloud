@@ -99,7 +99,7 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.10.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.11.0}
     container_name: 0x40-backend
     restart: unless-stopped
     stop_grace_period: 25s
@@ -138,6 +138,8 @@ services:
       - DB_PASSWORD=${DB_PASSWORD:?DB_PASSWORD is required}
       - DB_NAME=0x40_cloud
       - DB_SSLMODE=disable
+      - DB_MAX_OPEN_CONNS=${DB_MAX_OPEN_CONNS:-25}
+      - DB_MAX_IDLE_CONNS=${DB_MAX_IDLE_CONNS:-10}
 
       # Redis / Cache
       - CACHE_DRIVER=${CACHE_DRIVER:-}
@@ -153,6 +155,7 @@ services:
       - ENCRYPTION_KEY_PREVIOUS=${ENCRYPTION_KEY_PREVIOUS:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost}
       - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-true}
+      - DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=${DROPBOX_ALLOW_LEGACY_V1_RECEIPTS:-false}
 
       # OIDC / SSO (optional — Authelia, Authentik, Keycloak, Pocket ID, Zitadel, Google)
       - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
@@ -199,7 +202,7 @@ services:
       - ./backend/storage:/app/storage
       - upload_tmp:/tmp/0x40-uploads
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:$${PORT:-8080}/readyz || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${PORT:-8080}/readyz >/dev/null || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -215,7 +218,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.10.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.11.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true
@@ -272,7 +275,7 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:2019/config/ || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

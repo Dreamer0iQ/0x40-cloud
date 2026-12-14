@@ -1,4 +1,4 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.10.0
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.11.0
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
@@ -60,7 +60,7 @@ RUN mkdir -p /out \
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 RUN apk upgrade --no-cache \
-    && apk --no-cache add ca-certificates tzdata wget su-exec
+    && apk --no-cache add ca-certificates tzdata su-exec
 
 WORKDIR /app
 
@@ -93,6 +93,6 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-8080}/readyz" || exit 1
+    CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/readyz" >/dev/null || exit 1
 
 ENTRYPOINT ["/app/entrypoint-aio.sh"]

@@ -622,6 +622,15 @@
       background-color: rgba(212, 161, 42, 0.1);
       color: #D4A12A;
     }
+
+    [data-theme="light"] & {
+      color: #C28A10;
+
+      &:hover {
+        background-color: rgba(194, 138, 16, 0.12);
+        color: #C28A10;
+      }
+    }
   }
 }
 

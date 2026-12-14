@@ -539,6 +539,18 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     const handleFolderNameConfirm = async (folderName: string) => {
         setShowFolderModal(false);
 
+        if (isUploadInProgress()) {
+            notifyUploadInProgress();
+            if (folderInputRef.current) {
+                folderInputRef.current.value = '';
+            }
+            if (mountedRef.current) {
+                setPendingFiles([]);
+                setIsCreatingNewFolder(false);
+            }
+            return;
+        }
+
         if (isCreatingNewFolder) {
             try {
                 activeUploadRef.current = true;
@@ -650,7 +662,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                             onClick={handleUploadFilesClick}
                             disabled={isUploading}
                         >
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                 <polyline points="17 8 12 3 7 8" />
                                 <line x1="12" y1="3" x2="12" y2="15" />
@@ -664,7 +676,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                             onClick={handleUploadFolderClick}
                             disabled={isUploading}
                         >
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                                 <polyline points="12 11 12 17" />
                                 <polyline points="9 14 12 11 15 14" />
@@ -680,7 +692,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                                 onClick={handleCreateFolderClick}
                                 title="Create new folder"
                             >
-                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={styles.folderAccentIcon}>
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={styles.folderAccentIcon} aria-hidden="true">
                                     <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                                     <line x1="12" y1="11" x2="12" y2="17" />
                                     <line x1="9" y1="14" x2="15" y2="14" />

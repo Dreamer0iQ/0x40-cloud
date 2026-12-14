@@ -184,6 +184,22 @@ WEBAUTHN_RP_ORIGINS=https://cloud.example.com
 - **User Verification (`UV=1`) Required**: 0x40 Cloud sets `UserVerification=required` on both registration and login ceremonies and verifies the `UV` authenticator flag on the current assertion. Hardware security keys (such as YubiKey) must have a FIDO2 PIN configured, and platform authenticators (Touch ID, Face ID, Windows Hello, Android biometrics) will prompt for biometric or device PIN verification — touch-only keys without UV are rejected.
 - **Discoverable & Email-Scoped Login**: Users can sign in with a discoverable (usernameless) passkey or by entering their email first. For unknown or disabled emails, 0x40 Cloud returns deterministic synthetic credential IDs derived via `HKDF(ENCRYPTION_KEY, "passkey-dummy-id")` so repeated probes cannot enumerate accounts.
 - **Scoped Ceremony Cookies**: `passkey_reg_ceremony` and `passkey_login_ceremony` cookies are `HttpOnly`, `SameSite`, and path-scoped strictly to `/api/auth/passkeys`.
-- **Step-Up Re-Authentication**: Registering (`POST /api/auth/passkeys/register/begin`) or deleting (`DELETE /api/auth/passkeys/:id`) a passkey is rate-limited by `authLimiter`, requires your current password plus a live TOTP or recovery backup code whenever 2FA is enabled, and shares the unified `twoFAUserScope` per-user lockout.
+- **Step-Up Re-Authentication**: Registering (`POST /api/auth/passkeys/register/begin`) or revoking (`POST /api/auth/passkeys/:id/revoke`, or `DELETE /api/auth/passkeys/:id` with a JSON request body — plaintext password headers are never accepted) a passkey is rate-limited by `authLimiter`, shares the unified `twoFAUserScope` per-user lockout, and requires step-up re-authentication (`current_password` for local-password accounts, or a fresh SSO sign-in within the last 10 minutes for passwordless OIDC/ForwardAuth accounts, plus a live TOTP or recovery backup code whenever 2FA is enabled). See [Section 4](#4-step-up-re-authentication-local-vs-passwordless-sso) below.
 - **Enrollment**: Sign in normally, open **Settings → Security & 2FA → Passkeys (WebAuthn)**, complete step-up verification, register a security key or platform passkey, and verify login in an incognito window before relying on it as your primary login method.
-- **RP ID Immutability**: WebAuthn credentials are cryptographically bound to `WEBAUTHN_RP_ID`. Changing your domain later requires signing in with password/TOTP/OIDC and registering new passkeys under the new RP ID.
+- **RP ID Immutability**: WebAuthn credentials are cryptographically bound to `WEBAUTHN_RP_ID`. Changing your domain later requires signing in with password/TOTP — or completing a fresh SSO sign-in within the 10-minute step-up window for passwordless OIDC/ForwardAuth accounts — and registering new passkeys under the new RP ID.
+
+---
+
+## 4. Step-Up Re-Authentication (Local vs. Passwordless SSO)
+
+High-privilege account security mutations and admin control-plane actions require fresh step-up re-authentication before execution:
+
+- **Local-password accounts (`has_local_password=true`)**: Must provide `current_password` in the JSON request body (never via plaintext HTTP headers), **plus** a live TOTP or recovery backup code whenever 2FA is enabled on the account.
+- **Passwordless OIDC / ForwardAuth auto-provisioned accounts (`has_local_password=false`)**: Accounts provisioned exclusively through OIDC or ForwardAuth do not hold a local password. Instead of `current_password`, step-up requires a **fresh SSO sign-in within the last 10 minutes** (plus a live TOTP or recovery backup code if 2FA is enabled). This allows SSO-only users to enroll or revoke Passkeys (including after domain/RP ID changes), enable 2FA, mint CLI/WebDAV Personal Access Tokens, and execute admin actions cleanly without setting a local password.
+
+### Protected Endpoints
+
+| Scope | Endpoints |
+| --- | --- |
+| **Account security mutations** (`authLimiter` + shared `twoFAUserScope` lockout) | `POST /api/auth/2fa/setup`, `POST /api/auth/2fa/disable`, `POST /api/auth/change-password`, `POST /api/auth/passkeys/register/begin`, `POST /api/auth/passkeys/:id/revoke` (and `DELETE /api/auth/passkeys/:id` via JSON body — no plaintext password headers), `POST /api/auth/tokens` |
+| **Admin & crypto-admin control plane** | `PUT /api/admin/crypto/pq-recovery/public-key`, `POST /api/admin/crypto/manifest/sync`, `POST /api/admin/crypto/rotate-kek`, `PATCH /api/admin/users/:id`, `DELETE /api/admin/users/:id`, `POST /api/admin/users/:id/delete`, `PATCH /api/admin/settings` |

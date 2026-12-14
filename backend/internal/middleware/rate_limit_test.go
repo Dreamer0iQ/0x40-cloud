@@ -277,3 +277,29 @@ func TestRateLimitMiddleware_IPv6Prefix64Aggregation(t *testing.T) {
 	}
 }
 
+func TestNormalizeRateLimitKey(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "unknown"},
+		{"   ", "unknown"},
+		{"198.51.100.42", "198.51.100.42"},
+		{"198.51.100.42:8443", "198.51.100.42"},
+		{"::ffff:198.51.100.42", "198.51.100.42"},
+		{"[::ffff:198.51.100.42]:443", "198.51.100.42"},
+		{"2001:db8:abcd:1234::1", "2001:db8:abcd:1234::/64"},
+		{"2001:db8:abcd:1234::ffff", "2001:db8:abcd:1234::/64"},
+		{"[2001:db8:abcd:1234::cafe]:12345", "2001:db8:abcd:1234::/64"},
+		{"fe80::1%eth0", "fe80::/64"},
+		{"dav_user:42", "dav_user:42"},
+		{"non-ip-key", "non-ip-key"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeRateLimitKey(tc.in); got != tc.want {
+			t.Errorf("NormalizeRateLimitKey(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+

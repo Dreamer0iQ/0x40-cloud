@@ -77,6 +77,9 @@ export interface DropBoxUploadReceipt {
     created_at: string;
     received_at?: string;
     sha256?: string;
+    ciphertext_sha256?: string;
+    plaintext_sha256_asserted?: string;
+    sha256_source?: string;
     is_pq_encrypted?: boolean;
     pq_fingerprint?: string;
     receipt_signature?: string;

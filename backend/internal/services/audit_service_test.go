@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -674,5 +675,137 @@ func TestPostgresServiceIntegration_AuditVerifyRepeatableRead(t *testing.T) {
 		t.Fatalf("expected Valid=false empty-table tamper alert on initialized Postgres instance, got %+v", resTampered)
 	}
 }
+
+func TestAuditService_VerifyChain_FirstBootSnapshotRaceAndTxHook(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "first-boot-race.db")
+	db1, err := config.InitDatabase(&config.Config{
+		Server:   config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{Driver: "sqlite", SQLitePath: dbPath},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase(db1): %v", err)
+	}
+	sqlDB1, err := db1.DB()
+	if err != nil {
+		t.Fatalf("db1.DB(): %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB1.Close() })
+
+	// Open a second independent connection to the same WAL-mode SQLite DB so concurrent
+	// first-boot writes commit while db1 holds its read snapshot transaction open.
+	db2, err := gorm.Open(sqlite.Open(dbPath+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(db2): %v", err)
+	}
+	sqlDB2, err := db2.DB()
+	if err != nil {
+		t.Fatalf("db2.DB(): %v", err)
+	}
+	sqlDB2.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB2.Close() })
+
+	auditRepo1 := repositories.NewAuditRepository(db1)
+	userRepo1 := repositories.NewUserRepository(db1)
+	auditRepo2 := repositories.NewAuditRepository(db2)
+	userRepo2 := repositories.NewUserRepository(db2)
+
+	svc := NewAuditService(auditRepo1)
+	svc.SetDB(db1)
+	// Exact production main.go wiring:
+	svc.SetInitializedChecker(func() (bool, error) {
+		if completed, err := userRepo1.IsSetupCompleted(); err != nil {
+			return false, err
+		} else if completed {
+			return true, nil
+		}
+		count, err := userRepo1.Count()
+		return count > 0, err
+	})
+
+	// 1. First-boot snapshot race:
+	//    Inside VerifyChain's read transaction, establish the WAL read snapshot while the
+	//    instance is uninitialized (0 users, no setup_completed, 0 audit_logs), THEN commit
+	//    first-boot admin setup + initial audit entry on db2 before VerifyChain commits its tx.
+	writerSvc := NewAuditService(auditRepo2)
+	svc.verifyTxObserver = func(tx *gorm.DB) {
+		// Establish SQLite WAL read snapshot at T1 before concurrent setup commits at T2.
+		var cnt int64
+		if qErr := tx.Raw("SELECT COUNT(*) FROM audit_logs").Scan(&cnt).Error; qErr != nil {
+			t.Errorf("snapshot prime query failed: %v", qErr)
+			return
+		}
+		admin := &models.User{
+			Username: "firstboot_admin",
+			Email:    "firstboot@example.com",
+			Password: "hash",
+			Role:     models.RoleAdmin,
+			IsActive: true,
+		}
+		if cErr := userRepo2.CreateFirstAdminIfEmpty(admin); cErr != nil {
+			t.Errorf("concurrent CreateFirstAdminIfEmpty failed: %v", cErr)
+			return
+		}
+		if rErr := writerSvc.RecordWithError(admin.ID, admin.Username, "setup.init", admin.Email, "127.0.0.1", nil); rErr != nil {
+			t.Errorf("concurrent RecordWithError failed: %v", rErr)
+		}
+	}
+
+	resRace, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain during first-boot race: %v", err)
+	}
+	if !resRace.Valid || !resRace.Empty || resRace.CheckedEntries != 0 {
+		t.Fatalf("expected Valid=true, Empty=true for pre-setup snapshot (zero false tampering race), got %+v", resRace)
+	}
+
+	// 2. Subsequent VerifyChain sees the newly committed audit entry cleanly.
+	svc.verifyTxObserver = nil
+	resAfter, err := svc.VerifyChain()
+	if err != nil || !resAfter.Valid || resAfter.Empty || resAfter.CheckedEntries != 1 {
+		t.Fatalf("expected Valid=true with 1 entry post-setup, got %+v err=%v", resAfter, err)
+	}
+
+	// 3. Wiping audit_logs on the now-initialized instance MUST fail closed inside the snapshot tx.
+	if err := db2.Exec("DELETE FROM audit_logs").Error; err != nil {
+		t.Fatalf("DELETE FROM audit_logs: %v", err)
+	}
+	resWiped, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(wiped): %v", err)
+	}
+	if resWiped.Valid || !resWiped.Empty || resWiped.Error != auditEmptyInitializedTamperText {
+		t.Fatalf("expected Valid=false after wiping audit_logs on initialized instance, got %+v", resWiped)
+	}
+
+	// 4. SetInitializedTxChecker executes directly inside the snapshot tx with non-nil *gorm.DB.
+	var sawTx bool
+	svc.SetInitializedTxChecker(func(tx *gorm.DB) (bool, error) {
+		sawTx = tx != nil
+		return false, nil
+	})
+	resTxHook, err := svc.VerifyChain()
+	if err != nil || !sawTx || !resTxHook.Valid || !resTxHook.Empty {
+		t.Fatalf("SetInitializedTxChecker override failed: sawTx=%v res=%+v err=%v", sawTx, resTxHook, err)
+	}
+
+	// 5. Pure external/test SetInitializedChecker hook returning true on a completely uninitialized DB still works.
+	freshDB := openAuditTestDB(t)
+	if err := freshDB.AutoMigrate(&models.User{}, &models.SystemSetting{}); err != nil {
+		t.Fatalf("AutoMigrate(freshDB): %v", err)
+	}
+	freshSvc := NewAuditService(repositories.NewAuditRepository(freshDB))
+	freshSvc.SetDB(freshDB)
+	freshSvc.SetInitializedChecker(func() (bool, error) {
+		return true, nil
+	})
+	resHook, err := freshSvc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(pure initChecker hook): %v", err)
+	}
+	if resHook.Valid || !resHook.Empty || resHook.Error != auditEmptyInitializedTamperText {
+		t.Fatalf("expected pure initChecker test hook returning true to flag empty audit log, got %+v", resHook)
+	}
+}
+
 
 

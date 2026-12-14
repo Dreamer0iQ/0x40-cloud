@@ -17,12 +17,13 @@ type User struct {
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
-	Username     string `gorm:"uniqueIndex;not null;size:50" json:"username"`
-	Email        string `gorm:"uniqueIndex;not null;size:100" json:"email"`
-	Password     string `gorm:"not null" json:"-"`
-	Role         string `gorm:"not null;default:'user';size:20" json:"role"`
-	IsActive     bool   `gorm:"not null;default:true" json:"is_active"`
-	StorageLimit int64  `gorm:"not null;default:0" json:"storage_limit"` // 0 = use global default
+	Username         string `gorm:"uniqueIndex;not null;size:50" json:"username"`
+	Email            string `gorm:"uniqueIndex;not null;size:100" json:"email"`
+	Password         string `gorm:"not null" json:"-"`
+	HasLocalPassword bool   `gorm:"not null;default:true" json:"has_local_password"`
+	Role             string `gorm:"not null;default:'user';size:20" json:"role"`
+	IsActive         bool   `gorm:"not null;default:true" json:"is_active"`
+	StorageLimit     int64  `gorm:"not null;default:0" json:"storage_limit"` // 0 = use global default
 
 	TOTPSecret  string `gorm:"type:text;default:''" json:"-"` // AES-256-GCM encrypted with HKDF totp-secret key
 	TOTPEnabled bool   `gorm:"not null;default:false" json:"totp_enabled"`
@@ -80,14 +81,15 @@ type AuthResponse struct {
 }
 
 type UserResponse struct {
-	ID           uint      `json:"id"`
-	Username     string    `json:"username"`
-	Email        string    `json:"email"`
-	Role         string    `json:"role"`
-	IsActive     bool      `json:"is_active"`
-	StorageLimit int64     `json:"storage_limit"`
-	TOTPEnabled  bool      `json:"totp_enabled"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID               uint      `json:"id"`
+	Username         string    `json:"username"`
+	Email            string    `json:"email"`
+	Role             string    `json:"role"`
+	IsActive         bool      `json:"is_active"`
+	StorageLimit     int64     `json:"storage_limit"`
+	TOTPEnabled      bool      `json:"totp_enabled"`
+	HasLocalPassword bool      `json:"has_local_password"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 func (u *User) ToResponse() UserResponse {
@@ -96,13 +98,14 @@ func (u *User) ToResponse() UserResponse {
 		role = RoleUser
 	}
 	return UserResponse{
-		ID:           u.ID,
-		Username:     u.Username,
-		Email:        u.Email,
-		Role:         role,
-		IsActive:     u.IsActive,
-		StorageLimit: u.StorageLimit,
-		TOTPEnabled:  u.TOTPEnabled,
-		CreatedAt:    u.CreatedAt,
+		ID:               u.ID,
+		Username:         u.Username,
+		Email:            u.Email,
+		Role:             role,
+		IsActive:         u.IsActive,
+		StorageLimit:     u.StorageLimit,
+		TOTPEnabled:      u.TOTPEnabled,
+		HasLocalPassword: u.HasLocalPassword,
+		CreatedAt:        u.CreatedAt,
 	}
 }

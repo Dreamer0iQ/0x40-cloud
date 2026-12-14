@@ -34,10 +34,11 @@ const (
 	totpReplayTTL          = 90 * time.Second
 	backupCodeReplayTTL    = 2 * time.Minute
 	lastUsedUpdateThrottle = time.Minute
-	backupCodeCount        = 8
-	backupCodeAlphabet     = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // 31 unambiguous chars (no 0/O/1/I/L)
-	totpIssuer             = "0x40 Cloud"
-	maxLocalAuthMapEntries = 50000
+	backupCodeCount          = 8
+	backupCodeAlphabet       = "ABCDEFGHJKMNPQRSTUVWXYZ23456789" // 31 unambiguous chars (no 0/O/1/I/L)
+	totpIssuer               = "0x40 Cloud"
+	maxLocalAuthMapEntries   = 50000
+	stepUpFreshSessionWindow = 10 * time.Minute
 )
 
 var (
@@ -66,6 +67,7 @@ return current
 	Err2FANotEnabled        = errors.New("2FA is not enabled")
 	Err2FANotSetup          = errors.New("2FA setup has not been initiated")
 	ErrInvalidPassword      = errors.New("current password is incorrect")
+	ErrStepUpReauthRequired = errors.New("fresh SSO sign-in required within the last 10 minutes")
 	ErrSessionNotFound      = errors.New("session not found")
 	ErrUserNotFound         = errors.New("user not found")
 	ErrInvalidToken         = errors.New("invalid or expired token")
@@ -970,12 +972,13 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 	// P1-6: Self-registration always provisions RoleUser only; initial administrator
 	// bootstrap happens exclusively via /api/setup/init (CreateFirstAdminIfEmpty).
 	user := &models.User{
-		Username:     username,
-		Email:        email,
-		Password:     hashedPassword,
-		Role:         models.RoleUser,
-		IsActive:     true,
-		StorageLimit: 0,
+		Username:         username,
+		Email:            email,
+		Password:         hashedPassword,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     0,
 	}
 
 	if err := s.userRepo.Create(user); err != nil {
@@ -1079,7 +1082,7 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 
 	// Transparently upgrade legacy bcrypt or older Argon2id hashes on successful login.
 	if needsRehash {
-		if upgraded, hashErr := hashPassword(req.Password); hashErr == nil {
+		if upgraded, hashErr := hashPasswordContext(ctx, req.Password); hashErr == nil {
 			user.Password = upgraded
 			_ = s.userRepo.Update(user)
 		}
@@ -1355,9 +1358,29 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 
 // VerifyStepUpContext enforces fresh re-authentication (current password plus
 // mandatory live TOTP or single-use backup code whenever 2FA is enabled) before
-// high-privilege session-only actions such as passkey enrollment/deletion and PAT creation.
-// All failures share the unified twoFAUserScope(userID) lockout (5 failures / 15m, reset on success).
+// high-privilege session-only actions. Delegates to VerifyStepUpSessionContext
+// with uuid.Nil for backward compatibility.
 func (s *AuthService) VerifyStepUpContext(ctx context.Context, userID uint, currentPassword, totpCode string) error {
+	return s.VerifyStepUpSessionContext(ctx, userID, uuid.Nil, currentPassword, totpCode)
+}
+
+// VerifyStepUpSessionContext enforces fresh re-authentication before high-privilege
+// session-only actions (2FA setup, passkey enrollment/revocation, PAT minting, admin &
+// crypto control-plane mutations):
+//   - Always enforces the unified twoFAUserScope(userID) lockout (5 failures / 15m).
+//   - Password accounts (user.HasLocalPassword == true) unconditionally require a valid
+//     non-empty currentPassword.
+//   - Passwordless OIDC/ForwardAuth auto-provisioned accounts (user.HasLocalPassword == false)
+//     require an active, unrevoked current session created within the last 10 minutes
+//     (otherwise returns ErrStepUpReauthRequired).
+//   - Whenever user.TOTPEnabled is true, both account types unconditionally require a valid
+//     live TOTP code or atomic single-use backup code.
+func (s *AuthService) VerifyStepUpSessionContext(
+	ctx context.Context,
+	userID uint,
+	sessionID uuid.UUID,
+	currentPassword, totpCode string,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1366,9 +1389,6 @@ func (s *AuthService) VerifyStepUpContext(ctx context.Context, userID uint, curr
 		return err
 	}
 
-	if currentPassword == "" {
-		return ErrInvalidPassword
-	}
 	if len(currentPassword) > appcrypto.MaxPasswordBytes {
 		return ErrPasswordTooLong
 	}
@@ -1384,21 +1404,43 @@ func (s *AuthService) VerifyStepUpContext(ctx context.Context, userID uint, curr
 		return ErrAccountDeactivated
 	}
 
-	ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, currentPassword)
-	if verifyErr != nil {
-		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
-			return verifyErr
+	if user.HasLocalPassword {
+		if currentPassword == "" {
+			return ErrInvalidPassword
 		}
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
+		ok, _, verifyErr := appcrypto.VerifyPasswordContext(ctx, user.Password, currentPassword)
+		if verifyErr != nil {
+			if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) {
+				return verifyErr
+			}
+			if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+				return limitErr
+			}
+			return ErrInvalidPassword
 		}
-		return ErrInvalidPassword
-	}
-	if !ok {
-		if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
-			return limitErr
+		if !ok {
+			if limitErr := s.record2FAFailureWithTTL(ctx, attemptScope, twoFAUserLockoutTTL); limitErr != nil {
+				return limitErr
+			}
+			return ErrInvalidPassword
 		}
-		return ErrInvalidPassword
+	} else {
+		if sessionID == uuid.Nil || s.sessionRepo == nil || s.isSessionRevokedInCache(ctx, sessionID) {
+			return ErrStepUpReauthRequired
+		}
+		session, sessErr := s.sessionRepo.FindByID(sessionID)
+		if sessErr != nil {
+			return sessErr
+		}
+		now := time.Now()
+		if session == nil ||
+			session.UserID != userID ||
+			session.RevokedAt != nil ||
+			now.After(session.ExpiresAt) ||
+			session.CreatedAt.IsZero() ||
+			now.Sub(session.CreatedAt) > stepUpFreshSessionWindow {
+			return ErrStepUpReauthRequired
+		}
 	}
 
 	if user.TOTPEnabled {
@@ -1501,6 +1543,7 @@ func (s *AuthService) ChangePasswordWithOptions(
 	}
 
 	user.Password = hashedPassword
+	user.HasLocalPassword = true
 	if err := s.userRepo.Update(user); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}

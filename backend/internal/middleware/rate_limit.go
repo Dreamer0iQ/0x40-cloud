@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -15,25 +16,35 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// rateLimitClientKey normalizes a client IP for rate-limit bucketing:
+// NormalizeRateLimitKey normalizes a client IP for rate-limit bucketing:
 //   - IPv4-in-IPv6 addresses (::ffff:a.b.c.d) are unmapped to their canonical IPv4 /32.
 //   - IPv4 addresses keep their exact /32 address.
 //   - IPv6 addresses are aggregated to their canonical /64 prefix so a single IPv6 /64
 //     allocation cannot rotate /128 host suffixes to bypass auth/public rate limiters.
-func rateLimitClientKey(rawIP string) string {
+//   - Optional host:port strings (when host parses as an IP address) have their port stripped.
+func NormalizeRateLimitKey(rawIP string) string {
 	trimmed := strings.TrimSpace(rawIP)
 	if trimmed == "" {
 		return "unknown"
 	}
 	addr, err := netip.ParseAddr(trimmed)
 	if err != nil {
-		return trimmed
+		if host, _, splitErr := net.SplitHostPort(trimmed); splitErr == nil {
+			addr, err = netip.ParseAddr(host)
+		}
+		if err != nil {
+			return trimmed
+		}
 	}
 	addr = addr.WithZone("").Unmap()
 	if addr.Is4() {
 		return addr.String()
 	}
 	return netip.PrefixFrom(addr, 64).Masked().String()
+}
+
+func rateLimitClientKey(rawIP string) string {
+	return NormalizeRateLimitKey(rawIP)
 }
 
 // rateLimitScript atomically increments a fixed-window counter, sets its TTL on

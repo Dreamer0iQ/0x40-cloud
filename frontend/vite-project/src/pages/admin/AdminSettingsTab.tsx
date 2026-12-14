@@ -1,9 +1,18 @@
 import { useState } from 'react';
 import { adminService } from '../../services/adminService';
-import type { SystemSettings } from '../../types/auth';
+import type { StepUpCredentials, SystemSettings } from '../../types/auth';
+import { useAuth } from '../../contexts/useAuth';
 import { useToast } from '../../contexts/useToast';
+import StepUpModal from '../../elements/stepUpModal/StepUpModal';
 import { BYTES_PER_GB, bytesToGBString, extractErrorMessage } from './adminUtils';
 import styles from './admin.module.scss';
+
+interface PendingSettingsStepUp {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    run: (credentials: StepUpCredentials) => Promise<void>;
+}
 
 interface AdminSettingsTabProps {
     settings: SystemSettings;
@@ -16,6 +25,7 @@ export default function AdminSettingsTab({
     onSettingsUpdated,
     onUsersRefresh,
 }: AdminSettingsTabProps) {
+    const { user, refreshUser } = useAuth();
     const { addToast } = useToast();
 
     // Cloud settings form state
@@ -47,8 +57,9 @@ export default function AdminSettingsTab({
     const [telegramChatId, setTelegramChatId] = useState(settings.telegram_chat_id || '');
     const [savingAlerts, setSavingAlerts] = useState(false);
     const [sendingTestAlert, setSendingTestAlert] = useState(false);
+    const [pendingStepUp, setPendingStepUp] = useState<PendingSettingsStepUp | null>(null);
 
-    const handleSaveSettings = async (e: React.FormEvent) => {
+    const handleSaveSettings = (e: React.FormEvent) => {
         e.preventDefault();
         const quotaNum = parseFloat(defaultQuotaGB);
         const maxUpNum = parseFloat(maxUploadGB);
@@ -72,78 +83,100 @@ export default function AdminSettingsTab({
             return;
         }
 
-        try {
-            setSavingSettings(true);
-            const updated = await adminService.updateSettings({
-                disable_registration: disableReg,
-                default_storage_limit: Math.round(quotaNum * BYTES_PER_GB),
-                max_upload_size: Math.round(maxUpNum * BYTES_PER_GB),
-                trash_retention_days: retentionNum,
-                max_versions_per_file: maxVersionsNum,
-                instance_name: instanceName.trim() || '0x40 Cloud',
-                instance_tagline: instanceTagline.trim(),
-            });
-            onSettingsUpdated(updated);
-            setDisableReg(updated.disable_registration);
-            setDefaultQuotaGB(bytesToGBString(updated.default_storage_limit));
-            setMaxUploadGB(bytesToGBString(updated.max_upload_size));
-            setTrashRetentionDays(String(updated.trash_retention_days ?? retentionNum));
-            setMaxVersionsPerFile(String(updated.max_versions_per_file ?? maxVersionsNum));
-            setInstanceName(updated.instance_name || '0x40 Cloud');
-            setInstanceTagline(updated.instance_tagline || '');
-            await onUsersRefresh();
-            addToast('Cloud settings saved', 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to save settings'), 'error');
-        } finally {
-            setSavingSettings(false);
-        }
+        const settingsPayload = {
+            disable_registration: disableReg,
+            default_storage_limit: Math.round(quotaNum * BYTES_PER_GB),
+            max_upload_size: Math.round(maxUpNum * BYTES_PER_GB),
+            trash_retention_days: retentionNum,
+            max_versions_per_file: maxVersionsNum,
+            instance_name: instanceName.trim() || '0x40 Cloud',
+            instance_tagline: instanceTagline.trim(),
+        };
+
+        setPendingStepUp({
+            title: 'Save Cloud Settings',
+            description:
+                'Confirm your identity to apply changes to global cloud limits, retention policies, branding, and registration controls.',
+            confirmLabel: 'Save Settings',
+            run: async (credentials) => {
+                try {
+                    setSavingSettings(true);
+                    const updated = await adminService.updateSettings({
+                        ...settingsPayload,
+                        ...credentials,
+                    });
+                    onSettingsUpdated(updated);
+                    setDisableReg(updated.disable_registration);
+                    setDefaultQuotaGB(bytesToGBString(updated.default_storage_limit));
+                    setMaxUploadGB(bytesToGBString(updated.max_upload_size));
+                    setTrashRetentionDays(String(updated.trash_retention_days ?? retentionNum));
+                    setMaxVersionsPerFile(String(updated.max_versions_per_file ?? maxVersionsNum));
+                    setInstanceName(updated.instance_name || '0x40 Cloud');
+                    setInstanceTagline(updated.instance_tagline || '');
+                    setPendingStepUp(null);
+                    await onUsersRefresh();
+                    addToast('Cloud settings saved', 'success');
+                } finally {
+                    setSavingSettings(false);
+                }
+            },
+        });
     };
 
-    const handleSaveAlerts = async (e: React.FormEvent) => {
+    const handleSaveAlerts = (e: React.FormEvent) => {
         e.preventDefault();
-        try {
-            setSavingAlerts(true);
-            const payload: {
-                webhook_url: string;
-                webhook_secret?: string;
-                ntfy_url: string;
-                ntfy_topic: string;
-                telegram_bot_token?: string;
-                telegram_chat_id: string;
-            } = {
-                webhook_url: webhookUrl.trim(),
-                ntfy_url: ntfyUrl.trim(),
-                ntfy_topic: ntfyTopic.trim(),
-                telegram_chat_id: telegramChatId.trim(),
-            };
-            if (clearWebhookSecret) {
-                payload.webhook_secret = '';
-            } else if (webhookSecret.trim()) {
-                payload.webhook_secret = webhookSecret.trim();
-            }
-            if (clearTelegramToken) {
-                payload.telegram_bot_token = '';
-            } else if (telegramBotToken.trim()) {
-                payload.telegram_bot_token = telegramBotToken.trim();
-            }
-
-            const updated = await adminService.updateSettings(payload);
-            onSettingsUpdated(updated);
-            setWebhookUrl(updated.webhook_url || '');
-            setWebhookSecret('');
-            setClearWebhookSecret(false);
-            setNtfyUrl(updated.ntfy_url || '');
-            setNtfyTopic(updated.ntfy_topic || '');
-            setTelegramBotToken('');
-            setClearTelegramToken(false);
-            setTelegramChatId(updated.telegram_chat_id || '');
-            addToast('Notification settings saved', 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to save notification settings'), 'error');
-        } finally {
-            setSavingAlerts(false);
+        const payload: {
+            webhook_url: string;
+            webhook_secret?: string;
+            ntfy_url: string;
+            ntfy_topic: string;
+            telegram_bot_token?: string;
+            telegram_chat_id: string;
+        } = {
+            webhook_url: webhookUrl.trim(),
+            ntfy_url: ntfyUrl.trim(),
+            ntfy_topic: ntfyTopic.trim(),
+            telegram_chat_id: telegramChatId.trim(),
+        };
+        if (clearWebhookSecret) {
+            payload.webhook_secret = '';
+        } else if (webhookSecret.trim()) {
+            payload.webhook_secret = webhookSecret.trim();
         }
+        if (clearTelegramToken) {
+            payload.telegram_bot_token = '';
+        } else if (telegramBotToken.trim()) {
+            payload.telegram_bot_token = telegramBotToken.trim();
+        }
+
+        setPendingStepUp({
+            title: 'Save Notification Settings',
+            description:
+                'Confirm your identity to update outbound Webhook, ntfy, and Telegram alert configuration.',
+            confirmLabel: 'Save Alerts',
+            run: async (credentials) => {
+                try {
+                    setSavingAlerts(true);
+                    const updated = await adminService.updateSettings({
+                        ...payload,
+                        ...credentials,
+                    });
+                    onSettingsUpdated(updated);
+                    setWebhookUrl(updated.webhook_url || '');
+                    setWebhookSecret('');
+                    setClearWebhookSecret(false);
+                    setNtfyUrl(updated.ntfy_url || '');
+                    setNtfyTopic(updated.ntfy_topic || '');
+                    setTelegramBotToken('');
+                    setClearTelegramToken(false);
+                    setTelegramChatId(updated.telegram_chat_id || '');
+                    setPendingStepUp(null);
+                    addToast('Notification settings saved', 'success');
+                } finally {
+                    setSavingAlerts(false);
+                }
+            },
+        });
     };
 
     const handleSendTestAlert = async () => {
@@ -177,7 +210,7 @@ export default function AdminSettingsTab({
                                 <input
                                     id="default-quota"
                                     type="number"
-                                    step="0.5"
+                                    step="any"
                                     min="0.1"
                                     value={defaultQuotaGB}
                                     onChange={(e) => setDefaultQuotaGB(e.target.value)}
@@ -190,7 +223,7 @@ export default function AdminSettingsTab({
                                 <input
                                     id="max-upload"
                                     type="number"
-                                    step="0.5"
+                                    step="any"
                                     min="0.1"
                                     value={maxUploadGB}
                                     onChange={(e) => setMaxUploadGB(e.target.value)}
@@ -457,6 +490,21 @@ export default function AdminSettingsTab({
                     </div>
                 </form>
             </section>
+
+            <StepUpModal
+                isOpen={Boolean(pendingStepUp)}
+                title={pendingStepUp?.title ?? ''}
+                description={pendingStepUp?.description ?? ''}
+                confirmLabel={pendingStepUp?.confirmLabel ?? 'Confirm'}
+                hasLocalPassword={user?.has_local_password}
+                totpEnabled={user?.totp_enabled}
+                onConfirm={async (credentials) => {
+                    if (!pendingStepUp) return;
+                    await pendingStepUp.run(credentials);
+                }}
+                onCancel={() => setPendingStepUp(null)}
+                onRequires2FA={() => void refreshUser()}
+            />
         </>
     );
 }

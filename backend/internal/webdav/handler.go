@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
@@ -85,11 +86,11 @@ func newRedisAuthRateLimiter(client *redis.Client, limit int64, window time.Dura
 }
 
 func (l *redisAuthRateLimiter) key(clientIP string) string {
-	return "dav_auth:" + clientIP
+	return "dav_auth:" + middleware.NormalizeRateLimitKey(clientIP)
 }
 
 func (l *redisAuthRateLimiter) IsLimited(ctx context.Context, clientIP string) (bool, int64) {
-	if l == nil || l.client == nil || clientIP == "" {
+	if l == nil || l.client == nil || strings.TrimSpace(clientIP) == "" {
 		return false, 0
 	}
 	key := l.key(clientIP)
@@ -119,7 +120,7 @@ func (l *redisAuthRateLimiter) IsLimited(ctx context.Context, clientIP string) (
 }
 
 func (l *redisAuthRateLimiter) RecordFailure(ctx context.Context, clientIP string) (bool, int64) {
-	if l == nil || l.client == nil || clientIP == "" {
+	if l == nil || l.client == nil || strings.TrimSpace(clientIP) == "" {
 		return false, 0
 	}
 	windowMs := l.window.Milliseconds()
@@ -194,19 +195,20 @@ func (l *memoryAuthRateLimiter) evictExpiredLocked(now time.Time) {
 }
 
 func (l *memoryAuthRateLimiter) IsLimited(_ context.Context, clientIP string) (bool, int64) {
-	if l == nil || clientIP == "" {
+	if l == nil || strings.TrimSpace(clientIP) == "" {
 		return false, 0
 	}
+	key := middleware.NormalizeRateLimitKey(clientIP)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := time.Now()
-	entry, ok := l.entries[clientIP]
+	entry, ok := l.entries[key]
 	if !ok {
 		return false, 0
 	}
 	if !now.Before(entry.expiresAt) {
-		delete(l.entries, clientIP)
+		delete(l.entries, key)
 		return false, 0
 	}
 	if entry.count <= l.limit {
@@ -220,9 +222,10 @@ func (l *memoryAuthRateLimiter) IsLimited(_ context.Context, clientIP string) (b
 }
 
 func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string) (bool, int64) {
-	if l == nil || clientIP == "" {
+	if l == nil || strings.TrimSpace(clientIP) == "" {
 		return false, 0
 	}
+	key := middleware.NormalizeRateLimitKey(clientIP)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -231,7 +234,7 @@ func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string
 		l.evictExpiredLocked(now)
 	}
 
-	entry, ok := l.entries[clientIP]
+	entry, ok := l.entries[key]
 	if !ok {
 		if len(l.entries) >= l.maxEntries {
 			l.evictExpiredLocked(now)
@@ -256,7 +259,7 @@ func (l *memoryAuthRateLimiter) RecordFailure(_ context.Context, clientIP string
 	} else {
 		entry.count++
 	}
-	l.entries[clientIP] = entry
+	l.entries[key] = entry
 
 	if entry.count > l.limit {
 		retryAfter := int64(math.Ceil(entry.expiresAt.Sub(now).Seconds()))

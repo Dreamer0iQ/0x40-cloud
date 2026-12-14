@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 )
 
@@ -54,20 +55,21 @@ func (l *ogRateLimiter) allow(ip string) bool {
 	if l == nil || l.limit <= 0 {
 		return true
 	}
+	key := middleware.NormalizeRateLimitKey(ip)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if entry, ok := l.entries[ip]; ok {
+	if entry, ok := l.entries[key]; ok {
 		if now.Before(entry.resetAt) {
 			if entry.count >= l.limit {
 				return false
 			}
 			entry.count++
-			l.entries[ip] = entry
+			l.entries[key] = entry
 			return true
 		}
-		delete(l.entries, ip)
+		delete(l.entries, key)
 	}
 
 	if len(l.entries) >= l.maxEntries {
@@ -82,7 +84,7 @@ func (l *ogRateLimiter) allow(ip string) bool {
 		}
 	}
 
-	l.entries[ip] = ogRateEntry{count: 1, resetAt: now.Add(l.window)}
+	l.entries[key] = ogRateEntry{count: 1, resetAt: now.Add(l.window)}
 	return true
 }
 

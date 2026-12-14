@@ -156,4 +156,59 @@ describe('StorageWidget & ToolBar shared storage stats cache', () => {
       expect(screen.getAllByText('8192 B')).toHaveLength(2);
     });
   });
+
+  it('keeps cache dirty after a failed mutation-triggered refetch so subsequent reads retry instead of serving stale cached stats', async () => {
+    const { getCachedStorageStats, getSharedStorageStats, subscribeStorageStats } = await import(
+      '../../../utils/storageEvents'
+    );
+    const updatedStats: StorageStats = { ...MOCK_STATS, total_used: 4096 };
+    vi.mocked(fileService.getStorageStats)
+      .mockResolvedValueOnce(MOCK_STATS)
+      .mockRejectedValueOnce(new Error('transient 503'))
+      .mockResolvedValueOnce(updatedStats);
+
+    const unsubscribe = subscribeStorageStats(() => {});
+    try {
+      const initial = await getSharedStorageStats();
+      expect(initial.total_used).toBe(2048);
+      expect(getCachedStorageStats()?.total_used).toBe(2048);
+
+      // Mutation triggers refetch which fails -> cache MUST become dirty (getCachedStorageStats === null)
+      emitStorageChanged();
+      await waitFor(() => {
+        expect(fileService.getStorageStats).toHaveBeenCalledTimes(2);
+      });
+      await waitFor(() => {
+        expect(getCachedStorageStats()).toBeNull();
+      });
+
+      // Next read MUST retry instead of returning stale 2048 B cached stats
+      const retried = await getSharedStorageStats();
+      expect(fileService.getStorageStats).toHaveBeenCalledTimes(3);
+      expect(retried.total_used).toBe(4096);
+      expect(getCachedStorageStats()?.total_used).toBe(4096);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('preserves visible text in ToolBar storage meter and user badge accessible names (WCAG 2.5.3 Label in Name)', async () => {
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <ToolBar>
+          <StorageWidget refreshTrigger={0} />
+        </ToolBar>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByText('2048 B')).toHaveLength(2);
+    });
+
+    const storageBtn = screen.getByRole('button', { name: /2048 B.*View storage breakdown/i });
+    expect(storageBtn).toBeInTheDocument();
+
+    const accountBtn = screen.getByRole('button', { name: /alice.*Account settings/i });
+    expect(accountBtn).toBeInTheDocument();
+  });
 });

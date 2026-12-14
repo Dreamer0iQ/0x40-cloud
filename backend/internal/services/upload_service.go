@@ -1000,6 +1000,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	lockToken := uuid.NewString()
 	lockTTL := s.completionLockTTL()
 	lockKey := uploadLockKey(uploadID)
+	acquireStart := time.Now()
 	if s.redis != nil {
 		locked, err := s.redis.SetNX(ctx, lockKey, lockToken, lockTTL).Result()
 		if err != nil {
@@ -1016,12 +1017,15 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 
 	// P1-1: Renew the completion lock every lockTTL/3 with a fencing-token check so
 	// multi-GB encryption + S3 uploads exceeding 10 minutes never lose mutual exclusion.
-	// If the lock is lost (renewed == 0) or renewal fails past the lock deadline, cancel
-	// workCtx immediately and abort with ErrUploadLockLost before touching session state.
-	workCtx, workCancel := context.WithCancel(ctx)
-	defer workCancel()
+	// Track conservative expiresAt (reqStart + lockTTL) and cancel workCtx via CancelCause
+	// strictly before expiry whenever renewed == 0 or time.Until(expiresAt) <= hbInterval/2.
+	workCtx, workCancel := context.WithCancelCause(ctx)
+	defer workCancel(nil)
 
 	var lockLost atomic.Bool
+	isLockLost := func() bool {
+		return lockLost.Load() || errors.Is(context.Cause(workCtx), ErrUploadLockLost)
+	}
 
 	hbCtx, hbCancel := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
@@ -1029,57 +1033,96 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	if hbInterval < 10*time.Millisecond {
 		hbInterval = 10 * time.Millisecond
 	}
+	preExpiryMargin := hbInterval / 2
+	if preExpiryMargin < time.Millisecond {
+		preExpiryMargin = time.Millisecond
+	}
 	ttlMs := lockTTL.Milliseconds()
 	if ttlMs < 1 {
 		ttlMs = 1
 	}
-	go func() {
+	lockExpiresAt := acquireStart.Add(lockTTL)
+	go func(expiresAt time.Time) {
 		defer close(hbDone)
+		cancelOnLoss := func(msg string) {
+			if hbCtx.Err() != nil {
+				return
+			}
+			log.Printf("%s", msg)
+			lockLost.Store(true)
+			workCancel(ErrUploadLockLost)
+		}
+		deadlineWait := time.Until(expiresAt) - preExpiryMargin
+		if deadlineWait <= 0 {
+			cancelOnLoss(fmt.Sprintf("Warning: upload completion lock expired before heartbeat start for %s; cancelling completion", uploadID))
+			return
+		}
+		deadlineTimer := time.NewTimer(deadlineWait)
+		defer deadlineTimer.Stop()
 		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
 		ttlMsArg := strconv.FormatInt(ttlMs, 10)
-		lastRenewed := time.Now()
 		for {
 			select {
 			case <-hbCtx.Done():
 				return
+			case <-workCtx.Done():
+				return
+			case <-deadlineTimer.C:
+				cancelOnLoss(fmt.Sprintf("Warning: upload completion lock approaching expiry for %s; cancelling completion", uploadID))
+				return
 			case <-ticker.C:
+				if hbCtx.Err() != nil {
+					return
+				}
+				rem := time.Until(expiresAt)
+				if rem <= preExpiryMargin {
+					cancelOnLoss(fmt.Sprintf("Warning: upload completion lock approaching expiry for %s; cancelling completion", uploadID))
+					return
+				}
+				reqStart := time.Now()
 				if s.redis != nil {
-					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
+					callTimeout := 5 * time.Second
+					if budget := rem - preExpiryMargin; budget < callTimeout {
+						callTimeout = budget
+					}
+					if callTimeout < time.Millisecond {
+						callTimeout = time.Millisecond
+					}
+					rCtx, rCancel := context.WithTimeout(hbCtx, callTimeout)
 					renewed, renewErr := uploadLockRenewScript.Run(rCtx, s.redis, []string{lockKey}, lockToken, ttlMsArg).Int64()
 					rCancel()
 					if hbCtx.Err() != nil {
 						return
 					}
-					if renewErr == nil {
-						if renewed == 0 {
-							log.Printf("Warning: upload completion lock lost for %s; cancelling completion", uploadID)
-							lockLost.Store(true)
-							workCancel()
-							return
-						}
-						lastRenewed = time.Now()
-					} else {
+					if renewErr != nil {
 						log.Printf("Warning: failed to renew upload completion lock for %s: %v", uploadID, renewErr)
-						if time.Since(lastRenewed) >= lockTTL {
-							log.Printf("Warning: upload completion lock deadline exceeded for %s; cancelling completion", uploadID)
-							lockLost.Store(true)
-							workCancel()
+						if time.Until(expiresAt) <= preExpiryMargin {
+							cancelOnLoss(fmt.Sprintf("Warning: upload completion lock approaching expiry during Redis outage for %s; cancelling completion", uploadID))
 							return
 						}
+						continue
+					}
+					if renewed == 0 {
+						cancelOnLoss(fmt.Sprintf("Warning: upload completion lock lost for %s; cancelling completion", uploadID))
+						return
 					}
 				} else if s.memStore != nil {
 					if !s.memStore.renewLockWithToken(uploadID, lockToken, lockTTL) {
-						log.Printf("Warning: in-memory upload completion lock lost for %s; cancelling completion", uploadID)
-						lockLost.Store(true)
-						workCancel()
+						cancelOnLoss(fmt.Sprintf("Warning: in-memory upload completion lock lost for %s; cancelling completion", uploadID))
 						return
 					}
-					lastRenewed = time.Now()
 				}
+				expiresAt = reqStart.Add(lockTTL)
+				nextWait := time.Until(expiresAt) - preExpiryMargin
+				if nextWait <= 0 {
+					cancelOnLoss(fmt.Sprintf("Warning: upload completion lock renewal exceeded lock lifetime for %s; cancelling completion", uploadID))
+					return
+				}
+				deadlineTimer.Reset(nextWait)
 			}
 		}
-	}()
+	}(lockExpiresAt)
 
 	var stopHBOnce sync.Once
 	stopHeartbeat := func() {
@@ -1091,7 +1134,9 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	defer func() {
 		stopHeartbeat()
 		if s.redis != nil {
-			_, _ = uploadLockReleaseScript.Run(context.Background(), s.redis, []string{lockKey}, lockToken).Result()
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = uploadLockReleaseScript.Run(relCtx, s.redis, []string{lockKey}, lockToken).Result()
+			relCancel()
 		} else if s.memStore != nil {
 			s.memStore.releaseLockWithToken(uploadID, lockToken)
 		}
@@ -1124,7 +1169,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 			return nil
 		})
 		if listErr != nil {
-			if lockLost.Load() {
+			if isLockLost() {
 				return nil, ErrUploadLockLost
 			}
 			return nil, fmt.Errorf("failed to list staged chunks: %w", listErr)
@@ -1172,7 +1217,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	// in-flight quota reservation so StoreFromReader never double-counts the session.
 	unlockInit, lockErr := s.lockUserInit(workCtx, userID)
 	if lockErr != nil {
-		if lockLost.Load() {
+		if isLockLost() {
 			return nil, ErrUploadLockLost
 		}
 		return nil, lockErr
@@ -1181,7 +1226,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	_, pendingBytes, err := s.getUserPendingUploads(workCtx, userID)
 	if err != nil {
 		unlockInit()
-		if lockLost.Load() {
+		if isLockLost() {
 			return nil, ErrUploadLockLost
 		}
 		return nil, err
@@ -1193,7 +1238,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	releaseQuota, err := s.fileService.ReserveUploadQuotaWithPending(userID, session.Size, otherPending)
 	if err != nil {
 		unlockInit()
-		if lockLost.Load() {
+		if isLockLost() {
 			return nil, ErrUploadLockLost
 		}
 		return nil, err
@@ -1211,7 +1256,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 
 	// P1-4: Verify completion lock ownership right BEFORE streaming/committing to storage & DB;
 	// during storeFromReaderWithOptions, the active heartbeat cancels workCtx immediately if lost.
-	if lockLost.Load() || !s.verifyCompletionLock(lockKey, uploadID, lockToken, lockTTL) {
+	if isLockLost() || !s.verifyCompletionLock(lockKey, uploadID, lockToken, lockTTL) {
 		return nil, ErrUploadLockLost
 	}
 
@@ -1230,19 +1275,21 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		},
 	)
 	if err != nil {
-		if lockLost.Load() {
+		if isLockLost() {
 			return nil, ErrUploadLockLost
 		}
 		return nil, err
 	}
 
 	stopHeartbeat()
-	if lockLost.Load() {
+	if isLockLost() {
 		return nil, ErrUploadLockLost
 	}
 
 	restorePending = false
-	s.cleanupSession(context.Background(), session.UserID, uploadID)
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cleanupCancel()
+	s.cleanupSession(cleanupCtx, session.UserID, uploadID)
 	return fileModel, nil
 }
 

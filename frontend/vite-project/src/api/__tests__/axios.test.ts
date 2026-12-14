@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
 import api, { shouldClearAuthOn401 } from '../axios';
+import { authService } from '../../services/authService';
 
 describe('axios 401 AuthContext clearing (SEC-47)', () => {
     const originalAdapter = api.defaults.adapter;
@@ -130,5 +131,81 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
         } finally {
             window.removeEventListener('0x40-user-updated', listener);
         }
+    });
+
+    it('preserves session on step-up 401 for 2FA, passkey revoke, and all admin/crypto-admin control plane endpoints', () => {
+        const stepUpEndpoints = [
+            '/auth/2fa/setup',
+            '/api/auth/2fa/setup',
+            '/auth/2fa/disable',
+            '/auth/passkeys/pk-42/revoke',
+            '/api/auth/passkeys/pk-42/revoke',
+            '/admin/crypto/pq-recovery/public-key',
+            '/admin/crypto/manifest/sync',
+            '/admin/crypto/rotate-kek',
+            '/admin/users/7',
+            '/admin/users/7/delete',
+            '/api/admin/users/7/delete',
+            '/admin/settings',
+        ];
+
+        for (const url of stepUpEndpoints) {
+            expect(
+                shouldClearAuthOn401(url, { error: 'current password is incorrect' }),
+                `Expected ${url} to preserve session on wrong password`
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(url, { error: 'invalid 2FA code' }),
+                `Expected ${url} to preserve session on invalid 2FA`
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(url, { error: 'step-up re-authentication required' }),
+                `Expected ${url} to preserve session on step-up requirement`
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(url, { error: 'session revoked' }),
+                `Expected ${url} to still clear session on genuine auth 401`
+            ).toBe(true);
+            expect(
+                shouldClearAuthOn401(url, { error: 'unauthorized' }),
+                `Expected ${url} to still clear session on generic unauthorized 401`
+            ).toBe(true);
+        }
+
+        // Collection GET /admin/users is NOT a step-up endpoint
+        expect(
+            shouldClearAuthOn401('/admin/users', { error: 'current password is incorrect' })
+        ).toBe(true);
+    });
+
+    it('revokes passkeys via POST /auth/passkeys/:id/revoke with JSON body and zero X-Step-Up headers (UTF-8 safe)', async () => {
+        let capturedConfig: InternalAxiosRequestConfig | null = null;
+        api.defaults.adapter = async (config: InternalAxiosRequestConfig) => {
+            capturedConfig = config;
+            return {
+                status: 200,
+                statusText: 'OK',
+                headers: {},
+                config,
+                data: { message: 'passkey revoked' },
+            };
+        };
+
+        await authService.deletePasskey('pk-99', {
+            current_password: 'Пароль-密码-🔐!2026',
+            totp_code: ' 123456 ',
+        });
+
+        expect(capturedConfig).not.toBeNull();
+        expect(capturedConfig!.method?.toLowerCase()).toBe('post');
+        expect(capturedConfig!.url).toBe('/auth/passkeys/pk-99/revoke');
+        expect(JSON.parse(String(capturedConfig!.data))).toEqual({
+            current_password: 'Пароль-密码-🔐!2026',
+            totp_code: '123456',
+        });
+
+        const headerKeys = Object.keys(capturedConfig!.headers ?? {}).map((k) => k.toLowerCase());
+        expect(headerKeys).not.toContain('x-step-up-password');
+        expect(headerKeys).not.toContain('x-step-up-totp');
     });
 });

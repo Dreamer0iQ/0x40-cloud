@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,7 +18,9 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/glebarez/sqlite"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -881,3 +884,199 @@ func TestUploadService_PreStoreVerifyCompletionLockAbortsBeforePut(t *testing.T)
 		t.Fatalf("P1-4: expected 0 DB file rows committed after pre-store lock loss, got %d", fileCount)
 	}
 }
+
+type uploadRenewTestHook struct {
+	failRenew       atomic.Bool
+	hangRenew       atomic.Bool
+	observedTimeout atomic.Int64
+}
+
+func (h *uploadRenewTestHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *uploadRenewTestHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		name := strings.ToLower(cmd.Name())
+		if name == "evalsha" || name == "eval" {
+			args := cmd.Args()
+			if len(args) >= 2 {
+				arg1, _ := args[1].(string)
+				if arg1 == uploadLockRenewScript.Hash() || strings.Contains(arg1, "PEXPIRE") {
+					if dl, ok := ctx.Deadline(); ok {
+						h.observedTimeout.Store(int64(time.Until(dl)))
+					}
+					if h.hangRenew.Load() {
+						<-ctx.Done()
+						cmd.SetErr(ctx.Err())
+						return ctx.Err()
+					}
+					if h.failRenew.Load() {
+						err := errors.New("simulated redis upload lock renewal error")
+						cmd.SetErr(err)
+						return err
+					}
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *uploadRenewTestHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		return next(ctx, cmds)
+	}
+}
+
+type blockingPutCancelCaptureBackend struct {
+	storage.Backend
+	enteredCh chan struct{}
+	cancelAt  atomic.Int64
+	causeMu   sync.Mutex
+	cause     error
+}
+
+func (b *blockingPutCancelCaptureBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	select {
+	case b.enteredCh <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	b.cancelAt.Store(time.Now().UnixNano())
+	b.causeMu.Lock()
+	b.cause = context.Cause(ctx)
+	b.causeMu.Unlock()
+	return ctx.Err()
+}
+
+func TestUploadService_CompleteUpload_PreExpiryLockCancellationOnRenewalFailure(t *testing.T) {
+	const lockTTL = 360 * time.Millisecond
+
+	cases := []struct {
+		name      string
+		hangRenew bool
+	}{
+		{name: "fast_renewal_error", hangRenew: false},
+		{name: "hanging_renewal_rpc_clamped", hangRenew: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+			if err != nil {
+				t.Fatalf("gorm.Open: %v", err)
+			}
+			sqlDB, _ := db.DB()
+			sqlDB.SetMaxOpenConns(1)
+			defer sqlDB.Close()
+			if err := config.RunMigrations(db); err != nil {
+				t.Fatalf("RunMigrations: %v", err)
+			}
+			user := &models.User{Username: "preexp", Email: "preexp@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+			if err := db.Create(user).Error; err != nil {
+				t.Fatalf("create user: %v", err)
+			}
+
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			hook := &uploadRenewTestHook{}
+			rdb.AddHook(hook)
+
+			local, err := storage.NewLocalBackend(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewLocalBackend: %v", err)
+			}
+			defer local.Close()
+			blk := &blockingPutCancelCaptureBackend{
+				Backend:   local,
+				enteredCh: make(chan struct{}, 1),
+			}
+
+			quota := &mockVersionQuotaProvider{userLimit: 10 << 20, maxUploadSize: 10 << 20}
+			fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, blk, makeTestMasterKey(0x66), quota, nil)
+			if err != nil {
+				t.Fatalf("NewFileService: %v", err)
+			}
+			fileSvc.SetRedisClient(rdb)
+
+			uploadSvc, err := NewUploadService(rdb, fileSvc, quota, t.TempDir())
+			if err != nil {
+				t.Fatalf("NewUploadService: %v", err)
+			}
+			uploadSvc.SetCompletionLockTTL(lockTTL)
+
+			payload := bytes.Repeat([]byte("P"), 256)
+			initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+				Filename:  "pre-expiry.bin",
+				Size:      int64(len(payload)),
+				ChunkSize: int64(len(payload)),
+			})
+			if err != nil {
+				t.Fatalf("InitUpload: %v", err)
+			}
+			if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 0, bytes.NewReader(payload)); err != nil {
+				t.Fatalf("UploadChunk: %v", err)
+			}
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				_, cErr := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID)
+				errCh <- cErr
+			}()
+
+			// Wait until CompleteUpload enters Put (after verifyCompletionLock succeeded), then inject renewal fault.
+			select {
+			case <-blk.enteredCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for CompleteUpload to enter storage Put")
+			}
+			faultStart := time.Now()
+			if tc.hangRenew {
+				hook.hangRenew.Store(true)
+			} else {
+				hook.failRenew.Store(true)
+			}
+
+			select {
+			case cErr := <-errCh:
+				if !errors.Is(cErr, ErrUploadLockLost) {
+					t.Fatalf("CompleteUpload on renewal failure = %v, want ErrUploadLockLost", cErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("CompleteUpload did not abort promptly before lock expiry")
+			}
+
+			cancelNano := blk.cancelAt.Load()
+			if cancelNano == 0 {
+				t.Fatalf("expected blocking Put workCtx to be canceled")
+			}
+			cancelElapsed := time.Unix(0, cancelNano).Sub(faultStart)
+			if cancelElapsed >= lockTTL {
+				t.Fatalf("expected strict pre-expiry cancellation (< %v after fault), got %v (total %v)",
+					lockTTL, cancelElapsed, time.Unix(0, cancelNano).Sub(start))
+			}
+			blk.causeMu.Lock()
+			gotCause := blk.cause
+			blk.causeMu.Unlock()
+			if !errors.Is(gotCause, ErrUploadLockLost) {
+				t.Fatalf("context.Cause(workCtx) = %v, want ErrUploadLockLost", gotCause)
+			}
+			if tc.hangRenew {
+				obs := time.Duration(hook.observedTimeout.Load())
+				if obs <= 0 || obs >= lockTTL {
+					t.Fatalf("expected renewal RPC timeout clamped below lockTTL (%v), got %v", lockTTL, obs)
+				}
+			}
+			if exists, _ := rdb.Exists(ctx, uploadSessionKey(initRes.UploadID)).Result(); exists == 0 {
+				t.Fatalf("upload session must remain preserved after ErrUploadLockLost")
+			}
+		})
+	}
+}
+

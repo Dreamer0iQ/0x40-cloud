@@ -30,6 +30,7 @@ This creates `recovery-kit.txt` with mode `0600` containing:
 1. Sign in to 0x40 Cloud as an administrator and open **Admin → Crypto & Maintenance**.
 2. Paste your `0x40_pqpub_...` public key and save (`PUT /api/admin/crypto/pq-recovery/public-key`).
 3. Click **Sync Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
+   *(Both actions require admin step-up re-authentication: `current_password` for local-password accounts or a fresh SSO sign-in within the last 10 minutes for passwordless OIDC/ForwardAuth accounts, plus a live TOTP/backup code when 2FA is enabled.)*
 
 ### Step 3: Verify Offline Recovery (Dry Check, Zero Plaintext Written)
 
@@ -140,7 +141,7 @@ Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypai
      ```
    - **Switching back to `/data/.0x40-secrets.env`:** If you want to unset `ENCRYPTION_KEY` from `.env`, you **must** first update `ENCRYPTION_KEY='<new-64-hex-key>'` inside `/data/.0x40-secrets.env` (keeping mode `0600` and owner `PUID:PGID`, preserving `JWT_SECRET`), and only then remove `ENCRYPTION_KEY` and `ENCRYPTION_KEY_PREVIOUS` from `.env` and recreate the container. Unsetting `ENCRYPTION_KEY` from `.env` while `/data/.0x40-secrets.env` still holds the old key will cause startup to fail unwrapping the newly re-wrapped KEKs.
 
-> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate File KEK** in **Admin → Crypto & Maintenance**, then click **Sync Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
+> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate File KEK** (`POST /api/admin/crypto/rotate-kek`, requires admin step-up re-authentication) in **Admin → Crypto & Maintenance**, then click **Sync Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
 
 ---
 

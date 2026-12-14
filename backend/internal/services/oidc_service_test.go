@@ -1094,4 +1094,129 @@ func TestOIDC_AZPValidationAndIPv6TransitionSSRF(t *testing.T) {
 	}
 }
 
+func TestOIDC_SelectJWK_ECCurveMatching(t *testing.T) {
+	k256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P256): %v", err)
+	}
+	k384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P384): %v", err)
+	}
+	k521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P521): %v", err)
+	}
+
+	// JWKS containing P-256, P-384, and P-521 EC keys WITHOUT explicit "alg".
+	keys := []parsedJWK{
+		{Kid: "ec-p256", Kty: "EC", Crv: "P-256", Key: &k256.PublicKey},
+		{Kid: "ec-p384", Kty: "EC", Crv: "P-384", Key: &k384.PublicKey},
+		{Kid: "ec-p521", Kty: "EC", Crv: "P-521", Key: &k521.PublicKey},
+	}
+
+	// Omitted kid MUST unambiguously select the curve matching ES256/ES384/ES512.
+	if got, ok := selectJWK(keys, "", "ES256"); !ok || got != &k256.PublicKey {
+		t.Fatalf("selectJWK(no kid, ES256): ok=%v got=%v, want P-256 key", ok, got)
+	}
+	if got, ok := selectJWK(keys, "", "ES384"); !ok || got != &k384.PublicKey {
+		t.Fatalf("selectJWK(no kid, ES384): ok=%v got=%v, want P-384 key", ok, got)
+	}
+	if got, ok := selectJWK(keys, "", "ES512"); !ok || got != &k521.PublicKey {
+		t.Fatalf("selectJWK(no kid, ES512): ok=%v got=%v, want P-521 key", ok, got)
+	}
+
+	// Matching kid + matching curve succeeds; matching kid + mismatched curve MUST be rejected!
+	if got, ok := selectJWK(keys, "ec-p384", "ES384"); !ok || got != &k384.PublicKey {
+		t.Fatalf("selectJWK(ec-p384, ES384): ok=%v got=%v", ok, got)
+	}
+	if _, ok := selectJWK(keys, "ec-p384", "ES256"); ok {
+		t.Fatalf("selectJWK(ec-p384, ES256) MUST reject P-384 key for ES256")
+	}
+	if _, ok := selectJWK(keys, "ec-p256", "ES384"); ok {
+		t.Fatalf("selectJWK(ec-p256, ES384) MUST reject P-256 key for ES384")
+	}
+	if _, ok := selectJWK(keys, "ec-p256", "ES512"); ok {
+		t.Fatalf("selectJWK(ec-p256, ES512) MUST reject P-256 key for ES512")
+	}
+	if _, ok := selectJWK(keys, "ec-p521", "ES256"); ok {
+		t.Fatalf("selectJWK(ec-p521, ES256) MUST reject P-521 key for ES256")
+	}
+}
+
+func TestOIDC_AndForwardAuth_AutoProvisionSetsHasLocalPasswordFalse(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "oidc_passwordless.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
+
+	userRepo := repositories.NewUserRepository(db)
+	idp := newMockOIDCProvider(t)
+	issuer := &mockSessionIssuer{}
+	svc := NewOIDCService(
+		userRepo,
+		issuer,
+		nil,
+		"oidc-passwordless-test-secret",
+		OIDCConfig{
+			DisplayName:  "PasswordlessIdP",
+			IssuerURL:    idp.server.URL,
+			ClientID:     "client-pwless",
+			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister: true,
+			HTTPClient:   idp.server.Client(),
+		},
+		ForwardAuthConfig{
+			Header:       "Remote-User",
+			EmailHeader:  "Remote-Email",
+			TrustedCIDRs: []string{"127.0.0.1/32"},
+			AutoRegister: true,
+		},
+	)
+
+	// 1. OIDC auto-provisioned user MUST persist HasLocalPassword=false in SQLite and UserResponse!
+	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin: %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-pwless-1", "sub-pwless-1", "sso-alice@example.com", true, "sso_alice")
+	oidcResp, _, err := svc.CompleteOIDCCallback(ctx, state, "code-pwless-1", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback: %v", err)
+	}
+	if oidcResp.User.HasLocalPassword {
+		t.Fatalf("expected OIDC auto-provisioned UserResponse.HasLocalPassword=false, got true")
+	}
+	reloadedOIDC, err := userRepo.FindByID(oidcResp.User.ID)
+	if err != nil || reloadedOIDC == nil || reloadedOIDC.HasLocalPassword {
+		t.Fatalf("expected OIDC user persisted in SQLite with HasLocalPassword=false, got user=%+v err=%v", reloadedOIDC, err)
+	}
+
+	// 2. ForwardAuth auto-provisioned user MUST persist HasLocalPassword=false in SQLite and UserResponse!
+	faHeaders := http.Header{}
+	faHeaders.Set("Remote-User", "fa_bob")
+	faHeaders.Set("Remote-Email", "fa-bob@example.com")
+	faResp, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", faHeaders, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth: %v", err)
+	}
+	if faResp.User.HasLocalPassword {
+		t.Fatalf("expected ForwardAuth auto-provisioned UserResponse.HasLocalPassword=false, got true")
+	}
+	reloadedFA, err := userRepo.FindByID(faResp.User.ID)
+	if err != nil || reloadedFA == nil || reloadedFA.HasLocalPassword {
+		t.Fatalf("expected ForwardAuth user persisted in SQLite with HasLocalPassword=false, got user=%+v err=%v", reloadedFA, err)
+	}
+}
+
+
 

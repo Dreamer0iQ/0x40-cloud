@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -73,13 +74,14 @@ type AuditService struct {
 	repo *repositories.AuditRepository
 	mu   sync.Mutex // serializes local writes only (never held by VerifyChain)
 
-	keyMu              sync.RWMutex
-	db                 *gorm.DB
-	chainKey           []byte
-	fallbackChainKeys  [][]byte // historical audit-chain-v1 keys in oldest -> newest order
-	errorHook          func()
-	initializedChecker func() (bool, error)
-	verifyTxObserver   func(tx *gorm.DB)
+	keyMu                sync.RWMutex
+	db                   *gorm.DB
+	chainKey             []byte
+	fallbackChainKeys    [][]byte // historical audit-chain-v1 keys in oldest -> newest order
+	errorHook            func()
+	initializedChecker   func() (bool, error)
+	initializedTxChecker func(tx *gorm.DB) (bool, error)
+	verifyTxObserver     func(tx *gorm.DB)
 }
 
 var _ AuditRecorder = (*AuditService)(nil)
@@ -108,6 +110,17 @@ func (s *AuditService) SetInitializedChecker(fn func() (bool, error)) {
 	}
 	s.keyMu.Lock()
 	s.initializedChecker = fn
+	s.keyMu.Unlock()
+}
+
+// SetInitializedTxChecker registers an optional snapshot-aware callback invoked inside
+// VerifyChain's REPEATABLE READ READ ONLY transaction when audit_logs is empty.
+func (s *AuditService) SetInitializedTxChecker(fn func(tx *gorm.DB) (bool, error)) {
+	if s == nil {
+		return
+	}
+	s.keyMu.Lock()
+	s.initializedTxChecker = fn
 	s.keyMu.Unlock()
 }
 
@@ -380,10 +393,42 @@ const (
 	auditEmptyInitializedTamperText = "audit log is empty on an initialized instance (possible tampering or truncation)"
 )
 
-func (s *AuditService) snapshotVerifyDeps() (*gorm.DB, func() (bool, error), func(*gorm.DB)) {
+func (s *AuditService) snapshotVerifyDeps() (*gorm.DB, func() (bool, error), func(*gorm.DB) (bool, error), func(*gorm.DB)) {
 	s.keyMu.RLock()
 	defer s.keyMu.RUnlock()
-	return s.db, s.initializedChecker, s.verifyTxObserver
+	return s.db, s.initializedChecker, s.initializedTxChecker, s.verifyTxObserver
+}
+
+// checkInstanceInitializedInTx inspects setup_completed and users inside the active
+// VerifyChain transaction snapshot so empty audit_logs checks never race with concurrent
+// first-boot initialization committed after the REPEATABLE READ snapshot was taken.
+func checkInstanceInitializedInTx(tx *gorm.DB) (initialized bool, hasSchema bool, err error) {
+	if tx == nil {
+		return false, false, nil
+	}
+	if tx.Migrator().HasTable(&models.SystemSetting{}) {
+		hasSchema = true
+		var flag models.SystemSetting
+		qErr := tx.Where("key = ?", models.SettingSetupCompleted).First(&flag).Error
+		if qErr == nil && strings.EqualFold(strings.TrimSpace(flag.Value), "true") {
+			return true, true, nil
+		}
+		if qErr != nil && !errors.Is(qErr, gorm.ErrRecordNotFound) {
+			return false, true, qErr
+		}
+	}
+	if tx.Migrator().HasTable(&models.User{}) {
+		hasSchema = true
+		var one int
+		qErr := tx.Model(&models.User{}).Select("1").Limit(1).Scan(&one).Error
+		if qErr != nil {
+			return false, true, qErr
+		}
+		if one == 1 {
+			return true, true, nil
+		}
+	}
+	return false, hasSchema, nil
 }
 
 // VerifyChain streams every audit log row in ascending ID order in 1000-row batches without
@@ -403,7 +448,7 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 		}, nil
 	}
 
-	db, initChecker, txObserver := s.snapshotVerifyDeps()
+	db, initChecker, initTxChecker, txObserver := s.snapshotVerifyDeps()
 	if s.repo == nil && db == nil {
 		return &AuditVerifyResult{
 			Valid:          true,
@@ -419,8 +464,11 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 	defer clearKeySlice(fallbackKeys)
 
 	var (
-		res *AuditVerifyResult
-		err error
+		res             *AuditVerifyResult
+		err             error
+		initializedInTx bool
+		initCheckedInTx bool
+		txHasInitSchema bool
 	)
 
 	if db != nil {
@@ -436,7 +484,30 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 				}
 				return entries, nil
 			})
-			return txErr
+			if txErr != nil {
+				return txErr
+			}
+			if res != nil && res.Valid && res.CheckedEntries == 0 {
+				if initTxChecker != nil {
+					initFlag, checkErr := initTxChecker(tx)
+					if checkErr != nil {
+						return fmt.Errorf("failed to check instance initialization status: %w", checkErr)
+					}
+					initializedInTx = initFlag
+					initCheckedInTx = true
+				} else {
+					dbInit, hasSchema, checkErr := checkInstanceInitializedInTx(tx)
+					if checkErr != nil {
+						return fmt.Errorf("failed to check instance initialization status: %w", checkErr)
+					}
+					txHasInitSchema = hasSchema
+					if dbInit {
+						initializedInTx = true
+						initCheckedInTx = true
+					}
+				}
+			}
+			return nil
 		}
 
 		if db.Dialector != nil && db.Dialector.Name() == "postgres" {
@@ -454,10 +525,28 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 		return nil, err
 	}
 
-	if res != nil && res.Valid && res.CheckedEntries == 0 && initChecker != nil {
-		initialized, checkErr := initChecker()
-		if checkErr != nil {
-			return nil, fmt.Errorf("failed to check instance initialization status: %w", checkErr)
+	if res != nil && res.Valid && res.CheckedEntries == 0 {
+		initialized := initializedInTx
+		if !initCheckedInTx && initChecker != nil {
+			hookInit, checkErr := initChecker()
+			if checkErr != nil {
+				return nil, fmt.Errorf("failed to check instance initialization status: %w", checkErr)
+			}
+			if hookInit {
+				if db != nil && txHasInitSchema {
+					// Distinguish a first-boot snapshot race (DB transitioned to initialized after our
+					// REPEATABLE READ snapshot) from an external/test hook returning true on an empty DB.
+					dbInitNow, _, nowErr := checkInstanceInitializedInTx(db)
+					if nowErr != nil {
+						return nil, fmt.Errorf("failed to check instance initialization status: %w", nowErr)
+					}
+					if !dbInitNow {
+						initialized = true
+					}
+				} else {
+					initialized = true
+				}
+			}
 		}
 		if initialized {
 			res.Valid = false

@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const AppVersion = "2.10.0"
+const AppVersion = "2.11.0"
 
 type SetupInitRequest struct {
 	Username            string `json:"username" binding:"required,min=3,max=50"`
@@ -136,12 +136,13 @@ func (h *SetupHandler) Init(c *gin.Context) {
 	}
 
 	user := &models.User{
-		Username:     username,
-		Email:        email,
-		Password:     hashedPassword,
-		Role:         models.RoleAdmin,
-		IsActive:     true,
-		StorageLimit: 0,
+		Username:         username,
+		Email:            email,
+		Password:         hashedPassword,
+		HasLocalPassword: true,
+		Role:             models.RoleAdmin,
+		IsActive:         true,
+		StorageLimit:     0,
 	}
 
 	if err := h.userRepo.CreateFirstAdminIfEmpty(user); err != nil {

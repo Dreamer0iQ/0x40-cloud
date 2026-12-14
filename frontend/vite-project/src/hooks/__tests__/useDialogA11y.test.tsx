@@ -222,4 +222,78 @@ describe('useDialogA11y hook', () => {
     expect(tabFromIframe.defaultPrevented).toBe(true);
     expect(closeBtn).toHaveFocus();
   });
+
+  it('bails out on keydown when a later stacked dialog exists in DOM order or event is defaultPrevented', async () => {
+    const user = userEvent.setup();
+    const onBottomClose = vi.fn();
+    const onTopClose = vi.fn();
+
+    function StackedDialogsHarness() {
+      const [topOpen, setTopOpen] = useState(false);
+      const bottomRef = useRef<HTMLDivElement>(null);
+      const topRef = useRef<HTMLDivElement>(null);
+
+      useDialogA11y({
+        isOpen: true,
+        containerRef: bottomRef,
+        onClose: onBottomClose,
+      });
+
+      useDialogA11y({
+        isOpen: topOpen,
+        containerRef: topRef,
+        onClose: () => {
+          onTopClose();
+          setTopOpen(false);
+        },
+      });
+
+      return (
+        <div>
+          <div ref={bottomRef} role="dialog" aria-modal="true" aria-label="Bottom Modal">
+            <button type="button" onClick={() => setTopOpen(true)}>
+              Open Top Modal
+            </button>
+            <button type="button">Bottom Secondary</button>
+          </div>
+          {topOpen && (
+            <div ref={topRef} role="dialog" aria-modal="true" aria-label="Top Modal">
+              <button type="button">Top First</button>
+              <button type="button">Top Second</button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(<StackedDialogsHarness />);
+
+    const openTopBtn = screen.getByRole('button', { name: 'Open Top Modal' });
+    await waitFor(() => expect(openTopBtn).toHaveFocus());
+
+    // A defaultPrevented Escape event must be ignored by useDialogA11y
+    const preventedEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    preventedEsc.preventDefault();
+    window.dispatchEvent(preventedEsc);
+    expect(onBottomClose).not.toHaveBeenCalled();
+
+    // Open stacked top modal (rendered later in DOM order)
+    await user.click(openTopBtn);
+    const topFirst = await screen.findByRole('button', { name: 'Top First' });
+    const topSecond = screen.getByRole('button', { name: 'Top Second' });
+    await waitFor(() => expect(topFirst).toHaveFocus());
+
+    // Tab/Shift+Tab stays strictly inside Top Modal; Bottom Modal never steals focus
+    await user.tab();
+    expect(topSecond).toHaveFocus();
+    await user.tab();
+    expect(topFirst).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(topSecond).toHaveFocus();
+
+    // Escape closes ONLY Top Modal
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onTopClose).toHaveBeenCalledTimes(1);
+    expect(onBottomClose).not.toHaveBeenCalled();
+  });
 });

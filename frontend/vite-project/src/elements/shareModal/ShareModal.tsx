@@ -438,7 +438,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                             </div>
 
                             {zkStatus && (
-                                <div className={styles.zkStatusBar}>
+                                <div className={styles.zkStatusBar} role="status" aria-live="polite">
                                     <span className={styles.zkDot} aria-hidden="true" />
                                     <span>{zkStatus}</span>
                                 </div>

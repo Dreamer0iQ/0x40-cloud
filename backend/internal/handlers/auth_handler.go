@@ -16,6 +16,26 @@ import (
 	"github.com/google/uuid"
 )
 
+// StepUpVerifierFunc validates fresh re-authentication for high-privilege session-only
+// actions, accepting either current_password (+ totp_code when 2FA is enabled) for local
+// password accounts or a fresh active SSO session (<= 10m) for passwordless OIDC/ForwardAuth accounts.
+type StepUpVerifierFunc func(ctx context.Context, userID uint, sessionID uuid.UUID, currentPassword, totpCode string) error
+
+type stepUpCredentialsRequest struct {
+	CurrentPassword string `json:"current_password"`
+	TOTPCode        string `json:"totp_code"`
+}
+
+func bindOptionalStepUpJSON(c *gin.Context, req *stepUpCredentialsRequest) error {
+	if c == nil || c.Request == nil || c.Request.Body == nil {
+		return nil
+	}
+	if err := c.ShouldBindJSON(req); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
 type AuthHandler struct {
 	authService *services.AuthService
 }
@@ -32,6 +52,8 @@ func writeStepUpError(c *gin.Context, err error) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	case errors.Is(err, services.Err2FARequired):
 		c.JSON(http.StatusForbidden, gin.H{"error": "2FA code is required", "requires_2fa": true})
+	case errors.Is(err, services.ErrStepUpReauthRequired):
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "requires_reauth": true})
 	case errors.Is(err, services.ErrInvalid2FACode),
 		errors.Is(err, services.ErrInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
@@ -338,21 +360,16 @@ func (h *AuthHandler) Setup2FA(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
+	sessionID, _ := getContextSessionID(c)
 
-	var req struct {
-		CurrentPassword string `json:"current_password"`
+	var req stepUpCredentialsRequest
+	if err := bindOptionalStepUpJSON(c, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return
 	}
-	if c.Request.Body != nil {
-		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-			return
-		}
-	}
-	if req.CurrentPassword != "" {
-		if err := h.authService.VerifyStepUpContext(c.Request.Context(), userID, req.CurrentPassword, ""); err != nil {
-			writeStepUpError(c, err)
-			return
-		}
+	if err := h.authService.VerifyStepUpSessionContext(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+		writeStepUpError(c, err)
+		return
 	}
 
 	secret, otpauthURL, err := h.authService.Setup2FA(userID)

@@ -154,13 +154,13 @@ func NewNotificationServiceWithContext(parentCtx context.Context, configProvider
 }
 
 // Close cancels in-flight notification deliveries, stops the background dispatcher goroutine,
-// waits for the worker to exit cleanly, and closes idle outbound HTTP connections (P1-3).
+// waits for the worker to exit cleanly, and closes idle outbound HTTP connections.
 func (s *NotificationService) Close() {
 	_ = s.CloseWithContext(context.Background())
 }
 
-// CloseWithContext cancels in-flight notification deliveries and waits for the background
-// worker to exit until ctx expires.
+// CloseWithContext cancels in-flight notification deliveries immediately and waits for the
+// background worker to exit until ctx expires.
 func (s *NotificationService) CloseWithContext(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -187,27 +187,75 @@ func (s *NotificationService) CloseWithContext(ctx context.Context) error {
 	return waitErr
 }
 
+// DrainAndCloseWithContext stops accepting new notifications, drains already-queued deliveries
+// until ctx expires (canceling in-flight outbound HTTP requests immediately if ctx times out),
+// and closes idle outbound HTTP connections.
+func (s *NotificationService) DrainAndCloseWithContext(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+	})
+	var waitErr error
+	if ctx == nil {
+		<-s.doneCh
+	} else {
+		select {
+		case <-s.doneCh:
+		case <-ctx.Done():
+			waitErr = ctx.Err()
+			if s.baseCancel != nil {
+				s.baseCancel()
+			}
+			<-s.doneCh
+		}
+	}
+	if s.baseCancel != nil {
+		s.baseCancel()
+	}
+	if s.httpTransport != nil {
+		s.httpTransport.CloseIdleConnections()
+	}
+	return waitErr
+}
+
 func (s *NotificationService) worker() {
 	defer close(s.doneCh)
 	baseCtx := s.baseCtx
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	dispatchOne := func(payload NotificationPayload) bool {
+		if baseCtx.Err() != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, notificationHTTPTimeout)
+		if err := s.dispatch(ctx, payload); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("Warning: notification delivery failed (%s): %v", payload.Event, err)
+		}
+		cancel()
+		return baseCtx.Err() == nil
+	}
 	for {
 		select {
-		case <-s.stopCh:
-			return
 		case <-baseCtx.Done():
 			return
+		case <-s.stopCh:
+			for {
+				select {
+				case payload := <-s.queue:
+					if !dispatchOne(payload) {
+						return
+					}
+				default:
+					return
+				}
+			}
 		case payload := <-s.queue:
-			if baseCtx.Err() != nil {
+			if !dispatchOne(payload) {
 				return
 			}
-			ctx, cancel := context.WithTimeout(baseCtx, notificationHTTPTimeout)
-			if err := s.dispatch(ctx, payload); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("Warning: notification delivery failed (%s): %v", payload.Event, err)
-			}
-			cancel()
 		}
 	}
 }

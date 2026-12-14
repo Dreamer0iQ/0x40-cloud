@@ -118,15 +118,11 @@
   }
 
   &.danger {
-    background-color: var(--accent-error);
+    background-color: var(--accent-error-solid);
     color: #FFFFFF;
 
     &:hover {
-      filter: brightness(1.08);
-    }
-
-    [data-theme="light"] &:hover {
-      filter: brightness(0.94);
+      background-color: var(--accent-error-solid-hover);
     }
   }
 }

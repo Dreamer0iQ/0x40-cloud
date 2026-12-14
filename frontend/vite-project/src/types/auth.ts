@@ -8,6 +8,7 @@ export interface User {
     is_active: boolean;
     storage_limit: number;
     totp_enabled: boolean;
+    has_local_password?: boolean;
     created_at: string;
 }
 
@@ -83,6 +84,8 @@ export interface UpdateAdminUserRequest {
     storage_limit?: number;
     role?: UserRole;
     is_active?: boolean;
+    current_password?: string;
+    totp_code?: string;
 }
 
 export interface SystemSettings {
@@ -115,6 +118,8 @@ export interface UpdateSystemSettingsRequest {
     telegram_chat_id?: string;
     ntfy_url?: string;
     ntfy_topic?: string;
+    current_password?: string;
+    totp_code?: string;
 }
 
 export interface PublicBranding {
@@ -196,7 +201,7 @@ export interface PersonalAccessToken {
 }
 
 export interface StepUpCredentials {
-    current_password: string;
+    current_password?: string;
     totp_code?: string;
 }
 

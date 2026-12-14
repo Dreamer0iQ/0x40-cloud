@@ -446,6 +446,10 @@
     line-height: 1.4;
     text-align: left;
 
+    [data-theme="light"] & {
+        color: #92400E;
+    }
+
     svg {
         flex-shrink: 0;
     }
@@ -455,11 +459,19 @@
     background-color: rgba(217, 119, 6, 0.08);
     border-color: rgba(217, 119, 6, 0.28);
     color: #D97706;
+
+    [data-theme="light"] & {
+        color: #92400E;
+    }
 }
 
 .burnBadge {
     background: transparent;
     color: #D97706;
+
+    [data-theme="light"] & {
+        color: #92400E;
+    }
 }
 
 .zkBadgeBanner {

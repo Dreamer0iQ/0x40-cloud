@@ -1,11 +1,20 @@
 import { useMemo, useState } from 'react';
 import { adminService } from '../../services/adminService';
 import { fileService } from '../../services/fileService';
-import type { AdminUserInfo, UserRole } from '../../types/auth';
+import type { AdminUserInfo, StepUpCredentials, UserRole } from '../../types/auth';
+import { useAuth } from '../../contexts/useAuth';
 import { useToast } from '../../contexts/useToast';
-import { useConfirm } from '../../contexts/confirmContext';
-import { BYTES_PER_GB, bytesToGBString, extractErrorMessage } from './adminUtils';
+import StepUpModal from '../../elements/stepUpModal/StepUpModal';
+import { BYTES_PER_GB, bytesToGBString } from './adminUtils';
 import styles from './admin.module.scss';
+
+interface PendingUserStepUp {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    run: (credentials: StepUpCredentials) => Promise<void>;
+}
 
 interface AdminUsersTabProps {
     users: AdminUserInfo[];
@@ -20,13 +29,14 @@ export default function AdminUsersTab({
     onUsersChange,
     onStatsRefresh,
 }: AdminUsersTabProps) {
+    const { user: currentUser, refreshUser } = useAuth();
     const { addToast } = useToast();
-    const confirm = useConfirm();
 
     const [userFilter, setUserFilter] = useState('');
     const [editingQuotaUserId, setEditingQuotaUserId] = useState<number | null>(null);
     const [editingQuotaGB, setEditingQuotaGB] = useState('');
     const [busyUserId, setBusyUserId] = useState<number | null>(null);
+    const [pendingStepUp, setPendingStepUp] = useState<PendingUserStepUp | null>(null);
 
     const filteredUsers = useMemo(() => {
         const q = userFilter.trim().toLowerCase();
@@ -39,36 +49,57 @@ export default function AdminUsersTab({
         );
     }, [users, userFilter]);
 
-    const handleToggleActive = async (target: AdminUserInfo) => {
-        try {
-            setBusyUserId(target.id);
-            const updated = await adminService.updateUser(target.id, {
-                is_active: !target.is_active,
-            });
-            onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
-            addToast(
-                `${target.username} ${updated.is_active ? 'activated' : 'disabled'}`,
-                'success'
-            );
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to update user'), 'error');
-        } finally {
-            setBusyUserId(null);
-        }
+    const handleToggleActive = (target: AdminUserInfo) => {
+        const nextActive = !target.is_active;
+        setPendingStepUp({
+            title: nextActive ? 'Activate User' : 'Disable User',
+            description: nextActive
+                ? `Confirm your identity to reactivate account "${target.username}".`
+                : `Confirm your identity to disable account "${target.username}" and block sign-ins.`,
+            confirmLabel: nextActive ? 'Activate User' : 'Disable User',
+            danger: !nextActive,
+            run: async (credentials) => {
+                try {
+                    setBusyUserId(target.id);
+                    const updated = await adminService.updateUser(target.id, {
+                        is_active: nextActive,
+                        ...credentials,
+                    });
+                    onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
+                    setPendingStepUp(null);
+                    addToast(
+                        `${target.username} ${updated.is_active ? 'activated' : 'disabled'}`,
+                        'success'
+                    );
+                } finally {
+                    setBusyUserId(null);
+                }
+            },
+        });
     };
 
-    const handleChangeRole = async (target: AdminUserInfo, role: UserRole) => {
+    const handleChangeRole = (target: AdminUserInfo, role: UserRole) => {
         if (target.role === role) return;
-        try {
-            setBusyUserId(target.id);
-            const updated = await adminService.updateUser(target.id, { role });
-            onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
-            addToast(`Updated ${target.username} role to ${role}`, 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to update role'), 'error');
-        } finally {
-            setBusyUserId(null);
-        }
+        setPendingStepUp({
+            title: 'Change User Role',
+            description: `Confirm your identity to change "${target.username}" from ${target.role} to ${role}.`,
+            confirmLabel: 'Update Role',
+            danger: role === 'admin',
+            run: async (credentials) => {
+                try {
+                    setBusyUserId(target.id);
+                    const updated = await adminService.updateUser(target.id, {
+                        role,
+                        ...credentials,
+                    });
+                    onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
+                    setPendingStepUp(null);
+                    addToast(`Updated ${target.username} role to ${role}`, 'success');
+                } finally {
+                    setBusyUserId(null);
+                }
+            },
+        });
     };
 
     const startEditQuota = (target: AdminUserInfo) => {
@@ -76,47 +107,57 @@ export default function AdminUsersTab({
         setEditingQuotaGB(target.storage_limit > 0 ? bytesToGBString(target.storage_limit) : '0');
     };
 
-    const handleSaveQuota = async (target: AdminUserInfo) => {
+    const handleSaveQuota = (target: AdminUserInfo) => {
         const val = parseFloat(editingQuotaGB);
         if (Number.isNaN(val) || val < 0) {
             addToast('Enter 0 for system default, or a positive number of GB', 'warning');
             return;
         }
-        try {
-            setBusyUserId(target.id);
-            const updated = await adminService.updateUser(target.id, {
-                storage_limit: val === 0 ? 0 : Math.round(val * BYTES_PER_GB),
-            });
-            onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
-            setEditingQuotaUserId(null);
-            addToast(`Quota updated for ${target.username}`, 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to update quota'), 'error');
-        } finally {
-            setBusyUserId(null);
-        }
+        const storageLimit = val === 0 ? 0 : Math.round(val * BYTES_PER_GB);
+        setPendingStepUp({
+            title: 'Update Storage Quota',
+            description:
+                val === 0
+                    ? `Confirm your identity to reset "${target.username}" to the system default storage quota.`
+                    : `Confirm your identity to set "${target.username}" storage quota to ${val} GB.`,
+            confirmLabel: 'Save Quota',
+            run: async (credentials) => {
+                try {
+                    setBusyUserId(target.id);
+                    const updated = await adminService.updateUser(target.id, {
+                        storage_limit: storageLimit,
+                        ...credentials,
+                    });
+                    onUsersChange((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
+                    setEditingQuotaUserId(null);
+                    setPendingStepUp(null);
+                    addToast(`Quota updated for ${target.username}`, 'success');
+                } finally {
+                    setBusyUserId(null);
+                }
+            },
+        });
     };
 
-    const handleDeleteUser = async (target: AdminUserInfo) => {
-        const confirmed = await confirm({
+    const handleDeleteUser = (target: AdminUserInfo) => {
+        setPendingStepUp({
             title: 'Delete User',
-            message: `Permanently delete user "${target.username}" and all their files? This cannot be undone.`,
+            description: `Permanently delete user "${target.username}" and all their files? This cannot be undone.`,
             confirmLabel: 'Delete User',
             danger: true,
+            run: async (credentials) => {
+                try {
+                    setBusyUserId(target.id);
+                    await adminService.deleteUser(target.id, credentials);
+                    onUsersChange((prev) => prev.filter((u) => u.id !== target.id));
+                    setPendingStepUp(null);
+                    await onStatsRefresh();
+                    addToast(`Deleted user "${target.username}"`, 'success');
+                } finally {
+                    setBusyUserId(null);
+                }
+            },
         });
-        if (!confirmed) return;
-
-        try {
-            setBusyUserId(target.id);
-            await adminService.deleteUser(target.id);
-            onUsersChange((prev) => prev.filter((u) => u.id !== target.id));
-            await onStatsRefresh();
-            addToast(`Deleted user "${target.username}"`, 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to delete user'), 'error');
-        } finally {
-            setBusyUserId(null);
-        }
     };
 
     return (
@@ -295,6 +336,22 @@ export default function AdminUsersTab({
                     </tbody>
                 </table>
             </div>
+
+            <StepUpModal
+                isOpen={Boolean(pendingStepUp)}
+                title={pendingStepUp?.title ?? ''}
+                description={pendingStepUp?.description ?? ''}
+                confirmLabel={pendingStepUp?.confirmLabel ?? 'Confirm'}
+                danger={pendingStepUp?.danger}
+                hasLocalPassword={currentUser?.has_local_password}
+                totpEnabled={currentUser?.totp_enabled}
+                onConfirm={async (credentials) => {
+                    if (!pendingStepUp) return;
+                    await pendingStepUp.run(credentials);
+                }}
+                onCancel={() => setPendingStepUp(null)}
+                onRequires2FA={() => void refreshUser()}
+            />
         </section>
     );
 }

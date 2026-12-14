@@ -1,4 +1,4 @@
-# 0x40 Cloud v2.10.0 — Single-Container All-in-One Quickstart
+# 0x40 Cloud v2.11.0 — Single-Container All-in-One Quickstart
 # Zero external database or Redis required (embedded SQLite WAL + in-memory cache + SPA + PQC WASM).
 #
 # Quickstart:
@@ -9,7 +9,7 @@ name: 0x40-cloud
 
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.10.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.11.0}
     container_name: 0x40-cloud
     restart: unless-stopped
     stop_grace_period: 25s
@@ -53,6 +53,7 @@ services:
       - GIN_TRUSTED_PROXIES=${GIN_TRUSTED_PROXIES:-127.0.0.1/8,::1/128}
       - JWT_EXPIRATION=${JWT_EXPIRATION:-24h}
       - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-true}
+      - DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=${DROPBOX_ALLOW_LEGACY_V1_RECEIPTS:-false}
       - OIDC_AUTO_REGISTER=${OIDC_AUTO_REGISTER:-false}
       - OIDC_AUTO_LINK_BY_EMAIL=${OIDC_AUTO_LINK_BY_EMAIL:-false}
       - STORAGE_LIMIT_BYTES=${STORAGE_LIMIT_BYTES:-10737418240}
@@ -97,7 +98,7 @@ services:
     volumes:
       - 0x40_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:$${PORT:-8080}/readyz || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:$${PORT:-8080}/readyz >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

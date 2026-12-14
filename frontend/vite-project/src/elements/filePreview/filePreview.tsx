@@ -659,8 +659,8 @@ export default function FilePreview({
     const renderBody = () => {
         if (loading) {
             return (
-                <div className={styles.genericPreview}>
-                    <div className={styles.spinner} />
+                <div className={styles.genericPreview} role="status" aria-live="polite">
+                    <div className={styles.spinner} aria-hidden="true" />
                     <div className={styles.loading}>Loading preview...</div>
                 </div>
             );
@@ -668,7 +668,7 @@ export default function FilePreview({
 
         if (error) {
             return (
-                <div className={styles.genericPreview}>
+                <div className={styles.genericPreview} role="alert">
                     <p className={styles.errorText}>{error}</p>
                     <button type="button" className={styles.fallbackDownloadBtn} onClick={handleDownload}>
                         Download file

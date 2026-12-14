@@ -123,4 +123,31 @@ describe('PQDecryptModal component tests', () => {
     expect(decryptSpy).not.toHaveBeenCalled();
     expect(createObjectUrlSpy).not.toHaveBeenCalled();
   });
+
+  it('shows an insecure-context warning banner when window.isSecureContext is false', () => {
+    const originalSecureContext = window.isSecureContext;
+    Object.defineProperty(window, 'isSecureContext', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      render(
+        <ToastProvider>
+          <PQDecryptModal file={makeE2eeFile()} onClose={vi.fn()} />
+        </ToastProvider>
+      );
+
+      const warning = screen.getByRole('alert');
+      expect(warning).toHaveTextContent(/Insecure HTTP connection detected/i);
+      expect(warning).toHaveTextContent(/SHA-384 integrity verification/i);
+    } finally {
+      Object.defineProperty(window, 'isSecureContext', {
+        value: originalSecureContext,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

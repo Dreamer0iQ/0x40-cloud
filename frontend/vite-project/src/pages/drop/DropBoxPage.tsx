@@ -39,7 +39,9 @@ function buildDeliveryReceiptText(
     dropBoxTitle: string,
     receipt: DropBoxUploadReceipt
 ): string {
-    const receivedUtc = new Date(receipt.received_at || receipt.created_at).toISOString();
+    // Preserve the backend's exact RFC3339Nano `received_at` string verbatim (no toISOString()
+    // nanosecond truncation) so offline HMAC-SHA256 verifiers can recompute the signed payload.
+    const receivedUtc = receipt.received_at || receipt.created_at || new Date().toISOString();
     const kemSuite = receipt.is_pq_encrypted
         ? 'Hybrid Post-Quantum E2EE (X25519 + ML-KEM-768)'
         : 'Standard Server-Side Encryption (0X40V2 AES-256-GCM)';
@@ -48,20 +50,29 @@ function buildDeliveryReceiptText(
         '========================================================================',
         `${instanceName.toUpperCase()} — CRYPTOGRAPHIC DELIVERY RECEIPT`,
         '========================================================================',
-        `Receipt ID          : ${receipt.receipt_id || receipt.id}`,
-        `File ID             : ${receipt.id}`,
-        `Received At (UTC)   : ${receivedUtc}`,
-        `Drop-Box            : ${dropBoxTitle}`,
-        `Filename            : ${receipt.original_name}`,
-        `Size                : ${receipt.size} bytes (${fileService.formatFileSize(receipt.size)})`,
-        `MIME Type           : ${receipt.mime_type || 'application/octet-stream'}`,
-        `SHA-256             : ${receipt.sha256 || 'N/A'}`,
-        `Encryption Suite    : ${kemSuite}`,
+        `Receipt ID                 : ${receipt.receipt_id || receipt.id}`,
+        `File ID                    : ${receipt.id}`,
+        `Received At (UTC)          : ${receivedUtc}`,
+        `Drop-Box                   : ${dropBoxTitle}`,
+        `Filename                   : ${receipt.original_name}`,
+        `Size                       : ${receipt.size} bytes (${fileService.formatFileSize(receipt.size)})`,
+        `MIME Type                  : ${receipt.mime_type || 'application/octet-stream'}`,
+        `SHA-256                    : ${receipt.sha256 || 'N/A'}`,
     ];
-    if (receipt.pq_fingerprint) {
-        lines.push(`PQ Key Fingerprint  : ${receipt.pq_fingerprint}`);
+    if (receipt.ciphertext_sha256) {
+        lines.push(`Ciphertext SHA-256         : ${receipt.ciphertext_sha256}`);
     }
-    lines.push(`HMAC-SHA256 Sig     : ${receipt.receipt_signature || 'N/A'}`);
+    if (receipt.sha256_source) {
+        lines.push(`SHA-256 Source             : ${receipt.sha256_source}`);
+    }
+    if (receipt.plaintext_sha256_asserted) {
+        lines.push(`Plaintext SHA-256 Asserted : ${receipt.plaintext_sha256_asserted}`);
+    }
+    lines.push(`Encryption Suite           : ${kemSuite}`);
+    if (receipt.pq_fingerprint) {
+        lines.push(`PQ Key Fingerprint         : ${receipt.pq_fingerprint}`);
+    }
+    lines.push(`HMAC-SHA256 Sig            : ${receipt.receipt_signature || 'N/A'}`);
     lines.push('========================================================================');
     lines.push('Retain this file as verifiable proof of encrypted file delivery.');
     lines.push('');
@@ -839,6 +850,17 @@ export default function DropBoxPage() {
                             </div>
                         )}
 
+                        {isClientSidePQ &&
+                            (wasmCrypto.isInsecureContext?.() ??
+                                (typeof window !== 'undefined' && window.isSecureContext === false)) && (
+                                <div className={styles.insecureContextBanner} role="alert">
+                                    <strong>Insecure HTTP connection detected:</strong> Browser{' '}
+                                    <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
+                                    integrity verification (SRI) of the WebAssembly encryption module cannot be
+                                    enforced. Switch to HTTPS before uploading sensitive files.
+                                </div>
+                            )}
+
                         {pendingLargeConsent.length > 0 && (
                             <div
                                 className={styles.consentGate}
@@ -958,7 +980,7 @@ export default function DropBoxPage() {
                             <div className={styles.queueSection}>
                                 <div className={styles.queueHeader}>
                                     <span>Uploads</span>
-                                    <span className={styles.queueCount}>
+                                    <span className={styles.queueCount} role="status" aria-live="polite">
                                         {queue.filter((q) => q.status === 'done').length}/{queue.length}
                                     </span>
                                 </div>
@@ -969,7 +991,11 @@ export default function DropBoxPage() {
                                                 <span className={styles.queueFileName} title={item.name}>
                                                     {item.name}
                                                 </span>
-                                                <span className={styles.queueStatus}>
+                                                <span
+                                                    className={styles.queueStatus}
+                                                    role="status"
+                                                    aria-live="polite"
+                                                >
                                                     {item.status === 'done' && (
                                                         <span className={styles.statusDone}>
                                                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -995,13 +1021,26 @@ export default function DropBoxPage() {
                                             <div className={styles.queueMetaRow}>
                                                 <span className={styles.queueSize}>{fileService.formatFileSize(item.size)}</span>
                                                 {item.error ? (
-                                                    <span className={styles.queueErrorText}>{item.error}</span>
+                                                    <span className={styles.queueErrorText} role="alert">
+                                                        {item.error}
+                                                    </span>
                                                 ) : item.statusNote ? (
                                                     <span className={styles.queueNoteText}>{item.statusNote}</span>
                                                 ) : null}
                                             </div>
                                             {(item.status === 'encrypting' || item.status === 'uploading' || item.status === 'done') && (
-                                                <div className={styles.progressTrack}>
+                                                <div
+                                                    className={styles.progressTrack}
+                                                    role="progressbar"
+                                                    aria-label={
+                                                        item.status === 'encrypting'
+                                                            ? `Encrypting ${item.name}`
+                                                            : `Upload progress for ${item.name}`
+                                                    }
+                                                    aria-valuenow={item.status === 'encrypting' ? undefined : item.percent}
+                                                    aria-valuemin={0}
+                                                    aria-valuemax={100}
+                                                >
                                                     <div
                                                         className={`${styles.progressFill} ${item.status === 'done' ? styles.progressDone : item.status === 'encrypting' ? styles.progressEncrypting : ''}`}
                                                         style={{ width: item.status === 'encrypting' ? '35%' : `${item.percent}%` }}
