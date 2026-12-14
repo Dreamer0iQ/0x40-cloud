@@ -105,18 +105,22 @@ func (s *FileService) writeZipEntries(ctx context.Context, entries []zipEntry, d
 	return nil
 }
 
-// DownloadFolderAsZip recursively streams all files under virtualPath into a ZIP archive,
-// preserving relative subfolder hierarchy. Offline E2EE files are skipped gracefully.
-func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath string, userID uint, w io.Writer) error {
-	cleanPath, err := utils.SanitizePath(virtualPath)
+// PrepareFolderZip resolves, deduplicates, and limit-checks all downloadable files recursively
+// under folderPath BEFORE HTTP response headers are committed (P0-2). Offline E2EE files are
+// skipped gracefully; empty/non-existent folders return ErrFolderNotFound / ErrFileNotFound.
+func (s *FileService) PrepareFolderZip(ctx context.Context, userID uint, folderPath string) (*PreparedBatchZip, error) {
+	cleanPath, err := utils.SanitizePath(folderPath)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	prefix := normalizeDirPath(cleanPath)
 
-	files, err := s.fileRepo.FindAllRecursively(userID, prefix)
+	files, err := s.repoFor(ctx).FindAllRecursively(userID, prefix)
 	if err != nil {
-		return fmt.Errorf("failed to list folder files: %w", err)
+		return nil, fmt.Errorf("failed to list folder files: %w", err)
+	}
+	if len(files) == 0 {
+		return nil, ErrFolderNotFound
 	}
 
 	used := make(map[string]int)
@@ -132,12 +136,12 @@ func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath strin
 		}
 		seenFileIDs[file.ID] = struct{}{}
 		if len(entries) >= MaxZipEntries {
-			return fmt.Errorf("%w: archive exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
+			return nil, fmt.Errorf("%w: archive exceeds maximum of %d files", ErrInvalidInput, MaxZipEntries)
 		}
 		if file.Size > 0 {
 			totalBytes += file.Size
 			if totalBytes > MaxZipTotalBytes {
-				return fmt.Errorf("%w: archive exceeds maximum uncompressed size (%d bytes)", ErrFileTooLarge, MaxZipTotalBytes)
+				return nil, fmt.Errorf("%w: archive exceeds maximum uncompressed size (%d bytes)", ErrFileTooLarge, MaxZipTotalBytes)
 			}
 		}
 		relDir := strings.TrimPrefix(normalizeDirPath(file.VirtualPath), prefix)
@@ -148,10 +152,26 @@ func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath strin
 		})
 	}
 
-	return s.writeZipEntries(ctx, entries, w)
+	if len(entries) == 0 {
+		return nil, ErrFileNotFound
+	}
+	return &PreparedBatchZip{
+		service: s,
+		entries: entries,
+	}, nil
 }
 
-func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) ([]zipEntry, error) {
+// DownloadFolderAsZip recursively streams all files under virtualPath into a ZIP archive,
+// preserving relative subfolder hierarchy. Offline E2EE files are skipped gracefully.
+func (s *FileService) DownloadFolderAsZip(ctx context.Context, virtualPath string, userID uint, w io.Writer) error {
+	prepared, err := s.PrepareFolderZip(ctx, userID, virtualPath)
+	if err != nil {
+		return err
+	}
+	return prepared.WriteTo(ctx, w)
+}
+
+func (s *FileService) collectBatchZipEntries(ctx context.Context, userID uint, fileIDs []uuid.UUID) ([]zipEntry, error) {
 	if len(fileIDs) == 0 {
 		return nil, fmt.Errorf("%w: file_ids cannot be empty", ErrInvalidInput)
 	}
@@ -159,8 +179,9 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 		return nil, fmt.Errorf("%w: cannot download more than %d items at once", ErrInvalidInput, MaxBatchFileIDs)
 	}
 
+	repo := s.repoFor(ctx)
 	uniqueIDs := deduplicateUUIDs(fileIDs)
-	files, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+	files, err := repo.FindByIDs(uniqueIDs, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to lookup batch download files: %w", err)
 	}
@@ -197,7 +218,7 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 	for _, f := range files {
 		if f.MimeType == "inode/directory" {
 			prefix := joinDirPath(f.VirtualPath, f.OriginalName)
-			children, childErr := s.fileRepo.FindAllRecursively(userID, prefix)
+			children, childErr := repo.FindAllRecursively(userID, prefix)
 			if childErr != nil {
 				return nil, fmt.Errorf("failed to list folder %s: %w", f.OriginalName, childErr)
 			}
@@ -229,7 +250,12 @@ func (s *FileService) collectBatchZipEntries(userID uint, fileIDs []uuid.UUID) (
 
 // PrepareBatchZip resolves, deduplicates, and validates batch ZIP entries once before streaming (SEC-35).
 func (s *FileService) PrepareBatchZip(userID uint, fileIDs []uuid.UUID) (*PreparedBatchZip, error) {
-	entries, err := s.collectBatchZipEntries(userID, fileIDs)
+	return s.PrepareBatchZipContext(context.Background(), userID, fileIDs)
+}
+
+// PrepareBatchZipContext is the context-aware counterpart of PrepareBatchZip.
+func (s *FileService) PrepareBatchZipContext(ctx context.Context, userID uint, fileIDs []uuid.UUID) (*PreparedBatchZip, error) {
+	entries, err := s.collectBatchZipEntries(ctx, userID, fileIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -241,13 +267,13 @@ func (s *FileService) PrepareBatchZip(userID uint, fileIDs []uuid.UUID) (*Prepar
 
 // HasBatchDownloadFiles verifies at least one downloadable file exists for fileIDs before streaming.
 func (s *FileService) HasBatchDownloadFiles(userID uint, fileIDs []uuid.UUID) error {
-	_, err := s.collectBatchZipEntries(userID, fileIDs)
+	_, err := s.collectBatchZipEntries(context.Background(), userID, fileIDs)
 	return err
 }
 
 // DownloadBatchAsZip streams the selected files (and any selected folders recursively) into dst as a ZIP.
 func (s *FileService) DownloadBatchAsZip(ctx context.Context, userID uint, fileIDs []uuid.UUID, dst io.Writer) error {
-	prepared, err := s.PrepareBatchZip(userID, fileIDs)
+	prepared, err := s.PrepareBatchZipContext(ctx, userID, fileIDs)
 	if err != nil {
 		return err
 	}

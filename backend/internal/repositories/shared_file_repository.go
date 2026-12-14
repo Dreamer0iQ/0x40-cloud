@@ -1,12 +1,19 @@
 package repositories
 
 import (
+	"context"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// DeletedZKBlob pairs a deleted Zero-Knowledge share's storage object key with its recorded byte size.
+type DeletedZKBlob struct {
+	ObjectKey string
+	Size      int64
+}
 
 type SharedFileRepository struct {
 	db *gorm.DB
@@ -18,6 +25,14 @@ func NewSharedFileRepository(db *gorm.DB) *SharedFileRepository {
 		_ = repo.EnsureIndexes()
 	}
 	return repo
+}
+
+// WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.
+func (r *SharedFileRepository) WithContext(ctx context.Context) *SharedFileRepository {
+	if r == nil || ctx == nil {
+		return r
+	}
+	return &SharedFileRepository{db: r.db.WithContext(ctx)}
 }
 
 // EnsureIndexes idempotently creates the partial unique index on non-empty zk_object_key
@@ -128,11 +143,30 @@ func (r *SharedFileRepository) FindExpiredOrExhaustedShares(now time.Time) ([]mo
 // (both regular and ZK shares) in a transaction and returns the deleted row count along with
 // all non-empty ZK object keys to be purged from physical storage post-commit (SEC-39).
 func (r *SharedFileRepository) DeleteExpiredOrExhaustedZKShares(now time.Time) (int64, []string, error) {
+	deletedCount, blobs, err := r.DeleteExpiredOrExhaustedZKSharesWithSizes(context.Background(), now)
+	if err != nil {
+		return 0, nil, err
+	}
+	keys := make([]string, 0, len(blobs))
+	for _, b := range blobs {
+		keys = append(keys, b.ObjectKey)
+	}
+	return deletedCount, keys, nil
+}
+
+// DeleteExpiredOrExhaustedZKSharesWithSizes atomically removes expired or download-exhausted
+// shares in a transaction and returns the deleted row count along with each ZK blob's object
+// key and DB-recorded byte size (P1-11).
+func (r *SharedFileRepository) DeleteExpiredOrExhaustedZKSharesWithSizes(ctx context.Context, now time.Time) (int64, []DeletedZKBlob, error) {
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
 	var (
 		deletedCount int64
-		zkKeys       []string
+		zkBlobs      []DeletedZKBlob
 	)
-	err := r.db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		var expired []models.SharedFile
 		if err := tx.Where(
 			`(expires_at IS NOT NULL AND expires_at <= ?) OR ("limit" IS NOT NULL AND downloads >= "limit")`,
@@ -151,7 +185,10 @@ func (r *SharedFileRepository) DeleteExpiredOrExhaustedZKShares(now time.Time) (
 			if sh.IsZK && sh.ZKObjectKey != "" {
 				if _, exists := seenKeys[sh.ZKObjectKey]; !exists {
 					seenKeys[sh.ZKObjectKey] = struct{}{}
-					zkKeys = append(zkKeys, sh.ZKObjectKey)
+					zkBlobs = append(zkBlobs, DeletedZKBlob{
+						ObjectKey: sh.ZKObjectKey,
+						Size:      sh.ZKSize,
+					})
 				}
 			}
 		}
@@ -172,5 +209,5 @@ func (r *SharedFileRepository) DeleteExpiredOrExhaustedZKShares(now time.Time) (
 	if err != nil {
 		return 0, nil, err
 	}
-	return deletedCount, zkKeys, nil
+	return deletedCount, zkBlobs, nil
 }

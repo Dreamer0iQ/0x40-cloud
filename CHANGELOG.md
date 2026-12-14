@@ -11,6 +11,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.7.0] - 2026-12-14
+
+Atomic WebAssembly binary SHA-384 SRI verification, fail-closed registration and OIDC email-linking defaults, internal Docker network isolation, SLSA container image provenance, operational runbooks, and documentation accuracy overhaul.
+
+### Security
+- **Build-Time SHA-384 SRI for `0x40-crypto.wasm` & `wasm_exec.js`**: Extended Vite build-time SRI digest generation to cover both `wasm_exec.js` and `0x40-crypto.wasm`; the crypto Web Worker fetches the WASM binary once, verifies its SHA-384 digest atomically over the exact `ArrayBuffer` passed to `WebAssembly.instantiate` (eliminating TOCTOU), and fails closed over HTTPS if `crypto.subtle` is unavailable.
+- **Fail-Closed Auth & Registration Defaults**: Changed `DISABLE_REGISTRATION` to default to `true` across backend config, Docker Compose, AIO, and `.env.example` (First-Run Setup Wizard `/setup` remains unaffected), and added `OIDC_AUTO_LINK_BY_EMAIL` defaulting to `false` so OIDC logins never implicitly bind to pre-existing local accounts by email unless explicitly opted in.
+- **Container Network Isolation & SLSA Image Attestations**: Split multi-container networking in `docker-compose.yml` into `0x40-edge` (`caddy`, `frontend`, `backend`) and an `internal: true` `0x40-internal` bridge (`postgres`, `redis`, `backend`) with `cap_drop: [ALL]` and log rotation across services, and extended signed SLSA Build Provenance attestations (`actions/attest-build-provenance`) in `release.yml` to cover multi-arch GHCR container images alongside release binaries.
+
+### Added
+- **Operational Runbooks (`docs/`)**:
+  - `docs/backup-and-restore.md` — secret separation, safe online SQLite WAL backups (`sqlite3 .backup`), PostgreSQL `pg_dump`, local/S3 storage backups, and restore verification checklist.
+  - `docs/reverse-proxy.md` — running single-container AIO behind external Caddy, Nginx, or Traefik with streaming uploads/WebDAV, forwarded headers, and `/metrics` lockdown.
+  - `docs/sso-oidc-passkeys.md` — concrete OIDC configurations for Pocket ID, Authentik, Authelia, and Keycloak, fail-closed `/32` ForwardAuth setup, and WebAuthn Passkeys (`UV=1`).
+  - `docs/disaster-recovery.md` — end-to-end offline PQ recovery (`0x40 keygen` → `_0x40/manifest.enc` → `0x40 rescue --s3`), zero-downtime O(1) `ENCRYPTION_KEY` rotation, and `0x40-migrate` `Local ↔ S3` ciphertext migration.
+
+### Changed
+- **Documentation & Repository Hygiene**:
+  - Aligned `SECURITY.md` with exact code behavior across HKDF domain-separation tables (`ENCRYPTION_KEY` vs. `JWT_SECRET` subkeys plus hybrid KEM combiner `0x40-x25519-mlkem768-v1`), `FlagCompressed` WASM fail-closed rejection, `100 MiB` browser WASM cap and PQ Drop-Box server-side fallback, streaming AEAD unverified-tail release trade-off, reverse-proxy TLS PQC scope, and audit log HMAC threat boundary.
+  - Updated `README.md` with one-command AIO quickstart, corrected manual storage `chmod`/`chown` ordering, **Scope & Trade-offs**, updated architecture diagram (`@og_crawler` + AIO note), and runbook links.
+  - Synchronized `.env.example`, `backend/.env.example`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and `.github/` issue/PR templates for `v2.7.0`; removed unused Vite boilerplate (`frontend/vite-project/README.md`, `react.svg`) and unlinked legacy screenshots.
+
+---
+
 ## [2.6.3] - 2026-12-14
 
 Supply-chain pinning, SLSA build provenance, runtime container hardening, Web Worker WASM offloading with SHA-384 SRI, and multi-container OpenGraph crawler routing.
@@ -185,7 +209,7 @@ Critical reliability & security fixes, upgraded File Explorer UX, Spotlight oper
   - Non-blocking **Undo Toast** for single & batch soft-deletes and a unified **`ConfirmDialog`** replacing all native `window.confirm()` / `alert()` popups.
   - Recursive drag-and-drop folder uploads (`webkitGetAsEntry`) with a bounded 3-worker concurrent upload queue and OS-aware `⌘V`/`Ctrl+V` hints.
 - **Spotlight Operator Search & SHA-256 Duplicate Inspector**:
-  - Upgraded `/api/files/search` (`?q=...&limit=50`) with multi-word AND matching, folder results, and Spotlight operators (`type:pdf|image|video|audio|doc|archive|code`, `>10mb`/`<1gb`, `is:e2ee`, `is:starred`, `in:<folder>`), wired to debounced `AbortController` requests and quick filter chips in `⌘K`.
+  - Upgraded `/api/files/search` (`?q=...&limit=50`) with multi-word AND matching, folder results, and Spotlight operators (`type:pdf|image|video|audio|doc|archive|folder`, `>10mb`/`<1gb`, `is:e2ee`, `is:starred`, `in:<folder>`), wired to debounced `AbortController` requests and quick filter chips in `⌘K`.
   - New `GET /api/files/duplicates` endpoint and **Duplicate Files Modal** (accessible from Spotlight and sidebar Storage Widget) identifying exact SHA-256 duplicates, reclaimable bytes, and safe trashing of extras.
 - **Self-Hosted Typography & Privacy**:
   - Bundled `@fontsource/inter` and `@fontsource/jetbrains-mono` directly into the SPA build, removing external Google Fonts CDN calls so air-gapped & LAN deployments stay fully private under strict first-party CSP.
@@ -327,7 +351,7 @@ Complete architectural, cryptographic, and operational overhaul of 0x40 Cloud in
 
 ---
 
-## [1.0.0] - 2025-06-01
+## 1.0.0 - 2025-06-01
 
 Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0.0).
 
@@ -335,7 +359,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.3...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.3...v2.7.0
 [2.6.3]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.2...v2.6.3
 [2.6.2]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.1...v2.6.2
 [2.6.1]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.0...v2.6.1
@@ -345,5 +370,4 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 [2.3.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.0.0...v2.1.0
-[2.0.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v1.0.0...v2.0.0
-[1.0.0]: https://github.com/Dreamer0iQ/0x40-cloud/releases/tag/v1.0.0
+[2.0.0]: https://github.com/Dreamer0iQ/0x40-cloud/releases/tag/v2.0.0

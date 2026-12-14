@@ -13,53 +13,24 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 )
 
-type rangeSliceWriter struct {
-	dst       io.Writer
-	skip      int64
-	remaining int64
-}
-
-func (w *rangeSliceWriter) Write(p []byte) (int, error) {
-	origLen := len(p)
-	if w.skip > 0 {
-		if int64(len(p)) <= w.skip {
-			w.skip -= int64(len(p))
-			return origLen, nil
-		}
-		p = p[w.skip:]
-		w.skip = 0
-	}
-	if w.remaining > 0 && len(p) > 0 {
-		toWrite := p
-		if int64(len(toWrite)) > w.remaining {
-			toWrite = toWrite[:w.remaining]
-		}
-		for len(toWrite) > 0 {
-			n, err := w.dst.Write(toWrite)
-			if err != nil {
-				return 0, err
-			}
-			if n <= 0 {
-				return 0, io.ErrShortWrite
-			}
-			toWrite = toWrite[n:]
-			w.remaining -= int64(n)
-		}
-	}
-	return origLen, nil
-}
-
 // PreparedStream holds an opened and header-authenticated storage stream so HTTP handlers
 // can surface missing/corrupt storage errors as clean JSON responses BEFORE writing HTTP 200/206 headers.
 type PreparedStream struct {
 	streamFn   func(dst io.Writer) error
 	closeFn    func()
 	compressed bool
+	isRange    bool
 }
 
 // IsCompressed reports whether the underlying 0X40V2 stream carries FlagCompressed (SEC-63).
 func (p *PreparedStream) IsCompressed() bool {
 	return p != nil && p.compressed
+}
+
+// IsRange reports whether the prepared stream serves a partial byte range (HTTP 206)
+// rather than the full representation (HTTP 200). Compressed streams always return false.
+func (p *PreparedStream) IsRange() bool {
+	return p != nil && p.isRange
 }
 
 // StreamTo copies or decrypts the prepared stream into dst.
@@ -139,6 +110,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 
 		return &PreparedStream{
 			compressed: header.Flags&crypto.FlagCompressed != 0,
+			isRange:    false,
 			streamFn: func(dst io.Writer) error {
 				if err := crypto.DecryptChunksWithDEK(header, dek, objectKey, rc, dst); err != nil {
 					return fmt.Errorf("failed to decrypt file stream: %w", err)
@@ -231,10 +203,11 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 	}
 
 	plainLen := byteRange.End - byteRange.Start + 1
-	rangeStart := byteRange.Start
 	objectKey := file.ObjectKey
 
 	if header.Flags&crypto.FlagCompressed != 0 {
+		// P1-7 Security: Ignore Range parameters on Zstd-compressed streams and return the
+		// full stream (isRange = false) so tiny Range probes cannot trigger full decompression amplification.
 		payloadOffset := int64(crypto.HeaderSize) + int64(header.ExtHeaderLen)
 		totalEnc := crypto.EncryptedSizeWithExt(int64(header.PlaintextSize), header.ChunkSize, header.ExtHeaderLen)
 		payloadLen := totalEnc - payloadOffset
@@ -250,17 +223,10 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 
 		return &PreparedStream{
 			compressed: true,
+			isRange:    false,
 			streamFn: func(dst io.Writer) error {
-				sw := &rangeSliceWriter{
-					dst:       dst,
-					skip:      rangeStart,
-					remaining: plainLen,
-				}
-				if err := crypto.DecryptChunksWithDEK(header, dek, objectKey, cipherRC, sw); err != nil {
-					return fmt.Errorf("failed to decrypt compressed range: %w", err)
-				}
-				if sw.remaining != 0 {
-					return fmt.Errorf("%w: decompressed stream shorter than requested range (%d bytes remaining)", ErrInvalidInput, sw.remaining)
+				if err := crypto.DecryptChunksWithDEK(header, dek, objectKey, cipherRC, dst); err != nil {
+					return fmt.Errorf("failed to decrypt compressed stream: %w", err)
 				}
 				return nil
 			},
@@ -284,6 +250,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 
 	return &PreparedStream{
 		compressed: false,
+		isRange:    true,
 		streamFn: func(dst io.Writer) error {
 			if err := crypto.DecryptChunkRange(header, dek, objectKey, startChunk, endChunk, skipFirst, plainLen, cipherRC, dst); err != nil {
 				return fmt.Errorf("failed to decrypt chunk range: %w", err)
@@ -300,7 +267,7 @@ func (s *FileService) PrepareFileStream(ctx context.Context, file *models.File, 
 // StreamFile streams decrypted plaintext for either a full object (byteRange == nil)
 // or an inclusive plaintext byte range (HTTP 206 Partial Content) across Local and S3 backends.
 // Uses HeaderCache to avoid repeated 128-byte header round-trips on Range 206 requests and
-// transparently decompresses FlagCompressed streams (including slicing compressed ranges).
+// transparently decompresses FlagCompressed streams (ignoring Range on compressed objects).
 // Offline E2EE/PQ files cannot be decrypted by the server and immediately return crypto.ErrE2EEFile.
 func (s *FileService) StreamFile(ctx context.Context, file *models.File, byteRange *utils.ByteRange, dst io.Writer) error {
 	prepared, err := s.PrepareFileStream(ctx, file, byteRange)

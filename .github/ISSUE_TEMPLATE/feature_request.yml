@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        We welcome focused, high-leverage improvements that fit 0x40 Cloud's goal of being a fast, zero-trust, low-footprint personal cloud & S3 file gateway.
+        We welcome focused improvements that fit 0x40 Cloud's goal of being a fast, low-footprint, encrypted personal file storage server and S3 gateway.
 
   - type: textarea
     id: problem
@@ -35,12 +35,12 @@ body:
       required: false
 
   - type: checkboxes
-    id: philosophy
+    id: scope_alignment
     attributes:
-      label: Lightweight "+0" Bloat Philosophy Check
-      description: Please confirm how this proposal aligns with 0x40 Cloud's core principles.
+      label: Scope & Footprint Check
+      description: Please confirm how this proposal aligns with 0x40 Cloud's design principles.
       options:
-        - label: This feature aligns with 0x40 Cloud's lightweight `+0` bloat philosophy (minimal dependencies, low RAM/CPU footprint, zero-trust encryption preserved, clean UX).
+        - label: This feature fits 0x40 Cloud's lightweight personal cloud scope (minimal dependencies, low RAM/CPU footprint, strong at-rest and client-side encryption preserved).
           required: true
-        - label: I checked existing issues and the roadmap in README.md / CHANGELOG.md to ensure this isn't already tracked.
+        - label: I checked existing GitHub issues and CHANGELOG.md to ensure this isn't already implemented or tracked.
           required: true

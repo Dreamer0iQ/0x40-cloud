@@ -91,3 +91,44 @@ export const getParentPath = (path: string): string => {
     
     return parts.length > 0 ? '/' + parts.join('/') + '/' : '/';
 };
+
+interface LocationLike {
+    pathname?: string;
+    search?: string;
+    hash?: string;
+}
+
+/**
+ * Resolves a safe same-origin post-login redirect path from router location state,
+ * blocking open redirects (protocol-relative, full URLs, backslashes, control chars)
+ * and login/setup redirect loops.
+ */
+export const resolveSafePostLoginPath = (from: unknown, fallback = '/dashboard'): string => {
+    let candidate = '';
+    if (typeof from === 'string') {
+        candidate = from;
+    } else if (from && typeof from === 'object') {
+        const loc = from as LocationLike;
+        if (typeof loc.pathname === 'string') {
+            candidate = `${loc.pathname}${typeof loc.search === 'string' ? loc.search : ''}${typeof loc.hash === 'string' ? loc.hash : ''}`;
+        }
+    }
+
+    const trimmed = candidate.trim();
+    if (
+        !trimmed ||
+        !trimmed.startsWith('/') ||
+        trimmed.startsWith('//') ||
+        trimmed.startsWith('/\\') ||
+        /[\r\n\t]/.test(trimmed)
+    ) {
+        return fallback;
+    }
+
+    const pathname = trimmed.split(/[?#]/)[0];
+    if (pathname === '/login' || pathname === '/register' || pathname === '/setup') {
+        return fallback;
+    }
+
+    return trimmed;
+};

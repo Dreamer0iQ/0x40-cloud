@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -59,8 +60,8 @@ func main() {
 	if s3Cfg.Bucket == "" {
 		log.Fatal("CRITICAL: S3_BUCKET is required")
 	}
-	if s3Cfg.AccessKey == "" || s3Cfg.SecretKey == "" {
-		log.Fatal("CRITICAL: S3_ACCESS_KEY and S3_SECRET_KEY are required")
+	if (s3Cfg.AccessKey == "") != (s3Cfg.SecretKey == "") {
+		log.Fatal("CRITICAL: S3_ACCESS_KEY and S3_SECRET_KEY must both be set or both be empty (for IAM role / default AWS credential chain)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -147,6 +148,13 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 	if err != nil {
 		return err
 	}
+	if sqlDB, sqlErr := db.DB(); sqlErr == nil && sqlDB != nil {
+		defer func() {
+			if closeErr := sqlDB.Close(); closeErr != nil {
+				log.Printf("Warning: failed to close database cleanly: %v", closeErr)
+			}
+		}()
+	}
 
 	cleanPrefix := strings.TrimPrefix(prefix, "/")
 	var filesUpdated, versionsUpdated int64
@@ -197,7 +205,7 @@ func prefixUpperBound(prefix string) (string, bool) {
 func whereKeyPrefix(q *gorm.DB, column, prefix string) *gorm.DB {
 	isPostgres := q != nil && q.Dialector != nil && q.Dialector.Name() == "postgres"
 	if isPostgres {
-		if upper, ok := prefixUpperBound(prefix); ok {
+		if upper, ok := prefixUpperBound(prefix); ok && utf8.ValidString(upper) {
 			return q.Where(column+` COLLATE "C" >= ? AND `+column+` COLLATE "C" < ?`, prefix, upper)
 		}
 		return q.Where("starts_with("+column+", ?)", prefix)

@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/useToast';
 import { posixShellQuote } from '../../utils/shellQuote';
-import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import styles from './fileInspector.module.scss';
+
+const PQDecryptModal = lazy(() => import('../pqDecryptModal/PQDecryptModal'));
 
 export interface FileInspectorProps {
   file: FileMetadata | null;
@@ -15,31 +17,8 @@ export interface FileInspectorProps {
   onToggleStar?: (file: FileMetadata) => void;
   onDelete?: (file: FileMetadata) => void;
   onDecryptInBrowser?: (file: FileMetadata) => void;
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fallback below for non-secure contexts
-    }
-  }
-  try {
-    const textarea = document.createElement('textarea');
-    textarea.value = text;
-    textarea.setAttribute('readonly', '');
-    textarea.style.position = 'fixed';
-    textarea.style.opacity = '0';
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand('copy');
-    textarea.remove();
-    return ok;
-  } catch {
-    return false;
-  }
+  isTrash?: boolean;
+  hasActiveModal?: boolean;
 }
 
 function formatShortSha(sha256: string): string {
@@ -160,6 +139,8 @@ export function FileInspector({
   onToggleStar,
   onDelete,
   onDecryptInBrowser,
+  isTrash = false,
+  hasActiveModal = false,
 }: FileInspectorProps) {
   const [thumbError, setThumbError] = useState(false);
   const [copiedField, setCopiedField] = useState<'sha256' | 'cli' | null>(null);
@@ -226,7 +207,7 @@ export function FileInspector({
   }, [fileId, isFolder, isE2ee]);
 
   useEffect(() => {
-    if (!file) return;
+    if (!file || hasActiveModal || localDecryptOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -234,7 +215,7 @@ export function FileInspector({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [file, onClose]);
+  }, [file, hasActiveModal, localDecryptOpen, onClose]);
 
   if (!file) return null;
 
@@ -255,12 +236,20 @@ export function FileInspector({
     }, 2000);
   };
 
+  const cleanPlainName =
+    (file.original_name.endsWith('.0x40enc')
+      ? file.original_name.slice(0, -'.0x40enc'.length)
+      : file.original_name) || 'decrypted.bin';
   const encryptedFilename = file.original_name.endsWith('.0x40enc')
     ? file.original_name
     : `${file.original_name}.0x40enc`;
-  const decryptCommand = `0x40 decrypt --key ${posixShellQuote('recovery-kit.txt')} ${
-    file.object_key ? `--object-key ${posixShellQuote(file.object_key)} ` : ''
-  }${posixShellQuote(encryptedFilename)}`;
+  const decryptCommand = [
+    '0x40 decrypt',
+    `--key ${posixShellQuote('recovery-kit.txt')}`,
+    ...(file.object_key ? [`--object-key ${posixShellQuote(file.object_key)}`] : []),
+    posixShellQuote(encryptedFilename),
+    posixShellQuote(cleanPlainName),
+  ].join(' ');
 
   const modifiedText = new Date(file.updated_at || file.created_at).toLocaleString();
   const showQuickActions = Boolean(
@@ -527,14 +516,16 @@ export function FileInspector({
                 <path d="M10 11v6M14 11v6" />
                 <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
               </svg>
-              <span>Move to Trash</span>
+              <span>{isTrash ? 'Delete Permanently' : 'Move to Trash'}</span>
             </button>
           </div>
         )}
       </aside>
 
       {localDecryptOpen && isE2ee && (
-        <PQDecryptModal file={file} onClose={() => setLocalDecryptOpen(false)} />
+        <Suspense fallback={null}>
+          <PQDecryptModal file={file} onClose={() => setLocalDecryptOpen(false)} />
+        </Suspense>
       )}
     </>
   );

@@ -79,15 +79,7 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		log.Printf("✓ SQLite database connected successfully (%s, WAL mode)", sqlitePath)
 
 	case "postgres":
-		dsn := fmt.Sprintf(
-			"host=%s user=%s password=%s dbname=%s port=%s sslmode=%s",
-			cfg.Database.Host,
-			cfg.Database.User,
-			cfg.Database.Password,
-			cfg.Database.DBName,
-			cfg.Database.Port,
-			cfg.Database.SSLMode,
-		)
+		dsn := buildPostgresDSN(cfg.Database)
 
 		db, err = gorm.Open(postgres.Open(dsn), gormCfg)
 		if err != nil {
@@ -101,6 +93,7 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		sqlDB.SetMaxOpenConns(25)
 		sqlDB.SetMaxIdleConns(10)
 		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(10 * time.Minute)
 
 		log.Println("✓ PostgreSQL database connected successfully")
 
@@ -115,8 +108,27 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	return db, nil
 }
 
-// RunMigrations runs pre-migration schema fixups followed by GORM AutoMigrate for all core models.
-// Exported for integration tests and tooling.
+// quotePostgresDSNValue safely quotes a libpq keyword/value DSN parameter so values
+// containing spaces, single quotes, backslashes, or '=' characters never break parsing.
+func quotePostgresDSNValue(v string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+	return "'" + replacer.Replace(v) + "'"
+}
+
+func buildPostgresDSN(dbCfg DatabaseConfig) string {
+	return fmt.Sprintf(
+		"host=%s user=%s password=%s dbname=%s port=%s sslmode=%s",
+		quotePostgresDSNValue(dbCfg.Host),
+		quotePostgresDSNValue(dbCfg.User),
+		quotePostgresDSNValue(dbCfg.Password),
+		quotePostgresDSNValue(dbCfg.DBName),
+		quotePostgresDSNValue(dbCfg.Port),
+		quotePostgresDSNValue(dbCfg.SSLMode),
+	)
+}
+
+// RunMigrations runs pre-migration schema fixups followed by GORM AutoMigrate for all core models
+// and backend-specific performance indexes. Exported for integration tests and tooling.
 func RunMigrations(db *gorm.DB) error {
 	log.Println("Running database migrations...")
 
@@ -142,7 +154,42 @@ func RunMigrations(db *gorm.DB) error {
 		return err
 	}
 
+	if err := ensureDatabaseIndexes(db); err != nil {
+		return fmt.Errorf("failed to ensure performance indexes: %w", err)
+	}
+
 	log.Println("✓ Migrations completed successfully")
+	return nil
+}
+
+// ensureDatabaseIndexes idempotently creates partial and expression indexes that GORM tags
+// cannot represent portably (PostgreSQL COLLATE "C" prefix scans, O(1) active point lookups,
+// and media timeline cursor ordering).
+func ensureDatabaseIndexes(db *gorm.DB) error {
+	if db == nil || db.Dialector == nil {
+		return nil
+	}
+
+	var stmts []string
+	switch db.Dialector.Name() {
+	case "postgres":
+		stmts = []string{
+			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_c ON files (user_id, virtual_path COLLATE "C") WHERE deleted_at IS NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
+		}
+	case "sqlite":
+		stmts = []string{
+			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
+		}
+	}
+
+	for _, stmt := range stmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("exec %q: %w", stmt, err)
+		}
+	}
 	return nil
 }
 

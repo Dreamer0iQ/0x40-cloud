@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/useAuth';
 import FullPageLoader from '../elements/FullPageLoader/FullPageLoader';
 
@@ -10,6 +10,7 @@ interface ProtectedRouteProps {
 
 export default function ProtectedRoute({ children, requireAdmin = false }: ProtectedRouteProps) {
     const { user, loading, initialized, refreshUser } = useAuth();
+    const location = useLocation();
 
     useEffect(() => {
         if (!initialized && !loading && !user) {
@@ -22,7 +23,7 @@ export default function ProtectedRoute({ children, requireAdmin = false }: Prote
     }
 
     if (!user) {
-        return <Navigate to="/login" replace />;
+        return <Navigate to="/login" state={{ from: location }} replace />;
     }
 
     if (requireAdmin && user.role !== 'admin') {

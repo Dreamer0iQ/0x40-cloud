@@ -1,5 +1,34 @@
 export type DecryptedPreviewKind = 'image' | 'pdf' | 'text' | 'binary';
 
+export type PreviewKind =
+    | 'image'
+    | 'heic'
+    | 'video'
+    | 'audio'
+    | 'pdf'
+    | 'markdown'
+    | 'spreadsheet'
+    | 'docx'
+    | 'text'
+    | 'none';
+
+export const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MiB cap for in-browser text/spreadsheet/HEIC/DOCX
+export const MAX_PDF_PREVIEW_BYTES = 50 * 1024 * 1024; // 50 MiB cap for in-browser fetch+Blob PDF preview
+
+const PREVIEW_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif', 'ico']);
+const PREVIEW_HEIC_EXTS = new Set(['heic', 'heif']);
+const PREVIEW_VIDEO_EXTS = new Set(['mp4', 'webm', 'ogv', 'mov', 'avi', 'mkv', 'm4v']);
+const PREVIEW_AUDIO_EXTS = new Set(['mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac', 'opus', 'wma']);
+const PREVIEW_MARKDOWN_EXTS = new Set(['md', 'markdown', 'mdx']);
+const PREVIEW_SPREADSHEET_EXTS = new Set(['xlsx', 'csv', 'tsv']);
+const PREVIEW_TEXT_CODE_EXTS = new Set([
+    'txt', 'json', 'xml', 'yaml', 'yml', 'log', 'toml', 'ini', 'conf', 'cfg', 'env',
+    'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'html', 'htm', 'css', 'scss', 'sass', 'less',
+    'py', 'go', 'java', 'kt', 'swift', 'c', 'cpp', 'cc', 'h', 'hpp', 'cs', 'rs', 'rb', 'php',
+    'sh', 'bash', 'zsh', 'fish', 'ps1', 'sql', 'graphql', 'gql', 'vue', 'svelte',
+    'gitignore', 'dockerignore', 'dockerfile', 'makefile', 'editorconfig', 'properties',
+]);
+
 /**
  * Strict allowlist of passive raster image MIME types safe to render in <img>
  * via client-created blob: URLs. Active XML/HTML formats (including
@@ -58,6 +87,58 @@ export function getPreviewFileExt(filename: string): string {
     if (clean === 'dockerfile' || clean === 'makefile') return clean;
     const dot = clean.lastIndexOf('.');
     return dot >= 0 ? clean.slice(dot + 1) : '';
+}
+
+export function detectPreviewKind(filename: string, mimeType?: string): PreviewKind {
+    const ext = getPreviewFileExt(filename);
+    const mime = (mimeType || '').toLowerCase();
+
+    if (PREVIEW_HEIC_EXTS.has(ext) || mime === 'image/heic' || mime === 'image/heif') return 'heic';
+    if (
+        PREVIEW_IMAGE_EXTS.has(ext) ||
+        (mime.startsWith('image/') && !mime.includes('heic') && !mime.includes('heif'))
+    ) {
+        return 'image';
+    }
+    if (ext === 'ogg') {
+        return mime.startsWith('video/') ? 'video' : 'audio';
+    }
+    if (PREVIEW_AUDIO_EXTS.has(ext) || mime.startsWith('audio/')) return 'audio';
+    if (PREVIEW_VIDEO_EXTS.has(ext) || mime.startsWith('video/')) return 'video';
+    if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
+    if (ext === 'docx') return 'docx';
+    if (PREVIEW_SPREADSHEET_EXTS.has(ext)) return 'spreadsheet';
+    if (PREVIEW_MARKDOWN_EXTS.has(ext) || mime === 'text/markdown') return 'markdown';
+    if (
+        PREVIEW_TEXT_CODE_EXTS.has(ext) ||
+        mime.startsWith('text/') ||
+        mime === 'application/json' ||
+        mime === 'application/xml'
+    ) {
+        return 'text';
+    }
+    return 'none';
+}
+
+/**
+ * Returns true ONLY for media formats streamed directly by the browser via
+ * HTTP Range 206 (<video>, <audio>, <img>). PDFs are fetched in full as a Blob
+ * (capped at 50 MiB) and are explicitly NOT streamable.
+ */
+export function isStreamableFile(filename: string, mimeType?: string): boolean {
+    const kind = detectPreviewKind(filename, mimeType);
+    return kind === 'video' || kind === 'audio' || kind === 'image';
+}
+
+export function getMaxPreviewBytes(filename: string, mimeType?: string): number {
+    const kind = detectPreviewKind(filename, mimeType);
+    if (kind === 'video' || kind === 'audio' || kind === 'image') {
+        return Number.POSITIVE_INFINITY;
+    }
+    if (kind === 'pdf') {
+        return MAX_PDF_PREVIEW_BYTES;
+    }
+    return MAX_CLIENT_PARSE_BYTES;
 }
 
 /**

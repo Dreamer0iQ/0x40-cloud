@@ -431,3 +431,173 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 		t.Fatal("expected updateEnvFile to return an error when target is a directory")
 	}
 }
+
+// --- v2.7.0 Hardening Tests ---
+
+func TestVersionIs270(t *testing.T) {
+	if Version != "2.7.0" {
+		t.Fatalf("Version = %q, want 2.7.0", Version)
+	}
+}
+
+func TestSymlinkEnvRejectedOnReadAndWrite(t *testing.T) {
+	dir := t.TempDir()
+	secretTarget := filepath.Join(dir, "real-secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("JWT_SECRET=real-secret-value-12345678901234567890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkEnv := filepath.Join(dir, ".env")
+	if err := os.Symlink(secretTarget, symlinkEnv); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if _, err := parseEnvFile(symlinkEnv); err == nil {
+		t.Fatal("expected parseEnvFile to reject symlink .env")
+	}
+	if _, err := backupEnvFileAtomic(symlinkEnv, time.Now()); err == nil {
+		t.Fatal("expected backupEnvFileAtomic to reject symlink .env")
+	}
+	if err := updateEnvFile(symlinkEnv, "DISABLE_REGISTRATION", "true"); err == nil {
+		t.Fatal("expected updateEnvFile to reject symlink .env")
+	}
+	if err := writeFileAtomic0600(symlinkEnv, []byte("X=1\n")); err == nil {
+		t.Fatal("expected writeFileAtomic0600 to reject symlink target")
+	}
+	// Verify original target remained untouched.
+	got, err := os.ReadFile(secretTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "real-secret-value") {
+		t.Fatalf("symlink target was modified: %q", string(got))
+	}
+}
+
+func TestResolveTargetOwnerAndHostIDs(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+
+	// When HOST_UID/HOST_GID are valid and file does not exist, prefer HOST_UID/HOST_GID.
+	uid, gid, ok := resolveTargetOwner(envPath, func(k string) string {
+		switch k {
+		case "HOST_UID":
+			return "1234"
+		case "HOST_GID":
+			return "5678"
+		default:
+			return ""
+		}
+	})
+	if !ok || uid != 1234 || gid != 5678 {
+		t.Fatalf("resolveTargetOwner(new file with HOST_UID/GID) = (%d, %d, %v), want (1234, 5678, true)", uid, gid, ok)
+	}
+
+	// Reject invalid HOST_UID values (0, leading zero, non-digits, > 2147483647).
+	for _, bad := range []string{"", "0", "01000", "-1", "abc", "2147483648", "99999999999"} {
+		if _, valid := parseHostOwnerID(bad); valid {
+			t.Errorf("parseHostOwnerID(%q) unexpectedly succeeded", bad)
+		}
+	}
+	for _, good := range []string{"1", "1000", "100000", "2147483647"} {
+		if _, valid := parseHostOwnerID(good); !valid {
+			t.Errorf("parseHostOwnerID(%q) unexpectedly failed", good)
+		}
+	}
+}
+
+func TestCleanComposeEnvPreservesProxies(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.corp:3128")
+	t.Setenv("HTTPS_PROXY", "http://proxy.corp:3128")
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+	t.Setenv("http_proxy", "http://proxy.corp:3128")
+	t.Setenv("https_proxy", "http://proxy.corp:3128")
+	t.Setenv("no_proxy", "localhost")
+	t.Setenv("JWT_SECRET", "must-not-leak")
+
+	env := cleanComposeEnv()
+	got := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			got[k] = v
+		}
+	}
+
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+		if got[key] == "" {
+			t.Errorf("cleanComposeEnv dropped %s", key)
+		}
+	}
+	if _, leaked := got["JWT_SECRET"]; leaked {
+		t.Error("cleanComposeEnv leaked JWT_SECRET")
+	}
+}
+
+func TestValidateS3EndpointAndBucket(t *testing.T) {
+	// Valid endpoints
+	for _, good := range []string{
+		"",
+		"https://1234567890abcdef.r2.cloudflarestorage.com",
+		"http://minio:9000",
+		"https://s3.us-west-004.backblazeb2.com",
+		"https://storage.yandexcloud.net",
+		"https://s3.ru-1.storage.selcloud.ru",
+	} {
+		if err := validateS3Endpoint(good); err != nil {
+			t.Errorf("validateS3Endpoint(%q) unexpectedly failed: %v", good, err)
+		}
+	}
+
+	// Invalid endpoints (placeholders, bad schemes, creds, queries, whitespace)
+	for _, bad := range []string{
+		"https://<ACCOUNT_ID>.r2.cloudflarestorage.com",
+		"https://ACCOUNT_ID.r2.cloudflarestorage.com",
+		"https://s3.<REGION>.backblazeb2.com",
+		"ftp://example.com",
+		"https://user:pass@s3.example.com",
+		"https://s3.example.com?foo=bar",
+		"https://s3.example.com#frag",
+		"https://s3.example.com extra",
+		"no-scheme.example.com",
+	} {
+		if err := validateS3Endpoint(bad); err == nil {
+			t.Errorf("validateS3Endpoint(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Valid buckets
+	for _, good := range []string{"my-0x40-bucket", "abc", "bucket.with.dots-1"} {
+		if err := validateS3Bucket(good); err != nil {
+			t.Errorf("validateS3Bucket(%q) unexpectedly failed: %v", good, err)
+		}
+	}
+
+	// Invalid buckets
+	for _, bad := range []string{"", "ab", "<MY_BUCKET>", "my-ACCOUNT_ID-bucket", "MyUpperBucket", "bad..dots", "-leading", "trailing-", "has/slash"} {
+		if err := validateS3Bucket(bad); err == nil {
+			t.Errorf("validateS3Bucket(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestRestartContainerPropagatesUpError(t *testing.T) {
+	orig := runComposeFn
+	defer func() { runComposeFn = orig }()
+
+	var calls [][]string
+	wantErr := errors.New("compose up failed: port already allocated")
+	runComposeFn = func(_ string, args ...string) error {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) > 0 && args[0] == "up" {
+			return wantErr
+		}
+		return nil
+	}
+
+	err := restartContainer()
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("restartContainer() error = %v, want wrapped %v", err, wantErr)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 compose calls (up --force-recreate, down, up -d), got %d: %v", len(calls), calls)
+	}
+}

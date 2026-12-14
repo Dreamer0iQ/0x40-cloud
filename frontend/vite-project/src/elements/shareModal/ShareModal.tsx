@@ -1,10 +1,13 @@
-import { useState, useEffect, useId } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import api from '../../api/axios';
 import { authService } from '../../services/authService';
+import { fileService } from '../../services/fileService';
 import { shareService } from '../../services/shareService';
 import type { SharedFile } from '../../services/shareService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import styles from './shareModal.module.scss';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/useToast';
@@ -58,14 +61,29 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
     const titleId = useId();
+    const modalRef = useRef<HTMLDivElement>(null);
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const mountedRef = useRef(true);
     const { addToast } = useToast();
     const { user } = useAuth();
 
     const isFolder = !file && !!folderPath;
     const canUseZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
     const targetTitle = file ? file.original_name : folderName || folderPath || 'Folder';
+    const isDialogOpen = isOpen && Boolean(file || folderPath);
 
     useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
+        };
+    }, []);
+
+    useEffect(() => {
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
         setShareUrl(null);
         setCreatedShare(null);
         setZkStatus(null);
@@ -83,19 +101,14 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
         }
     }, [isOpen, file?.id, folderPath]);
 
-    useEffect(() => {
-        if (!isOpen) return;
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && !loading) {
-                e.preventDefault();
-                onClose();
-            }
-        };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isOpen, loading, onClose]);
+    useDialogA11y({
+        isOpen: isDialogOpen,
+        containerRef: modalRef,
+        onClose,
+        closeOnEscape: !loading,
+    });
 
-    if (!isOpen || (!file && !folderPath)) return null;
+    if (!isDialogOpen) return null;
 
     const handleToggleBurnAfterRead = (checked: boolean) => {
         setBurnAfterRead(checked);
@@ -109,6 +122,10 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     };
 
     const handleSubmit = async () => {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         setLoading(true);
         setZkStatus(null);
         try {
@@ -131,11 +148,15 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
 
             if (zeroKnowledge && canUseZK && file) {
                 const activeUser = user ?? (await authService.getMe());
+                if (!mountedRef.current || controller.signal.aborted) return;
+
                 setZkStatus('Fetching file for browser encryption...');
                 const dlResp = await api.get<ArrayBuffer>(
                     `/files/${encodeURIComponent(file.id)}/download`,
-                    { responseType: 'arraybuffer' }
+                    { responseType: 'arraybuffer', signal: controller.signal }
                 );
+                if (!mountedRef.current || controller.signal.aborted) return;
+
                 const plainBytes = new Uint8Array(dlResp.data);
                 const objectKey = `users/${activeUser.id}/zk/${generateObjectUuid()}.enc`;
 
@@ -146,6 +167,10 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 } finally {
                     plainBytes.fill(0);
                 }
+                if (!mountedRef.current || controller.signal.aborted) {
+                    encResult.ciphertext.fill(0);
+                    return;
+                }
 
                 setZkStatus('Uploading encrypted ciphertext...');
                 const ctCopy = new Uint8Array(encResult.ciphertext);
@@ -155,19 +180,24 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 ctCopy.fill(0);
                 encResult.ciphertext.fill(0);
 
-                const response = await shareService.createZKShare(encryptedBlob, {
-                    object_key: objectKey,
-                    original_name: file.original_name,
-                    mime_type: file.mime_type || 'application/octet-stream',
-                    size: file.size,
-                    ...(trimmedPassword ? { password: trimmedPassword } : {}),
-                    ...(expiresAt ? { expires_at: expiresAt } : {}),
-                    ...(chosenExpiry?.hours ? { expires_in_hours: chosenExpiry.hours } : {}),
-                    ...(limit ? { download_limit: limit } : {}),
-                    allow_preview: burnAfterRead ? false : allowPreview,
-                    burn_after_read: burnAfterRead,
-                    ...(trimmedNote ? { sender_note: trimmedNote } : {}),
-                });
+                const response = await shareService.createZKShare(
+                    encryptedBlob,
+                    {
+                        object_key: objectKey,
+                        original_name: file.original_name,
+                        mime_type: file.mime_type || 'application/octet-stream',
+                        size: file.size,
+                        ...(trimmedPassword ? { password: trimmedPassword } : {}),
+                        ...(expiresAt ? { expires_at: expiresAt } : {}),
+                        ...(chosenExpiry?.hours ? { expires_in_hours: chosenExpiry.hours } : {}),
+                        ...(limit ? { download_limit: limit } : {}),
+                        allow_preview: burnAfterRead ? false : allowPreview,
+                        burn_after_read: burnAfterRead,
+                        ...(trimmedNote ? { sender_note: trimmedNote } : {}),
+                    },
+                    controller.signal
+                );
+                if (!mountedRef.current || controller.signal.aborted) return;
 
                 const url = `${window.location.origin}/share/${response.token}#key=${encodeURIComponent(encResult.keyB64)}`;
                 setHadPassword(Boolean(trimmedPassword));
@@ -191,6 +221,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             const response = isFolder
                 ? await shareService.createFolderShare({ path: folderPath!, ...payload })
                 : await shareService.createShare(file!.id, payload);
+            if (!mountedRef.current || controller.signal.aborted) return;
 
             const url = `${window.location.origin}/share/${response.token}`;
             setHadPassword(Boolean(trimmedPassword));
@@ -200,6 +231,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             setShareUrl(url);
             addToast('Share link created', 'success');
         } catch (error: unknown) {
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(error)) {
+                return;
+            }
             console.error('Failed to create share:', error);
             const msg =
                 (error as { response?: { data?: { error?: string } }; message?: string })?.response?.data
@@ -208,30 +242,26 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 'Failed to create share link';
             addToast(msg, 'error');
         } finally {
-            setLoading(false);
-            setZkStatus(null);
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
+            if (mountedRef.current) {
+                setLoading(false);
+                setZkStatus(null);
+            }
         }
     };
 
     const copyToClipboard = async () => {
         if (!shareUrl) return;
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(shareUrl);
-            } else {
-                const textArea = document.createElement('textarea');
-                textArea.value = shareUrl;
-                textArea.style.position = 'fixed';
-                textArea.style.left = '-9999px';
-                document.body.appendChild(textArea);
-                textArea.select();
-                document.execCommand('copy');
-                document.body.removeChild(textArea);
-            }
+        const ok = await copyTextToClipboard(shareUrl);
+        if (ok) {
             setCopied(true);
             addToast('Link copied to clipboard', 'success');
-            setTimeout(() => setCopied(false), 2000);
-        } catch {
+            setTimeout(() => {
+                if (mountedRef.current) setCopied(false);
+            }, 2000);
+        } else {
             addToast('Failed to copy link', 'error');
         }
     };
@@ -248,6 +278,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             }}
         >
             <div
+                ref={modalRef}
                 className={styles.modal}
                 role="dialog"
                 aria-modal="true"
@@ -259,7 +290,13 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                         <span className={styles.typeBadge}>{isFolder ? 'Folder' : 'File'}</span>
                         <h2 id={titleId} title={targetTitle}>Share &ldquo;{targetTitle}&rdquo;</h2>
                     </div>
-                    <button className={styles.closeButton} onClick={onClose} aria-label="Close">
+                    <button
+                        type="button"
+                        className={styles.closeButton}
+                        onClick={onClose}
+                        disabled={loading}
+                        aria-label="Close"
+                    >
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>

@@ -1,4 +1,4 @@
-import { useState, type ReactNode, useCallback } from 'react';
+import { useState, type ReactNode, useCallback, useMemo } from 'react';
 import ToastContainer from '../elements/toast/toast';
 import {
     ToastContext,
@@ -61,8 +61,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         setToasts((prev) => prev.filter((toast) => toast.id !== id));
     }, []);
 
+    const value = useMemo(() => ({ addToast, removeToast }), [addToast, removeToast]);
+
     return (
-        <ToastContext.Provider value={{ addToast, removeToast }}>
+        <ToastContext.Provider value={value}>
             {children}
             <ToastContainer toasts={toasts} removeToast={removeToast} />
         </ToastContext.Provider>

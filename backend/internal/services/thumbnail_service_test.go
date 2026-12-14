@@ -524,3 +524,118 @@ func TestThumbnailRejectsHuge16BitPNG(t *testing.T) {
 		t.Fatalf("expected small 16-bit PNG to succeed, key=%q err=%v", key, err)
 	}
 }
+
+type concurrencyTrackingBackend struct {
+	storage.Backend
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	delay       time.Duration
+}
+
+func (b *concurrencyTrackingBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(b.delay)
+	rc, size, err := b.Backend.Get(ctx, key)
+	if err != nil {
+		b.inFlight.Add(-1)
+		return nil, 0, err
+	}
+	return &trackingReadCloser{
+		ReadCloser: rc,
+		onClose:    func() { b.inFlight.Add(-1) },
+	}, size, nil
+}
+
+type trackingReadCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (t *trackingReadCloser) Close() error {
+	err := t.ReadCloser.Close()
+	t.once.Do(t.onClose)
+	return err
+}
+
+func TestThumbnailService_PrePeekSemaphoreCapsConcurrentGets(t *testing.T) {
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	kr, err := crypto.NewKeyRing(0, kek)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+
+	srcImg := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+
+	ctx := context.Background()
+	const burst = 20
+	files := make([]*models.File, burst)
+	for i := 0; i < burst; i++ {
+		id := uuid.New()
+		key := "users/3/" + id.String() + ".enc"
+		var enc bytes.Buffer
+		encSize, _, encErr := crypto.EncryptStreamWithKeyRing(kr, key, int64(pngBuf.Len()), bytes.NewReader(pngBuf.Bytes()), &enc)
+		if encErr != nil {
+			t.Fatalf("EncryptStreamWithKeyRing(%d): %v", i, encErr)
+		}
+		if putErr := local.Put(ctx, key, bytes.NewReader(enc.Bytes()), encSize); putErr != nil {
+			t.Fatalf("Put(%d): %v", i, putErr)
+		}
+		files[i] = &models.File{
+			ID:        id,
+			UserID:    3,
+			ObjectKey: key,
+			MimeType:  "image/png",
+			Size:      int64(pngBuf.Len()),
+		}
+	}
+
+	tracker := &concurrencyTrackingBackend{
+		Backend: local,
+		delay:   35 * time.Millisecond,
+	}
+	svc, err := NewThumbnailServiceWithKeyRing(tracker, kr)
+	if err != nil {
+		t.Fatalf("NewThumbnailServiceWithKeyRing: %v", err)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, burst)
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, errs[idx] = svc.GenerateForFile(ctx, files[idx])
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, genErr := range errs {
+		if genErr != nil {
+			t.Fatalf("burst worker %d failed: %v", i, genErr)
+		}
+	}
+	if peak := tracker.maxInFlight.Load(); peak > maxPrePeekConcurrency {
+		t.Fatalf("P1-8: peak concurrent storageBackend.Get = %d, exceeds prePeekSem cap %d", peak, maxPrePeekConcurrency)
+	}
+}

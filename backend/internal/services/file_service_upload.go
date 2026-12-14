@@ -163,7 +163,10 @@ func (s *FileService) storeFromReaderWithOptions(
 		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
 	}
 	if !opts.SkipQuotaReservation {
-		releaseQuota, quotaErr := s.reserveUserQuota(userID, size, 0)
+		if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+			return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+		}
+		releaseQuota, quotaErr := s.reserveUserQuotaBytes(userID, estimatedBilledEncryptedSize(size), 0, false)
 		if quotaErr != nil {
 			return nil, quotaErr
 		}
@@ -235,10 +238,11 @@ func (s *FileService) storeFromReaderWithOptions(
 
 	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
 
+	repo := s.repoFor(ctx)
 	versionRepo := s.getVersionRepo()
 	maxVersions := s.getMaxVersionsPerFile()
 	if opts.CreateVersionOnOverwrite && versionRepo != nil && maxVersions > 0 {
-		existing, findErr := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+		existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
 		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
 			s.headerCache.Delete(objectKey)
 			_ = s.storageBackend.Delete(context.Background(), objectKey)
@@ -281,7 +285,7 @@ func (s *FileService) storeFromReaderWithOptions(
 	}
 	applyEXIFToFile(fileModel, exifMeta)
 
-	if err := s.fileRepo.Create(fileModel); err != nil {
+	if err := repo.Create(fileModel); err != nil {
 		s.headerCache.Delete(objectKey)
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save file metadata: %w", err)
@@ -418,12 +422,22 @@ func (s *FileService) StorePQFromReader(
 		PQKeyFingerprint: recipientPub.Fingerprint(),
 	}
 
-	if err := s.fileRepo.Create(fileModel); err != nil {
+	if err := s.repoFor(ctx).Create(fileModel); err != nil {
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save post-quantum file metadata: %w", err)
 	}
 
 	return fileModel, nil
+}
+
+func billedFileSize(f models.File) int64 {
+	if f.EncryptedSize > f.Size {
+		return f.EncryptedSize
+	}
+	if f.Size > 0 {
+		return f.Size
+	}
+	return 0
 }
 
 // ReplaceOrUploadStream encrypts and stores a file stream at fullVirtualDir/filename using
@@ -458,20 +472,42 @@ func (s *FileService) ReplaceOrUploadStream(
 		return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
 	}
 
-	entries, err := s.fileRepo.FindByUserIDAndPath(userID, cleanPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check existing files at %q: %w", cleanPath, err)
-	}
-
+	repo := s.repoFor(ctx)
 	var existingFiles []models.File
-	for _, entry := range entries {
-		if entry.OriginalName != cleanName {
-			continue
+	if pl, ok := repo.(pointLookupFileRepo); ok {
+		matches, lookupErr := pl.FindActiveByDirAndName(ctx, userID, cleanPath, cleanName)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("failed to check existing files at %q: %w", cleanPath, lookupErr)
 		}
-		if entry.MimeType == "inode/directory" {
-			return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+		for _, entry := range matches {
+			if entry.MimeType == "inode/directory" {
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+			}
+			existingFiles = append(existingFiles, entry)
 		}
-		existingFiles = append(existingFiles, entry)
+		if len(existingFiles) == 0 {
+			hasSubtree, subErr := pl.HasActiveSubtree(ctx, userID, joinDirPath(cleanPath, cleanName))
+			if subErr != nil {
+				return nil, fmt.Errorf("failed to check existing folder at %q: %w", cleanPath, subErr)
+			}
+			if hasSubtree {
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+			}
+		}
+	} else {
+		entries, lookupErr := repo.FindByUserIDAndPath(userID, cleanPath)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("failed to check existing files at %q: %w", cleanPath, lookupErr)
+		}
+		for _, entry := range entries {
+			if entry.OriginalName != cleanName {
+				continue
+			}
+			if entry.MimeType == "inode/directory" {
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+			}
+			existingFiles = append(existingFiles, entry)
+		}
 	}
 
 	// Ensure existingFiles[0] is deterministically the most recently updated matching file.
@@ -492,15 +528,18 @@ func (s *FileService) ReplaceOrUploadStream(
 	if useVersioning {
 		// existingFiles[0] is snapshotted into file_versions rather than freed; only extra legacy duplicates are reclaimed.
 		for _, dup := range existingFiles[1:] {
-			reclaimedBytes += dup.Size
+			reclaimedBytes += billedFileSize(dup)
 		}
 	} else {
 		for _, old := range existingFiles {
-			reclaimedBytes += old.Size
+			reclaimedBytes += billedFileSize(old)
 		}
 	}
 
-	releaseQuota, err := s.reserveUserQuota(userID, size, reclaimedBytes)
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, estimatedBilledEncryptedSize(size), reclaimedBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +659,7 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 	applyEXIFToFile(fileModel, exifMeta)
 
-	if err := s.fileRepo.Create(fileModel); err != nil {
+	if err := repo.Create(fileModel); err != nil {
 		s.headerCache.Delete(objectKey)
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
 		return nil, fmt.Errorf("failed to save file metadata: %w", err)
@@ -636,7 +675,8 @@ func (s *FileService) ReplaceOrUploadStream(
 }
 
 func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files []models.File) {
-	versionRepo := s.getVersionRepo()
+	versionRepo := s.versionRepoFor(ctx)
+	repo := s.repoFor(ctx)
 	replaced := make([]models.File, 0, len(files))
 	var replacedVersions []models.FileVersion
 	for _, oldFile := range files {
@@ -646,7 +686,7 @@ func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files 
 				versions = vers
 			}
 		}
-		if err := s.fileRepo.DeletePermanently(oldFile.ID); err != nil {
+		if err := repo.DeletePermanently(oldFile.ID); err != nil {
 			log.Printf("Warning: failed to remove replaced file record %s: %v", oldFile.ID, err)
 			continue
 		}
@@ -753,6 +793,33 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	virtualPath string,
 	folderName string,
 ) (*models.File, bool, error) {
+	return s.DeduplicateUploadBySHA256WithOptions(
+		ctx,
+		userID,
+		sha256Hex,
+		size,
+		originalName,
+		mimeType,
+		virtualPath,
+		folderName,
+		StoreOptions{CreateVersionOnOverwrite: true},
+	)
+}
+
+// DeduplicateUploadBySHA256WithOptions is the configurable counterpart of DeduplicateUploadBySHA256,
+// allowing UploadService to atomically reserve quota under its init lock, release the lock,
+// and run server-side CoW stream copy without double-reserving quota (P1-12).
+func (s *FileService) DeduplicateUploadBySHA256WithOptions(
+	ctx context.Context,
+	userID uint,
+	sha256Hex string,
+	size int64,
+	originalName string,
+	mimeType string,
+	virtualPath string,
+	folderName string,
+	opts StoreOptions,
+) (*models.File, bool, error) {
 	cleanSHA := strings.ToLower(strings.TrimSpace(sha256Hex))
 	if cleanSHA == "" || size <= 0 || len(cleanSHA) != 64 {
 		return nil, false, nil
@@ -771,11 +838,14 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
-	if err := s.CheckUploadQuota(userID, size); err != nil {
-		return nil, false, err
+	if !opts.SkipQuotaReservation {
+		if err := s.CheckUploadQuota(userID, size); err != nil {
+			return nil, false, err
+		}
 	}
 
-	existing, err := s.fileRepo.FindExactMatchBySHA256AndSize(userID, cleanSHA, size)
+	repo := s.repoFor(ctx)
+	existing, err := repo.FindExactMatchBySHA256AndSize(userID, cleanSHA, size)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, false, nil
@@ -794,7 +864,7 @@ func (s *FileService) DeduplicateUploadBySHA256(
 	}
 
 	// Track any pre-existing file at the destination path so rollback never deletes it (SEC-68).
-	preExisting, _ := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+	preExisting, _ := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
 
 	effectiveMime := strings.TrimSpace(mimeType)
 	if effectiveMime == "" {
@@ -821,7 +891,7 @@ func (s *FileService) DeduplicateUploadBySHA256(
 		size,
 		effectiveMime,
 		pr,
-		StoreOptions{CreateVersionOnOverwrite: true},
+		opts,
 	)
 	_ = pr.Close()
 	cancel()

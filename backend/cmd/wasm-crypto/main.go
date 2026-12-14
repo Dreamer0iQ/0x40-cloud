@@ -9,7 +9,7 @@ import (
 )
 
 // Version is embedded into Ox40Crypto.version and may be overridden via -ldflags "-X main.Version=...".
-var Version = "2.6.3"
+var Version = "2.7.0"
 
 func uint8ArrayFromBytes(b []byte) js.Value {
 	arr := js.Global().Get("Uint8Array").New(len(b))

@@ -105,15 +105,22 @@ To run only PostgreSQL and Redis in Docker while iterating directly on the Go ba
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d postgres redis
-cd backend
-go run ./cmd/server
+
+# Option A: source root .env and override Docker service hostnames to loopback
+set -a && source .env && set +a
+(cd backend && DB_HOST=127.0.0.1 REDIS_HOST=127.0.0.1 go run ./cmd/server)
+
+# Option B: create backend/.env from backend/.env.example (matching DB_PASSWORD,
+# REDIS_PASSWORD, JWT_SECRET, and ENCRYPTION_KEY from root .env), then run:
+#   cp backend/.env.example backend/.env && chmod 600 backend/.env
+#   cd backend && go run ./cmd/server
 ```
 
 ---
 
 ## Running Tests & Verification
 
-Run the checks for every component you touch before pushing your branch.
+Run the checks for every component you touch before pushing your branch (matching `.github/workflows/ci.yml`).
 
 ### Backend, Embedded SPA & WASM (`backend/`)
 ```bash
@@ -127,6 +134,8 @@ go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-
 go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-aio" ./cmd/server
 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-migrate" ./cmd/migrate
 GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-crypto.wasm" ./cmd/wasm-crypto
+# Verify committed WASM binary matches exact Go 1.26.12 reproducible build:
+cmp -s "$OUT_DIR/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm
 ```
 
 ### CLI (`cli/`)

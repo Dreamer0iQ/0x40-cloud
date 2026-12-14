@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata, FileVersion, FileVersionsResponse } from '../../types/file';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import styles from './versionHistoryModal.module.scss';
@@ -37,6 +38,8 @@ export default function VersionHistoryModal({
     const [busyVersionId, setBusyVersionId] = useState<string | null>(null);
     const { addToast } = useToast();
     const confirm = useConfirm();
+    const modalRef = useRef<HTMLDivElement>(null);
+    const titleId = useId();
 
     const loadVersions = useCallback(async (fileId: string) => {
         try {
@@ -68,14 +71,12 @@ export default function VersionHistoryModal({
         }
     }, [isOpen, file, loadVersions]);
 
-    useEffect(() => {
-        if (!isOpen) return;
-        const onKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') onClose();
-        };
-        window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
-    }, [isOpen, onClose]);
+    useDialogA11y({
+        isOpen: isOpen && Boolean(file),
+        containerRef: modalRef,
+        onClose,
+        closeOnEscape: busyVersionId === null,
+    });
 
     if (!isOpen || !file) return null;
 
@@ -146,11 +147,24 @@ export default function VersionHistoryModal({
     };
 
     return (
-        <div className={styles.overlay} onClick={onClose}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
+        <div
+            className={styles.overlay}
+            onClick={() => {
+                if (busyVersionId === null) onClose();
+            }}
+            role="presentation"
+        >
+            <div
+                ref={modalRef}
+                className={styles.modal}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                onClick={(e) => e.stopPropagation()}
+            >
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
-                        <h2>Version history</h2>
+                        <h2 id={titleId}>Version history</h2>
                         <p className={styles.subtitle} title={file.original_name}>
                             {file.original_name}
                         </p>

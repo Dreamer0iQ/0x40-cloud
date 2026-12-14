@@ -42,14 +42,16 @@ export default function ToolBar({ children }: ToolBarProps) {
     return (
         <>
             <aside className={styles.toolbar} aria-label="Primary navigation">
-                <div
+                <button
+                    type="button"
                     className={styles.brand}
                     onClick={() => navigate('/dashboard')}
                     title="0x40 Cloud"
+                    aria-label="0x40 Cloud home"
                 >
                     <Logo width={22} height={22} />
                     <span className={styles.brandName}>0x40 Cloud</span>
-                </div>
+                </button>
 
                 <div className={styles.scrollArea}>
                     <nav className={styles.navList} aria-label="Main sections">

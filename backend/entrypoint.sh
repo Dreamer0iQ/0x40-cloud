@@ -2,22 +2,29 @@
 set -e
 
 normalize_id() {
-	val="$1"
+	name="$1"
+	val="$2"
 	case "$val" in
-		''|0*|*[!0-9]*|??????*)
+		''|0*|*[!0-9]*|???????????*)
+			echo "Warning: invalid ${name}='${val}' (must be integer 1..2147483647 without leading zeros); falling back to 1000" >&2
 			printf '1000'
 			return 0
 			;;
 	esac
-	if [ "$val" -lt 1 ] || [ "$val" -gt 65534 ]; then
-		printf '1000'
-		return 0
+	if [ "${#val}" -eq 10 ]; then
+		hi="${val%?????}"
+		lo="1${val#?????}"
+		if [ "$hi" -gt 21474 ] || { [ "$hi" -eq 21474 ] && [ "$lo" -gt 183647 ]; }; then
+			echo "Warning: invalid ${name}='${val}' (exceeds 2147483647); falling back to 1000" >&2
+			printf '1000'
+			return 0
+		fi
 	fi
 	printf '%s' "$val"
 }
 
-PUID="$(normalize_id "${PUID:-1000}")"
-PGID="$(normalize_id "${PGID:-1000}")"
+PUID="$(normalize_id "PUID" "${PUID:-1000}")"
+PGID="$(normalize_id "PGID" "${PGID:-1000}")"
 
 STORAGE_DIR="${STORAGE_PATH:-/app/storage}"
 UPLOAD_DIR="${TEMP_UPLOAD_DIR:-/tmp/0x40-uploads}"
@@ -63,6 +70,7 @@ if [ "$(id -u)" = "0" ]; then
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
 
+	export PUID PGID
 	_0X40_DROPPED=1 exec su-exec "${PUID}:${PGID}" "$0" "$@"
 fi
 

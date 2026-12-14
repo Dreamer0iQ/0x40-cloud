@@ -79,7 +79,7 @@ _0x40_completions() {
 
     case "$cmd" in
         login)
-            COMPREPLY=( $(compgen -W "--url --token --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--url --token --token-stdin --json" -- "$cur") )
             ;;
         whoami)
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
@@ -99,7 +99,7 @@ _0x40_completions() {
             ;;
         get)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--pq-key --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--pq-key --key-stdin --json" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
@@ -135,13 +135,13 @@ _0x40_completions() {
             ;;
         decrypt)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--key --object-key --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--key --key-stdin --object-key --json" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
             ;;
         rescue)
-            COMPREPLY=( $(compgen -W "--source --key --out --verify-only --user --versions --s3 --s3-bucket --s3-endpoint --s3-region --s3-access-key --s3-secret-key --s3-prefix --s3-path-style --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--source --key --key-stdin --out --verify-only --user --versions --s3 --s3-bucket --s3-endpoint --s3-region --s3-access-key --s3-secret-key --s3-prefix --s3-path-style --json" -- "$cur") )
             ;;
         completion)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
@@ -199,6 +199,7 @@ _0x40() {
                     _arguments \
                         '--url[Server base URL]:url:' \
                         '--token[Personal Access Token]:token:' \
+                        '--token-stdin[Read Personal Access Token from stdin]' \
                         '--json[Output structured JSON]'
                     ;;
                 whoami|ls|mkdir|versions|restore|version|help)
@@ -221,6 +222,7 @@ _0x40() {
                 get)
                     _arguments \
                         '--pq-key[Post-Quantum private key or recovery kit file]:key:_files' \
+                        '--key-stdin[Read Post-Quantum private key from stdin]' \
                         '--json[Output structured JSON]' \
                         '1:remote path or UUID:' \
                         '2:local destination:_files'
@@ -269,6 +271,7 @@ _0x40() {
                 decrypt)
                     _arguments \
                         '--key[Post-Quantum private key or recovery kit file]:key:_files' \
+                        '--key-stdin[Read Post-Quantum private key from stdin]' \
                         '--object-key[Storage object key]:object-key:' \
                         '--json[Output structured JSON]' \
                         '1:input file:_files' \
@@ -278,6 +281,7 @@ _0x40() {
                     _arguments \
                         '--source[Local storage dump directory]:dir:_files -/' \
                         '--key[Post-Quantum private key or recovery kit file]:key:_files' \
+                        '--key-stdin[Read Post-Quantum private key from stdin]' \
                         '--out[Destination directory for restored files]:dir:_files -/' \
                         '--verify-only[Verify all files without writing plaintext]' \
                         '--user[Restore/verify only files belonging to username]:username:' \
@@ -334,6 +338,7 @@ complete -c 0x40 -f -n '__fish_use_subcommand' -a 'help' -d 'Show help message'
 # login
 complete -c 0x40 -n '__fish_seen_subcommand_from login' -l url -r -d 'Server base URL'
 complete -c 0x40 -n '__fish_seen_subcommand_from login' -l token -r -d 'Personal Access Token'
+complete -c 0x40 -n '__fish_seen_subcommand_from login' -l token-stdin -d 'Read Personal Access Token from stdin'
 
 # put
 complete -c 0x40 -n '__fish_seen_subcommand_from put' -l name -r -d 'Override remote filename'
@@ -347,6 +352,7 @@ complete -c 0x40 -n '__fish_seen_subcommand_from put' -l password-stdin -d 'Read
 
 # get
 complete -c 0x40 -n '__fish_seen_subcommand_from get' -l pq-key -r -F -d 'Post-Quantum private key or recovery kit file'
+complete -c 0x40 -n '__fish_seen_subcommand_from get' -l key-stdin -d 'Read Post-Quantum private key from stdin'
 
 # rm
 complete -c 0x40 -n '__fish_seen_subcommand_from rm' -l folder -d 'Delete a remote folder recursively'
@@ -375,11 +381,13 @@ complete -c 0x40 -n '__fish_seen_subcommand_from keygen' -l out -r -F -d 'Write 
 
 # decrypt
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l key -r -F -d 'Post-Quantum private key or recovery kit file'
+complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l key-stdin -d 'Read Post-Quantum private key from stdin'
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l object-key -r -d 'Storage object key'
 
 # rescue
 complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l source -r -a '(__fish_complete_directories)' -d 'Local storage dump directory'
 complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l key -r -F -d 'Post-Quantum private key or recovery kit file'
+complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l key-stdin -d 'Read Post-Quantum private key from stdin'
 complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l out -r -a '(__fish_complete_directories)' -d 'Destination directory for restored files'
 complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l verify-only -d 'Verify all files without writing plaintext'
 complete -c 0x40 -n '__fish_seen_subcommand_from rescue' -l user -r -d 'Filter by username'

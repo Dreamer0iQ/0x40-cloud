@@ -55,10 +55,11 @@ type Collector struct {
 	reqMu       sync.RWMutex
 	reqCounters map[requestKey]*atomic.Uint64
 
-	bucketBounds []float64
-	bucketCounts []atomic.Uint64 // len == len(bucketBounds) + 1 (last is +Inf)
-	durCount     atomic.Uint64
-	durSumNanos  atomic.Uint64
+	bucketBounds     []float64
+	bucketCounts     []atomic.Uint64 // len == len(bucketBounds) + 1 (last is +Inf)
+	durCount         atomic.Uint64
+	durSumNanos      atomic.Uint64
+	auditWriteErrors atomic.Uint64
 
 	statsMu        sync.RWMutex
 	dbStatsFn      DBStatsFunc
@@ -88,6 +89,16 @@ func NewCollector(dbStatsFn DBStatsFunc) *Collector {
 		statsCacheTTL: defaultDBStatsCacheTTL,
 		nowFunc:       time.Now,
 	}
+}
+
+// IncAuditWriteError increments the total count of failed audit log writes on the default collector.
+func IncAuditWriteError() {
+	defaultCollector.IncAuditWriteError()
+}
+
+// IncAuditWriteError increments the total count of failed audit log writes on col.
+func (col *Collector) IncAuditWriteError() {
+	col.auditWriteErrors.Add(1)
 }
 
 // SetDBStatsFunc registers or replaces the optional DB stats callback on the default collector.
@@ -301,6 +312,10 @@ func (col *Collector) Render() string {
 		float64(col.durSumNanos.Load())/1e9)
 	fmt.Fprintf(&b, "ox40_http_request_duration_seconds_count %d\n",
 		col.durCount.Load())
+
+	b.WriteString("# HELP ox40_audit_write_errors_total Total number of failed audit log writes.\n")
+	b.WriteString("# TYPE ox40_audit_write_errors_total counter\n")
+	fmt.Fprintf(&b, "ox40_audit_write_errors_total %d\n", col.auditWriteErrors.Load())
 
 	// Optional DB stats callback (cached for 30s to prevent scrape storms).
 	if stats, ok := col.getDBStats(); ok {

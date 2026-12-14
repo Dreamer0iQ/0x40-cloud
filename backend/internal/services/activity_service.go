@@ -171,19 +171,15 @@ func (s *ActivityService) RecordActivity(ctx context.Context, userID uint, fileI
 
 	timestamp := float64(time.Now().Unix())
 
-	if err := s.redis.ZAdd(ctx, key, redis.Z{
+	pipe := s.redis.Pipeline()
+	pipe.ZAdd(ctx, key, redis.Z{
 		Score:  timestamp,
 		Member: fileID.String(),
-	}).Err(); err != nil {
+	})
+	pipe.Expire(ctx, key, ActivityTTL)
+	pipe.ZRemRangeByRank(ctx, key, 0, -21)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("failed to record activity: %w", err)
-	}
-
-	if err := s.redis.Expire(ctx, key, ActivityTTL).Err(); err != nil {
-		return fmt.Errorf("failed to set TTL: %w", err)
-	}
-
-	if err := s.redis.ZRemRangeByRank(ctx, key, 0, -21).Err(); err != nil {
-		return fmt.Errorf("failed to trim activity: %w", err)
 	}
 
 	return nil
@@ -226,7 +222,7 @@ func (s *ActivityService) GetRecentActivity(ctx context.Context, userID uint, ac
 		uuids = append(uuids, id)
 	}
 
-	files, err := s.fileRepo.FindByIDs(uuids, userID)
+	files, err := s.fileRepo.WithContext(ctx).FindByIDs(uuids, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get files: %w", err)
 	}
@@ -314,7 +310,7 @@ func (s *ActivityService) GetSuggestedFiles(ctx context.Context, userID uint, li
 		return []models.File{}, nil
 	}
 
-	files, err := s.fileRepo.FindByIDs(uuids, userID)
+	files, err := s.fileRepo.WithContext(ctx).FindByIDs(uuids, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get files: %w", err)
 	}

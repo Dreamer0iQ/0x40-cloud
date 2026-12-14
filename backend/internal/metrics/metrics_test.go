@@ -275,3 +275,26 @@ func TestMetrics_AccessControl(t *testing.T) {
 		}
 	})
 }
+
+func TestMetrics_AuditWriteErrorCounter(t *testing.T) {
+	col := NewCollector(nil)
+	col.IncAuditWriteError()
+	col.IncAuditWriteError()
+	col.IncAuditWriteError()
+
+	body := col.Render()
+	assertAllPrometheusNamesValid(t, body)
+	if !strings.Contains(body, "# TYPE ox40_audit_write_errors_total counter") {
+		t.Fatalf("missing ox40_audit_write_errors_total TYPE header:\n%s", body)
+	}
+	if !strings.Contains(body, "ox40_audit_write_errors_total 3") {
+		t.Fatalf("expected ox40_audit_write_errors_total 3, got:\n%s", body)
+	}
+
+	// Verify package-level IncAuditWriteError helper increments the default collector safely.
+	before := defaultCollector.auditWriteErrors.Load()
+	IncAuditWriteError()
+	if after := defaultCollector.auditWriteErrors.Load(); after != before+1 {
+		t.Fatalf("expected package IncAuditWriteError to increment %d -> %d, got %d", before, before+1, after)
+	}
+}

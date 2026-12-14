@@ -615,8 +615,71 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 			ResponseWriter: w,
 			infoFn:         userFS.openedFileInfo,
 		}
+	} else if r.Method == http.MethodPut {
+		outWriter = &davPutErrorResponseWriter{
+			ResponseWriter: w,
+			errFn:          userFS.lastWriteError,
+		}
 	}
 	davHandler.ServeHTTP(outWriter, r)
+}
+
+// davPutErrorResponseWriter translates golang.org/x/net/webdav's generic 405 Method Not Allowed
+// write/close errors into clean HTTP 413 Request Entity Too Large (for ErrFileTooLarge) and
+// 507 Insufficient Storage (for ErrQuotaExceeded) responses on PUT (P1-6).
+type davPutErrorResponseWriter struct {
+	http.ResponseWriter
+	errFn          func() error
+	wroteHeader    bool
+	overrideStatus int
+	wroteOverride  bool
+}
+
+func (w *davPutErrorResponseWriter) WriteHeader(statusCode int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if statusCode >= 400 && w.errFn != nil {
+		if writeErr := w.errFn(); writeErr != nil {
+			switch {
+			case errors.Is(writeErr, services.ErrFileTooLarge):
+				w.overrideStatus = http.StatusRequestEntityTooLarge
+				statusCode = http.StatusRequestEntityTooLarge
+			case errors.Is(writeErr, services.ErrQuotaExceeded):
+				w.overrideStatus = http.StatusInsufficientStorage
+				statusCode = http.StatusInsufficientStorage
+			}
+		}
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *davPutErrorResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.overrideStatus != 0 {
+		if !w.wroteOverride {
+			w.wroteOverride = true
+			_, err := w.ResponseWriter.Write([]byte(http.StatusText(w.overrideStatus) + "\n"))
+			if err != nil {
+				return 0, err
+			}
+		}
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *davPutErrorResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *davPutErrorResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // davMetadataResponseWriter injects rclone-compatible ownCloud/Nextcloud integrity

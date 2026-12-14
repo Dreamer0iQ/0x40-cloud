@@ -1,4 +1,4 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.6.3
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.7.0
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
@@ -43,7 +43,7 @@ ARG TARGETARCH
 
 WORKDIR /src/backend
 
-RUN apk add --no-cache git ca-certificates
+RUN apk add --no-cache ca-certificates
 
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download

@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -373,4 +375,164 @@ func TestHandlers_SecurityHardening(t *testing.T) {
 			t.Fatalf("500 response leaked raw error string: %s", rec.Body.String())
 		}
 	})
+}
+
+func TestDownloadFolderPreCheckReturnsJSONErrorsBefore200(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{Username: "zip_tester", Email: "zip@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+
+	fileRepo := repositories.NewFileRepository(db)
+	fileSvc, err := services.NewFileService(fileRepo, nil, nil, backend, kek, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := fileSvc.StoreFromReader(ctx, user.ID, "readme.txt", "/Project/Sub/", "", 11, "text/plain", bytes.NewReader([]byte("hello world"))); err != nil {
+		t.Fatalf("StoreFromReader: %v", err)
+	}
+	// Seed an oversized folder metadata row exceeding MaxZipTotalBytes (10 GiB).
+	if err := db.Create(&models.File{
+		ID:            uuid.New(),
+		UserID:        user.ID,
+		Filename:      "giant.bin",
+		OriginalName:  "giant.bin",
+		ObjectKey:     "users/1/giant.enc",
+		VirtualPath:   "/Huge/",
+		MimeType:      "application/octet-stream",
+		Size:          services.MaxZipTotalBytes + 1,
+		EncryptedSize: services.MaxZipTotalBytes + 1024,
+	}).Error; err != nil {
+		t.Fatalf("create oversized file row: %v", err)
+	}
+
+	handler := NewFileHandler(fileSvc, nil)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		c.Next()
+	})
+	r.GET("/api/files/download-folder", handler.DownloadFolder)
+
+	// 1. Missing/empty folder -> 404 JSON (NEVER premature 200 application/zip!).
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest(http.MethodGet, "/api/files/download-folder?path=/DoesNotExist", nil)
+	r.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("P0-2: missing folder status = %d, want 404 (body=%q)", rec404.Code, rec404.Body.String())
+	}
+	if ct := rec404.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("P0-2: missing folder Content-Type = %q, want application/json", ct)
+	}
+
+	// 2. Oversized folder (> MaxZipTotalBytes) -> 413 JSON (NEVER premature 200 0-byte zip!).
+	rec413 := httptest.NewRecorder()
+	req413 := httptest.NewRequest(http.MethodGet, "/api/files/download-folder?path=/Huge", nil)
+	r.ServeHTTP(rec413, req413)
+	if rec413.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("P0-2: oversized folder status = %d, want 413 (body=%q)", rec413.Code, rec413.Body.String())
+	}
+	if ct := rec413.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("P0-2: oversized folder Content-Type = %q, want application/json", ct)
+	}
+
+	// 3. Valid folder -> 200 application/zip with readable entry.
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/files/download-folder?path=/Project", nil)
+	r.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("valid folder status = %d, want 200 (body=%q)", recOK.Code, recOK.Body.String())
+	}
+	if ct := recOK.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("valid folder Content-Type = %q, want application/zip", ct)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(recOK.Body.Bytes()), int64(recOK.Body.Len()))
+	if err != nil || len(zr.File) != 1 || zr.File[0].Name != "Sub/readme.txt" {
+		t.Fatalf("expected readable ZIP containing Sub/readme.txt, got err=%v files=%+v", err, zr)
+	}
+}
+
+func TestDownloadFileCompressedRangeReturns200FullBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.File{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	user := &models.User{Username: "comp_range", Email: "cr@example.com", Password: "hash"}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	fileSvc, err := services.NewFileService(repositories.NewFileRepository(db), nil, nil, backend, kek, nil, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("zstd compressible payload line for range security test\n"), 80)
+	f, err := fileSvc.StoreFromReader(context.Background(), user.ID, "log.txt", "/", "", int64(len(payload)), "text/plain", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("StoreFromReader: %v", err)
+	}
+	if !f.IsCompressed {
+		t.Fatalf("expected log.txt to be compressed")
+	}
+
+	handler := NewFileHandler(fileSvc, nil)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		c.Next()
+	})
+	r.GET("/api/files/:id/download", handler.DownloadFile)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/files/"+f.ID.String()+"/download", nil)
+	req.Header.Set("Range", "bytes=0-15")
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("P1-7: compressed file Range request status = %d, want 200 OK", rec.Code)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("Accept-Ranges = %q, want none", got)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "" {
+		t.Fatalf("expected empty Content-Range on 200 OK compressed download, got %q", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("expected full uncompressed body (%d bytes), got %d bytes", len(payload), rec.Body.Len())
+	}
 }

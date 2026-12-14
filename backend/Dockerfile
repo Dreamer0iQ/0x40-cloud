@@ -8,7 +8,7 @@ ARG TARGETARCH
 
 WORKDIR /app
 
-RUN apk add --no-cache git ca-certificates
+RUN apk add --no-cache ca-certificates
 
 COPY go.mod go.sum ./
 RUN go mod download
@@ -34,6 +34,7 @@ COPY entrypoint.sh /app/entrypoint.sh
 RUN chown root:root /app /app/server /app/0x40-migrate /app/entrypoint.sh \
     && chmod 0755 /app /app/entrypoint.sh \
     && chmod 0555 /app/server /app/0x40-migrate \
+    && ln -sf /app/0x40-migrate /usr/local/bin/0x40-migrate \
     && mkdir -p /app/storage /tmp/0x40-uploads \
     && chown -R appuser:appuser /app/storage /tmp/0x40-uploads \
     && chmod 0700 /app/storage /tmp/0x40-uploads

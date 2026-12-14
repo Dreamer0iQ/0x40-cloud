@@ -3,25 +3,39 @@ import styles from './errorBoundary.module.scss';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
+  /** Override dev detail display (defaults to import.meta.env.DEV). */
+  isDev?: boolean;
+  /** Override reload behavior (for testing). */
+  onReload?: () => void;
 }
 
 interface ErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
+  isChunkError: boolean;
+  resetAttempted: boolean;
+}
+
+function isDynamicImportOrChunkError(error: Error | null | undefined): boolean {
+  const msg = error?.message || '';
+  return /Loading chunk|ChunkLoadError|Failed to fetch dynamically imported module|Importing a module script failed/i.test(
+    msg
+  );
 }
 
 export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = {
     hasError: false,
     errorMessage: '',
+    isChunkError: false,
+    resetAttempted: false,
   };
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return {
       hasError: true,
-      errorMessage: import.meta.env.DEV
-        ? error?.message || 'Unexpected rendering error'
-        : '',
+      errorMessage: error?.message || 'Unexpected rendering error',
+      isChunkError: isDynamicImportOrChunkError(error),
     };
   }
 
@@ -29,12 +43,25 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
     console.error('Unhandled application error:', error, info.componentStack);
   }
 
-  private handleReset = () => {
-    this.setState({ hasError: false, errorMessage: '' });
+  private triggerReload = () => {
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else {
+      window.location.reload();
+    }
   };
 
-  private handleReload = () => {
-    window.location.reload();
+  private handleReset = () => {
+    if (this.state.isChunkError || this.state.resetAttempted) {
+      this.triggerReload();
+      return;
+    }
+    this.setState({
+      hasError: false,
+      errorMessage: '',
+      isChunkError: false,
+      resetAttempted: true,
+    });
   };
 
   private handleGoHome = () => {
@@ -42,6 +69,8 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
   };
 
   render() {
+    const showDevDetails = this.props.isDev ?? import.meta.env.DEV;
+
     if (this.state.hasError) {
       return (
         <div className={styles.container} role="alert">
@@ -54,14 +83,14 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
             <p className={styles.description}>
               An unexpected interface error occurred. Your files and session are safe — retry the view or reload the page.
             </p>
-            {import.meta.env.DEV && this.state.errorMessage && (
+            {showDevDetails && this.state.errorMessage && (
               <pre className={styles.detail}>{this.state.errorMessage}</pre>
             )}
             <div className={styles.actions}>
               <button type="button" className={styles.primaryBtn} onClick={this.handleReset}>
                 Try again
               </button>
-              <button type="button" className={styles.secondaryBtn} onClick={this.handleReload}>
+              <button type="button" className={styles.secondaryBtn} onClick={this.triggerReload}>
                 Reload page
               </button>
               <button type="button" className={styles.secondaryBtn} onClick={this.handleGoHome}>

@@ -33,95 +33,55 @@ func NewHealthHandler(
 	}
 }
 
-// Health handles GET/HEAD /health as a lightweight liveness probe.
+// Health handles GET/HEAD /health as a lightweight liveness probe without leaking
+// internal database, cache, or storage backend implementation details.
 func (h *HealthHandler) Health(c *gin.Context) {
-	storageName := "local"
-	if h.storageBackend != nil {
-		storageName = h.storageBackend.Name()
-	} else if h.cfg != nil && h.cfg.Storage.Backend != "" {
-		storageName = h.cfg.Storage.Backend
-	}
-
-	dbDriver := "postgres"
-	if h.cfg != nil && h.cfg.Database.Driver != "" {
-		dbDriver = h.cfg.Database.Driver
-	}
-
-	cacheMode := "memory"
-	if h.redisClient != nil {
-		cacheMode = "redis"
-	}
-
 	c.JSON(http.StatusOK, gin.H{
-		"status":          "ok",
-		"version":         AppVersion,
-		"db_driver":       dbDriver,
-		"cache_mode":      cacheMode,
-		"storage_backend": storageName,
-		"pqc_ready":       true,
-		"pqc_hybrid_kem":  "X25519+ML-KEM-768",
-		"argon2id":        true,
-		"webdav":          true,
-		"message":         "0x40 cloud API is running",
+		"status":  "ok",
+		"version": AppVersion,
 	})
 }
 
 // Readyz handles GET/HEAD /readyz as a deep readiness probe verifying database,
-// storage backend, and Redis (when configured) connectivity.
+// storage backend, and Redis (when configured) connectivity while returning only
+// minimal readiness status to unauthenticated callers.
 func (h *HealthHandler) Readyz(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
 	defer cancel()
 
-	checks := make(map[string]string, 3)
 	ready := true
 
 	// 1. Database check
 	if h.db == nil {
-		checks["database"] = "unavailable"
 		ready = false
 	} else if sqlDB, err := h.db.DB(); err != nil {
-		checks["database"] = "error"
 		ready = false
 	} else if err := sqlDB.PingContext(ctx); err != nil {
-		checks["database"] = "unreachable"
 		ready = false
-	} else {
-		checks["database"] = "ok"
 	}
 
 	// 2. Storage backend check
 	if h.storageBackend == nil {
-		checks["storage"] = "unavailable"
 		ready = false
 	} else if err := h.storageBackend.HealthCheck(ctx); err != nil {
-		checks["storage"] = "unhealthy"
 		ready = false
-	} else {
-		checks["storage"] = "ok"
 	}
 
-	// 3. Cache / Redis check
-	if h.redisClient == nil {
-		checks["cache"] = "memory"
-	} else if err := h.redisClient.Ping(ctx).Err(); err != nil {
-		checks["cache"] = "unreachable"
-		ready = false
-	} else {
-		checks["cache"] = "redis"
+	// 3. Cache / Redis check (only when Redis is configured)
+	if h.redisClient != nil {
+		if err := h.redisClient.Ping(ctx).Err(); err != nil {
+			ready = false
+		}
 	}
 
 	if !ready {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"status":  "not_ready",
-			"version": AppVersion,
-			"checks":  checks,
+			"status": "not_ready",
 		})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"status":  "ready",
-		"version": AppVersion,
-		"checks":  checks,
+		"status": "ready",
 	})
 }

@@ -804,3 +804,22 @@ func TestCryptoService_ConcurrentRotateActiveKEK(t *testing.T) {
 		t.Fatalf("expected %d total KEKs in ring, got %d", goroutines+1, len(svc.KeyRing().IDs()))
 	}
 }
+
+func TestCryptoService_HonestTLSPQCGroupLabel(t *testing.T) {
+	ctx := context.Background()
+	keyStore := newMemEncryptionKeyStore()
+	settingsStore := newMemCryptoSettingsStore()
+	svc := NewCryptoServiceWithStores(keyStore, settingsStore, nil, nil)
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0x91), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+
+	status, err := svc.GetCryptoStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetCryptoStatus: %v", err)
+	}
+	if status.TLSPQCGroup != "X25519MLKEM768 (TLS 1.3 via reverse proxy)" {
+		t.Fatalf("expected honest reverse-proxy TLS PQC label, got %q", status.TLSPQCGroup)
+	}
+}
+

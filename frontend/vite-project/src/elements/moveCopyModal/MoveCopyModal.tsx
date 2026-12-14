@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import { getPathParts, normalizePath } from '../../utils/pathUtils';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import styles from './moveCopyModal.module.scss';
 
 export interface MoveCopyModalProps {
@@ -47,6 +48,7 @@ export function MoveCopyModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const generationRef = useRef(0);
+  const modalRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
 
   const loadFolderChildren = useCallback(async (path: string, generation: number) => {
@@ -137,17 +139,12 @@ export function MoveCopyModal({
     }
   }, [isOpen, normalizedCurrent, loadFolderChildren]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, submitting, onClose]);
+  useDialogA11y({
+    isOpen,
+    containerRef: modalRef,
+    onClose,
+    closeOnEscape: !submitting,
+  });
 
   if (!isOpen) return null;
 
@@ -321,6 +318,7 @@ export function MoveCopyModal({
       role="presentation"
     >
       <div
+        ref={modalRef}
         className={styles.modal}
         role="dialog"
         aria-modal="true"

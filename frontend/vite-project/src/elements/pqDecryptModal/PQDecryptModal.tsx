@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import api from '../../api/axios';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import { posixShellQuote } from '../../utils/shellQuote';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import {
     classifyDecryptedPreview,
     type DecryptedPreviewKind,
@@ -34,7 +36,8 @@ const MAX_BROWSER_DECRYPT_BYTES = 100 * 1024 * 1024; // 100 MiB hard cap for in-
 const MAX_KEY_FILE_BYTES = 64 * 1024; // 64 KiB cap for uploaded recovery key files
 
 function stripEncSuffix(name: string): string {
-    return name.endsWith('.0x40enc') ? name.slice(0, -'.0x40enc'.length) : name;
+    const stripped = name.endsWith('.0x40enc') ? name.slice(0, -'.0x40enc'.length) : name;
+    return stripped || 'decrypted.bin';
 }
 
 export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
@@ -51,33 +54,53 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
     const [decrypted, setDecrypted] = useState<DecryptedResult | null>(null);
     const [copiedCmd, setCopiedCmd] = useState(false);
 
+    const modalRef = useRef<HTMLDivElement>(null);
     const keyFileInputRef = useRef<HTMLInputElement>(null);
     const blobUrlRef = useRef<string | null>(null);
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const mountedRef = useRef(true);
 
     const cleanName = stripEncSuffix(file.original_name);
     const encryptedFilename = file.original_name.endsWith('.0x40enc')
         ? file.original_name
         : `${file.original_name}.0x40enc`;
     const isTooLargeForBrowser = file.size > MAX_BROWSER_DECRYPT_BYTES;
-    const cliDecryptCommand = `0x40 decrypt --key ${posixShellQuote('recovery-kit.txt')} ${
-        file.object_key ? `--object-key ${posixShellQuote(file.object_key)} ` : ''
-    }${posixShellQuote(encryptedFilename)}`;
+    const cliDecryptCommand = [
+        '0x40 decrypt',
+        `--key ${posixShellQuote('recovery-kit.txt')}`,
+        ...(file.object_key ? [`--object-key ${posixShellQuote(file.object_key)}`] : []),
+        posixShellQuote(encryptedFilename),
+        posixShellQuote(cleanName),
+    ].join(' ');
 
-    useEffect(() => {
-        const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                onClose();
-            }
-        };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => {
-            window.removeEventListener('keydown', handleKeyDown);
-        };
-    }, [onClose]);
+    const handleCloseAndWipe = useCallback(() => {
+        if (stage !== null) return;
+        abortControllerRef.current?.abort();
+        abortControllerRef.current = null;
+        setSecretKey('');
+        setLoadedFromFile(null);
+        if (blobUrlRef.current) {
+            window.URL.revokeObjectURL(blobUrlRef.current);
+            blobUrlRef.current = null;
+        }
+        setDecrypted(null);
+        onClose();
+    }, [stage, onClose]);
 
-    // Always revoke decrypted object URL and wipe ephemeral state on unmount.
+    useDialogA11y({
+        isOpen: true,
+        containerRef: modalRef,
+        onClose: handleCloseAndWipe,
+        closeOnEscape: stage === null,
+    });
+
+    // Always abort in-flight downloads, revoke decrypted object URL, and prevent late updates on unmount.
     useEffect(() => {
+        mountedRef.current = true;
         return () => {
+            mountedRef.current = false;
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
             if (blobUrlRef.current) {
                 window.URL.revokeObjectURL(blobUrlRef.current);
                 blobUrlRef.current = null;
@@ -86,23 +109,14 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
     }, []);
 
     const handleCopyCliCommand = async () => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(cliDecryptCommand);
-            } else {
-                const ta = document.createElement('textarea');
-                ta.value = cliDecryptCommand;
-                ta.style.position = 'fixed';
-                ta.style.left = '-9999px';
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand('copy');
-                document.body.removeChild(ta);
-            }
+        const ok = await copyTextToClipboard(cliDecryptCommand);
+        if (ok) {
             setCopiedCmd(true);
             addToast('CLI decrypt command copied', 'success');
-            setTimeout(() => setCopiedCmd(false), 2000);
-        } catch {
+            setTimeout(() => {
+                if (mountedRef.current) setCopiedCmd(false);
+            }, 2000);
+        } else {
             addToast('Failed to copy command', 'error');
         }
     };
@@ -118,6 +132,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         }
         try {
             const text = await keyFile.text();
+            if (!mountedRef.current) return;
             const match = text.match(PQ_SECRET_REGEX);
             if (!match) {
                 setError(`No "0x40_pqsec_..." private key found in ${keyFile.name}.`);
@@ -127,7 +142,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             setLoadedFromFile(keyFile.name);
             setError(null);
         } catch {
-            setError('Failed to read recovery key file.');
+            if (mountedRef.current) {
+                setError('Failed to read recovery key file.');
+            }
         }
     };
 
@@ -164,6 +181,10 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             return;
         }
 
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         setError(null);
         setStage('Downloading encrypted ciphertext...');
 
@@ -174,8 +195,12 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         try {
             const resp = await api.get<ArrayBuffer>(
                 `/files/${encodeURIComponent(file.id)}/download`,
-                { responseType: 'arraybuffer' }
+                { responseType: 'arraybuffer', signal: controller.signal }
             );
+
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
 
             if (resp.data.byteLength > MAX_BROWSER_DECRYPT_BYTES) {
                 throw new Error(
@@ -196,6 +221,10 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             ctBytes = new Uint8Array(resp.data);
             const result = await wasmCrypto.decryptPQFile(ctBytes, extracted, objectKey);
             decryptedPlain = result.plaintext;
+
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
 
             // Verify SHA-256 against stored plaintext hash if present.
             const expectedSha = (file.sha256 || '').trim().toLowerCase();
@@ -221,6 +250,10 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 textPreview = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
             }
 
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
+
             if (blobUrlRef.current) {
                 window.URL.revokeObjectURL(blobUrlRef.current);
             }
@@ -243,6 +276,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 textPreview,
             });
         } catch (err: unknown) {
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(err)) {
+                return;
+            }
             const msg =
                 (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
                     ?.error ||
@@ -253,7 +289,12 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             ctBytes?.fill(0);
             decryptedPlain?.fill(0);
             plainCopy?.fill(0);
-            setStage(null);
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
+            if (mountedRef.current) {
+                setStage(null);
+            }
         }
     };
 
@@ -269,22 +310,18 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         addToast(`Saved "${decrypted.filename}"`, 'success');
     };
 
-    const handleCloseAndWipe = () => {
-        setSecretKey('');
-        setLoadedFromFile(null);
-        if (blobUrlRef.current) {
-            window.URL.revokeObjectURL(blobUrlRef.current);
-            blobUrlRef.current = null;
-        }
-        setDecrypted(null);
-        onClose();
-    };
-
     const isWide = Boolean(decrypted && decrypted.previewKind !== 'binary');
 
     return (
-        <div className={styles.overlay} onClick={handleCloseAndWipe} role="presentation">
+        <div
+            className={styles.overlay}
+            onClick={() => {
+                if (stage === null) handleCloseAndWipe();
+            }}
+            role="presentation"
+        >
             <div
+                ref={modalRef}
                 className={`${styles.modal} ${isWide ? styles.modalWide : ''}`}
                 role="dialog"
                 aria-modal="true"
@@ -300,6 +337,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                         type="button"
                         className={styles.closeBtn}
                         onClick={handleCloseAndWipe}
+                        disabled={stage !== null}
                         aria-label="Close decryptor"
                     >
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

@@ -22,6 +22,8 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
 
         expect(shouldClearAuthOn401('/auth/login')).toBe(false);
         expect(shouldClearAuthOn401('/auth/login/2fa')).toBe(false);
+        expect(shouldClearAuthOn401('/auth/forward-login')).toBe(false);
+        expect(shouldClearAuthOn401('/api/auth/forward-login')).toBe(false);
         expect(shouldClearAuthOn401('/api/auth/login')).toBe(false);
         expect(shouldClearAuthOn401('/api/auth/login/2fa')).toBe(false);
         expect(shouldClearAuthOn401('/auth/passkeys/login/finish')).toBe(false);

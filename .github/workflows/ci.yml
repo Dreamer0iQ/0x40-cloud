@@ -47,6 +47,17 @@ jobs:
             sha256sum "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm >&2
             exit 1
           }
+          goroot="$(go env GOROOT)"
+          if [ -f "$goroot/lib/wasm/wasm_exec.js" ]; then
+            wasm_exec_src="$goroot/lib/wasm/wasm_exec.js"
+          else
+            wasm_exec_src="$goroot/misc/wasm/wasm_exec.js"
+          fi
+          cmp -s "$wasm_exec_src" ../frontend/vite-project/public/wasm_exec.js || {
+            echo "ERROR: committed frontend/vite-project/public/wasm_exec.js does not match go1.26.12 GOROOT copy!" >&2
+            sha256sum "$wasm_exec_src" ../frontend/vite-project/public/wasm_exec.js >&2
+            exit 1
+          }
 
       - name: Scan backend dependencies (govulncheck)
         working-directory: ./backend
@@ -110,11 +121,11 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/vite-project/package-lock.json
 
-      - name: Install, audit (prod), lint, test, typecheck & build
+      - name: Install, audit, lint, test, typecheck & build
         working-directory: ./frontend/vite-project
         run: |
           npm ci
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=moderate
           npx eslint . --max-warnings 0
           npm test
           npx tsc -b
@@ -139,6 +150,7 @@ jobs:
           bash -n install.sh
           sh -n backend/entrypoint.sh
           sh -n backend/entrypoint-aio.sh
+          shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.aio.yml config -q

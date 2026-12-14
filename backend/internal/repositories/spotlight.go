@@ -1,6 +1,7 @@
 package repositories
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"strings"
@@ -275,6 +276,14 @@ func parseSizeToken(lower string) (isMin bool, filter SizeFilter, ok bool) {
 		Bytes:     int64(scaled),
 		Exclusive: exclusive,
 	}, true
+}
+
+// ApplyToDBWithContext binds ctx to db (when non-nil) and appends SpotlightQuery WHERE conditions.
+func (q SpotlightQuery) ApplyToDBWithContext(ctx context.Context, db *gorm.DB) *gorm.DB {
+	if db != nil && ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	return q.ApplyToDB(db)
 }
 
 // ApplyToDB appends SpotlightQuery WHERE conditions onto db.

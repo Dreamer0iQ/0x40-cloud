@@ -64,27 +64,33 @@ export default function Breadcrumbs({ currentPath, basePath = '/dashboard', onFi
     };
 
     return (
-        <div className={styles.breadcrumbs}>
-            {pathParts.map((part, index) => (
-                <div
-                    key={part.path}
-                    className={styles.breadcrumbItem}
-                    onDragOver={handleDragOver} // Add drag over listener
-                    onDrop={(e) => handleDrop(e, part.path, part.name)} // Add drop listener
-                >
-                    <button
-                        className={`${styles.breadcrumbLink} ${index === pathParts.length - 1 ? styles.active : ''
-                            }`}
-                        onClick={() => handleNavigate(part.path)}
-                        disabled={index === pathParts.length - 1}
-                    >
-                        {part.name}
-                    </button>
-                    {index < pathParts.length - 1 && (
-                        <span className={styles.separator}>/</span>
-                    )}
-                </div>
-            ))}
-        </div>
+        <nav className={styles.breadcrumbs} aria-label="Breadcrumb">
+            <ol className={styles.breadcrumbList}>
+                {pathParts.map((part, index) => {
+                    const isLast = index === pathParts.length - 1;
+                    return (
+                        <li
+                            key={part.path}
+                            className={styles.breadcrumbItem}
+                            onDragOver={handleDragOver} // Add drag over listener
+                            onDrop={(e) => handleDrop(e, part.path, part.name)} // Add drop listener
+                        >
+                            <button
+                                type="button"
+                                className={`${styles.breadcrumbLink} ${isLast ? styles.active : ''}`}
+                                onClick={() => handleNavigate(part.path)}
+                                disabled={isLast}
+                                aria-current={isLast ? 'page' : undefined}
+                            >
+                                {part.name}
+                            </button>
+                            {!isLast && (
+                                <span className={styles.separator} aria-hidden="true">/</span>
+                            )}
+                        </li>
+                    );
+                })}
+            </ol>
+        </nav>
     );
 }

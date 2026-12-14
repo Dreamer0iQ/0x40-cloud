@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -54,10 +56,17 @@ func writeShareError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrShareLocked):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "locked": true})
 	case errors.Is(err, services.ErrSharePreviewDisabled),
-		errors.Is(err, services.ErrAccessDenied):
+		errors.Is(err, services.ErrAccessDenied),
+		errors.Is(err, crypto.ErrE2EEFile):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrShareInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrShareTooManyAttempts):
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+	case errors.Is(err, context.DeadlineExceeded):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
+	case errors.Is(err, context.Canceled):
+		c.JSON(http.StatusRequestTimeout, gin.H{"error": "request canceled"})
 	case errors.Is(err, services.ErrFileTooLarge),
 		errors.Is(err, services.ErrQuotaExceeded):
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
@@ -315,7 +324,7 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.VerifySharePassword(token, req.Password); err != nil {
+	if err := h.service.VerifySharePasswordContext(c.Request.Context(), token, req.Password); err != nil {
 		writeShareError(c, err)
 		return
 	}
@@ -338,7 +347,7 @@ func (h *ShareHandler) UnlockShare(c *gin.Context) {
 
 // PreviewSharedFile streams an inline preview (with HTTP Range 206 support) for a shared file,
 // a Zero-Knowledge ciphertext blob, or a specific ?file_id= inside a shared folder, enforcing
-// password unlock and allow_preview.
+// password unlock, allow_preview, and storage preflight BEFORE writing 200/206 headers (P0-2).
 func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -365,6 +374,14 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		return
 	}
 
+	// P0-2: Preflight storage/stream BEFORE committing 200/206 response headers.
+	prepared, err := h.service.PreparePublicShareStream(c.Request.Context(), target, byteRange)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+	defer prepared.Close()
+
 	if target.IsZK {
 		c.Header("Content-Type", "application/octet-stream")
 		c.Header("X-0x40-ZK", "1")
@@ -379,7 +396,7 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		}
 		c.Header("Content-Type", mimeType)
 		c.Header("Content-Disposition", utils.FormatContentDisposition(true, target.File.OriginalName))
-		if target.File.IsCompressed {
+		if target.File.IsCompressed || prepared.IsCompressed() {
 			// SEC-63: Do not advertise byte-range support on compressed streams.
 			c.Header("Accept-Ranges", "none")
 		} else {
@@ -391,7 +408,7 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		}
 	}
 
-	if hasRange && byteRange != nil {
+	if hasRange && byteRange != nil && prepared.IsRange() {
 		contentLen := byteRange.End - byteRange.Start + 1
 		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
 		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
@@ -401,14 +418,15 @@ func (h *ShareHandler) PreviewSharedFile(c *gin.Context) {
 		c.Status(http.StatusOK)
 	}
 
-	if err := h.service.StreamTarget(c.Request.Context(), target, byteRange, c.Writer); err != nil {
+	if err := prepared.StreamTo(c.Writer); err != nil {
 		log.Printf("Warning: preview shared file %s failed: %v", token, err)
 	}
 }
 
-// DownloadSharedFile atomically increments the share download counter and streams either
+// DownloadSharedFile preflights storage FIRST, then atomically increments the share download
+// counter (and arms burn-after-read cleanup ONLY after preflight succeeds), and streams either
 // a single file (with HTTP Range support), a raw Zero-Knowledge ciphertext blob, a specific
-// ?file_id= inside a shared folder, or the entire shared folder recursively as a ZIP archive.
+// ?file_id= inside a shared folder, or the entire shared folder recursively as a ZIP archive (P0-2).
 func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	token := c.Param("token")
 	fileID, ok := parseOptionalFileIDQuery(c)
@@ -443,7 +461,17 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
-	// Atomically enforce limit & expiration BEFORE sending headers/bytes.
+	// P0-2: Preflight storage/stream BEFORE ConsumeDownloadSlot, BEFORE BurnIfRequired,
+	// and BEFORE writing HTTP 200/206 headers so transient S3 errors or missing blobs
+	// return clean 404/500 JSON and NEVER destroy a burn-after-read share or its ZK blob.
+	prepared, err := h.service.PreparePublicShareStream(c.Request.Context(), target, byteRange)
+	if err != nil {
+		writeShareError(c, err)
+		return
+	}
+	defer prepared.Close()
+
+	// Atomically enforce limit & expiration ONLY after stream preflight succeeded.
 	if err := h.service.ConsumeDownloadSlot(token); err != nil {
 		writeShareError(c, err)
 		return
@@ -480,7 +508,7 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Status(http.StatusOK)
 
-		if err := h.service.StreamTarget(c.Request.Context(), target, nil, c.Writer); err != nil {
+		if err := prepared.StreamTo(c.Writer); err != nil {
 			log.Printf("Warning: download shared folder zip %s failed: %v", token, err)
 		}
 		return
@@ -503,14 +531,14 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
-	if (target.Share != nil && target.Share.BurnAfterRead) || (!target.IsZK && target.File != nil && target.File.IsCompressed) {
+	if (target.Share != nil && target.Share.BurnAfterRead) || (!target.IsZK && target.File != nil && (target.File.IsCompressed || prepared.IsCompressed())) {
 		c.Header("Accept-Ranges", "none")
 	} else {
 		c.Header("Accept-Ranges", "bytes")
 	}
 	c.Header("X-Content-Type-Options", "nosniff")
 
-	if hasRange && byteRange != nil {
+	if hasRange && byteRange != nil && prepared.IsRange() {
 		contentLen := byteRange.End - byteRange.Start + 1
 		c.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
 		c.Header("Content-Length", strconv.FormatInt(contentLen, 10))
@@ -520,7 +548,7 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		c.Status(http.StatusOK)
 	}
 
-	if err := h.service.StreamTarget(c.Request.Context(), target, byteRange, c.Writer); err != nil {
+	if err := prepared.StreamTo(c.Writer); err != nil {
 		log.Printf("Warning: download shared file %s failed: %v", token, err)
 	}
 }

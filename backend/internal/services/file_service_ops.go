@@ -23,12 +23,17 @@ const MaxTextEditSize int64 = 10 * 1024 * 1024
 // FindDuplicates returns groups of non-deleted, non-folder files owned by userID
 // that share an identical non-empty SHA-256 digest (COUNT(*) > 1).
 func (s *FileService) FindDuplicates(userID uint) (*models.DuplicatesResponse, error) {
-	files, err := s.fileRepo.FindDuplicateFiles(userID)
+	return s.FindDuplicatesContext(context.Background(), userID)
+}
+
+// FindDuplicatesContext is the context-aware counterpart of FindDuplicates.
+func (s *FileService) FindDuplicatesContext(ctx context.Context, userID uint) (*models.DuplicatesResponse, error) {
+	files, err := s.repoFor(ctx).FindDuplicateFiles(userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find duplicate files: %w", err)
 	}
 
-	files, err = s.EnrichFilesWithStarred(files, userID)
+	files, err = s.EnrichFilesWithStarredContext(ctx, files, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +109,11 @@ func (s *FileService) UpdateTextContent(
 	if newSize > MaxTextEditSize {
 		return nil, fmt.Errorf("%w: text content exceeds %d bytes limit", ErrFileTooLarge, MaxTextEditSize)
 	}
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && newSize > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
 
-	existing, err := s.GetFile(fileID, userID)
+	existing, err := s.GetFileContext(ctx, fileID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -122,10 +130,10 @@ func (s *FileService) UpdateTextContent(
 
 	var reclaimedBytes int64
 	if !useVersioning {
-		reclaimedBytes = existing.Size
+		reclaimedBytes = billedFileSize(*existing)
 	}
 
-	releaseQuota, err := s.reserveUserQuota(userID, newSize, reclaimedBytes)
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, estimatedBilledEncryptedSize(newSize), reclaimedBytes, false)
 	if err != nil {
 		return nil, err
 	}
@@ -170,6 +178,7 @@ func (s *FileService) UpdateTextContent(
 		return nil, fmt.Errorf("failed to encrypt updated file content: %w", encRes.err)
 	}
 
+	repo := s.repoFor(ctx)
 	var updated *models.File
 	if useVersioning {
 		updated, err = s.applyVersionedOverwrite(
@@ -192,7 +201,7 @@ func (s *FileService) UpdateTextContent(
 	} else {
 		// Serialize non-versioned in-place updates with DeleteFilePermanently and concurrent edits (SEC-16).
 		unlock := s.lockFileVersion(fileID)
-		current, lookupErr := s.GetFile(fileID, userID)
+		current, lookupErr := s.GetFileContext(ctx, fileID, userID)
 		if lookupErr != nil {
 			unlock()
 			s.headerCache.Delete(newObjectKey)
@@ -209,7 +218,7 @@ func (s *FileService) UpdateTextContent(
 		// Identical content: discard duplicate blob and update timestamp.
 		if current.SHA256 == encRes.sha256 && current.Size == newSize {
 			current.UpdatedAt = time.Now().UTC()
-			if err := s.fileRepo.Update(current); err != nil {
+			if err := repo.Update(current); err != nil {
 				unlock()
 				s.headerCache.Delete(newObjectKey)
 				_ = s.storageBackend.Delete(context.Background(), newObjectKey)
@@ -235,7 +244,7 @@ func (s *FileService) UpdateTextContent(
 			current.ThumbnailKey = ""
 			current.UpdatedAt = time.Now().UTC()
 
-			if err := s.fileRepo.Update(current); err != nil {
+			if err := repo.Update(current); err != nil {
 				*current = prev
 				unlock()
 				s.headerCache.Delete(newObjectKey)
@@ -253,7 +262,7 @@ func (s *FileService) UpdateTextContent(
 		}
 	}
 
-	if enriched, enrichErr := s.EnrichFilesWithStarred([]models.File{*updated}, userID); enrichErr == nil && len(enriched) == 1 {
+	if enriched, enrichErr := s.EnrichFilesWithStarredContext(ctx, []models.File{*updated}, userID); enrichErr == nil && len(enriched) == 1 {
 		*updated = enriched[0]
 	}
 	return updated, nil
@@ -334,7 +343,8 @@ func (s *FileService) CopyFiles(
 	}
 	targetDir := normalizeDirPath(cleanTarget)
 
-	sources, err := s.fileRepo.FindByIDs(uniqueIDs, userID)
+	repo := s.repoFor(ctx)
+	sources, err := repo.FindByIDs(uniqueIDs, userID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch files to copy: %w", err)
 	}
@@ -354,7 +364,7 @@ func (s *FileService) CopyFiles(
 		}
 	}
 
-	existingTargetEntries, err := s.fileRepo.FindByUserIDAndPath(userID, targetDir)
+	existingTargetEntries, err := repo.FindByUserIDAndPath(userID, targetDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to inspect target folder %q: %w", targetDir, err)
 	}
@@ -386,7 +396,7 @@ func (s *FileService) CopyFiles(
 				name:      dstFolderName,
 			})
 
-			descendants, descErr := s.fileRepo.FindAllRecursively(userID, srcPrefix)
+			descendants, descErr := repo.FindAllRecursively(userID, srcPrefix)
 			if descErr != nil {
 				return nil, fmt.Errorf("failed to list contents of folder %q: %w", src.OriginalName, descErr)
 			}
@@ -406,7 +416,7 @@ func (s *FileService) CopyFiles(
 				if maxUpload > 0 && child.Size > maxUpload {
 					return nil, fmt.Errorf("%w: file %q exceeds maximum upload size", ErrFileTooLarge, child.OriginalName)
 				}
-				totalBytes += child.Size
+				totalBytes += estimatedBilledEncryptedSize(child.Size)
 				filePlans = append(filePlans, copyFilePlan{
 					src:       child,
 					targetDir: dstChildDir,
@@ -426,7 +436,7 @@ func (s *FileService) CopyFiles(
 			return nil, fmt.Errorf("%w: file %q exceeds maximum upload size", ErrFileTooLarge, src.OriginalName)
 		}
 		dstName := resolveCollisionSafeName(src.OriginalName, usedTargetNames)
-		totalBytes += src.Size
+		totalBytes += estimatedBilledEncryptedSize(src.Size)
 		filePlans = append(filePlans, copyFilePlan{
 			src:       src,
 			targetDir: targetDir,

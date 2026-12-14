@@ -271,9 +271,52 @@
     width: 100%;
 }
 
-.pdfPreview {
+.pdfWrap {
     width: 82vw;
-    height: 80vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-primary);
+
+    &.inlineDoc {
+        width: 100% !important;
+        height: auto !important;
+    }
+}
+
+.pdfFallbackBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 14px;
+    background: var(--bg-secondary);
+    border-bottom: 1px solid var(--border-primary);
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+}
+
+.pdfDownloadBtn {
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    border: 1px solid var(--border-secondary);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+
+    &:hover {
+        background: var(--bg-hover);
+        border-color: var(--border-hover);
+    }
+}
+
+.pdfPreview {
+    width: 100%;
+    height: 76vh;
     border: none;
     background: var(--bg-primary);
 }

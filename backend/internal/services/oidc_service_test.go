@@ -87,12 +87,10 @@ func (m *memOIDCUserStore) FindByUsername(username string) (*models.User, error)
 	return nil, nil
 }
 
-func (m *memOIDCUserStore) CreateWithFirstAdminRole(user *models.User) error {
+func (m *memOIDCUserStore) Create(user *models.User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.users) == 0 {
-		user.Role = models.RoleAdmin
-	} else {
+	if user.Role == "" {
 		user.Role = models.RoleUser
 	}
 	user.ID = m.nextID
@@ -363,7 +361,7 @@ func TestOIDCFullPKCEAndJWKSFlow(t *testing.T) {
 		t.Fatalf("expected ForwardAuth disabled when unconfigured")
 	}
 
-	// 1. First OIDC user auto-provisions as RoleAdmin (RS256 + PKCE S256).
+	// 1. First OIDC user auto-provisions as RoleUser only (RS256 + PKCE S256; P1-6 no implicit admin).
 	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
 	if err != nil {
 		t.Fatalf("BeginOIDCLogin: %v", err)
@@ -376,10 +374,10 @@ func TestOIDCFullPKCEAndJWKSFlow(t *testing.T) {
 	idp.issueCodeFromAuthURL(t, authURL, "code-admin-1", "sub-alice-001", "alice@example.com", true, "alice")
 	authResp, token, err := svc.CompleteOIDCCallback(ctx, state, "code-admin-1", "Mozilla/5.0", "10.0.0.10")
 	if err != nil {
-		t.Fatalf("CompleteOIDCCallback(admin): %v", err)
+		t.Fatalf("CompleteOIDCCallback(first user): %v", err)
 	}
-	if authResp.User.Role != models.RoleAdmin || authResp.User.Email != "alice@example.com" || token == "" {
-		t.Fatalf("expected first OIDC user to become admin, got %+v", authResp.User)
+	if authResp.User.Role != models.RoleUser || authResp.User.Email != "alice@example.com" || token == "" {
+		t.Fatalf("expected first OIDC user to have RoleUser (never implicit admin), got %+v", authResp.User)
 	}
 	if !audit.hasAction("auth.oidc.login") {
 		t.Fatalf("expected auth.oidc.login audit event")
@@ -435,7 +433,8 @@ func TestOIDCVerifiedEmailLinkingAndSecurityRejections(t *testing.T) {
 	userStore := newMemOIDCUserStore(existingLocal)
 	issuer := &mockSessionIssuer{}
 
-	svc := NewOIDCService(
+	// Default AutoLinkByEmail=false MUST refuse to auto-link existing local accounts even with verified email (P1-5).
+	defaultSvc := NewOIDCService(
 		userStore,
 		issuer,
 		nil,
@@ -450,8 +449,37 @@ func TestOIDCVerifiedEmailLinkingAndSecurityRejections(t *testing.T) {
 		ForwardAuthConfig{},
 	)
 
-	// Unverified email must NOT link to existing local account (prevents account takeover).
-	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	authURL, state, err := defaultSvc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(default auto-link false): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-default-blocked", "sub-carol", "carol@example.com", true, "carol")
+	if _, _, err := defaultSvc.CompleteOIDCCallback(ctx, state, "code-default-blocked", "UA", "1.2.3.4"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict when AutoLinkByEmail is default false, got %v", err)
+	}
+	if reloaded, _ := userStore.FindByEmail("carol@example.com"); reloaded.OIDCSubject != "" {
+		t.Fatalf("local user must remain unlinked when AutoLinkByEmail=false, got sub=%q", reloaded.OIDCSubject)
+	}
+
+	// Explicit opt-in AutoLinkByEmail=true allows verified-email linking of eligible regular accounts.
+	svc := NewOIDCService(
+		userStore,
+		issuer,
+		nil,
+		"test-jwt-secret",
+		OIDCConfig{
+			IssuerURL:       idp.server.URL,
+			ClientID:        "client-123",
+			RedirectURL:     "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister:    false,
+			AutoLinkByEmail: true,
+			HTTPClient:      idp.server.Client(),
+		},
+		ForwardAuthConfig{},
+	)
+
+	// Unverified email must NOT link to existing local account even with AutoLinkByEmail=true.
+	authURL, state, err = svc.BeginOIDCLogin(ctx, "")
 	if err != nil {
 		t.Fatalf("BeginOIDCLogin: %v", err)
 	}
@@ -460,7 +488,7 @@ func TestOIDCVerifiedEmailLinkingAndSecurityRejections(t *testing.T) {
 		t.Fatalf("expected unverified email to NOT link local account (ErrOIDCRegistrationDisabled), got %v", err)
 	}
 
-	// Verified email links cleanly to existing local user.
+	// Verified email links cleanly to existing local user when AutoLinkByEmail=true.
 	authURL, state, err = svc.BeginOIDCLogin(ctx, "")
 	if err != nil {
 		t.Fatalf("BeginOIDCLogin: %v", err)
@@ -574,7 +602,7 @@ func TestForwardAuthTrustedAndUntrustedIPRejection(t *testing.T) {
 		t.Fatalf("expected auth.forward_auth.rejected audit event")
 	}
 
-	// Trusted proxy peer IP succeeds and auto-provisions first user as RoleAdmin.
+	// Trusted proxy peer IP succeeds and auto-provisions first user as RoleUser only (P1-6).
 	goodHeaders := http.Header{}
 	goodHeaders.Set("Remote-User", "jdoe")
 	goodHeaders.Set("Remote-Email", "jdoe@corp.local")
@@ -582,8 +610,8 @@ func TestForwardAuthTrustedAndUntrustedIPRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoginWithForwardAuth(trusted): %v", err)
 	}
-	if resp.User.Username != "jdoe" || resp.User.Email != "jdoe@corp.local" || resp.User.Role != models.RoleAdmin || tok == "" {
-		t.Fatalf("unexpected ForwardAuth user: %+v tok=%q", resp.User, tok)
+	if resp.User.Username != "jdoe" || resp.User.Email != "jdoe@corp.local" || resp.User.Role != models.RoleUser || tok == "" {
+		t.Fatalf("unexpected ForwardAuth user (must be RoleUser, never implicit admin): %+v tok=%q", resp.User, tok)
 	}
 	if !audit.hasAction("auth.forward_auth.login") {
 		t.Fatalf("expected auth.forward_auth.login audit event")
@@ -615,7 +643,8 @@ func TestForwardAuthTrustedAndUntrustedIPRejection(t *testing.T) {
 func TestOIDCSecurityHardening(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. OIDC must NEVER auto-link by email to a local account that has 2FA (TOTP) enabled.
+	// 1. OIDC must NEVER auto-link by email to a local account that has 2FA (TOTP) enabled,
+	// even when AutoLinkByEmail is explicitly enabled.
 	idp := newMockOIDCProvider(t)
 
 	userStore := newMemOIDCUserStore(&models.User{
@@ -633,13 +662,14 @@ func TestOIDCSecurityHardening(t *testing.T) {
 		nil,
 		"oidc-hardening-test-secret",
 		OIDCConfig{
-			DisplayName:  "MockIdP",
-			IssuerURL:    idp.server.URL,
-			ClientID:     "client-123",
-			ClientSecret: "secret-456",
-			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
-			AutoRegister: true,
-			HTTPClient:   idp.server.Client(),
+			DisplayName:     "MockIdP",
+			IssuerURL:       idp.server.URL,
+			ClientID:        "client-123",
+			ClientSecret:    "secret-456",
+			RedirectURL:     "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister:    true,
+			AutoLinkByEmail: true,
+			HTTPClient:      idp.server.Client(),
 		},
 		ForwardAuthConfig{},
 	)
@@ -797,12 +827,13 @@ func TestOIDC_SQLiteMigrationAndSec06Sec33Sec61Hardening(t *testing.T) {
 		nil,
 		"super-secret-oidc-jwt-key-for-hkdf-test",
 		OIDCConfig{
-			DisplayName:  "SQLiteIdP",
-			IssuerURL:    idp.server.URL,
-			ClientID:     "client-sqlite",
-			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
-			AutoRegister: false,
-			HTTPClient:   idp.server.Client(),
+			DisplayName:     "SQLiteIdP",
+			IssuerURL:       idp.server.URL,
+			ClientID:        "client-sqlite",
+			RedirectURL:     "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister:    false,
+			AutoLinkByEmail: true,
+			HTTPClient:      idp.server.Client(),
 		},
 		ForwardAuthConfig{},
 	)
@@ -874,3 +905,119 @@ func TestOIDC_SQLiteMigrationAndSec06Sec33Sec61Hardening(t *testing.T) {
 		t.Fatalf("expected ErrOIDCIdentityConflict for email-header fallback with mismatched username, got %v", err)
 	}
 }
+
+func TestOIDCEndpointSchemeAndSSRFGuards(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct validateOIDCEndpointURL policy checks.
+	disallowed := []string{
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"file:///etc/passwd",
+		"http://idp.example.com/auth",
+		"http://10.0.0.5:9000/auth",
+		"https://169.254.169.254/latest/meta-data",
+		"https://169.254.170.2/v2/credentials",
+		"https://[fd00:ec2::254]/latest/meta-data",
+		"https://100.100.100.200/latest/meta-data",
+		"https://metadata.google.internal/computeMetadata/v1",
+		"https://user:pass@idp.example.com/auth",
+	}
+	for _, raw := range disallowed {
+		if _, err := validateOIDCEndpointURL(raw, false); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+			t.Fatalf("expected ErrOIDCInvalidEndpoint for %q, got %v", raw, err)
+		}
+	}
+
+	// Allowed URLs: HTTPS public/RFC1918 LAN/Docker IdPs and HTTP loopback.
+	allowed := []string{
+		"https://auth.example.com/application/o/cloud/",
+		"https://10.0.0.5:9443/realms/main",
+		"https://172.18.0.10:8443/oidc",
+		"https://192.168.1.50/oidc",
+		"http://127.0.0.1:8080/oidc",
+		"http://localhost:9000/oidc",
+		"http://[::1]:8080/oidc",
+	}
+	for _, raw := range allowed {
+		if _, err := validateOIDCEndpointURL(raw, false); err != nil {
+			t.Fatalf("expected %q to be allowed, got %v", raw, err)
+		}
+	}
+
+	// Dev mode opt-in allows HTTP LAN IdPs while STILL blocking javascript: and cloud metadata!
+	if _, err := validateOIDCEndpointURL("http://10.0.0.5:9000/oidc", true); err != nil {
+		t.Fatalf("expected dev-mode AllowInsecureHTTP to permit HTTP LAN IdP, got %v", err)
+	}
+	if _, err := validateOIDCEndpointURL("http://169.254.169.254/latest/meta-data", true); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+		t.Fatalf("expected cloud metadata to remain blocked even with AllowInsecureHTTP=true, got %v", err)
+	}
+	if _, err := validateOIDCEndpointURL("javascript:alert(1)", true); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+		t.Fatalf("expected javascript: to remain blocked even with AllowInsecureHTTP=true, got %v", err)
+	}
+
+	// 2. Malicious discovery document returning javascript: authorization_endpoint MUST be rejected.
+	var badDiscSrv *httptest.Server
+	badDiscSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 badDiscSrv.URL,
+			"authorization_endpoint": "javascript:alert(document.domain)",
+			"token_endpoint":         badDiscSrv.URL + "/token",
+			"jwks_uri":               badDiscSrv.URL + "/jwks",
+		})
+	}))
+	defer badDiscSrv.Close()
+
+	badSvc := NewOIDCService(newMemOIDCUserStore(), &mockSessionIssuer{}, nil, "secret", OIDCConfig{
+		IssuerURL:  badDiscSrv.URL,
+		ClientID:   "cid",
+		HTTPClient: badDiscSrv.Client(),
+	}, ForwardAuthConfig{})
+	if _, _, err := badSvc.BeginOIDCLogin(ctx, "https://cloud.example.com/cb"); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+		t.Fatalf("expected ErrOIDCInvalidEndpoint for javascript: authorization_endpoint, got %v", err)
+	}
+
+	// 3. HTTP redirects from discovery endpoint MUST NOT be followed (CheckRedirect -> ErrUseLastResponse).
+	redirectedTargetHit := false
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectedTargetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/.well-known/openid-configuration", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	redirSvc := NewOIDCService(newMemOIDCUserStore(), &mockSessionIssuer{}, nil, "secret", OIDCConfig{
+		IssuerURL:  redirectSrv.URL,
+		ClientID:   "cid",
+		HTTPClient: redirectSrv.Client(),
+	}, ForwardAuthConfig{})
+	if _, _, err := redirSvc.BeginOIDCLogin(ctx, "https://cloud.example.com/cb"); err == nil {
+		t.Fatalf("expected discovery HTTP 302 redirect to fail")
+	}
+	if redirectedTargetHit {
+		t.Fatalf("OIDC HTTP client followed redirect to target server!")
+	}
+
+	// 4. Hardened HTTP client DialContext MUST refuse cloud metadata IP directly before any connection.
+	hardened := hardenOIDCHTTPClient(nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if _, err := hardened.Do(req); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+		t.Fatalf("expected hardened DialContext to reject 169.254.169.254 with ErrOIDCInvalidEndpoint, got %v", err)
+	}
+
+	// 5. Empty jwtSecret MUST generate distinct ephemeral 32-byte keys (never deterministic zero key).
+	ephemeralA := NewOIDCService(newMemOIDCUserStore(), &mockSessionIssuer{}, nil, "", OIDCConfig{}, ForwardAuthConfig{})
+	ephemeralB := NewOIDCService(newMemOIDCUserStore(), &mockSessionIssuer{}, nil, "", OIDCConfig{}, ForwardAuthConfig{})
+	if len(ephemeralA.stateHMACKey) != 32 || len(ephemeralB.stateHMACKey) != 32 {
+		t.Fatalf("expected 32-byte ephemeral stateHMACKey")
+	}
+	if ephemeralA.SignStateCookie("same-state") == ephemeralB.SignStateCookie("same-state") {
+		t.Fatalf("empty jwtSecret produced deterministic identical OIDC state HMAC across instances")
+	}
+}
+

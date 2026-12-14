@@ -74,9 +74,18 @@ func (m *memAuthUserStore) FindByID(id uint) (*models.User, error) {
 	return &cp, nil
 }
 
-func (m *memAuthUserStore) CreateWithFirstAdminRole(user *models.User) error {
+func (m *memAuthUserStore) Create(user *models.User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if user.ID == 0 {
+		var maxID uint
+		for id := range m.users {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		user.ID = maxID + 1
+	}
 	cp := *user
 	m.users[cp.ID] = &cp
 	return nil
@@ -791,3 +800,175 @@ func TestAuthService_Sec26OversizedPasswordSec30AtomicBackupCASAndSec66Defaults(
 		t.Fatalf("localAttempts exceeded configured bound 32: got %d", gotLen)
 	}
 }
+
+type mockTokenRevoker struct {
+	mu      sync.Mutex
+	revoked []uint
+}
+
+func (m *mockTokenRevoker) RevokeAllForUser(userID uint) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.revoked = append(m.revoked, userID)
+	return nil
+}
+
+func (m *mockTokenRevoker) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.revoked)
+}
+
+func TestAuthRegister_NoFirstAdminElevationAndUniformConflict(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:auth_reg_p16?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "test-jwt-secret-register-p16",
+			Expiration: "24h",
+		},
+		Auth: config.AuthConfig{
+			DisableRegistration: false,
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x61),
+		},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+
+	// P1-6: First registrant on an empty database MUST receive RoleUser (never RoleAdmin).
+	resp, err := authSvc.Register(ctx, &models.RegisterRequest{
+		Username: "firstuser",
+		Email:    "first@example.com",
+		Password: "StrongPassword!2026",
+	}, "TestUA", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Register(first): %v", err)
+	}
+	if resp.User.Role != models.RoleUser {
+		t.Fatalf("expected first registrant to have RoleUser (never implicit RoleAdmin), got %q", resp.User.Role)
+	}
+
+	// Duplicate email and duplicate username MUST return the exact same ErrAccountAlreadyExists error.
+	_, errDupEmail := authSvc.Register(ctx, &models.RegisterRequest{
+		Username: "differentuser",
+		Email:    "FIRST@example.com",
+		Password: "StrongPassword!2026",
+	}, "TestUA", "127.0.0.1")
+	if !errors.Is(errDupEmail, ErrAccountAlreadyExists) {
+		t.Fatalf("expected ErrAccountAlreadyExists on duplicate email, got %v", errDupEmail)
+	}
+
+	_, errDupUser := authSvc.Register(ctx, &models.RegisterRequest{
+		Username: "firstuser",
+		Email:    "other@example.com",
+		Password: "StrongPassword!2026",
+	}, "TestUA", "127.0.0.1")
+	if !errors.Is(errDupUser, ErrAccountAlreadyExists) {
+		t.Fatalf("expected ErrAccountAlreadyExists on duplicate username, got %v", errDupUser)
+	}
+	if errDupEmail.Error() != errDupUser.Error() {
+		t.Fatalf("duplicate email and username errors must be indistinguishable: %q vs %q", errDupEmail.Error(), errDupUser.Error())
+	}
+}
+
+func TestAuthChangePasswordWithOptions_PATRevocationAndOptionalTOTP(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:auth_changepw_opts?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "test-jwt-secret-changepw-opts",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x62),
+		},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+	revoker := &mockTokenRevoker{}
+	authSvc.SetAPITokenRevoker(revoker)
+
+	pwHash, err := appcrypto.HashPassword("InitialPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "pwuser",
+		Email:    "pwuser@example.com",
+		Password: pwHash,
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("userRepo.Create: %v", err)
+	}
+
+	// Enable 2FA so we can test both omitted TOTP (Settings.tsx compatibility) and provided TOTP.
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	validCode, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	if _, err := authSvc.VerifyAndEnable2FA(user.ID, validCode); err != nil {
+		t.Fatalf("VerifyAndEnable2FA: %v", err)
+	}
+
+	_, tok1, err := authSvc.IssueSessionForUser(user, "S1", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(1): %v", err)
+	}
+	c1, _ := authSvc.ValidateSessionToken(ctx, tok1)
+
+	// 1. Default ChangePassword (no totp_code, default revoke_other_sessions=true) succeeds and revokes PATs.
+	if err := authSvc.ChangePassword(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "InitialPass!2026",
+		NewPassword:     "SecondPass!2026",
+	}); err != nil {
+		t.Fatalf("ChangePassword(default): %v", err)
+	}
+	if revoker.count() != 1 {
+		t.Fatalf("expected 1 PAT revocation call by default, got %d", revoker.count())
+	}
+
+	// 2. Providing an invalid TOTP code when 2FA is enabled MUST be rejected.
+	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "SecondPass!2026",
+		NewPassword:     "ThirdPass!2026",
+	}, ChangePasswordOptions{TOTPCode: "000000"}); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("expected ErrInvalid2FACode for wrong optional TOTP code, got %v", err)
+	}
+
+	// 3. Explicit RevokeAPITokens=false skips PAT revocation even when revoke_other_sessions=true.
+	keepPATs := false
+	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "SecondPass!2026",
+		NewPassword:     "ThirdPass!2026",
+	}, ChangePasswordOptions{RevokeAPITokens: &keepPATs}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions(keepPATs=false): %v", err)
+	}
+	if revoker.count() != 1 {
+		t.Fatalf("expected PAT revocation count to stay 1 when revoke_api_tokens=false, got %d", revoker.count())
+	}
+}
+

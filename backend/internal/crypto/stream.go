@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -46,6 +47,57 @@ const (
 
 // zstdDecompressFloor is a package variable so unit tests can exercise the bomb cap quickly.
 var zstdDecompressFloor int64 = 128 << 20 // 128 MiB minimum allowance
+
+var (
+	plainChunkPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, DefaultChunkSize)
+			return &b
+		},
+	}
+	cipherChunkPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, DefaultChunkSize+GCMTagSize)
+			return &b
+		},
+	}
+)
+
+func getPlainChunkBuf(size int) ([]byte, *[]byte) {
+	if size == DefaultChunkSize {
+		bp := plainChunkPool.Get().(*[]byte)
+		return (*bp)[:size], bp
+	}
+	return make([]byte, size), nil
+}
+
+func putPlainChunkBuf(buf []byte, bp *[]byte) {
+	clear(buf)
+	if bp != nil {
+		b := (*bp)[:cap(*bp)]
+		clear(b)
+		*bp = b[:DefaultChunkSize]
+		plainChunkPool.Put(bp)
+	}
+}
+
+func getCipherChunkBuf(size int) ([]byte, *[]byte) {
+	if size == DefaultChunkSize+GCMTagSize {
+		bp := cipherChunkPool.Get().(*[]byte)
+		return (*bp)[:size], bp
+	}
+	return make([]byte, size), nil
+}
+
+func putCipherChunkBuf(buf []byte, bp *[]byte) {
+	clear(buf)
+	if bp != nil {
+		b := (*bp)[:cap(*bp)]
+		clear(b)
+		*bp = b[:DefaultChunkSize+GCMTagSize]
+		cipherChunkPool.Put(bp)
+	}
+}
 
 var (
 	streamMagic = [8]byte{'0', 'X', '4', '0', 'V', '2', 0x00, 0x00}
@@ -317,8 +369,11 @@ func encryptStreamInternal(wrapKey []byte, kekID uint32, flags uint16, extHeader
 		return 0, "", err
 	}
 
-	plainBuf := make([]byte, DefaultChunkSize)
-	cipherBuf := make([]byte, 0, DefaultChunkSize+GCMTagSize)
+	plainBuf, plainBP := getPlainChunkBuf(DefaultChunkSize)
+	defer putPlainChunkBuf(plainBuf, plainBP)
+	cipherBacking, cipherBP := getCipherChunkBuf(DefaultChunkSize + GCMTagSize)
+	defer putCipherChunkBuf(cipherBacking, cipherBP)
+	cipherBuf := cipherBacking[:0]
 
 	remaining := plaintextSize
 	var chunkIndex uint64
@@ -854,8 +909,11 @@ func decryptChunksRaw(h *StreamHeader, dek []byte, objectKey string, src io.Read
 	}
 
 	cs := uint64(h.ChunkSize)
-	cipherBuf := make([]byte, int(h.ChunkSize)+GCMTagSize)
-	plainBuf := make([]byte, 0, int(h.ChunkSize))
+	cipherBuf, cipherBP := getCipherChunkBuf(int(h.ChunkSize) + GCMTagSize)
+	defer putCipherChunkBuf(cipherBuf, cipherBP)
+	plainBacking, plainBP := getPlainChunkBuf(int(h.ChunkSize))
+	defer putPlainChunkBuf(plainBacking, plainBP)
+	plainBuf := plainBacking[:0]
 
 	remaining := h.PlaintextSize
 	var chunkIndex uint64
@@ -975,8 +1033,11 @@ func DecryptChunkRange(h *StreamHeader, dek []byte, objectKey string, startChunk
 		return err
 	}
 
-	cipherBuf := make([]byte, int(h.ChunkSize)+GCMTagSize)
-	plainBuf := make([]byte, 0, int(h.ChunkSize))
+	cipherBuf, cipherBP := getCipherChunkBuf(int(h.ChunkSize) + GCMTagSize)
+	defer putCipherChunkBuf(cipherBuf, cipherBP)
+	plainBacking, plainBP := getPlainChunkBuf(int(h.ChunkSize))
+	defer putPlainChunkBuf(plainBacking, plainBP)
+	plainBuf := plainBacking[:0]
 	remainingToWrite := plainLen
 
 	for chunkIdx := startChunk; chunkIdx <= endChunk; chunkIdx++ {

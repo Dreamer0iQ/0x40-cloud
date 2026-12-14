@@ -15,6 +15,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 func TestAuthHandler_LogoutIgnoresCookieOnPATHeader(t *testing.T) {
@@ -272,3 +273,128 @@ type staticHandlerNotifyProvider struct {
 func (p *staticHandlerNotifyProvider) GetNotificationConfig() services.NotificationConfig {
 	return p.cfg
 }
+
+func TestHandlers_V270SecurityHardening(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := newTestSQLiteDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
+	dropRepo := repositories.NewDropBoxRepository(db)
+
+	masterKey := bytes.Repeat([]byte{0x44}, 32)
+	cfg := &config.Config{
+		Server:  config.ServerConfig{CookieSecure: "false"},
+		JWT:     config.JWTConfig{Secret: "v270-handler-hardening-secret-key-32-chars!!", Expiration: "24h"},
+		Auth:    config.AuthConfig{DisableRegistration: false},
+		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey},
+	}
+
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := services.NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+	authSvc.SetAPITokenRevoker(tokenRepo)
+	authHandler := NewAuthHandler(authSvc)
+
+	dropSvc := services.NewDropBoxService(dropRepo, nil, nil, cfg.JWT.Secret)
+	dropHandler := NewDropBoxHandler(dropSvc, "false")
+
+	r := gin.New()
+	r.POST("/api/auth/register", authHandler.Register)
+	r.PUT("/api/auth/password", func(c *gin.Context) {
+		c.Set("user_id", uint(1))
+		authHandler.ChangePassword(c)
+	})
+	r.POST("/api/public/drop/:token/unlock", dropHandler.UnlockDropBox)
+
+	// 1. Register on empty DB provisions RoleUser (never implicit RoleAdmin).
+	reg1 := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewBufferString(`{"username":"alice","email":"alice@example.com","password":"StrongPassword!2026","confirm_password":"StrongPassword!2026"}`))
+	reg1.Header.Set("Content-Type", "application/json")
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, reg1)
+	if w1.Code != http.StatusCreated {
+		t.Fatalf("Register(first): expected 201, got %d (%s)", w1.Code, w1.Body.String())
+	}
+	var regResp struct {
+		User models.UserResponse `json:"user"`
+	}
+	if err := json.Unmarshal(w1.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("unmarshal register response: %v", err)
+	}
+	if regResp.User.Role != models.RoleUser {
+		t.Fatalf("expected RoleUser from /api/auth/register on empty DB, got %q", regResp.User.Role)
+	}
+
+	// 2. Duplicate email and duplicate username return identical 409 responses (no oracle).
+	regDupEmail := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewBufferString(`{"username":"bob","email":"alice@example.com","password":"StrongPassword!2026","confirm_password":"StrongPassword!2026"}`))
+	regDupEmail.Header.Set("Content-Type", "application/json")
+	wDupEmail := httptest.NewRecorder()
+	r.ServeHTTP(wDupEmail, regDupEmail)
+
+	regDupUser := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewBufferString(`{"username":"alice","email":"bob@example.com","password":"StrongPassword!2026","confirm_password":"StrongPassword!2026"}`))
+	regDupUser.Header.Set("Content-Type", "application/json")
+	wDupUser := httptest.NewRecorder()
+	r.ServeHTTP(wDupUser, regDupUser)
+
+	if wDupEmail.Code != http.StatusConflict || wDupUser.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate email (%d) and duplicate username (%d)", wDupEmail.Code, wDupUser.Code)
+	}
+	if wDupEmail.Body.String() != wDupUser.Body.String() {
+		t.Fatalf("duplicate email and username responses must be identical: %s vs %s", wDupEmail.Body.String(), wDupUser.Body.String())
+	}
+
+	// 3. ChangePassword revokes active PATs by default via tokenRepo.
+	pat := &models.APIToken{
+		ID:          uuid.New(),
+		UserID:      regResp.User.ID,
+		Name:        "cli-token",
+		TokenPrefix: "0x40_pat_abcdef1",
+		TokenHash:   strings.Repeat("a", 64),
+		Scopes:      `["files:read"]`,
+	}
+	if err := tokenRepo.Create(pat); err != nil {
+		t.Fatalf("tokenRepo.Create: %v", err)
+	}
+	reqPW := httptest.NewRequest(http.MethodPut, "/api/auth/password", bytes.NewBufferString(`{"current_password":"StrongPassword!2026","new_password":"NewStrongPassword!2026"}`))
+	reqPW.Header.Set("Content-Type", "application/json")
+	wPW := httptest.NewRecorder()
+	r.ServeHTTP(wPW, reqPW)
+	if wPW.Code != http.StatusOK {
+		t.Fatalf("ChangePassword: expected 200, got %d (%s)", wPW.Code, wPW.Body.String())
+	}
+	patAfter, err := tokenRepo.FindByHash(pat.TokenHash)
+	if err != nil {
+		t.Fatalf("FindByHash: %v", err)
+	}
+	if patAfter != nil && patAfter.RevokedAt == nil {
+		t.Fatalf("expected PAT to be revoked on password change")
+	}
+
+	// 4. DropBoxHandler.UnlockDropBox returns 429 Too Many Requests after 20 failed attempts.
+	box, err := dropSvc.CreateDropBox(regResp.User.ID, models.CreateDropBoxRequest{
+		Title:      "Locked Drop",
+		FolderPath: "/",
+		Password:   "DropSecret!2026",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+	for i := 1; i <= 19; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/public/drop/"+box.Token+"/unlock", bytes.NewBufferString(`{"password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("drop unlock attempt %d: expected 401, got %d", i, w.Code)
+		}
+	}
+	req20 := httptest.NewRequest(http.MethodPost, "/api/public/drop/"+box.Token+"/unlock", bytes.NewBufferString(`{"password":"wrong"}`))
+	req20.Header.Set("Content-Type", "application/json")
+	w20 := httptest.NewRecorder()
+	r.ServeHTTP(w20, req20)
+	if w20.Code != http.StatusTooManyRequests {
+		t.Fatalf("drop unlock 20th attempt: expected 429, got %d (%s)", w20.Code, w20.Body.String())
+	}
+}
+

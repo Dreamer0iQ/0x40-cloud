@@ -29,3 +29,7 @@ services:
     build:
       context: .
       dockerfile: ./frontend/vite-project/Dockerfile
+
+networks:
+  0x40-internal:
+    internal: false

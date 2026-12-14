@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,10 +11,12 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type syncActionRecord struct {
@@ -179,7 +182,17 @@ func walkLocalSyncFilesInRoot(localDir string, root *os.Root, ignorer *IgnoreMat
 }
 
 func makeRemoteDirEnsurer(client *Client, existingDirs map[string]bool) func(string) error {
+	return makeRemoteDirEnsurerContext(context.Background(), client, existingDirs)
+}
+
+func makeRemoteDirEnsurerContext(ctx context.Context, client *Client, existingDirs map[string]bool) func(string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func(targetDir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		targetDir = normalizeDirPath(targetDir)
 		if existingDirs[targetDir] {
 			return nil
@@ -191,9 +204,12 @@ func makeRemoteDirEnsurer(client *Client, existingDirs map[string]bool) func(str
 		segments := strings.Split(trimmed, "/")
 		cur := "/"
 		for _, seg := range segments {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			next := cur + seg + "/"
 			if !existingDirs[next] {
-				if _, err := client.CreateFolder(cur, seg); err != nil && !isAPIStatus(err, http.StatusConflict) {
+				if _, err := client.CreateFolderContext(ctx, cur, seg); err != nil && !isAPIStatus(err, http.StatusConflict) {
 					return fmt.Errorf("failed to create remote folder %s: %w", next, err)
 				}
 				existingDirs[next] = true
@@ -265,7 +281,7 @@ func (a *App) cmdSync(args []string) error {
 		return fmt.Errorf("failed to load %s: %w", IgnoreFilename, err)
 	}
 
-	statCache, err := LoadStatCache(filepath.Join(localAbs, StatCacheFilename))
+	statCache, err := LoadStatCacheFromRoot(localRoot, StatCacheFilename)
 	if err != nil {
 		return err
 	}
@@ -275,7 +291,14 @@ func (a *App) cmdSync(args []string) error {
 		return err
 	}
 
-	allRemote, err := client.GetAllFiles()
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	allRemote, err := client.GetAllFilesContext(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list remote files: %w", err)
 	}
@@ -292,7 +315,7 @@ func (a *App) cmdSync(args []string) error {
 		localSet[rel] = true
 	}
 
-	ensureRemoteDir := makeRemoteDirEnsurer(client, existingDirs)
+	ensureRemoteDir := makeRemoteDirEnsurerContext(ctx, client, existingDirs)
 
 	prefixTag := ""
 	if *dryRunFlag {
@@ -308,6 +331,9 @@ func (a *App) cmdSync(args []string) error {
 	}
 
 	for _, lf := range localFiles {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("sync interrupted: %w", err)
+		}
 		remotes, exists := remoteFiles[lf.relPath]
 		if exists && hasE2EEItem(remotes) {
 			summary.Skipped++
@@ -373,7 +399,7 @@ func (a *App) cmdSync(args []string) error {
 			progressFn = pb.Update
 		}
 
-		res, upErr := client.UploadFileWithOptions(f, baseName, targetVirtualDir, lf.size, UploadOptions{
+		res, upErr := client.UploadFileWithOptionsContext(ctx, f, baseName, targetVirtualDir, lf.size, UploadOptions{
 			LocalPath:       lf.absPath,
 			ModTimeUnixNano: lf.modTimeUnixNano,
 			SHA256:          lf.sha256,
@@ -391,7 +417,7 @@ func (a *App) cmdSync(args []string) error {
 		if exists {
 			for _, old := range remotes {
 				if old.ID != "" && old.ID != uploaded.ID {
-					if delErr := client.DeleteFile(old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
+					if delErr := client.DeleteFileContext(ctx, old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
 						fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
 					}
 				}
@@ -421,6 +447,9 @@ func (a *App) cmdSync(args []string) error {
 
 		for _, relPath := range toDelete {
 			for _, rf := range remoteFiles[relPath] {
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("sync interrupted: %w", err)
+				}
 				// Protect client-side E2EE files from deletion by one-way sync --delete (SEC-72).
 				if rf.IsE2EE {
 					summary.Skipped++
@@ -445,7 +474,7 @@ func (a *App) cmdSync(args []string) error {
 					}
 					continue
 				}
-				if err := client.DeleteFile(rf.ID); err != nil {
+				if err := client.DeleteFileContext(ctx, rf.ID); err != nil {
 					return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, rf.ID, err)
 				}
 				summary.Deleted++

@@ -313,7 +313,8 @@ func (a *App) cmdRescue(args []string) error {
 	fs := flag.NewFlagSet("rescue", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	sourceFlag := fs.String("source", "", "Path to local storage directory or synced S3 dump containing _0x40/manifest.enc")
-	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path)")
+	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path; fallback: OX40_PQ_KEY)")
+	keyStdinFlag := fs.Bool("key-stdin", false, "Read Post-Quantum private key from stdin")
 	outFlag := fs.String("out", "", "Destination directory for decrypted plaintext files")
 	verifyOnlyFlag := fs.Bool("verify-only", false, "Decrypt and verify all files without writing plaintext to disk")
 	userFlag := fs.String("user", "", "Only restore/verify files belonging to this username")
@@ -334,7 +335,7 @@ func (a *App) cmdRescue(args []string) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]", strings.Join(fs.Args(), " "))
+		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) (--key <0x40_pqsec_...|file> | --key-stdin) [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]", strings.Join(fs.Args(), " "))
 	}
 
 	explicitFlags := make(map[string]bool)
@@ -349,10 +350,13 @@ func (a *App) cmdRescue(args []string) error {
 		return errors.New("--source and --s3 cannot be used together")
 	}
 	if !useS3 && sourceDir == "" {
-		return errors.New("--source or --s3 is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]")
+		return errors.New("--source or --s3 is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) (--key <0x40_pqsec_...|file> | --key-stdin) [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]")
 	}
-	if strings.TrimSpace(*keyFlag) == "" {
-		return errors.New("--key is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) --key <0x40_pqsec_...|file> [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]")
+	if strings.TrimSpace(*keyFlag) == "" && !*keyStdinFlag && strings.TrimSpace(a.getenv(EnvPQKey)) == "" {
+		return fmt.Errorf("--key, --key-stdin, or %s is required\nusage: 0x40 rescue (--source <dir> | --s3 [s3-flags]) (--key <0x40_pqsec_...|file> | --key-stdin) [--out <dir>] [--verify-only] [--user <username>] [--versions] [--json]", EnvPQKey)
+	}
+	if strings.TrimSpace(*keyFlag) != "" && *keyStdinFlag {
+		return errors.New("--key and --key-stdin cannot be used together")
 	}
 
 	verifyOnly := *verifyOnlyFlag
@@ -463,7 +467,7 @@ func (a *App) cmdRescue(args []string) error {
 		defer outRoot.Close()
 	}
 
-	priv, err := LoadPrivateKeyArgWithWarn(*keyFlag, a.Stderr)
+	priv, err := a.resolvePQPrivateKey("key", *keyFlag, *keyStdinFlag, false, true)
 	if err != nil {
 		return err
 	}
@@ -683,7 +687,11 @@ func (a *App) cmdRescue(args []string) error {
 			if userFilter != "" && uname != userFilter {
 				continue
 			}
-			versionedName := fmt.Sprintf("%s.v%d", v.OriginalName, v.VersionNumber)
+			versionSuffix := fmt.Sprintf(".v%d", v.VersionNumber)
+			versionedName := v.OriginalName + versionSuffix
+			if validateSafePathSegment(v.OriginalName) == nil {
+				versionedName = clampFilenameWithSuffix(v.OriginalName, versionSuffix, "", maxFilenameBytes)
+			}
 			processEntry([]string{"_versions"}, uname, v.VirtualPath, versionedName, v.ObjectKey, v.SHA256, v.CreatedAt)
 		}
 	}

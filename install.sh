@@ -1,7 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.6.3"
+DEFAULT_IMAGE_TAG="v2.7.0"
+SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
 RED='\033[0;31m'
@@ -28,6 +29,22 @@ print_warn() {
 print_error() {
     printf '%b✖ %s%b\n' "${RED}" "$1" "${NC}"
 }
+
+for arg in "$@"; do
+    case "$arg" in
+        --offline)
+            SKIP_IP_LOOKUP=1
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--offline]"
+            echo "  --offline   Skip outbound public IP lookup (api.ipify.org); same as SKIP_IP_LOOKUP=1"
+            exit 0
+            ;;
+        *)
+            print_warn "Ignoring unrecognized argument: $arg"
+            ;;
+    esac
+done
 
 # Interactive prompt helpers (safe with bash <(curl ...))
 prompt_input() {
@@ -60,20 +77,51 @@ prompt_secret() {
     printf -v "$__var" '%s' "$__val"
 }
 
-# Canonical non-zero decimal UID/GID validator in [1, 65534]
+# Canonical non-zero decimal UID/GID validator in [1, 2147483647]
 normalize_id() {
-    local val="${1:-}"
+    local name="${1:-ID}"
+    local val="${2:-}"
     case "$val" in
-        ''|0*|*[!0-9]*|??????*)
+        ''|0*|*[!0-9]*|???????????*)
+            print_warn "Invalid ${name}='${val}' (must be integer 1..2147483647 without leading zeros); falling back to 1000." >&2
             printf '1000'
             return 0
             ;;
     esac
-    if (( 10#$val < 1 || 10#$val > 65534 )); then
+    if (( 10#$val < 1 || 10#$val > 2147483647 )); then
+        print_warn "Invalid ${name}='${val}' (out of range 1..2147483647); falling back to 1000." >&2
         printf '1000'
         return 0
     fi
     printf '%s' "$val"
+}
+
+detect_operator_uid() {
+    local raw=""
+    if [ -n "${PUID:-}" ]; then
+        raw="$PUID"
+    elif [ "$(id -u)" != "0" ]; then
+        raw="$(id -u)"
+    elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != "0" ]; then
+        raw="$SUDO_UID"
+    else
+        raw="1000"
+    fi
+    normalize_id "PUID" "$raw"
+}
+
+detect_operator_gid() {
+    local raw=""
+    if [ -n "${PGID:-}" ]; then
+        raw="$PGID"
+    elif [ "$(id -u)" != "0" ]; then
+        raw="$(id -g)"
+    elif [ -n "${SUDO_GID:-}" ] && [ "${SUDO_GID}" != "0" ]; then
+        raw="$SUDO_GID"
+    else
+        raw="1000"
+    fi
+    normalize_id "PGID" "$raw"
 }
 
 is_valid_ipv4() {
@@ -145,6 +193,62 @@ is_valid_domain() {
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
 
+# Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults)
+is_valid_encryption_key() {
+    local key="$1"
+    case "$key" in
+        ''|'12345678901234567890123456789012'|'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6'|'0000000000000000000000000000000000000000000000000000000000000000')
+            return 1
+            ;;
+    esac
+    if [[ "$key" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+        return 0
+    fi
+    if [[ "$key" =~ ^[A-Za-z0-9+/]{43}=?$ ]]; then
+        local padded="$key"
+        if [ "${#padded}" -eq 43 ]; then
+            padded="${padded}="
+        fi
+        if command -v base64 >/dev/null 2>&1; then
+            local decoded_len
+            decoded_len="$(printf '%s' "$padded" | base64 -d 2>/dev/null | wc -c | tr -d '[:space:]')"
+            [ "$decoded_len" = "32" ] && return 0
+            return 1
+        fi
+        return 0
+    fi
+    return 1
+}
+
+# Non-executing .env key reader with Compose quote/comment unwrapping
+read_env_val() {
+    local file="$1"
+    local key="$2"
+    local line val
+    line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" 2>/dev/null | head -n1 || true)"
+    [ -n "$line" ] || return 0
+    val="${line#*=}"
+    val="${val//$'\r'/}"
+    case "$val" in
+        \'*\')
+            val="${val#\'}"
+            val="${val%\'}"
+            ;;
+        \"*\")
+            val="${val#\"}"
+            val="${val%\"}"
+            val="${val//\$\$/\$}"
+            val="${val//\\\"/\"}"
+            val="${val//\\\\/\\}"
+            ;;
+        *)
+            val="${val%%[[:space:]]#*}"
+            val="${val//\$\$/\$}"
+            ;;
+    esac
+    printf '%s' "$val"
+}
+
 # Cryptographically secure random generators
 generate_jwt_secret() {
     if command -v openssl &> /dev/null; then
@@ -173,6 +277,10 @@ generate_password() {
 }
 
 detect_public_ip() {
+    if [ "$SKIP_IP_LOOKUP" = "1" ] || [ "${SKIP_IP_LOOKUP,,}" = "true" ]; then
+        printf 'localhost'
+        return 0
+    fi
     local ip=""
     if command -v curl &> /dev/null; then
         ip=$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)
@@ -190,11 +298,20 @@ write_env_kv() {
     local file="$1"
     local key="$2"
     local val="$3"
-    # Strip CR/LF to prevent env line injection and escape '$' as '$$' for Docker Compose interpolation safety
+    local quote_re='[[:space:]#"'\''\\]'
+    # Strip CR/LF to prevent env line injection; quote values containing whitespace,
+    # '#', quotes, or backslashes, and escape '$' as '$$' for Docker Compose safety.
     val="${val//$'\r'/}"
     val="${val//$'\n'/}"
-    val="${val//\$/\$\$}"
-    printf '%s=%s\n' "$key" "$val" >> "$file"
+    if [[ "$val" =~ $quote_re ]]; then
+        val="${val//\\/\\\\}"
+        val="${val//\"/\\\"}"
+        val="${val//\$/\$\$}"
+        printf '%s="%s"\n' "$key" "$val" >> "$file"
+    else
+        val="${val//\$/\$\$}"
+        printf '%s=%s\n' "$key" "$val" >> "$file"
+    fi
 }
 
 # ASCII Logo
@@ -210,7 +327,22 @@ printf '%b=== 0x40 Cloud v2 Installer ===%b\n' "${BOLD}${CYAN}" "${NC}"
 # 1. Check / Install Docker
 print_header "Checking Prerequisites"
 if ! command -v docker &> /dev/null; then
-    print_warn "Docker is not installed. Installing..."
+    print_warn "Docker is not installed."
+    print_info "Recommended: install Docker Engine using your OS package manager:"
+    echo "  https://docs.docker.com/engine/install/"
+    echo ""
+    if [ ! -t 0 ] && [ ! -r /dev/tty ]; then
+        print_error "Non-interactive session detected; refusing to auto-execute remote get.docker.com script without confirmation."
+        print_info "Install Docker manually and re-run this installer."
+        exit 1
+    fi
+    INSTALL_DOCKER_CONFIRM=""
+    prompt_input INSTALL_DOCKER_CONFIRM "Download and run the official Docker convenience script (https://get.docker.com)? [y/N]: " "N"
+    if [ "${INSTALL_DOCKER_CONFIRM,,}" != "y" ] && [ "${INSTALL_DOCKER_CONFIRM,,}" != "yes" ]; then
+        print_info "Aborted. Please install Docker via your OS package manager and re-run this installer."
+        exit 1
+    fi
+
     DOCKER_INSTALL_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/0x40-get-docker.XXXXXX")"
     trap 'rm -f "$DOCKER_INSTALL_SCRIPT"' EXIT
     if command -v curl &> /dev/null; then
@@ -219,7 +351,7 @@ if ! command -v docker &> /dev/null; then
         wget -qO "$DOCKER_INSTALL_SCRIPT" https://get.docker.com
     else
         rm -f "$DOCKER_INSTALL_SCRIPT"
-        print_error "Error: neither curl nor wget found. Cannot install Docker."
+        print_error "Error: neither curl nor wget found. Cannot download Docker installer."
         exit 1
     fi
     sh "$DOCKER_INSTALL_SCRIPT"
@@ -256,23 +388,47 @@ REPO_URL="https://github.com/Dreamer0iQ/0x40-cloud.git"
 print_header "Setting up Repository"
 if [ -f "./docker-compose.yml" ] && [ -d "./management" ] && [ -f "./Caddyfile" ]; then
     print_info "Running inside existing 0x40-cloud directory."
-elif [ -d "$INSTALL_DIR" ]; then
-    print_info "Directory $INSTALL_DIR already exists. Updating..."
-    cd "$INSTALL_DIR"
-    git pull || print_warn "git pull failed; continuing with local copy."
-    print_success "Updated successfully."
 else
-    print_info "Cloning repository..."
-    git clone "$REPO_URL" "$INSTALL_DIR"
-    cd "$INSTALL_DIR"
-    print_success "Cloned successfully."
+    if ! command -v git >/dev/null 2>&1; then
+        print_error "git is not installed. Please install git (e.g. 'sudo apt-get install -y git') and re-run this installer."
+        exit 1
+    fi
+    if [ -d "$INSTALL_DIR" ]; then
+        print_info "Directory $INSTALL_DIR already exists. Updating..."
+        cd "$INSTALL_DIR" || exit 1
+        git fetch --tags origin || print_warn "git fetch failed; continuing with local copy."
+        if git rev-parse -q --verify "refs/tags/${DEFAULT_IMAGE_TAG}" >/dev/null 2>&1; then
+            git checkout -q "tags/${DEFAULT_IMAGE_TAG}" || print_warn "Could not checkout ${DEFAULT_IMAGE_TAG}; continuing with local copy."
+            print_success "Checked out release tag ${DEFAULT_IMAGE_TAG}."
+        else
+            git pull || print_warn "git pull failed; continuing with local copy."
+            print_success "Updated successfully."
+        fi
+    else
+        print_info "Cloning repository..."
+        git clone "$REPO_URL" "$INSTALL_DIR"
+        cd "$INSTALL_DIR" || exit 1
+        if git rev-parse -q --verify "refs/tags/${DEFAULT_IMAGE_TAG}" >/dev/null 2>&1; then
+            git checkout -q "tags/${DEFAULT_IMAGE_TAG}"
+            print_success "Cloned repository and checked out release tag ${DEFAULT_IMAGE_TAG}."
+        else
+            print_warn "Release tag ${DEFAULT_IMAGE_TAG} not found yet; using default branch."
+            print_success "Cloned successfully."
+        fi
+    fi
 fi
+
+# Auto-detect non-root operator UID/GID (fallback to 1000 if plain root)
+HOST_OP_UID="$(detect_operator_uid)"
+HOST_OP_GID="$(detect_operator_gid)"
 
 # 3. Interactive Configuration & .env Creation
 print_header "Configuration"
 
 DOMAIN_CONFIGURED=":80"
 PUBLIC_IP=""
+ENV_CREATED=0
+ENV_WARNINGS=0
 
 if [ -L ".env" ]; then
     print_error "Refusing to proceed: .env is a symlink."
@@ -415,8 +571,8 @@ if [ ! -f ".env" ]; then
         write_env_kv "$tmp_env" "DOMAIN" "$DOMAIN_CONFIGURED"
         write_env_kv "$tmp_env" "HTTP_PORT" "80"
         write_env_kv "$tmp_env" "HTTPS_PORT" "443"
-        write_env_kv "$tmp_env" "PUID" "1000"
-        write_env_kv "$tmp_env" "PGID" "1000"
+        write_env_kv "$tmp_env" "PUID" "$HOST_OP_UID"
+        write_env_kv "$tmp_env" "PGID" "$HOST_OP_GID"
         write_env_kv "$tmp_env" "DB_PASSWORD" "$DB_PASSWORD"
         write_env_kv "$tmp_env" "REDIS_PASSWORD" "$REDIS_PASSWORD"
         write_env_kv "$tmp_env" "JWT_SECRET" "$JWT_SECRET"
@@ -441,6 +597,7 @@ if [ ! -f ".env" ]; then
         mv -f "$tmp_env" .env
         trap - EXIT
     )
+    ENV_CREATED=1
 
     echo ""
     print_success ".env created atomically with chmod 600 and strong random secrets!"
@@ -451,36 +608,44 @@ if [ ! -f ".env" ]; then
     print_info "  REDIS_PASSWORD: [generated 32-char secret]"
 else
     print_info ".env file already exists. Enforcing chmod 600..."
-    chmod 600 .env
+    chmod 600 .env 2>/dev/null || sudo chmod 600 .env
 
     # Read DOMAIN for summary output
-    EXISTING_DOMAIN=$(grep -E '^DOMAIN=' .env | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)
+    EXISTING_DOMAIN="$(read_env_val .env DOMAIN)"
     if [ -n "$EXISTING_DOMAIN" ]; then
         if [ "$EXISTING_DOMAIN" = ":80" ] || is_valid_domain "$EXISTING_DOMAIN"; then
             DOMAIN_CONFIGURED="$EXISTING_DOMAIN"
         else
             print_warn "Existing DOMAIN in .env does not match RFC 1123 hostname syntax; please review .env."
+            ENV_WARNINGS=$((ENV_WARNINGS + 1))
         fi
     fi
 
     # Security checks on existing .env
-    if grep -qE '^JWT_SECRET=(change-this|your-secret-key|MUST_CHANGE|$)' .env 2>/dev/null; then
+    EXISTING_JWT="$(read_env_val .env JWT_SECRET)"
+    if [ "${#EXISTING_JWT}" -lt 32 ] || [[ "${EXISTING_JWT,,}" == *change-this* ]] || [[ "${EXISTING_JWT,,}" == *must_change* ]] || [ "${EXISTING_JWT,,}" = "your-secret-key" ]; then
         print_error "SECURITY WARNING: Weak or missing JWT_SECRET detected!"
         print_warn "Run '0x40-cloud' -> 'Generate / Rotate Secrets' to fix this."
+        ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    EXISTING_ENC=$(grep -E '^ENCRYPTION_KEY=' .env | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)
-    if [ "$EXISTING_ENC" = "12345678901234567890123456789012" ] || [ "${#EXISTING_ENC}" -lt 43 ]; then
-        print_error "SECURITY WARNING: Weak or non-256-bit ENCRYPTION_KEY detected!"
+    EXISTING_ENC="$(read_env_val .env ENCRYPTION_KEY)"
+    if ! is_valid_encryption_key "$EXISTING_ENC"; then
+        print_error "SECURITY WARNING: Weak, missing, or non-256-bit ENCRYPTION_KEY detected!"
         print_warn "v2 requires a 64-char hex (32 raw bytes) or 32-byte base64 key (openssl rand -hex 32)."
+        ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    if grep -qE '^DB_PASSWORD=(postgres|)$' .env 2>/dev/null; then
+    EXISTING_DB_PASS="$(read_env_val .env DB_PASSWORD)"
+    if [ -z "$EXISTING_DB_PASS" ] || [ "$EXISTING_DB_PASS" = "postgres" ]; then
         print_warn "SECURITY WARNING: Default or empty DB_PASSWORD detected in .env."
+        ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
-    if ! grep -qE '^REDIS_PASSWORD=.+' .env 2>/dev/null; then
+    EXISTING_REDIS_PASS="$(read_env_val .env REDIS_PASSWORD)"
+    if [ -z "$EXISTING_REDIS_PASS" ]; then
         print_warn "SECURITY WARNING: REDIS_PASSWORD is missing in .env (required in v2)."
+        ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 fi
 
@@ -491,20 +656,27 @@ if [ -L "$STORAGE_DIR" ]; then
     print_error "Refusing to modify storage directory: ${STORAGE_DIR} is a symlink."
     exit 1
 fi
-ENV_PUID="$(grep -E '^PUID=' .env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)"
-ENV_PGID="$(grep -E '^PGID=' .env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)"
-STORAGE_PUID="$(normalize_id "$ENV_PUID")"
-STORAGE_PGID="$(normalize_id "$ENV_PGID")"
+ENV_PUID="$(read_env_val .env PUID)"
+ENV_PGID="$(read_env_val .env PGID)"
+STORAGE_PUID="$(normalize_id "PUID" "${ENV_PUID:-$HOST_OP_UID}")"
+STORAGE_PGID="$(normalize_id "PGID" "${ENV_PGID:-$HOST_OP_GID}")"
 
 mkdir -p "$STORAGE_DIR"
-sudo chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || true
-chmod 700 "$STORAGE_DIR"
+CURRENT_OWNER="$(stat -c '%u:%g' "$STORAGE_DIR" 2>/dev/null || echo '')"
+if [ "$CURRENT_OWNER" != "${STORAGE_PUID}:${STORAGE_PGID}" ]; then
+    sudo chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || true
+fi
+if [ "$(id -u)" = "$STORAGE_PUID" ]; then
+    chmod 700 "$STORAGE_DIR" 2>/dev/null || sudo chmod 700 "$STORAGE_DIR"
+else
+    sudo chmod 700 "$STORAGE_DIR"
+fi
 print_success "Storage directory ready (owner ${STORAGE_PUID}:${STORAGE_PGID}, mode 700)."
 
 # 5. Prepare Management TUI Image
 print_header "Preparing Management Interface"
 
-ENV_IMAGE_TAG="$(grep -E '^IMAGE_TAG=' .env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' || true)"
+ENV_IMAGE_TAG="$(read_env_val .env IMAGE_TAG)"
 if [[ "$ENV_IMAGE_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
     INSTALL_IMAGE_TAG="$ENV_IMAGE_TAG"
 else
@@ -562,7 +734,7 @@ fi
 
 ESCAPED_WORKDIR_MOUNT="$(printf '%q' "${INSTALL_PATH}:/app/workdir")"
 sudo mkdir -p /usr/local/bin
-printf '#!/bin/bash\nexec %s run -it --rm \\\n    -v /var/run/docker.sock:/var/run/docker.sock \\\n    -v %s \\\n    "%s"\n' \
+printf '#!/bin/bash\nexec %s run -it --rm \\\n    --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE \\\n    --security-opt=no-new-privileges \\\n    --read-only \\\n    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \\\n    -e HOST_UID="${SUDO_UID:-$(id -u)}" \\\n    -e HOST_GID="${SUDO_GID:-$(id -g)}" \\\n    -v /var/run/docker.sock:/var/run/docker.sock \\\n    -v %s \\\n    "%s"\n' \
     "$DOCKER_CMD" "$ESCAPED_WORKDIR_MOUNT" "$FINAL_IMAGE" \
     | sudo tee /usr/local/bin/0x40-cloud > /dev/null
 sudo chmod 0755 /usr/local/bin/0x40-cloud
@@ -573,10 +745,23 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
     print_header "Launch"
     print_info "Starting Management Interface..."
     printf '%bUse arrow keys to navigate. Select '\''Start / Stop Cloud'\'' to launch all services.%b\n\n' "${CYAN}" "${NC}"
-    "${DOCKER_ARGS[@]}" run -it --rm \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        -v "${INSTALL_PATH}:/app/workdir" \
-        "$FINAL_IMAGE" || true
+    TUI_RUN_ARGS=(
+        run -it --rm
+        --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE
+        --security-opt=no-new-privileges
+        --read-only
+        --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m"
+        -e "HOST_UID=${HOST_OP_UID}"
+        -e "HOST_GID=${HOST_OP_GID}"
+        -v /var/run/docker.sock:/var/run/docker.sock
+        -v "${INSTALL_PATH}:/app/workdir"
+        "$FINAL_IMAGE"
+    )
+    if [ -t 0 ]; then
+        "${DOCKER_ARGS[@]}" "${TUI_RUN_ARGS[@]}" || true
+    else
+        "${DOCKER_ARGS[@]}" "${TUI_RUN_ARGS[@]}" < /dev/tty || true
+    fi
 fi
 
 # 8. Final Summary
@@ -588,9 +773,15 @@ print_header "Installation Complete"
 print_success "Run '0x40-cloud' anytime to manage your cloud."
 echo ""
 print_warn "SECURITY CHECKLIST:"
-printf '  %b✓%b Cryptographically strong secrets generated (chmod 600 .env)\n' "${GREEN}" "${NC}"
+if [ "$ENV_CREATED" -eq 1 ]; then
+    printf '  %b✓%b Cryptographically strong secrets generated (chmod 600 .env)\n' "${GREEN}" "${NC}"
+elif [ "$ENV_WARNINGS" -eq 0 ]; then
+    printf '  %b✓%b Existing .env secrets verified (chmod 600 .env)\n' "${GREEN}" "${NC}"
+else
+    printf '  %b⚠%b  Existing .env has %d security warning(s) — fix them via '\''0x40-cloud'\'' before exposing publicly\n' "${YELLOW}" "${NC}" "${ENV_WARNINGS}"
+fi
 printf '  %b✓%b Storage permissions hardened (owner %s:%s, chmod 700)\n' "${GREEN}" "${NC}" "${STORAGE_PUID}" "${STORAGE_PGID}"
-printf '  %b✓%b Postgres, Redis, Backend & Frontend isolated on internal Docker network\n' "${GREEN}" "${NC}"
+printf '  %b✓%b Postgres & Redis isolated on internal-only network (0x40-internal); edge services on 0x40-edge\n' "${GREEN}" "${NC}"
 if [ "$DOMAIN_CONFIGURED" != ":80" ] && [ -n "$DOMAIN_CONFIGURED" ]; then
     printf '  %b✓%b Caddy 2 automatic HTTPS enabled for %b%s%b\n' "${GREEN}" "${NC}" "${BOLD}" "${DOMAIN_CONFIGURED}" "${NC}"
 else

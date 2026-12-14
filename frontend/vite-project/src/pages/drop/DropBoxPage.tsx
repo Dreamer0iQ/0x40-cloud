@@ -81,6 +81,18 @@ export default function DropBoxPage() {
 
     const fileInputRef = useRef<HTMLInputElement>(null);
     const dragCounterRef = useRef(0);
+    const pendingQueueRef = useRef<Array<{ item: QueueItem; file: File }>>([]);
+    const uploadingRef = useRef(false);
+    const dropBoxRef = useRef<PublicDropBoxInfo | null>(null);
+    const senderNameRef = useRef(senderName);
+
+    useEffect(() => {
+        dropBoxRef.current = dropBox;
+    }, [dropBox]);
+
+    useEffect(() => {
+        senderNameRef.current = senderName;
+    }, [senderName]);
 
     useEffect(() => {
         adminService
@@ -96,6 +108,7 @@ export default function DropBoxPage() {
     }, []);
 
     useEffect(() => {
+        pendingQueueRef.current = [];
         if (token) {
             void loadDropBox(token);
         }
@@ -123,6 +136,7 @@ export default function DropBoxPage() {
             if (!silent) setLoading(true);
             setError(null);
             const data = await dropboxService.getPublicDropBox(dropToken);
+            dropBoxRef.current = data;
             setDropBox(data);
             if (data.instance_name?.trim()) {
                 setBrandName(data.instance_name.trim());
@@ -163,8 +177,223 @@ export default function DropBoxPage() {
         }
     };
 
-    const enqueueAndUpload = async (fileList: FileList | File[]) => {
-        if (!token || !dropBox || dropBox.locked) return;
+    const drainUploadQueue = async (dropToken: string) => {
+        if (uploadingRef.current) return;
+        uploadingRef.current = true;
+        setIsUploading(true);
+
+        try {
+            while (pendingQueueRef.current.length > 0) {
+                const nextEntry = pendingQueueRef.current.shift();
+                if (!nextEntry) break;
+                const { item, file } = nextEntry;
+
+                const liveDropBox = dropBoxRef.current;
+                if (!liveDropBox || liveDropBox.locked) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? { ...q, status: 'error', error: 'Drop-Box is unavailable' }
+                                : q
+                        )
+                    );
+                    continue;
+                }
+
+                const liveRemaining = liveDropBox.remaining_bytes ?? 0;
+                const liveUploadCount = liveDropBox.upload_count ?? 0;
+                const maxFileBytes = liveDropBox.max_file_size ?? 0;
+                const maxTotalBytes = liveDropBox.max_total_size ?? 0;
+                const maxFilesLimit = liveDropBox.max_files ?? 0;
+                const canClientPQ = Boolean(liveDropBox.is_pq_encrypted && liveDropBox.pq_public_key);
+
+                // Live client-side pre-checks using latest quota state
+                if (maxFileBytes > 0 && file.size > maxFileBytes) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? {
+                                      ...q,
+                                      status: 'error',
+                                      error: `Exceeds max file size (${fileService.formatFileSize(maxFileBytes)})`,
+                                  }
+                                : q
+                        )
+                    );
+                    continue;
+                }
+
+                if (maxFilesLimit > 0 && liveUploadCount >= maxFilesLimit) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? { ...q, status: 'error', error: 'File upload limit reached for this Drop-Box' }
+                                : q
+                        )
+                    );
+                    continue;
+                }
+
+                if (maxTotalBytes > 0 && file.size > liveRemaining) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? {
+                                      ...q,
+                                      status: 'error',
+                                      error: `Exceeds remaining quota (${fileService.formatFileSize(liveRemaining)})`,
+                                  }
+                                : q
+                        )
+                    );
+                    continue;
+                }
+
+                try {
+                    let receipt;
+                    const activeSender = senderNameRef.current;
+
+                    if (canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES) {
+                        setQueue((prev) =>
+                            prev.map((q) =>
+                                q.id === item.id
+                                    ? { ...q, status: 'encrypting', percent: 0, statusNote: 'Encrypting in browser...' }
+                                    : q
+                            )
+                        );
+
+                        const initRes = await dropboxService.initPreEncryptedUpload(dropToken);
+                        const plainBytes = new Uint8Array(await file.arrayBuffer());
+                        const targetPubKey = initRes.pq_public_key || liveDropBox.pq_public_key!;
+                        let encResult;
+                        try {
+                            encResult = await wasmCrypto.encryptPQFile(
+                                plainBytes,
+                                targetPubKey,
+                                initRes.object_key
+                            );
+                        } finally {
+                            plainBytes.fill(0);
+                        }
+
+                        const ctBuffer = new Uint8Array(encResult.ciphertext);
+                        const encryptedBlob = new Blob([ctBuffer], { type: 'application/octet-stream' });
+                        ctBuffer.fill(0);
+                        encResult.ciphertext.fill(0);
+
+                        setQueue((prev) =>
+                            prev.map((q) =>
+                                q.id === item.id
+                                    ? { ...q, status: 'uploading', percent: 0, statusNote: 'Uploading ciphertext...' }
+                                    : q
+                            )
+                        );
+
+                        receipt = await dropboxService.uploadPreEncryptedToDropBox(
+                            dropToken,
+                            encryptedBlob,
+                            {
+                                uploadToken: initRes.upload_token,
+                                originalFilename: file.name,
+                                originalMime: file.type || 'application/octet-stream',
+                                plaintextSha256: encResult.plaintextSha256,
+                                plaintextSize: file.size,
+                                senderName: activeSender,
+                            },
+                            (percent) => {
+                                setQueue((prev) =>
+                                    prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
+                                );
+                            }
+                        );
+                    } else {
+                        const fallbackNote =
+                            canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
+                                ? 'File exceeds 100 MiB browser limit — using server-side PQ encapsulation'
+                                : undefined;
+
+                        setQueue((prev) =>
+                            prev.map((q) =>
+                                q.id === item.id
+                                    ? { ...q, status: 'uploading', percent: 0, statusNote: fallbackNote }
+                                    : q
+                            )
+                        );
+
+                        receipt = await dropboxService.uploadToDropBox(
+                            dropToken,
+                            file,
+                            (percent) => {
+                                setQueue((prev) =>
+                                    prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
+                                );
+                            },
+                            activeSender
+                        );
+                    }
+
+                    const uploadedSize = receipt.size ?? file.size;
+                    if (dropBoxRef.current) {
+                        dropBoxRef.current = {
+                            ...dropBoxRef.current,
+                            remaining_bytes: Math.max(0, (dropBoxRef.current.remaining_bytes ?? 0) - uploadedSize),
+                            upload_count: (dropBoxRef.current.upload_count ?? 0) + 1,
+                        };
+                    }
+
+                    const doneNote =
+                        canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES
+                            ? 'Encrypted in browser · X25519 + ML-KEM-768'
+                            : canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
+                              ? 'Sealed server-side with recipient PQ key (>100 MiB)'
+                              : undefined;
+
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? {
+                                      ...q,
+                                      name: receipt.original_name || q.name,
+                                      status: 'done',
+                                      percent: 100,
+                                      statusNote: doneNote,
+                                      receipt,
+                                  }
+                                : q
+                        )
+                    );
+
+                    setDropBox((prev) =>
+                        prev
+                            ? {
+                                  ...prev,
+                                  remaining_bytes: Math.max(0, (prev.remaining_bytes ?? 0) - uploadedSize),
+                                  upload_count: (prev.upload_count ?? 0) + 1,
+                              }
+                            : prev
+                    );
+                } catch (err: unknown) {
+                    const msg =
+                        (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
+                            ?.error ||
+                        (err as { message?: string })?.message ||
+                        'Upload failed';
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id ? { ...q, status: 'error', statusNote: undefined, error: msg } : q
+                        )
+                    );
+                }
+            }
+        } finally {
+            uploadingRef.current = false;
+            setIsUploading(false);
+        }
+    };
+
+    const enqueueAndUpload = (fileList: FileList | File[]) => {
+        const liveDropBox = dropBoxRef.current;
+        if (!token || !liveDropBox || liveDropBox.locked) return;
         const incoming = Array.from(fileList);
         if (incoming.length === 0) return;
 
@@ -179,192 +408,14 @@ export default function DropBoxPage() {
             file,
         }));
 
+        pendingQueueRef.current.push(...batch);
         setQueue((prev) => [...batch.map((b) => b.item), ...prev]);
-        setIsUploading(true);
 
-        let localRemaining = dropBox.remaining_bytes ?? 0;
-        let localUploadCount = dropBox.upload_count ?? 0;
-        const maxFileBytes = dropBox.max_file_size ?? 0;
-        const maxTotalBytes = dropBox.max_total_size ?? 0;
-        const maxFilesLimit = dropBox.max_files ?? 0;
-        const canClientPQ = Boolean(dropBox.is_pq_encrypted && dropBox.pq_public_key);
-
-        for (const { item, file } of batch) {
-            // Quick client-side pre-checks for instant feedback
-            if (maxFileBytes > 0 && file.size > maxFileBytes) {
-                setQueue((prev) =>
-                    prev.map((q) =>
-                        q.id === item.id
-                            ? {
-                                  ...q,
-                                  status: 'error',
-                                  error: `Exceeds max file size (${fileService.formatFileSize(maxFileBytes)})`,
-                              }
-                            : q
-                    )
-                );
-                continue;
-            }
-
-            if (maxFilesLimit > 0 && localUploadCount >= maxFilesLimit) {
-                setQueue((prev) =>
-                    prev.map((q) =>
-                        q.id === item.id
-                            ? { ...q, status: 'error', error: 'File upload limit reached for this Drop-Box' }
-                            : q
-                    )
-                );
-                continue;
-            }
-
-            if (maxTotalBytes > 0 && file.size > localRemaining) {
-                setQueue((prev) =>
-                    prev.map((q) =>
-                        q.id === item.id
-                            ? {
-                                  ...q,
-                                  status: 'error',
-                                  error: `Exceeds remaining quota (${fileService.formatFileSize(localRemaining)})`,
-                              }
-                            : q
-                    )
-                );
-                continue;
-            }
-
-            try {
-                let receipt;
-
-                if (canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES) {
-                    setQueue((prev) =>
-                        prev.map((q) =>
-                            q.id === item.id
-                                ? { ...q, status: 'encrypting', percent: 0, statusNote: 'Encrypting in browser...' }
-                                : q
-                        )
-                    );
-
-                    const initRes = await dropboxService.initPreEncryptedUpload(token);
-                    const plainBytes = new Uint8Array(await file.arrayBuffer());
-                    const targetPubKey = initRes.pq_public_key || dropBox.pq_public_key!;
-                    let encResult;
-                    try {
-                        encResult = await wasmCrypto.encryptPQFile(
-                            plainBytes,
-                            targetPubKey,
-                            initRes.object_key
-                        );
-                    } finally {
-                        plainBytes.fill(0);
-                    }
-
-                    const ctBuffer = new Uint8Array(encResult.ciphertext);
-                    const encryptedBlob = new Blob([ctBuffer], { type: 'application/octet-stream' });
-
-                    setQueue((prev) =>
-                        prev.map((q) =>
-                            q.id === item.id
-                                ? { ...q, status: 'uploading', percent: 0, statusNote: 'Uploading ciphertext...' }
-                                : q
-                        )
-                    );
-
-                    receipt = await dropboxService.uploadPreEncryptedToDropBox(
-                        token,
-                        encryptedBlob,
-                        {
-                            uploadToken: initRes.upload_token,
-                            originalFilename: file.name,
-                            originalMime: file.type || 'application/octet-stream',
-                            plaintextSha256: encResult.plaintextSha256,
-                            plaintextSize: file.size,
-                            senderName,
-                        },
-                        (percent) => {
-                            setQueue((prev) =>
-                                prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
-                            );
-                        }
-                    );
-                } else {
-                    const fallbackNote =
-                        canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
-                            ? 'File exceeds 100 MiB browser limit — using server-side PQ encapsulation'
-                            : undefined;
-
-                    setQueue((prev) =>
-                        prev.map((q) =>
-                            q.id === item.id
-                                ? { ...q, status: 'uploading', percent: 0, statusNote: fallbackNote }
-                                : q
-                        )
-                    );
-
-                    receipt = await dropboxService.uploadToDropBox(
-                        token,
-                        file,
-                        (percent) => {
-                            setQueue((prev) =>
-                                prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
-                            );
-                        },
-                        senderName
-                    );
-                }
-
-                const uploadedSize = receipt.size ?? file.size;
-                localRemaining = Math.max(0, localRemaining - uploadedSize);
-                localUploadCount += 1;
-
-                const doneNote =
-                    canClientPQ && file.size <= MAX_CLIENT_WASM_BYTES
-                        ? 'Encrypted in browser · X25519 + ML-KEM-768'
-                        : canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
-                          ? 'Sealed server-side with recipient PQ key (>100 MiB)'
-                          : undefined;
-
-                setQueue((prev) =>
-                    prev.map((q) =>
-                        q.id === item.id
-                            ? {
-                                  ...q,
-                                  name: receipt.original_name || q.name,
-                                  status: 'done',
-                                  percent: 100,
-                                  statusNote: doneNote,
-                                  receipt,
-                              }
-                            : q
-                    )
-                );
-
-                setDropBox((prev) =>
-                    prev
-                        ? {
-                              ...prev,
-                              remaining_bytes: Math.max(0, (prev.remaining_bytes ?? 0) - uploadedSize),
-                              upload_count: (prev.upload_count ?? 0) + 1,
-                          }
-                        : prev
-                );
-            } catch (err: unknown) {
-                const msg =
-                    (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
-                        ?.error ||
-                    (err as { message?: string })?.message ||
-                    'Upload failed';
-                setQueue((prev) =>
-                    prev.map((q) =>
-                        q.id === item.id ? { ...q, status: 'error', statusNote: undefined, error: msg } : q
-                    )
-                );
-            }
-        }
-
-        setIsUploading(false);
         if (fileInputRef.current) {
             fileInputRef.current.value = '';
         }
+
+        void drainUploadQueue(token);
     };
 
     const handleDragEnter = (e: React.DragEvent) => {
@@ -510,8 +561,11 @@ export default function DropBoxPage() {
 
                         <form className={styles.unlockForm} onSubmit={handleUnlock}>
                             <input
+                                id="dropbox-unlock-password"
                                 type="password"
                                 placeholder="Enter password"
+                                aria-label="Drop-Box password"
+                                autoComplete="current-password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 autoFocus

@@ -1251,3 +1251,99 @@ func TestWebDAVEdgeCasesPropPatchChunkedLimitAndReaddirPagination(t *testing.T) 
 	}
 }
 
+type quotaAwareMemBackend struct {
+	*memEncryptedBackend
+	versioningEnabled bool
+}
+
+func (q *quotaAwareMemBackend) IsVersioningEnabled() bool {
+	return q.versioningEnabled
+}
+
+func (q *quotaAwareMemBackend) GetStorageStats(_ context.Context, userID uint) (*models.StorageStats, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var used int64
+	for _, f := range q.files {
+		if f.UserID == userID && f.MimeType != "inode/directory" {
+			billed := f.Size
+			if f.EncryptedSize > billed {
+				billed = f.EncryptedSize
+			}
+			used += billed
+		}
+	}
+	return &models.StorageStats{
+		TotalUsed: used,
+	}, nil
+}
+
+func TestWebDAV_OverwriteReclaimAndChunkedPut413(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// 1. Overwrite near quota with versioning disabled MUST succeed because overwritten file size is reclaimed
+	// in effectiveMaxUploadSize (P1-6).
+	base := newMemEncryptedBackend(t, 1024, 1200)
+	qaBackend := &quotaAwareMemBackend{memEncryptedBackend: base, versioningEnabled: false}
+	quota := &mockQuotaProvider{maxUploadSize: 1024, userLimit: 1200}
+	tempDir := t.TempDir()
+	h := newHandlerWithBackend(qaBackend, func(_ context.Context, user, pass string) (uint, bool, error) {
+		if user == "alice" && pass == "pw" {
+			return 1, true, nil
+		}
+		return 0, false, errors.New("denied")
+	}, quota, nil, tempDir)
+	r := gin.New()
+	h.RegisterRoutes(r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	put := func(path string, body io.Reader, contentLen int64) *http.Response {
+		req, err := http.NewRequest(http.MethodPut, srv.URL+path, body)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.SetBasicAuth("alice", "pw")
+		req.ContentLength = contentLen
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do PUT %s: %v", path, err)
+		}
+		return resp
+	}
+
+	// Upload initial 700B file (stored encrypted ~844B <= 1200B quota).
+	p700 := bytes.Repeat([]byte("A"), 700)
+	r1 := put("/dav/report.bin", bytes.NewReader(p700), int64(len(p700)))
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("initial 700B PUT expected 201, got %d", r1.StatusCode)
+	}
+
+	// Overwrite same file with 900B while versioning is disabled: without reclaim remaining was 1200-844=356 < 900!
+	// With P1-6 reclaim, remaining becomes 1200 >= 900 -> succeeds with 201!
+	p900 := bytes.Repeat([]byte("B"), 900)
+	r2 := put("/dav/report.bin", bytes.NewReader(p900), int64(len(p900)))
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusCreated {
+		t.Fatalf("P1-6: 900B overwrite PUT (versioning disabled) expected 201, got %d", r2.StatusCode)
+	}
+
+	// 2. Chunked PUT (Content-Length = -1) exceeding maxUploadSize MUST map services.ErrFileTooLarge -> HTTP 413 (never 405!).
+	bigChunked := bytes.Repeat([]byte("X"), 2048)
+	rChunked := put("/dav/chunked-too-big.bin", io.NopCloser(bytes.NewReader(bigChunked)), -1)
+	rChunked.Body.Close()
+	if rChunked.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("P1-6: chunked oversized PUT expected 413 Request Entity Too Large, got %d", rChunked.StatusCode)
+	}
+
+	// 3. When versioning IS enabled, overwriting near quota does NOT reclaim old version size -> fails cleanly (413, not 201).
+	qaBackend.versioningEnabled = true
+	p800 := bytes.Repeat([]byte("V"), 800)
+	rVer := put("/dav/report.bin", bytes.NewReader(p800), int64(len(p800)))
+	rVer.Body.Close()
+	if rVer.StatusCode != http.StatusRequestEntityTooLarge && rVer.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("P1-6: overwrite with versioning enabled near quota expected 413/507, got %d", rVer.StatusCode)
+	}
+}
+

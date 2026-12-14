@@ -10,8 +10,8 @@ type StarredFile struct {
 	ID        uint      `gorm:"primarykey" json:"id"`
 	CreatedAt time.Time `json:"created_at"`
 
-	UserID    uint      `gorm:"not null;index:idx_user_file" json:"user_id"`
-	FileID    uuid.UUID `gorm:"type:uuid;not null;index:idx_user_file" json:"file_id"`
+	UserID    uint      `gorm:"not null;uniqueIndex:idx_user_file" json:"user_id"`
+	FileID    uuid.UUID `gorm:"type:uuid;not null;uniqueIndex:idx_user_file" json:"file_id"`
 	StarredAt time.Time `gorm:"default:CURRENT_TIMESTAMP" json:"starred_at"`
 
 	User User `gorm:"foreignKey:UserID" json:"user,omitempty"`

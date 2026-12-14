@@ -1,6 +1,7 @@
 package repositories
 
 import (
+	"context"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -13,6 +14,14 @@ type DropBoxRepository struct {
 
 func NewDropBoxRepository(db *gorm.DB) *DropBoxRepository {
 	return &DropBoxRepository{db: db}
+}
+
+// WithContext returns a shallow clone bound to ctx for request-scoped query cancellation.
+func (r *DropBoxRepository) WithContext(ctx context.Context) *DropBoxRepository {
+	if r == nil || ctx == nil {
+		return r
+	}
+	return &DropBoxRepository{db: r.db.WithContext(ctx)}
 }
 
 func (r *DropBoxRepository) Create(box *models.DropBox) error {

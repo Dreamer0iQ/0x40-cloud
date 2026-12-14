@@ -348,3 +348,56 @@ func TestMigrate_SHA256VerificationTwoPassDeleteAndDefaultPrefixes(t *testing.T)
 		}
 	}
 }
+
+type getCountingBackend struct {
+	Backend
+	mu       sync.Mutex
+	getCalls int
+}
+
+func (g *getCountingBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	g.mu.Lock()
+	g.getCalls++
+	g.mu.Unlock()
+	return g.Backend.Get(ctx, key)
+}
+
+func (g *getCountingBackend) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.getCalls
+}
+
+func TestMigrateDryRunSkipsDownloadsWhenDestSizeMatches(t *testing.T) {
+	ctx := context.Background()
+	srcLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	dstLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("M"), 64*1024)
+	mustPut(t, srcLocal, "users/1/big.enc", payload)
+	mustPut(t, dstLocal, "users/1/big.enc", payload)
+	mustPut(t, srcLocal, "users/1/new.enc", []byte("new-object"))
+
+	srcSpy := &getCountingBackend{Backend: srcLocal}
+	dstSpy := &getCountingBackend{Backend: dstLocal}
+
+	rep, err := Migrate(ctx, srcSpy, dstSpy, MigrateOptions{
+		DryRun:      true,
+		Concurrency: 2,
+	})
+	if err != nil {
+		t.Fatalf("Migrate(DryRun): %v", err)
+	}
+	if rep.Scanned != 2 || rep.Skipped != 1 || rep.Copied != 0 {
+		t.Fatalf("unexpected DryRun report: %+v", rep)
+	}
+	if srcSpy.count() != 0 || dstSpy.count() != 0 {
+		t.Fatalf("P2: expected 0 Get calls during DryRun when dest size matches, got src=%d dst=%d", srcSpy.count(), dstSpy.count())
+	}
+}

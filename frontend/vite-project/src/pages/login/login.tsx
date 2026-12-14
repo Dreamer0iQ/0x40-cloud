@@ -1,19 +1,24 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { authService } from '../../services/authService';
 import type { AuthProvidersResponse } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
 import { resolveOidcErrorMessage } from '../../utils/oidcError';
+import { resolveSafePostLoginPath } from '../../utils/pathUtils';
 import styles from './login.module.scss';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
 
 interface LoginProps {
-    onAuthSuccess: () => void;
+    onAuthSuccess: (redirectTo?: string) => void;
 }
 
 export default function Login({ onAuthSuccess }: LoginProps) {
     const navigate = useNavigate();
+    const location = useLocation();
     const [searchParams] = useSearchParams();
+    const redirectTarget = resolveSafePostLoginPath(
+        (location.state as { from?: unknown } | null)?.from
+    );
 
     const [isRegister, setIsRegister] = useState(false);
     const [registrationDisabled, setRegistrationDisabled] = useState(false);
@@ -91,7 +96,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
         setAltAuthLoading('passkey');
         try {
             await authService.loginWithPasskey(email.trim() || undefined);
-            onAuthSuccess();
+            onAuthSuccess(redirectTarget);
         } catch (err: unknown) {
             setError(formatWebAuthnError(err, 'Passkey sign-in failed'));
         } finally {
@@ -108,7 +113,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
         setAltAuthLoading('forward');
         try {
             await authService.forwardAuthLogin();
-            onAuthSuccess();
+            onAuthSuccess(redirectTarget);
         } catch (err: unknown) {
             const e = err as { response?: { data?: { error?: string } }; message?: string };
             setError(e.response?.data?.error || e.message || 'Proxy SSO sign-in failed');
@@ -131,7 +136,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                     return;
                 }
                 await authService.login2FA(challengeToken, trimmedCode);
-                onAuthSuccess();
+                onAuthSuccess(redirectTarget);
                 return;
             }
 
@@ -168,7 +173,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                     confirm_password: confirmPassword,
                 });
 
-                onAuthSuccess();
+                onAuthSuccess(redirectTarget);
             } else {
                 const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
                 if (!emailRegex.test(email)) {
@@ -191,7 +196,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
 
                 if (result.user) {
                     authService.setCachedUser(result.user);
-                    onAuthSuccess();
+                    onAuthSuccess(redirectTarget);
                 }
             }
         } catch (err: unknown) {
@@ -276,6 +281,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                             value={username}
                                             onChange={(e) => setUsername(e.target.value)}
                                             placeholder="user01"
+                                            autoComplete="username"
                                             required
                                         />
                                     </div>
@@ -289,7 +295,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                         value={email}
                                         onChange={(e) => setEmail(e.target.value)}
                                         placeholder="email@example.com"
-                                        autoComplete="username webauthn"
+                                        autoComplete={isRegister ? 'email' : 'username webauthn'}
                                         required
                                     />
                                 </div>
@@ -303,6 +309,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                             value={password}
                                             onChange={(e) => setPassword(e.target.value)}
                                             placeholder="••••••••"
+                                            autoComplete={isRegister ? 'new-password' : 'current-password'}
                                             required
                                         />
                                         <button
@@ -328,6 +335,7 @@ export default function Login({ onAuthSuccess }: LoginProps) {
                                                 value={confirmPassword}
                                                 onChange={(e) => setConfirmPassword(e.target.value)}
                                                 placeholder="••••••••"
+                                                autoComplete="new-password"
                                                 required
                                             />
                                             <button
@@ -428,9 +436,9 @@ export default function Login({ onAuthSuccess }: LoginProps) {
 
                     {challengeToken ? (
                         <p className={styles.createAccount}>
-                            <a href="#" onClick={(e) => { e.preventDefault(); handleBackToLogin(); }}>
+                            <button type="button" onClick={handleBackToLogin}>
                                 ← Back to Login
-                            </a>
+                            </button>
                         </p>
                     ) : !registrationDisabled ? (
                         <>
@@ -442,9 +450,31 @@ export default function Login({ onAuthSuccess }: LoginProps) {
 
                             <p className={styles.createAccount}>
                                 {isRegister ? (
-                                    <>Already have account? <a href="#" onClick={(e) => { e.preventDefault(); setError(''); setIsRegister(false); }}>Login</a></>
+                                    <>
+                                        Already have account?{' '}
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setError('');
+                                                setIsRegister(false);
+                                            }}
+                                        >
+                                            Login
+                                        </button>
+                                    </>
                                 ) : (
-                                    <>Don&apos;t have account? <a href="#" onClick={(e) => { e.preventDefault(); setError(''); setIsRegister(true); }}>Create Account</a></>
+                                    <>
+                                        Don&apos;t have account?{' '}
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setError('');
+                                                setIsRegister(true);
+                                            }}
+                                        >
+                                            Create Account
+                                        </button>
+                                    </>
                                 )}
                             </p>
                         </>

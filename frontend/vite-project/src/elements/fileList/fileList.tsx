@@ -13,12 +13,11 @@ import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './fileList.module.scss';
-import { isStreamableFile } from '../filePreview/filePreview';
+import { getMaxPreviewBytes, isStreamableFile } from '../../utils/previewSafety';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import {
-  MAX_NON_STREAMABLE_PREVIEW_BYTES,
   buildFolderPath as buildFolderPathForCurrent,
   computeNextSelection,
   computeNextSort,
@@ -524,14 +523,16 @@ export default function FileList({
         setDecryptFile(file);
         return;
       }
-      // Video, audio, images, and PDFs stream natively with HTTP Range 206 - no size cap!
+      // Video, audio, and images stream natively with HTTP Range 206 - no size cap.
+      // PDFs (50 MB) and client-parsed documents (25 MB) are fetched into browser memory.
+      const maxPreviewBytes = getMaxPreviewBytes(file.original_name, file.mime_type);
       if (
         !isStreamableFile(file.original_name, file.mime_type) &&
-        file.size > MAX_NON_STREAMABLE_PREVIEW_BYTES
+        file.size > maxPreviewBytes
       ) {
         const shouldDownload = await confirm({
           title: 'File too large to preview',
-          message: `"${file.original_name}" (${fileService.formatFileSize(file.size)}) exceeds the 25 MB document preview limit. Download instead?`,
+          message: `"${file.original_name}" (${fileService.formatFileSize(file.size)}) exceeds the ${fileService.formatFileSize(maxPreviewBytes)} browser preview limit. Download instead?`,
           confirmLabel: 'Download',
         });
         if (shouldDownload) {

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -47,6 +48,7 @@ var (
 	ErrOIDCInvalidState         = errors.New("invalid or expired OIDC state")
 	ErrOIDCExchangeFailed       = errors.New("OIDC authorization code exchange failed")
 	ErrOIDCInvalidIDToken       = errors.New("invalid OIDC ID token")
+	ErrOIDCInvalidEndpoint      = errors.New("invalid or disallowed OIDC endpoint URL")
 	ErrOIDCRegistrationDisabled = errors.New("automatic account provisioning via OIDC is disabled")
 	ErrOIDCIdentityConflict     = errors.New("account email is already linked to a different OIDC identity")
 
@@ -61,7 +63,7 @@ type OIDCUserStore interface {
 	FindByOIDC(issuer, subject string) (*models.User, error)
 	FindByEmail(email string) (*models.User, error)
 	FindByUsername(username string) (*models.User, error)
-	CreateWithFirstAdminRole(user *models.User) error
+	Create(user *models.User) error
 	Update(user *models.User) error
 }
 
@@ -69,14 +71,16 @@ var _ OIDCUserStore = (*repositories.UserRepository)(nil)
 
 // OIDCConfig configures standard OpenID Connect Authorization Code + PKCE SSO.
 type OIDCConfig struct {
-	DisplayName  string
-	IssuerURL    string
-	ClientID     string
-	ClientSecret string
-	RedirectURL  string
-	Scopes       []string
-	AutoRegister bool
-	HTTPClient   *http.Client
+	DisplayName       string
+	IssuerURL         string
+	ClientID          string
+	ClientSecret      string
+	RedirectURL       string
+	Scopes            []string
+	AutoRegister      bool
+	AutoLinkByEmail   bool
+	AllowInsecureHTTP bool
+	HTTPClient        *http.Client
 }
 
 // ForwardAuthConfig configures trusted reverse-proxy header SSO (e.g. Authelia / Authentik / Traefik).
@@ -187,12 +191,7 @@ func NewOIDCService(
 	oidcCfg OIDCConfig,
 	forwardCfg ForwardAuthConfig,
 ) *OIDCService {
-	client := oidcCfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: 10 * time.Second,
-		}
-	}
+	client := hardenOIDCHTTPClient(oidcCfg.HTTPClient)
 
 	oidcCfg.IssuerURL = strings.TrimSpace(oidcCfg.IssuerURL)
 	oidcCfg.ClientID = strings.TrimSpace(oidcCfg.ClientID)
@@ -207,12 +206,19 @@ func NewOIDCService(
 	prefixes := parseTrustedCIDRs(forwardCfg.TrustedCIDRs)
 
 	var stateHMACKey []byte
-	if len(jwtSecret) > 0 {
+	if strings.TrimSpace(jwtSecret) != "" {
 		if derived, err := appcrypto.DeriveSubkeyFromSecret([]byte(jwtSecret), appcrypto.PurposeOIDCState); err == nil {
 			stateHMACKey = derived
 		} else {
 			sum := sha256.Sum256(append([]byte(appcrypto.PurposeOIDCState+":"), []byte(jwtSecret)...))
 			stateHMACKey = sum[:]
+		}
+	} else {
+		// Never derive deterministic state HMAC keys when jwtSecret is empty;
+		// generate a fresh ephemeral 32-byte CSPRNG key per instance instead.
+		stateHMACKey = make([]byte, 32)
+		if _, err := rand.Read(stateHMACKey); err != nil {
+			panic("oidc service: failed to generate ephemeral state HMAC key: " + err.Error())
 		}
 	}
 
@@ -269,9 +275,16 @@ func (s *OIDCService) IsForwardAuthEnabled() bool {
 // using a domain-separated HKDF subkey derived from jwtSecret (SEC-61).
 func (s *OIDCService) SignStateCookie(state string) string {
 	key := s.stateHMACKey
-	if len(key) == 0 && len(s.jwtSecret) > 0 {
-		if derived, err := appcrypto.DeriveSubkeyFromSecret([]byte(s.jwtSecret), appcrypto.PurposeOIDCState); err == nil {
-			key = derived
+	if len(key) == 0 {
+		if strings.TrimSpace(s.jwtSecret) != "" {
+			if derived, err := appcrypto.DeriveSubkeyFromSecret([]byte(s.jwtSecret), appcrypto.PurposeOIDCState); err == nil {
+				key = derived
+			}
+		}
+		if len(key) == 0 {
+			ephemeral := make([]byte, 32)
+			_, _ = rand.Read(ephemeral)
+			key = ephemeral
 		}
 	}
 	mac := hmac.New(sha256.New, key)
@@ -298,6 +311,11 @@ func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL st
 	doc, err := s.getDiscovery(ctx)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to load OIDC discovery metadata: %w", err)
+	}
+
+	parsedAuthURL, err := validateOIDCEndpointURL(doc.AuthorizationEndpoint, s.oidcCfg.AllowInsecureHTTP)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid OIDC authorization_endpoint: %w", err)
 	}
 
 	redirectURL := s.oidcCfg.RedirectURL
@@ -335,11 +353,6 @@ func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL st
 	}
 	if err := s.stateStore.Set(ctx, state, encodedRec, oidcStateTTL); err != nil {
 		return "", "", fmt.Errorf("failed to persist OIDC state: %w", err)
-	}
-
-	parsedAuthURL, err := url.Parse(doc.AuthorizationEndpoint)
-	if err != nil {
-		return "", "", fmt.Errorf("invalid OIDC authorization_endpoint: %w", err)
 	}
 
 	scopes := s.oidcCfg.Scopes
@@ -579,6 +592,10 @@ func (s *OIDCService) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, erro
 	}
 	s.cacheMu.RUnlock()
 
+	if _, err := validateOIDCEndpointURL(s.oidcCfg.IssuerURL, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC issuer URL: %w", err)
+	}
+
 	wellKnownURL := strings.TrimRight(s.oidcCfg.IssuerURL, "/") + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnownURL, nil)
 	if err != nil {
@@ -614,6 +631,20 @@ func (s *OIDCService) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, erro
 	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" {
 		return nil, errors.New("OIDC discovery document missing required endpoints")
 	}
+	if _, err := validateOIDCEndpointURL(doc.AuthorizationEndpoint, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC authorization_endpoint: %w", err)
+	}
+	if _, err := validateOIDCEndpointURL(doc.TokenEndpoint, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC token_endpoint: %w", err)
+	}
+	if _, err := validateOIDCEndpointURL(doc.JWKSURI, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC jwks_uri: %w", err)
+	}
+	if strings.TrimSpace(doc.UserinfoEndpoint) != "" {
+		if _, err := validateOIDCEndpointURL(doc.UserinfoEndpoint, s.oidcCfg.AllowInsecureHTTP); err != nil {
+			return nil, fmt.Errorf("invalid OIDC userinfo_endpoint: %w", err)
+		}
+	}
 
 	s.cacheMu.Lock()
 	docCopy := doc
@@ -625,6 +656,10 @@ func (s *OIDCService) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, erro
 }
 
 func (s *OIDCService) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool) ([]parsedJWK, error) {
+	if _, err := validateOIDCEndpointURL(jwksURI, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC jwks_uri: %w", err)
+	}
+
 	now := time.Now()
 	s.cacheMu.RLock()
 	if s.jwksURI == jwksURI && len(s.jwks) > 0 && now.Before(s.jwksExpiry) {
@@ -781,6 +816,10 @@ func (s *OIDCService) exchangeCode(
 	codeVerifier string,
 	redirectURL string,
 ) (*oidcTokenResponse, error) {
+	if _, err := validateOIDCEndpointURL(tokenEndpoint, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCExchangeFailed, err)
+	}
+
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
@@ -944,6 +983,9 @@ func selectJWK(keys []parsedJWK, kid, alg string) (any, bool) {
 }
 
 func (s *OIDCService) fetchUserinfo(ctx context.Context, userinfoURL, accessToken string) (*oidcUserinfoResponse, error) {
+	if _, err := validateOIDCEndpointURL(userinfoURL, s.oidcCfg.AllowInsecureHTTP); err != nil {
+		return nil, fmt.Errorf("invalid OIDC userinfo_endpoint: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userinfoURL, nil)
 	if err != nil {
 		return nil, err
@@ -987,17 +1029,21 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		return existing, nil
 	}
 
-	// 2. Link an existing local account ONLY when email is verified by the IdP, the local
-	// account is active, and it is NOT protected by TOTP 2FA, passkeys, or admin privileges (SEC-06).
+	// 2. Link an existing local account ONLY when explicitly opted in via OIDC_AUTO_LINK_BY_EMAIL=true,
+	// email is verified by the IdP, the local account is active, and it is NOT protected by TOTP 2FA,
+	// passkeys, or admin privileges (P1-5 / SEC-06).
 	if email != "" && emailVerified {
 		byEmail, err := s.userRepo.FindByEmail(email)
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup user by email: %w", err)
 		}
 		if byEmail != nil {
-			// Check account status BEFORE any mutation so disabled accounts are never modified.
+			// Check account status BEFORE any policy check or mutation so disabled accounts are never modified.
 			if !byEmail.IsActive {
 				return nil, ErrAccountDeactivated
+			}
+			if !s.oidcCfg.AutoLinkByEmail {
+				return nil, ErrOIDCIdentityConflict
 			}
 			if byEmail.TOTPEnabled || byEmail.Role == models.RoleAdmin {
 				return nil, ErrOIDCIdentityConflict
@@ -1037,7 +1083,7 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 	if userEmail == "" {
 		userEmail = username + "@oidc.local"
 	} else {
-		// If unverified email collides with an existing local user, do not link; generate isolated synthetic email.
+		// If unverified email collides with an existing local user, refuse to link or overwrite.
 		if dup, findErr := s.userRepo.FindByEmail(userEmail); findErr == nil && dup != nil {
 			return nil, ErrOIDCIdentityConflict
 		}
@@ -1048,6 +1094,8 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		return nil, err
 	}
 
+	// P1-6: OIDC auto-provisioning always creates RoleUser only; initial admin
+	// bootstrap happens exclusively via /api/setup/init (CreateFirstAdminIfEmpty).
 	newUser := &models.User{
 		Username:     username,
 		Email:        userEmail,
@@ -1058,7 +1106,7 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		OIDCIssuer:   issuer,
 		OIDCSubject:  subject,
 	}
-	if err := s.userRepo.CreateWithFirstAdminRole(newUser); err != nil {
+	if err := s.userRepo.Create(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision OIDC user: %w", err)
 	}
 	return newUser, nil
@@ -1125,6 +1173,7 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 		return nil, err
 	}
 
+	// P1-6: ForwardAuth auto-provisioning always creates RoleUser only.
 	newUser := &models.User{
 		Username:     username,
 		Email:        email,
@@ -1133,7 +1182,7 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 		IsActive:     true,
 		StorageLimit: 0,
 	}
-	if err := s.userRepo.CreateWithFirstAdminRole(newUser); err != nil {
+	if err := s.userRepo.Create(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision forward-auth user: %w", err)
 	}
 	return newUser, nil
@@ -1260,3 +1309,190 @@ func parsePeerIP(remoteAddr string) (netip.Addr, bool) {
 	}
 	return addr.Unmap(), true
 }
+
+var oidcBlockedMetadataPrefixes = func() []netip.Prefix {
+	raw := []string{
+		"169.254.0.0/16",  // AWS / GCP / Azure / ECS link-local metadata (169.254.169.254, 169.254.170.2)
+		"100.100.100.200/32", // Alibaba Cloud metadata
+		"fd00:ec2::254/128",  // AWS IMDSv2 IPv6
+		"fe80::/10",          // IPv6 link-local
+	}
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
+}()
+
+func isBlockedMetadataIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	unmapped := addr.Unmap()
+	if unmapped.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range oidcBlockedMetadataPrefixes {
+		if prefix.Contains(unmapped) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedMetadataHost(host string) bool {
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if clean == "" {
+		return true
+	}
+	switch clean {
+	case "metadata.google.internal",
+		"metadata.goog",
+		"metadata.azure.internal",
+		"metadata.packet.net",
+		"instance-data",
+		"instance-data.ec2.internal":
+		return true
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(clean, "[]")); err == nil {
+		return isBlockedMetadataIP(addr)
+	}
+	return false
+}
+
+func isOIDCLoopbackHost(host string) bool {
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if clean == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(strings.Trim(clean, "[]"))
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+// validateOIDCEndpointURL enforces HTTPS for OIDC issuer and discovered endpoints
+// (allowing HTTP only for loopback hosts or explicit dev-mode opt-in), strictly
+// rejects non-HTTP(S) schemes (javascript:, data:, file:, etc.), embedded credentials,
+// and cloud metadata endpoints while still permitting RFC1918 LAN/Docker IdPs.
+func validateOIDCEndpointURL(rawURL string, allowInsecureHTTP bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty URL", ErrOIDCInvalidEndpoint)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOIDCInvalidEndpoint, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("%w: missing host", ErrOIDCInvalidEndpoint)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: userinfo not allowed in OIDC URL", ErrOIDCInvalidEndpoint)
+	}
+
+	switch scheme {
+	case "https":
+		// Allowed.
+	case "http":
+		if !allowInsecureHTTP && !isOIDCLoopbackHost(host) {
+			return nil, fmt.Errorf("%w: plain HTTP is only allowed for loopback hosts", ErrOIDCInvalidEndpoint)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unsupported scheme %q", ErrOIDCInvalidEndpoint, scheme)
+	}
+
+	if isBlockedMetadataHost(host) {
+		return nil, fmt.Errorf("%w: host %q is blocked", ErrOIDCInvalidEndpoint, host)
+	}
+
+	return u, nil
+}
+
+// hardenOIDCHTTPClient clones base (or creates a default 10s client), disables HTTP
+// redirect following, and wraps DialContext to block cloud metadata IP addresses
+// (preventing SSRF and DNS-rebinding against IMDS while still allowing LAN/Docker IdPs).
+func hardenOIDCHTTPClient(base *http.Client) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	if client.Timeout <= 0 {
+		client.Timeout = 10 * time.Second
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	var tr *http.Transport
+	switch existing := client.Transport.(type) {
+	case nil:
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+	case *http.Transport:
+		tr = existing.Clone()
+	default:
+		// Custom RoundTripper supplied by tests/caller: keep it with redirect guard intact.
+		return &client
+	}
+
+	baseDial := tr.DialContext
+	if baseDial == nil {
+		dialer := &net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		baseDial = dialer.DialContext
+	}
+
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid dial address %q", ErrOIDCInvalidEndpoint, address)
+		}
+		if isBlockedMetadataHost(host) {
+			return nil, fmt.Errorf("%w: connection to metadata host %q blocked", ErrOIDCInvalidEndpoint, host)
+		}
+		if addr, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+			if isBlockedMetadataIP(addr) {
+				return nil, fmt.Errorf("%w: connection to metadata IP %q blocked", ErrOIDCInvalidEndpoint, addr.String())
+			}
+			return baseDial(ctx, network, address)
+		}
+
+		ips, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for OIDC host %q", host)
+		}
+		for _, ip := range ips {
+			if isBlockedMetadataIP(ip) {
+				return nil, fmt.Errorf("%w: OIDC host %q resolved to blocked metadata IP %s", ErrOIDCInvalidEndpoint, host, ip.String())
+			}
+		}
+
+		var lastErr error
+		for _, ip := range ips {
+			conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+
+	client.Transport = tr
+	return &client
+}
+

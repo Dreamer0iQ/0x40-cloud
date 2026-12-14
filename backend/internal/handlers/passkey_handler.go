@@ -86,17 +86,7 @@ func requestScheme(c *gin.Context) string {
 	if c == nil || c.Request == nil {
 		return "http"
 	}
-	if c.Request.TLS != nil {
-		return "https"
-	}
-	proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
-	if idx := strings.IndexByte(proto, ','); idx >= 0 {
-		proto = strings.TrimSpace(proto[:idx])
-	}
-	if strings.EqualFold(proto, "https") {
-		return "https"
-	}
-	return "http"
+	return utils.RequestSchemeDefault(c.Request)
 }
 
 func (h *PasskeyHandler) setCeremonyCookie(c *gin.Context, name, value string) {

@@ -120,26 +120,66 @@ func TestVerifyPasswordOverMaxLengthAndContextCancel(t *testing.T) {
 		t.Fatalf("DummyVerifyPassword(>MaxPasswordBytes) took %v; expected immediate return without Argon2id", elapsed)
 	}
 
-	// SEC-63: VerifyPasswordContext must respect ctx.Done() while waiting on the Argon2id semaphore.
+	// SEC-63 / P1-4: VerifyPasswordContext and HashPasswordContext must respect ctx.Done()
+	// on authArgon2Sem while VerifyPublicPasswordContext stays unblocked on publicArgon2Sem.
 	hash, err := HashPassword("valid-secret")
 	if err != nil {
 		t.Fatalf("HashPassword: %v", err)
 	}
 
-	for i := 0; i < maxConcurrentArgon2; i++ {
-		argon2Sem <- struct{}{}
+	for i := 0; i < maxConcurrentAuthArgon2; i++ {
+		authArgon2Sem <- struct{}{}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	ok, _, err := VerifyPasswordContext(ctx, hash, "valid-secret")
+	cancel()
+	if ok || !errors.Is(err, context.DeadlineExceeded) {
+		for i := 0; i < maxConcurrentAuthArgon2; i++ {
+			<-authArgon2Sem
+		}
+		t.Fatalf("VerifyPasswordContext with saturated auth semaphore: ok=%v err=%v, want false/context.DeadlineExceeded", ok, err)
+	}
+
+	hashCtx, hashCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	_, hashErr := HashPasswordContext(hashCtx, "another-secret")
+	hashCancel()
+	if !errors.Is(hashErr, context.DeadlineExceeded) {
+		for i := 0; i < maxConcurrentAuthArgon2; i++ {
+			<-authArgon2Sem
+		}
+		t.Fatalf("HashPasswordContext with saturated auth semaphore: err=%v, want context.DeadlineExceeded", hashErr)
+	}
+
+	// While authArgon2Sem is saturated, publicArgon2Sem MUST still complete independently.
+	pubOK, _, pubErr := VerifyPublicPasswordContext(context.Background(), hash, "valid-secret")
+	for i := 0; i < maxConcurrentAuthArgon2; i++ {
+		<-authArgon2Sem
+	}
+	if pubErr != nil || !pubOK {
+		t.Fatalf("VerifyPublicPasswordContext must not be blocked by authArgon2Sem: ok=%v err=%v", pubOK, pubErr)
+	}
+
+	// P1-4: Saturating publicArgon2Sem (2 slots) MUST NEVER starve user authentication on authArgon2Sem (4 slots)!
+	for i := 0; i < maxConcurrentPublicArgon2; i++ {
+		publicArgon2Sem <- struct{}{}
 	}
 	defer func() {
-		for i := 0; i < maxConcurrentArgon2; i++ {
-			<-argon2Sem
+		for i := 0; i < maxConcurrentPublicArgon2; i++ {
+			<-publicArgon2Sem
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	defer cancel()
-
-	ok, _, err := VerifyPasswordContext(ctx, hash, "valid-secret")
+	pubTimeoutCtx, pubTimeoutCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer pubTimeoutCancel()
+	ok, _, err = VerifyPublicPasswordContext(pubTimeoutCtx, hash, "valid-secret")
 	if ok || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("VerifyPasswordContext with saturated semaphore: ok=%v err=%v, want false/context.DeadlineExceeded", ok, err)
+		t.Fatalf("VerifyPublicPasswordContext with saturated public semaphore: ok=%v err=%v, want false/context.DeadlineExceeded", ok, err)
+	}
+
+	// Authenticated user login verification MUST still succeed immediately while public pool is 100% saturated!
+	authOK, _, authErr := VerifyPasswordContext(context.Background(), hash, "valid-secret")
+	if authErr != nil || !authOK {
+		t.Fatalf("VerifyPasswordContext starved by saturated publicArgon2Sem: ok=%v err=%v", authOK, authErr)
 	}
 }

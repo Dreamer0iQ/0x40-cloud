@@ -36,7 +36,24 @@ type FileBackend interface {
 	GetMaxUploadSize() int64
 }
 
-var _ FileBackend = (*services.FileService)(nil)
+type contextFindByFullPathBackend interface {
+	FindByFullPathContext(ctx context.Context, userID uint, fullPath string) (*models.File, bool, error)
+}
+
+type contextGetFilesByPathBackend interface {
+	GetFilesByPathContext(ctx context.Context, userID uint, virtualPath string) ([]models.File, error)
+}
+
+type versioningStatusBackend interface {
+	IsVersioningEnabled() bool
+}
+
+var (
+	_ FileBackend                  = (*services.FileService)(nil)
+	_ contextFindByFullPathBackend = (*services.FileService)(nil)
+	_ contextGetFilesByPathBackend = (*services.FileService)(nil)
+	_ versioningStatusBackend      = (*services.FileService)(nil)
+)
 
 // userFileSystem adapts a single authenticated user's encrypted 0x40 Cloud namespace
 // to golang.org/x/net/webdav.FileSystem.
@@ -49,6 +66,9 @@ type userFileSystem struct {
 
 	openedMu       sync.Mutex
 	lastOpenedFile *davFileInfo
+
+	writeErrMu   sync.Mutex
+	lastWriteErr error
 }
 
 var _ xwebdav.FileSystem = (*userFileSystem)(nil)
@@ -78,6 +98,30 @@ func (fs *userFileSystem) openedFileInfo() *davFileInfo {
 	fs.openedMu.Lock()
 	defer fs.openedMu.Unlock()
 	return fs.lastOpenedFile
+}
+
+func (fs *userFileSystem) recordWriteErr(err error) {
+	if err == nil {
+		return
+	}
+	fs.writeErrMu.Lock()
+	if fs.lastWriteErr == nil {
+		fs.lastWriteErr = err
+	}
+	fs.writeErrMu.Unlock()
+}
+
+func (fs *userFileSystem) lastWriteError() error {
+	fs.writeErrMu.Lock()
+	defer fs.writeErrMu.Unlock()
+	return fs.lastWriteErr
+}
+
+func (fs *userFileSystem) findByFullPath(ctx context.Context, fullPath string) (*models.File, bool, error) {
+	if cb, ok := fs.files.(contextFindByFullPathBackend); ok && ctx != nil {
+		return cb.FindByFullPathContext(ctx, fs.userID, fullPath)
+	}
+	return fs.files.FindByFullPath(fs.userID, fullPath)
 }
 
 func (fs *userFileSystem) maxUploadSize() int64 {
@@ -136,11 +180,11 @@ func mapServiceErr(err error) error {
 	}
 }
 
-func (fs *userFileSystem) ensureParentDirExists(parentDir string) error {
+func (fs *userFileSystem) ensureParentDirExists(ctx context.Context, parentDir string) error {
 	if parentDir == "/" {
 		return nil
 	}
-	_, isDir, err := fs.files.FindByFullPath(fs.userID, parentDir)
+	_, isDir, err := fs.findByFullPath(ctx, parentDir)
 	if err != nil {
 		return mapServiceErr(err)
 	}
@@ -150,7 +194,7 @@ func (fs *userFileSystem) ensureParentDirExists(parentDir string) error {
 	return nil
 }
 
-func (fs *userFileSystem) Stat(_ context.Context, name string) (os.FileInfo, error) {
+func (fs *userFileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	clean, err := cleanDAVPath(name)
 	if err != nil {
 		return nil, err
@@ -165,14 +209,14 @@ func (fs *userFileSystem) Stat(_ context.Context, name string) (os.FileInfo, err
 		}, nil
 	}
 
-	file, isDir, err := fs.files.FindByFullPath(fs.userID, clean)
+	file, isDir, err := fs.findByFullPath(ctx, clean)
 	if err != nil {
 		return nil, mapServiceErr(err)
 	}
 	return fileInfoFromModel(file, isDir, clean, fs.rootModTime), nil
 }
 
-func (fs *userFileSystem) Mkdir(_ context.Context, name string, _ os.FileMode) error {
+func (fs *userFileSystem) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 	clean, err := cleanDAVPath(name)
 	if err != nil {
 		return err
@@ -185,11 +229,11 @@ func (fs *userFileSystem) Mkdir(_ context.Context, name string, _ os.FileMode) e
 	if _, err := utils.SanitizeFilename(baseName); err != nil {
 		return os.ErrInvalid
 	}
-	if err := fs.ensureParentDirExists(parentDir); err != nil {
+	if err := fs.ensureParentDirExists(ctx, parentDir); err != nil {
 		return err
 	}
 
-	if _, _, err := fs.files.FindByFullPath(fs.userID, clean); err == nil {
+	if _, _, err := fs.findByFullPath(ctx, clean); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, services.ErrFileNotFound) {
 		return mapServiceErr(err)
@@ -201,7 +245,7 @@ func (fs *userFileSystem) Mkdir(_ context.Context, name string, _ os.FileMode) e
 	return nil
 }
 
-func (fs *userFileSystem) RemoveAll(_ context.Context, name string) error {
+func (fs *userFileSystem) RemoveAll(ctx context.Context, name string) error {
 	clean, err := cleanDAVPath(name)
 	if err != nil {
 		return err
@@ -210,7 +254,7 @@ func (fs *userFileSystem) RemoveAll(_ context.Context, name string) error {
 		return os.ErrInvalid
 	}
 
-	file, isDir, err := fs.files.FindByFullPath(fs.userID, clean)
+	file, isDir, err := fs.findByFullPath(ctx, clean)
 	if err != nil {
 		if errors.Is(err, services.ErrFileNotFound) {
 			return nil
@@ -249,7 +293,18 @@ type atomicRenameBackend interface {
 	AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstParentDir, dstName string, overwriteID *uuid.UUID) error
 }
 
-func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context) (int64, bool) {
+func (fs *userFileSystem) isVersioningEnabled() bool {
+	if vs, ok := fs.files.(versioningStatusBackend); ok {
+		return vs.IsVersioningEnabled()
+	}
+	return false
+}
+
+// effectiveMaxUploadSize computes the effective byte cap for an incoming WebDAV PUT.
+// When overwriting an existing file with versioning disabled (or an E2EE file that is
+// replaced rather than snapshotted), the overwritten file's billed size is added back
+// to remaining user quota so in-place overwrites near quota succeed cleanly (P1-6).
+func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context, overwrittenFile *models.File) (int64, bool) {
 	limit := fs.maxUploadSize()
 	hasLimit := limit > 0
 
@@ -258,6 +313,18 @@ func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context) (int64, bo
 			if qs, ok := fs.files.(quotaStatsBackend); ok {
 				if stats, err := qs.GetStorageStats(ctx, fs.userID); err == nil && stats != nil {
 					used := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
+					if overwrittenFile != nil && (!fs.isVersioningEnabled() || overwrittenFile.IsE2EE || overwrittenFile.ObjectKey == "") {
+						reclaimed := overwrittenFile.Size
+						if overwrittenFile.EncryptedSize > reclaimed {
+							reclaimed = overwrittenFile.EncryptedSize
+						}
+						if reclaimed > 0 {
+							used -= reclaimed
+							if used < 0 {
+								used = 0
+							}
+						}
+					}
 					remaining := userLimit - used
 					if remaining < 0 {
 						remaining = 0
@@ -273,7 +340,7 @@ func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context) (int64, bo
 	return limit, hasLimit
 }
 
-func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) error {
+func (fs *userFileSystem) Rename(ctx context.Context, oldName, newName string) error {
 	oldClean, err := cleanDAVPath(oldName)
 	if err != nil {
 		return err
@@ -289,7 +356,7 @@ func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) err
 		return nil
 	}
 
-	srcFile, isDir, err := fs.files.FindByFullPath(fs.userID, oldClean)
+	srcFile, isDir, err := fs.findByFullPath(ctx, oldClean)
 	if err != nil {
 		return mapServiceErr(err)
 	}
@@ -300,7 +367,7 @@ func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) err
 	if _, err := utils.SanitizeFilename(newBase); err != nil {
 		return os.ErrInvalid
 	}
-	if err := fs.ensureParentDirExists(newParent); err != nil {
+	if err := fs.ensureParentDirExists(ctx, newParent); err != nil {
 		return err
 	}
 
@@ -308,7 +375,7 @@ func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) err
 		if strings.HasPrefix(newClean+"/", oldClean+"/") {
 			return os.ErrInvalid
 		}
-		if _, _, err := fs.files.FindByFullPath(fs.userID, newClean); err == nil {
+		if _, _, err := fs.findByFullPath(ctx, newClean); err == nil {
 			return os.ErrExist
 		} else if !errors.Is(err, services.ErrFileNotFound) {
 			return mapServiceErr(err)
@@ -318,7 +385,7 @@ func (fs *userFileSystem) Rename(_ context.Context, oldName, newName string) err
 
 	// Reject overwriting a directory with a file; locate any existing destination file.
 	var overwriteID *uuid.UUID
-	if dstFile, dstIsDir, err := fs.files.FindByFullPath(fs.userID, newClean); err == nil {
+	if dstFile, dstIsDir, err := fs.findByFullPath(ctx, newClean); err == nil {
 		if dstIsDir {
 			return os.ErrInvalid
 		}
@@ -435,7 +502,7 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 			modTime: fs.rootModTime,
 			isDir:   true,
 		}
-		return newDavDirFile(fs.files, fs.userID, "/", info, fs.rootModTime), nil
+		return newDavDirFile(ctx, fs.files, fs.userID, "/", info, fs.rootModTime), nil
 	}
 
 	if isWrite && isCreateOrTrunc {
@@ -443,11 +510,12 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 		if _, err := utils.SanitizeFilename(baseName); err != nil {
 			return nil, os.ErrInvalid
 		}
-		if err := fs.ensureParentDirExists(parentDir); err != nil {
+		if err := fs.ensureParentDirExists(ctx, parentDir); err != nil {
 			return nil, err
 		}
 
-		_, isDir, err := fs.files.FindByFullPath(fs.userID, clean)
+		var existingFile *models.File
+		foundFile, isDir, err := fs.findByFullPath(ctx, clean)
 		if err == nil {
 			if isDir {
 				return nil, os.ErrInvalid
@@ -455,22 +523,23 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 			if flag&os.O_EXCL != 0 {
 				return nil, os.ErrExist
 			}
+			existingFile = foundFile
 		} else if !errors.Is(err, services.ErrFileNotFound) {
 			return nil, mapServiceErr(err)
 		}
 
-		maxSize, hasLimit := fs.effectiveMaxUploadSize(ctx)
-		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, maxSize, hasLimit)
+		maxSize, hasLimit := fs.effectiveMaxUploadSize(ctx, existingFile)
+		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, maxSize, hasLimit, fs.recordWriteErr)
 	}
 
 	// Read-only open (or O_RDWR without O_CREATE/O_TRUNC such as PROPPATCH probing DeadPropsHolder).
-	file, isDir, err := fs.files.FindByFullPath(fs.userID, clean)
+	file, isDir, err := fs.findByFullPath(ctx, clean)
 	if err != nil {
 		return nil, mapServiceErr(err)
 	}
 	info := fileInfoFromModel(file, isDir, clean, fs.rootModTime)
 	if isDir {
-		return newDavDirFile(fs.files, fs.userID, clean, info, fs.rootModTime), nil
+		return newDavDirFile(ctx, fs.files, fs.userID, clean, info, fs.rootModTime), nil
 	}
 	fs.setOpenedFileInfo(info)
 	return newDavReadFile(ctx, fs.files, file, info), nil

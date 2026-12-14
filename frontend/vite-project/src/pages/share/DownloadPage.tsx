@@ -1,20 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import api from '../../api/axios';
 import { shareService } from '../../services/shareService';
 import type { PublicShareInfo, PublicFileMeta } from '../../services/shareService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import {
     classifyDecryptedPreview,
     detectDecryptedPreviewKindHint,
+    detectPreviewKind,
     type DecryptedPreviewKind,
 } from '../../utils/previewSafety';
 import Logo from '../../elements/Logo/Logo';
-import FilePreview, { detectPreviewKind } from '../../elements/filePreview/filePreview';
 import styles from './download.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useTheme } from '../../contexts/useTheme';
+
+const FilePreview = lazy(() => import('../../elements/filePreview/filePreview'));
 
 type FolderViewMode = 'gallery' | 'list';
 
@@ -127,77 +130,70 @@ function PublicGalleryCard({
     };
 
     return (
-        <div
-            className={styles.galleryCard}
-            onClick={handleCardClick}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    handleCardClick();
-                }
-            }}
-        >
-            <div className={styles.galleryThumbWrap}>
-                {imgSrc && canPreview ? (
-                    <img
-                        src={imgSrc}
-                        alt={file.original_name}
-                        loading="lazy"
-                        className={styles.galleryThumbImg}
-                        onError={() => {
-                            if (stage === 'thumb') {
-                                setStage('preview');
-                            } else {
-                                setStage('fallback');
-                            }
-                        }}
-                    />
-                ) : isVid ? (
-                    <div className={styles.galleryVideoStub}>
-                        <div className={styles.galleryPlayCircle}>
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                                <polygon points="7 4 20 12 7 20 7 4" />
-                            </svg>
+        <div className={styles.galleryCard}>
+            <button
+                type="button"
+                className={styles.galleryCardTrigger}
+                onClick={handleCardClick}
+                aria-label={canPreview ? `Preview ${file.original_name}` : `Download ${file.original_name}`}
+            >
+                <div className={styles.galleryThumbWrap}>
+                    {imgSrc && canPreview ? (
+                        <img
+                            src={imgSrc}
+                            alt={file.original_name}
+                            loading="lazy"
+                            className={styles.galleryThumbImg}
+                            onError={() => {
+                                if (stage === 'thumb') {
+                                    setStage('preview');
+                                } else {
+                                    setStage('fallback');
+                                }
+                            }}
+                        />
+                    ) : isVid ? (
+                        <div className={styles.galleryVideoStub}>
+                            <div className={styles.galleryPlayCircle}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                                    <polygon points="7 4 20 12 7 20 7 4" />
+                                </svg>
+                            </div>
+                            <span className={styles.galleryVideoTag}>VIDEO</span>
                         </div>
-                        <span className={styles.galleryVideoTag}>VIDEO</span>
-                    </div>
-                ) : (
-                    <div className={styles.galleryFileStub}>
-                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
-                            <polyline points="13 2 13 9 20 9" />
-                        </svg>
-                        <span>{getExt(file.original_name).toUpperCase() || 'FILE'}</span>
-                    </div>
-                )}
+                    ) : (
+                        <div className={styles.galleryFileStub}>
+                            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+                                <polyline points="13 2 13 9 20 9" />
+                            </svg>
+                            <span>{getExt(file.original_name).toUpperCase() || 'FILE'}</span>
+                        </div>
+                    )}
+                </div>
+                <div className={styles.galleryCardMeta}>
+                    <span className={styles.galleryCardName} title={file.original_name}>
+                        {file.original_name}
+                    </span>
+                    <span className={styles.galleryCardSize}>
+                        {fileService.formatFileSize(file.size)}
+                    </span>
+                </div>
+            </button>
 
-                <button
-                    type="button"
-                    className={styles.galleryDownloadBtn}
-                    title={`Download ${file.original_name}`}
-                    aria-label={`Download ${file.original_name}`}
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        onDownload();
-                    }}
-                >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                        <polyline points="7 10 12 15 17 10" />
-                        <line x1="12" y1="15" x2="12" y2="3" />
-                    </svg>
-                </button>
-            </div>
-            <div className={styles.galleryCardMeta}>
-                <span className={styles.galleryCardName} title={file.original_name}>
-                    {file.original_name}
-                </span>
-                <span className={styles.galleryCardSize}>
-                    {fileService.formatFileSize(file.size)}
-                </span>
-            </div>
+            <button
+                type="button"
+                className={styles.galleryDownloadBtn}
+                title={`Download ${file.original_name}`}
+                aria-label={`Download ${file.original_name}`}
+                onClick={onDownload}
+            >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+            </button>
         </div>
     );
 }
@@ -222,15 +218,19 @@ function PublicGalleryLightbox({
     const file = items[index];
     const hasPrev = index > 0;
     const hasNext = index < items.length - 1;
+    const dialogRef = useRef<HTMLDivElement>(null);
+
+    useDialogA11y({
+        isOpen: Boolean(file),
+        containerRef: dialogRef,
+        onClose,
+    });
 
     useEffect(() => {
         const prevOverflow = document.body.style.overflow;
         document.body.style.overflow = 'hidden';
         const onKey = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
-            } else if (e.key === 'ArrowLeft' && index > 0) {
+            if (e.key === 'ArrowLeft' && index > 0) {
                 e.preventDefault();
                 onNavigate(index - 1);
             } else if (e.key === 'ArrowRight' && index < items.length - 1) {
@@ -243,7 +243,7 @@ function PublicGalleryLightbox({
             document.body.style.overflow = prevOverflow;
             window.removeEventListener('keydown', onKey);
         };
-    }, [index, items.length, onClose, onNavigate]);
+    }, [index, items.length, onNavigate]);
 
     if (!file) return null;
     const isVid = isPublicVideo(file);
@@ -251,6 +251,7 @@ function PublicGalleryLightbox({
 
     return (
         <div
+            ref={dialogRef}
             className={styles.pubLightboxOverlay}
             role="dialog"
             aria-modal="true"
@@ -694,6 +695,7 @@ export default function DownloadPage() {
                     className={styles.themeBtn}
                     onClick={toggleTheme}
                     title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                    aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                 >
                     {theme === 'dark' ? (
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -770,8 +772,11 @@ export default function DownloadPage() {
 
                         <form className={styles.unlockForm} onSubmit={handleUnlock}>
                             <input
+                                id="share-unlock-password"
                                 type="password"
                                 placeholder="Enter password"
+                                aria-label="Share password"
+                                autoComplete="current-password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 autoFocus
@@ -1098,12 +1103,14 @@ export default function DownloadPage() {
 
                         {senderNoteCallout}
 
-                        <FilePreview
-                            file={share.file}
-                            customStreamUrl={shareService.getPublicPreviewUrl(token)}
-                            customDownloadUrl={shareService.getPublicDownloadUrl(token)}
-                            inline
-                        />
+                        <Suspense fallback={<FullPageLoader />}>
+                            <FilePreview
+                                file={share.file}
+                                customStreamUrl={shareService.getPublicPreviewUrl(token)}
+                                customDownloadUrl={shareService.getPublicDownloadUrl(token)}
+                                inline
+                            />
+                        </Suspense>
                     </div>
                 ) : (
                     <div className={styles.card}>
@@ -1151,12 +1158,14 @@ export default function DownloadPage() {
             )}
 
             {modalPreviewFile && token && (
-                <FilePreview
-                    file={modalPreviewFile}
-                    customStreamUrl={shareService.getPublicPreviewUrl(token, modalPreviewFile.id)}
-                    customDownloadUrl={shareService.getPublicDownloadUrl(token, modalPreviewFile.id)}
-                    onClose={() => setModalPreviewFile(null)}
-                />
+                <Suspense fallback={null}>
+                    <FilePreview
+                        file={modalPreviewFile}
+                        customStreamUrl={shareService.getPublicPreviewUrl(token, modalPreviewFile.id)}
+                        customDownloadUrl={shareService.getPublicDownloadUrl(token, modalPreviewFile.id)}
+                        onClose={() => setModalPreviewFile(null)}
+                    />
+                </Suspense>
             )}
         </div>
     );

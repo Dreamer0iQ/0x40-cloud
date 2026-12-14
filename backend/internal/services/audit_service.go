@@ -55,6 +55,8 @@ func auditActorFromContext(ctx context.Context) AuditActor {
 
 type AuditVerifyResult struct {
 	Valid            bool    `json:"valid"`
+	Empty            bool    `json:"empty,omitempty"`
+	EmptyWarning     string  `json:"empty_warning,omitempty"`
 	VerifiedCount    int     `json:"verified_count"`
 	CheckedEntries   int     `json:"checked_entries"`
 	BrokenAtID       *uint64 `json:"broken_at_id,omitempty"`
@@ -72,12 +74,36 @@ type AuditService struct {
 	keyMu             sync.RWMutex
 	chainKey          []byte
 	fallbackChainKeys [][]byte // historical audit-chain-v1 keys in oldest -> newest order
+	errorHook         func()
 }
 
 var _ AuditRecorder = (*AuditService)(nil)
 
 func NewAuditService(repo *repositories.AuditRepository) *AuditService {
 	return &AuditService{repo: repo}
+}
+
+// SetErrorHook registers an optional telemetry callback (e.g. metrics.IncAuditWriteError)
+// invoked whenever persisting an audit log entry to the database fails (P2).
+func (s *AuditService) SetErrorHook(fn func()) {
+	if s == nil {
+		return
+	}
+	s.keyMu.Lock()
+	s.errorHook = fn
+	s.keyMu.Unlock()
+}
+
+func (s *AuditService) notifyWriteError() {
+	if s == nil {
+		return
+	}
+	s.keyMu.RLock()
+	fn := s.errorHook
+	s.keyMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func deriveAuditChainKey(secret []byte) []byte {
@@ -307,6 +333,7 @@ func (s *AuditService) RecordWithError(actorID uint, actorUsername, action, targ
 		)
 	})
 	if err != nil {
+		s.notifyWriteError()
 		return fmt.Errorf("failed to append audit log entry: %w", err)
 	}
 	return nil
@@ -320,12 +347,20 @@ func (s *AuditService) List(limit, offset int, action string, actorID *uint) ([]
 	return s.repo.List(limit, offset, action, actorID)
 }
 
+const auditEmptyChainWarning = "audit log is empty; no entries were verified"
+
 // VerifyChain streams every audit log row in ascending ID order in 1000-row batches without
 // holding the write mutex, verifying chain linkage (PrevHash == previous EntryHash),
 // each recomputed EntryHash, and monotonic key-epoch progression across rotated keys (SEC-27).
 func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 	if s == nil || s.repo == nil {
-		return &AuditVerifyResult{Valid: true, VerifiedCount: 0, CheckedEntries: 0}, nil
+		return &AuditVerifyResult{
+			Valid:          true,
+			Empty:          true,
+			EmptyWarning:   auditEmptyChainWarning,
+			VerifiedCount:  0,
+			CheckedEntries: 0,
+		}, nil
 	}
 
 	activeKey, fallbackKeys := s.snapshotKeys()
@@ -425,10 +460,15 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 		}
 	}
 
-	return &AuditVerifyResult{
+	res := &AuditVerifyResult{
 		Valid:          true,
 		VerifiedCount:  checked,
 		CheckedEntries: checked,
 		HeadHash:       expectedPrev,
-	}, nil
+	}
+	if checked == 0 {
+		res.Empty = true
+		res.EmptyWarning = auditEmptyChainWarning
+	}
+	return res, nil
 }

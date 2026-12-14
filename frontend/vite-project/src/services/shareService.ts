@@ -62,7 +62,11 @@ export const shareService = {
         return response.data;
     },
 
-    createZKShare: async (encryptedBlob: Blob, meta: CreateZKShareMeta): Promise<SharedFile> => {
+    createZKShare: async (
+        encryptedBlob: Blob,
+        meta: CreateZKShareMeta,
+        signal?: AbortSignal
+    ): Promise<SharedFile> => {
         const formData = new FormData();
         formData.append('file', encryptedBlob, `${meta.original_name}.0x40enc`);
         formData.append('object_key', meta.object_key);
@@ -102,6 +106,7 @@ export const shareService = {
             headers: {
                 'Content-Type': 'multipart/form-data',
             },
+            signal,
         });
         return response.data;
     },

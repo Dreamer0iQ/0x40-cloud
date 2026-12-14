@@ -1,6 +1,7 @@
 package services
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/hkdf"
@@ -22,8 +23,10 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -33,6 +36,7 @@ var (
 	ErrShareLimitReached    = errors.New("download limit reached")
 	ErrShareLocked          = errors.New("password required to access this share")
 	ErrShareInvalidPassword = errors.New("invalid share password")
+	ErrShareTooManyAttempts = errors.New("too many failed unlock attempts, please try again later")
 	ErrSharePreviewDisabled = errors.New("preview is disabled for this share")
 )
 
@@ -74,6 +78,13 @@ type ShareFileService interface {
 	DeleteRawObjectKey(ctx context.Context, objectKey string) error
 }
 
+// SharePreparedStreamService is an optional extension of ShareFileService that opens
+// and authenticates a file's storage stream BEFORE HTTP 200/206 headers or burn-after-read
+// mutations occur (P0-2).
+type SharePreparedStreamService interface {
+	PrepareFileStream(ctx context.Context, file *models.File, byteRange *utils.ByteRange) (*PreparedStream, error)
+}
+
 const shareMaxSenderNoteRunes = 500
 
 // BrandingProvider supplies public instance branding metadata.
@@ -88,11 +99,12 @@ type ShareThumbnailService interface {
 }
 
 var (
-	_ ShareStore            = (*repositories.SharedFileRepository)(nil)
-	_ ShareFileStore        = (*repositories.FileRepository)(nil)
-	_ ShareFileService      = (*FileService)(nil)
-	_ ShareThumbnailService = (*FileService)(nil)
-	_ BrandingProvider      = (*SettingsService)(nil)
+	_ ShareStore                 = (*repositories.SharedFileRepository)(nil)
+	_ ShareFileStore             = (*repositories.FileRepository)(nil)
+	_ ShareFileService           = (*FileService)(nil)
+	_ SharePreparedStreamService = (*FileService)(nil)
+	_ ShareThumbnailService      = (*FileService)(nil)
+	_ BrandingProvider           = (*SettingsService)(nil)
 )
 
 type ShareService struct {
@@ -100,6 +112,8 @@ type ShareService struct {
 	fileRepo         ShareFileStore
 	fileService      ShareFileService
 	jwtSecret        string
+	accessHMACKey    []byte
+	unlockAttempts   *unlockAttemptTracker
 	brandingProvider BrandingProvider
 	notifier         Notifier
 	auditRecorder    AuditRecorder
@@ -138,11 +152,22 @@ func newShareServiceWithStores(
 	jwtSecret string,
 ) *ShareService {
 	return &ShareService{
-		repo:        repo,
-		fileRepo:    fileRepo,
-		fileService: fileService,
-		jwtSecret:   jwtSecret,
+		repo:           repo,
+		fileRepo:       fileRepo,
+		fileService:    fileService,
+		jwtSecret:      jwtSecret,
+		accessHMACKey:  deriveOrGenerateAccessKey(jwtSecret, shareAccessHKDFSalt, shareAccessHKDFInfo),
+		unlockAttempts: newUnlockAttemptTracker(nil, "share:unlock:fail:"),
 	}
+}
+
+// SetRedisClient attaches an optional Redis client for distributed per-token unlock lockout.
+func (s *ShareService) SetRedisClient(client *redis.Client) {
+	if s.unlockAttempts == nil {
+		s.unlockAttempts = newUnlockAttemptTracker(client, "share:unlock:fail:")
+		return
+	}
+	s.unlockAttempts.SetRedisClient(client)
 }
 
 // SetBrandingProvider attaches an optional branding provider for public share pages.
@@ -578,29 +603,81 @@ const (
 	shareAccessHKDFInfo  = "share-access-v1"
 )
 
-func (s *ShareService) shareAccessSubkey() []byte {
-	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(shareAccessHKDFSalt), shareAccessHKDFInfo, 32)
-	if err != nil {
-		sum := sha256.Sum256([]byte(shareAccessHKDFInfo + ":" + s.jwtSecret))
+// deriveOrGenerateAccessKey derives a 32-byte domain-separated HKDF subkey from jwtSecret,
+// or generates a fresh ephemeral 32-byte CSPRNG key when jwtSecret is empty so unlock/state
+// cookies can never be forged with a deterministic zero-secret key (P0-2).
+func deriveOrGenerateAccessKey(jwtSecret, salt, info string) []byte {
+	if strings.TrimSpace(jwtSecret) != "" {
+		if key, err := hkdf.Key(sha256.New, []byte(jwtSecret), []byte(salt), info, 32); err == nil {
+			return key
+		}
+		sum := sha256.Sum256([]byte(info + ":" + jwtSecret))
 		return sum[:]
 	}
-	return key
+	ephemeral := make([]byte, 32)
+	if _, err := rand.Read(ephemeral); err != nil {
+		panic("failed to generate ephemeral access HMAC key: " + err.Error())
+	}
+	return ephemeral
 }
 
-func (s *ShareService) signShareAccessAt(token string, expUnix int64) string {
+// passwordHashBinding returns a short 16-hex-char SHA-256 digest prefix of passwordHash
+// (or empty string when passwordHash is empty). Because all Argon2id PHC strings share an
+// identical parameter prefix, hashing the stored PasswordHash ensures any password rotation
+// immediately changes the binding and invalidates previously issued 24h unlock cookies.
+func passwordHashBinding(passwordHash string) string {
+	if passwordHash == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *ShareService) shareAccessSubkey() []byte {
+	s.zkKeyLocksMu.Lock()
+	defer s.zkKeyLocksMu.Unlock()
+	if len(s.accessHMACKey) == 0 {
+		s.accessHMACKey = deriveOrGenerateAccessKey(s.jwtSecret, shareAccessHKDFSalt, shareAccessHKDFInfo)
+	}
+	return s.accessHMACKey
+}
+
+func (s *ShareService) sharePasswordBinding(token string) (string, error) {
+	if s.repo == nil {
+		return "", nil
+	}
+	share, err := s.repo.GetByToken(token)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if share == nil {
+		return "", nil
+	}
+	return passwordHashBinding(share.PasswordHash), nil
+}
+
+func (s *ShareService) signShareAccessWithBinding(token, pwBinding string, expUnix int64) string {
 	mac := hmac.New(sha256.New, s.shareAccessSubkey())
-	mac.Write([]byte(fmt.Sprintf("%s|%d", token, expUnix)))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d", token, pwBinding, expUnix)))
 	return fmt.Sprintf("%d.%s", expUnix, hex.EncodeToString(mac.Sum(nil)))
 }
 
+func (s *ShareService) signShareAccessAt(token string, expUnix int64) string {
+	pwBinding, _ := s.sharePasswordBinding(token)
+	return s.signShareAccessWithBinding(token, pwBinding, expUnix)
+}
+
 // SignShareAccess computes a domain-separated, time-bounded (24h) HMAC-SHA256 cookie value
-// proving the caller unlocked token.
+// proving the caller unlocked token under its current PasswordHash.
 func (s *ShareService) SignShareAccess(token string) string {
 	return s.signShareAccessAt(token, time.Now().UTC().Add(shareAccessCookieTTL).Unix())
 }
 
 // VerifyShareAccess verifies a domain-separated, time-bounded HMAC-SHA256 share unlock cookie
-// in constant time.
+// bound to the share's current PasswordHash in constant time.
 func (s *ShareService) VerifyShareAccess(token, cookieVal string) bool {
 	if token == "" || cookieVal == "" {
 		return false
@@ -613,7 +690,11 @@ func (s *ShareService) VerifyShareAccess(token, cookieVal string) bool {
 	if err != nil || time.Now().UTC().Unix() > expUnix {
 		return false
 	}
-	expected := s.signShareAccessAt(token, expUnix)
+	pwBinding, err := s.sharePasswordBinding(token)
+	if err != nil {
+		return false
+	}
+	expected := s.signShareAccessWithBinding(token, pwBinding, expUnix)
 	return hmac.Equal([]byte(expected), []byte(cookieVal))
 }
 
@@ -813,6 +894,16 @@ func (s *ShareService) GetSharedFileThumbnail(ctx context.Context, token string,
 
 // VerifySharePassword checks password against the share's Argon2id (or legacy bcrypt) hash.
 func (s *ShareService) VerifySharePassword(token, password string) error {
+	return s.VerifySharePasswordContext(context.Background(), token, password)
+}
+
+// VerifySharePasswordContext checks password against the share's Argon2id (or legacy bcrypt)
+// hash using the dedicated public Argon2id semaphore pool, honoring ctx cancellation, and
+// enforcing a per-token brute-force lockout (P1-4).
+func (s *ShareService) VerifySharePasswordContext(ctx context.Context, token, password string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	share, err := s.loadActiveShare(token)
 	if err != nil {
 		return err
@@ -820,9 +911,28 @@ func (s *ShareService) VerifySharePassword(token, password string) error {
 	if share.PasswordHash == "" {
 		return nil
 	}
-	ok, _, err := crypto.VerifyPassword(share.PasswordHash, password)
-	if err != nil || !ok {
+	if s.unlockAttempts != nil && s.unlockAttempts.IsLocked(ctx, token) {
+		return ErrShareTooManyAttempts
+	}
+
+	ok, _, err := crypto.VerifyPublicPasswordContext(ctx, share.PasswordHash, password)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		if s.unlockAttempts != nil && s.unlockAttempts.RecordFailure(ctx, token) {
+			return ErrShareTooManyAttempts
+		}
 		return ErrShareInvalidPassword
+	}
+	if !ok {
+		if s.unlockAttempts != nil && s.unlockAttempts.RecordFailure(ctx, token) {
+			return ErrShareTooManyAttempts
+		}
+		return ErrShareInvalidPassword
+	}
+	if s.unlockAttempts != nil {
+		s.unlockAttempts.Clear(ctx, token)
 	}
 	return nil
 }
@@ -992,24 +1102,189 @@ func (s *ShareService) BurnIfRequired(token string) error {
 	return nil
 }
 
+// PreparePublicShareStream opens and authenticates the underlying storage stream (or validates
+// and pre-opens the first entry of a folder ZIP) BEFORE HTTP 200/206 headers are committed
+// and BEFORE burn-after-read download slots or destructive burn callbacks are armed (P0-2).
+func (s *ShareService) PreparePublicShareStream(
+	ctx context.Context,
+	target *PublicShareTarget,
+	byteRange *utils.ByteRange,
+) (*PreparedStream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if target == nil {
+		return nil, ErrShareNotFound
+	}
+	if s.fileService == nil {
+		return nil, ErrFileNotFound
+	}
+
+	if target.IsZK {
+		if strings.TrimSpace(target.ZKObjectKey) == "" {
+			return nil, ErrFileNotFound
+		}
+		if fs, ok := s.fileService.(*FileService); ok && fs != nil {
+			var (
+				rc  io.ReadCloser
+				err error
+			)
+			if byteRange != nil {
+				if byteRange.Start < 0 || byteRange.End < byteRange.Start || byteRange.End >= target.ZKCiphertextLen {
+					return nil, fmt.Errorf("%w: byte range %d-%d out of bounds for size %d", ErrInvalidInput, byteRange.Start, byteRange.End, target.ZKCiphertextLen)
+				}
+				length := byteRange.End - byteRange.Start + 1
+				rc, err = fs.storageBackend.GetRange(ctx, target.ZKObjectKey, byteRange.Start, length)
+			} else {
+				rc, _, err = fs.storageBackend.Get(ctx, target.ZKObjectKey)
+			}
+			if err != nil {
+				if errors.Is(err, storage.ErrNotFound) {
+					return nil, ErrFileNotFound
+				}
+				return nil, fmt.Errorf("failed to open raw ciphertext object: %w", err)
+			}
+			return &PreparedStream{
+				isRange: byteRange != nil,
+				streamFn: func(dst io.Writer) error {
+					if dst == nil {
+						return fmt.Errorf("%w: destination writer is nil", ErrInvalidInput)
+					}
+					if _, copyErr := io.Copy(dst, rc); copyErr != nil {
+						return fmt.Errorf("failed to stream raw ciphertext object: %w", copyErr)
+					}
+					return nil
+				},
+				closeFn: func() {
+					_ = rc.Close()
+				},
+			}, nil
+		}
+
+		// Fallback for mock ShareFileService implementations: verify object reachability via Stat.
+		if _, err := s.fileService.StatRawObjectKey(ctx, target.ZKObjectKey); err != nil {
+			return nil, err
+		}
+		return &PreparedStream{
+			isRange: byteRange != nil,
+			streamFn: func(dst io.Writer) error {
+				return s.fileService.StreamRawObjectKey(ctx, target.ZKObjectKey, byteRange, dst)
+			},
+		}, nil
+	}
+
+	if target.IsZip {
+		if target.Share == nil {
+			return nil, ErrShareNotFound
+		}
+		if fs, ok := s.fileService.(*FileService); ok && fs != nil {
+			preparedZip, err := fs.PrepareFolderZip(ctx, target.Share.UserID, target.Share.FolderPath)
+			if err != nil {
+				return nil, err
+			}
+			// Pre-open and authenticate the first archive entry's storage stream so missing blobs
+			// or storage outages fail cleanly before 200 OK or burn-after-read destruction.
+			firstPrepared, err := fs.PrepareFileStream(ctx, &preparedZip.entries[0].file, nil)
+			if err != nil {
+				return nil, err
+			}
+			return &PreparedStream{
+				streamFn: func(dst io.Writer) error {
+					zipWriter := zip.NewWriter(dst)
+					for i, entry := range preparedZip.entries {
+						if entry.file.IsE2EE || entry.file.MimeType == "inode/directory" || entry.file.ObjectKey == "" {
+							continue
+						}
+						hdr := &zip.FileHeader{
+							Name:     entry.zipPath,
+							Method:   zipMethodForFilename(entry.file.OriginalName),
+							Modified: entry.file.UpdatedAt,
+						}
+						zipFile, createErr := zipWriter.CreateHeader(hdr)
+						if createErr != nil {
+							_ = zipWriter.Close()
+							return fmt.Errorf("failed to create zip entry %s: %w", entry.zipPath, createErr)
+						}
+						if i == 0 {
+							streamErr := firstPrepared.StreamTo(zipFile)
+							firstPrepared.Close()
+							if streamErr != nil {
+								_ = zipWriter.Close()
+								return fmt.Errorf("failed to stream file %s into zip: %w", entry.file.OriginalName, streamErr)
+							}
+							continue
+						}
+						if streamErr := fs.StreamFile(ctx, &entry.file, nil, zipFile); streamErr != nil {
+							_ = zipWriter.Close()
+							return fmt.Errorf("failed to stream file %s into zip: %w", entry.file.OriginalName, streamErr)
+						}
+					}
+					if closeErr := zipWriter.Close(); closeErr != nil {
+						return fmt.Errorf("failed to finalize zip archive: %w", closeErr)
+					}
+					return nil
+				},
+				closeFn: func() {
+					firstPrepared.Close()
+				},
+			}, nil
+		}
+
+		// Fallback for mock ShareFileService implementations.
+		if s.fileRepo != nil {
+			files, err := s.fileRepo.FindAllRecursively(target.Share.UserID, normalizeDirPath(target.Share.FolderPath))
+			if err != nil {
+				return nil, fmt.Errorf("failed to list folder files: %w", err)
+			}
+			if len(files) == 0 {
+				return nil, ErrFolderNotFound
+			}
+			hasDownloadable := false
+			for _, f := range files {
+				if f.MimeType != "inode/directory" && !f.IsE2EE && f.ObjectKey != "" {
+					hasDownloadable = true
+					break
+				}
+			}
+			if !hasDownloadable {
+				return nil, ErrFileNotFound
+			}
+		}
+		return &PreparedStream{
+			streamFn: func(dst io.Writer) error {
+				return s.fileService.DownloadFolderAsZip(ctx, target.Share.FolderPath, target.Share.UserID, dst)
+			},
+		}, nil
+	}
+
+	if prepSvc, ok := s.fileService.(SharePreparedStreamService); ok && prepSvc != nil {
+		return prepSvc.PrepareFileStream(ctx, target.File, byteRange)
+	}
+
+	compressed := target.File != nil && target.File.IsCompressed
+	return &PreparedStream{
+		compressed: compressed,
+		isRange:    byteRange != nil && !compressed,
+		streamFn: func(dst io.Writer) error {
+			return s.fileService.StreamFile(ctx, target.File, byteRange, dst)
+		},
+	}, nil
+}
+
 // StreamTarget writes the resolved target file (with optional byteRange), raw ZK ciphertext
 // object, or folder ZIP to dst.
 func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarget, byteRange *utils.ByteRange, dst io.Writer) error {
-	if target == nil {
-		return ErrShareNotFound
+	prepared, err := s.PreparePublicShareStream(ctx, target, byteRange)
+	if err != nil {
+		return err
 	}
-	if target.IsZK {
-		return s.fileService.StreamRawObjectKey(ctx, target.ZKObjectKey, byteRange, dst)
-	}
-	if target.IsZip {
-		return s.fileService.DownloadFolderAsZip(ctx, target.Share.FolderPath, target.Share.UserID, dst)
-	}
-	return s.fileService.StreamFile(ctx, target.File, byteRange, dst)
+	defer prepared.Close()
+	return prepared.StreamTo(dst)
 }
 
-// StreamPublicShare enforces share rules, atomically increments downloads when isDownload is true,
-// and streams either a single file (with Range support), a raw ZK ciphertext blob, or a
-// recursive folder ZIP to dst.
+// StreamPublicShare enforces share rules, pre-opens storage BEFORE consuming a download slot
+// or arming burn-after-read destruction (P0-2), and streams either a single file (with Range
+// support), a raw ZK ciphertext blob, or a recursive folder ZIP to dst.
 func (s *ShareService) StreamPublicShare(
 	ctx context.Context,
 	token string,
@@ -1024,6 +1299,12 @@ func (s *ShareService) StreamPublicShare(
 		return err
 	}
 
+	prepared, err := s.PreparePublicShareStream(ctx, target, byteRange)
+	if err != nil {
+		return err
+	}
+	defer prepared.Close()
+
 	if isDownload {
 		if err := s.ConsumeDownloadSlot(token); err != nil {
 			return err
@@ -1035,7 +1316,7 @@ func (s *ShareService) StreamPublicShare(
 		}
 	}
 
-	return s.StreamTarget(ctx, target, byteRange, dst)
+	return prepared.StreamTo(dst)
 }
 
 func (s *ShareService) ListUserShares(userID uint) ([]models.SharedFile, error) {
@@ -1112,3 +1393,188 @@ func generateToken(length int) (string, error) {
 	}
 	return hex.EncodeToString(b), nil
 }
+
+const (
+	publicUnlockMaxAttempts   = 20
+	publicUnlockLockoutWindow = 15 * time.Minute
+	publicUnlockMaxMapEntries = 50_000
+)
+
+var publicUnlockIncrScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
+
+type unlockAttemptEntry struct {
+	count     int
+	expiresAt time.Time
+}
+
+// unlockAttemptTracker enforces per-token brute-force lockouts (default: 20 failed unlock
+// attempts per 15 minutes) backed by Redis when available, with a fail-closed bounded
+// in-memory fallback capped at 50,000 entries (P1-4).
+type unlockAttemptTracker struct {
+	mu          sync.Mutex
+	redisClient *redis.Client
+	keyPrefix   string
+	maxAttempts int
+	window      time.Duration
+	maxEntries  int
+	entries     map[string]unlockAttemptEntry
+}
+
+func newUnlockAttemptTracker(redisClient *redis.Client, keyPrefix string) *unlockAttemptTracker {
+	return &unlockAttemptTracker{
+		redisClient: redisClient,
+		keyPrefix:   keyPrefix,
+		maxAttempts: publicUnlockMaxAttempts,
+		window:      publicUnlockLockoutWindow,
+		maxEntries:  publicUnlockMaxMapEntries,
+		entries:     make(map[string]unlockAttemptEntry),
+	}
+}
+
+func (t *unlockAttemptTracker) SetRedisClient(client *redis.Client) {
+	t.mu.Lock()
+	t.redisClient = client
+	t.mu.Unlock()
+}
+
+func (t *unlockAttemptTracker) redisKey(token string) string {
+	return t.keyPrefix + token
+}
+
+func (t *unlockAttemptTracker) IsLocked(ctx context.Context, token string) bool {
+	if t == nil || token == "" {
+		return false
+	}
+	t.mu.Lock()
+	rc := t.redisClient
+	maxAttempts := t.maxAttempts
+	t.mu.Unlock()
+	if maxAttempts <= 0 {
+		maxAttempts = publicUnlockMaxAttempts
+	}
+
+	if rc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if val, err := rc.Get(ctx, t.redisKey(token)).Int(); err == nil {
+			return val >= maxAttempts
+		} else if errors.Is(err, redis.Nil) {
+			return false
+		}
+		// Fall through to local map if Redis is unreachable (fail-closed fallback).
+	}
+
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[token]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(t.entries, token)
+		return false
+	}
+	return entry.count >= maxAttempts
+}
+
+func (t *unlockAttemptTracker) RecordFailure(ctx context.Context, token string) bool {
+	if t == nil || token == "" {
+		return false
+	}
+	t.mu.Lock()
+	rc := t.redisClient
+	maxAttempts := t.maxAttempts
+	window := t.window
+	t.mu.Unlock()
+	if maxAttempts <= 0 {
+		maxAttempts = publicUnlockMaxAttempts
+	}
+	if window <= 0 {
+		window = publicUnlockLockoutWindow
+	}
+
+	if rc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if count, err := publicUnlockIncrScript.Run(ctx, rc, []string{t.redisKey(token)}, window.Milliseconds()).Int(); err == nil {
+			return count >= maxAttempts
+		}
+		// Fall through to local map if Redis is unreachable.
+	}
+
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[string]unlockAttemptEntry)
+	}
+	limit := t.maxEntries
+	if limit <= 0 {
+		limit = publicUnlockMaxMapEntries
+	}
+	entry, exists := t.entries[token]
+	if !exists || !now.Before(entry.expiresAt) {
+		if len(t.entries) >= limit {
+			t.pruneLocked(now, limit)
+		}
+		entry = unlockAttemptEntry{
+			count:     1,
+			expiresAt: now.Add(window),
+		}
+	} else {
+		entry.count++
+	}
+	t.entries[token] = entry
+	return entry.count >= maxAttempts
+}
+
+func (t *unlockAttemptTracker) Clear(ctx context.Context, token string) {
+	if t == nil || token == "" {
+		return
+	}
+	t.mu.Lock()
+	rc := t.redisClient
+	delete(t.entries, token)
+	t.mu.Unlock()
+
+	if rc != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_ = rc.Del(ctx, t.redisKey(token)).Err()
+	}
+}
+
+func (t *unlockAttemptTracker) pruneLocked(now time.Time, limit int) {
+	for k, v := range t.entries {
+		if !now.Before(v.expiresAt) {
+			delete(t.entries, k)
+		}
+	}
+	for len(t.entries) >= limit {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range t.entries {
+			if first || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(t.entries, oldestKey)
+	}
+}
+

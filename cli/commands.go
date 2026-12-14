@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -67,6 +69,56 @@ func readPasswordStdin(r io.Reader, promptOut io.Writer) (string, error) {
 	return pw, nil
 }
 
+func readPQKeyFromStdin(r io.Reader, promptOut io.Writer) (*HybridPrivateKey, error) {
+	if f, ok := r.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		raw, err := readSecretFromInput(r, nil, promptOut, "Post-Quantum Private Key (0x40_pqsec_...): ")
+		if err != nil {
+			return nil, fmt.Errorf("failed to read pq private key from stdin: %w", err)
+		}
+		if strings.TrimSpace(raw) == "" {
+			return nil, errors.New("pq private key read from stdin is empty")
+		}
+		return extractPrivateKeyFromText(raw)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxPrivateKeyFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read pq private key from stdin: %w", err)
+	}
+	defer clear(data)
+	if int64(len(data)) > maxPrivateKeyFileBytes {
+		return nil, fmt.Errorf("pq private key from stdin exceeds safety limit of %d bytes", maxPrivateKeyFileBytes)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, errors.New("pq private key read from stdin is empty")
+	}
+	return extractPrivateKeyFromText(string(data))
+}
+
+// resolvePQPrivateKey loads a Post-Quantum private key from --key/--pq-key, --key-stdin,
+// or the OX40_PQ_KEY environment variable fallback.
+func (a *App) resolvePQPrivateKey(flagName, flagVal string, keyStdin, stdinUsedForData, required bool) (*HybridPrivateKey, error) {
+	trimmedFlag := strings.TrimSpace(flagVal)
+	if trimmedFlag != "" && keyStdin {
+		return nil, fmt.Errorf("--%s and --key-stdin cannot be used together", flagName)
+	}
+	if keyStdin && stdinUsedForData {
+		return nil, errors.New("--key-stdin cannot be used when reading input data from stdin ('-')")
+	}
+	if keyStdin {
+		return readPQKeyFromStdin(a.Stdin, a.Stderr)
+	}
+	if trimmedFlag != "" {
+		return LoadPrivateKeyArgWithWarn(trimmedFlag, a.Stderr)
+	}
+	if envKey := strings.TrimSpace(a.getenv(EnvPQKey)); envKey != "" {
+		return LoadPrivateKeyArgWithWarn(envKey, a.Stderr)
+	}
+	if required {
+		return nil, fmt.Errorf("--%s, --key-stdin, or %s is required", flagName, EnvPQKey)
+	}
+	return nil, nil
+}
+
 var errNoClipboardTool = errors.New("no clipboard utility found")
 
 // copyToClipboard copies text to the system clipboard using the first available
@@ -76,8 +128,9 @@ func copyToClipboard(text string, getenv func(string) string) (string, error) {
 		getenv = os.Getenv
 	}
 	type clipCmd struct {
-		name string
-		args []string
+		name    string
+		args    []string
+		forking bool
 	}
 
 	var candidates []clipCmd
@@ -87,17 +140,20 @@ func copyToClipboard(text string, getenv func(string) string) (string, error) {
 	case "windows":
 		candidates = []clipCmd{{name: "clip"}}
 	default:
+		// Linux X11/Wayland clipboard tools fork a background process to own the
+		// selection; attaching stdout/stderr pipes via CombinedOutput() causes
+		// Wait() to block on the inherited pipe FD until timeout SIGKILL.
 		if strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != "" {
 			candidates = []clipCmd{
-				{name: "wl-copy"},
-				{name: "xclip", args: []string{"-selection", "clipboard"}},
-				{name: "xsel", args: []string{"--clipboard", "--input"}},
+				{name: "wl-copy", forking: true},
+				{name: "xclip", args: []string{"-selection", "clipboard"}, forking: true},
+				{name: "xsel", args: []string{"--clipboard", "--input"}, forking: true},
 			}
 		} else {
 			candidates = []clipCmd{
-				{name: "xclip", args: []string{"-selection", "clipboard"}},
-				{name: "xsel", args: []string{"--clipboard", "--input"}},
-				{name: "wl-copy"},
+				{name: "xclip", args: []string{"-selection", "clipboard"}, forking: true},
+				{name: "xsel", args: []string{"--clipboard", "--input"}, forking: true},
+				{name: "wl-copy", forking: true},
 			}
 		}
 	}
@@ -113,7 +169,19 @@ func copyToClipboard(text string, getenv func(string) string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cmd := exec.CommandContext(ctx, binPath, cand.args...)
 		cmd.Stdin = strings.NewReader(text)
-		out, runErr := cmd.CombinedOutput()
+		var (
+			out    []byte
+			runErr error
+		)
+		if cand.forking {
+			// Leave Stdout/Stderr nil so os/exec maps them directly to os.DevNull
+			// with zero pipe FDs inherited by the forked clipboard daemon.
+			cmd.Stdout = nil
+			cmd.Stderr = nil
+			runErr = cmd.Run()
+		} else {
+			out, runErr = cmd.CombinedOutput()
+		}
 		cancel()
 		if runErr == nil {
 			return cand.name, nil
@@ -217,6 +285,7 @@ func (a *App) cmdLogin(args []string) error {
 	fs.SetOutput(a.Stderr)
 	urlFlag := fs.String("url", "", "Server URL (e.g. https://cloud.example.com)")
 	tokenFlag := fs.String("token", "", "Personal Access Token (0x40_pat_...)")
+	tokenStdinFlag := fs.Bool("token-stdin", false, "Read Personal Access Token from stdin (avoids shell history/argv)")
 	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
@@ -225,9 +294,18 @@ func (a *App) cmdLogin(args []string) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
 	}
+	if strings.TrimSpace(*tokenFlag) != "" && *tokenStdinFlag {
+		return errors.New("--token and --token-stdin cannot be used together")
+	}
 
 	serverURL := strings.TrimSpace(*urlFlag)
+	if serverURL == "" {
+		serverURL = strings.TrimSpace(a.getenv(EnvURL))
+	}
 	token := strings.TrimSpace(*tokenFlag)
+	if token == "" && !*tokenStdinFlag {
+		token = strings.TrimSpace(a.getenv(EnvToken))
+	}
 
 	reader := bufio.NewReader(a.Stdin)
 	if serverURL == "" {
@@ -238,7 +316,20 @@ func (a *App) cmdLogin(args []string) error {
 		}
 		serverURL = strings.TrimSpace(line)
 	}
-	if token == "" {
+	if *tokenStdinFlag {
+		prompt := ""
+		if f, ok := a.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			prompt = "Personal Access Token (0x40_pat_...): "
+		}
+		secret, err := readSecretFromInput(a.Stdin, reader, a.Stderr, prompt)
+		if err != nil {
+			return fmt.Errorf("failed to read token from stdin: %w", err)
+		}
+		token = strings.TrimSpace(secret)
+		if token == "" {
+			return errors.New("token read from stdin is empty")
+		}
+	} else if token == "" {
 		secret, err := readSecretFromInput(a.Stdin, reader, a.Stderr, "Personal Access Token (0x40_pat_...): ")
 		if err != nil {
 			return fmt.Errorf("failed to read token: %w", err)
@@ -587,7 +678,7 @@ func (a *App) cmdPut(args []string) error {
 			progressFn = pb.Update
 		}
 
-		res, err = client.UploadFileWithOptions(f, filename, virtualDir, size, UploadOptions{
+		res, err = client.UploadFileWithOptionsContext(ctx, f, filename, virtualDir, size, UploadOptions{
 			LocalPath:       localSource,
 			ModTimeUnixNano: info.ModTime().UnixNano(),
 		}, progressFn)
@@ -654,21 +745,20 @@ func (a *App) cmdGet(args []string) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	pqKeyFlag := fs.String("pq-key", "", "Post-Quantum private key (0x40_pqsec_... or key/recovery-kit file) for on-the-fly E2EE decryption")
+	keyStdinFlag := fs.Bool("key-stdin", false, "Read Post-Quantum private key from stdin (avoids shell history/argv)")
 	jsonFlag := a.registerJSONFlag(fs)
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || fs.NArg() > 2 {
-		return errors.New("usage: 0x40 get [--pq-key <0x40_pqsec_...|file>] <remote-path-or-uuid> [local-file | -] [--json]")
+		return errors.New("usage: 0x40 get [--pq-key <0x40_pqsec_...|file> | --key-stdin] <remote-path-or-uuid> [local-file | -] [--json]")
 	}
 
-	var pqPriv *HybridPrivateKey
-	if strings.TrimSpace(*pqKeyFlag) != "" {
-		var err error
-		pqPriv, err = LoadPrivateKeyArgWithWarn(*pqKeyFlag, a.Stderr)
-		if err != nil {
-			return err
-		}
+	pqPriv, err := a.resolvePQPrivateKey("pq-key", *pqKeyFlag, *keyStdinFlag, false, false)
+	if err != nil {
+		return err
+	}
+	if pqPriv != nil {
 		defer pqPriv.Zeroize()
 	}
 
@@ -683,7 +773,14 @@ func (a *App) cmdGet(args []string) error {
 		return err
 	}
 
-	item, err := client.ResolveRemoteTarget(target)
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	item, err := client.ResolveRemoteTargetContext(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -691,7 +788,7 @@ func (a *App) cmdGet(args []string) error {
 		return fmt.Errorf("cannot download directory %q directly", target)
 	}
 
-	dl, err := client.OpenDownloadStream(item.ID)
+	dl, err := client.OpenDownloadStreamContext(ctx, item.ID)
 	if err != nil {
 		return err
 	}
@@ -702,15 +799,28 @@ func (a *App) cmdGet(args []string) error {
 		return errors.New("server returned X-0x40-E2EE: true without X-0x40-Object-Key header")
 	}
 
+	bodyReader := &ctxReader{ctx: ctx, r: dl.Body}
+
 	if localDest == "-" {
 		if decryptOnFly {
-			if _, err := DecryptV2Stream(nil, pqPriv, dl.ObjectKey, dl.Body, a.Stdout); err != nil {
+			if _, err := DecryptV2Stream(nil, pqPriv, dl.ObjectKey, bodyReader, a.Stdout); err != nil {
 				return fmt.Errorf("failed to decrypt E2EE stream to stdout: %w", err)
 			}
 			return nil
 		}
-		if _, err := io.Copy(a.Stdout, dl.Body); err != nil {
+		var dst io.Writer = a.Stdout
+		var hasher = sha256.New()
+		if !dl.IsE2EE && item.SHA256 != "" {
+			dst = io.MultiWriter(a.Stdout, hasher)
+		}
+		if _, err := io.Copy(dst, bodyReader); err != nil {
 			return fmt.Errorf("failed to stream file to stdout: %w", err)
+		}
+		if !dl.IsE2EE && item.SHA256 != "" {
+			actualSHA := hex.EncodeToString(hasher.Sum(nil))
+			if !strings.EqualFold(actualSHA, item.SHA256) {
+				return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", target, actualSHA, sanitizeTerminalString(item.SHA256))
+			}
 		}
 		if dl.IsE2EE {
 			fmt.Fprintf(a.Stderr, "Note: streamed raw Post-Quantum E2EE ciphertext (X-0x40-Object-Key: %s). Re-run with --pq-key or decrypt via '0x40 decrypt'.\n", sanitizeTerminalString(dl.ObjectKey))
@@ -769,6 +879,11 @@ func (a *App) cmdGet(args []string) error {
 	if outDir == "" {
 		outDir = "."
 	}
+	if outDir != "." {
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return fmt.Errorf("failed to create output directory %s: %w", outDir, err)
+		}
+	}
 	tmpFile, err := os.CreateTemp(outDir, ".0x40-get-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temp file in %s: %w", outDir, err)
@@ -791,14 +906,14 @@ func (a *App) cmdGet(args []string) error {
 	}
 
 	var pb *progressBar
-	var reader io.Reader = dl.Body
+	var reader io.Reader = bodyReader
 	if !*jsonFlag && isTerminal(a.Stderr) && dl.ContentLength > 0 {
 		label := "Downloading"
 		if decryptOnFly {
 			label = "Decrypting"
 		}
 		pb = newProgressBar(a.Stderr, label, filepath.Base(outPath), dl.ContentLength)
-		reader = &progressReader{r: dl.Body, total: dl.ContentLength, notify: pb.Update}
+		reader = &progressReader{r: bodyReader, total: dl.ContentLength, notify: pb.Update}
 	}
 
 	if decryptOnFly {
@@ -846,7 +961,8 @@ func (a *App) cmdGet(args []string) error {
 		return nil
 	}
 
-	written, copyErr := io.Copy(tmpFile, reader)
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), reader)
 	if pb != nil {
 		if copyErr == nil {
 			pb.Update(written, dl.ContentLength)
@@ -856,6 +972,11 @@ func (a *App) cmdGet(args []string) error {
 	if copyErr != nil {
 		cleanupTemp()
 		return fmt.Errorf("failed to write %s: %w", outPath, copyErr)
+	}
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if !dl.IsE2EE && item.SHA256 != "" && !strings.EqualFold(actualSHA, item.SHA256) {
+		cleanupTemp()
+		return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", outPath, actualSHA, sanitizeTerminalString(item.SHA256))
 	}
 	if err := tmpFile.Sync(); err != nil {
 		cleanupTemp()
@@ -880,6 +1001,7 @@ func (a *App) cmdGet(args []string) error {
 			"bytes":     written,
 			"is_e2ee":   dl.IsE2EE,
 			"decrypted": false,
+			"sha256":    actualSHA,
 		}
 		if dl.ObjectKey != "" {
 			out["object_key"] = dl.ObjectKey
@@ -1188,7 +1310,8 @@ func writeSecretFileAtomic(targetPath string, content []byte) error {
 func (a *App) cmdDecrypt(args []string) error {
 	fs := flag.NewFlagSet("decrypt", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path)")
+	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path; fallback: OX40_PQ_KEY)")
+	keyStdinFlag := fs.Bool("key-stdin", false, "Read Post-Quantum private key from stdin")
 	objectKeyFlag := fs.String("object-key", "", "Storage object key (from X-0x40-Object-Key header or manifest)")
 	jsonFlag := a.registerJSONFlag(fs)
 
@@ -1196,24 +1319,21 @@ func (a *App) cmdDecrypt(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
-	}
-	if strings.TrimSpace(*keyFlag) == "" {
-		return errors.New("--key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
+		return errors.New("usage: 0x40 decrypt (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output> [--json]")
 	}
 	objectKey := strings.TrimSpace(*objectKeyFlag)
 	if objectKey == "" {
-		return errors.New("--object-key is required\nusage: 0x40 decrypt --key <0x40_pqsec_...|file> --object-key <key> <input> <output> [--json]")
+		return errors.New("--object-key is required\nusage: 0x40 decrypt (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output> [--json]")
 	}
 
-	priv, err := LoadPrivateKeyArgWithWarn(*keyFlag, a.Stderr)
+	inputPath := fs.Arg(0)
+	outputPath := fs.Arg(1)
+
+	priv, err := a.resolvePQPrivateKey("key", *keyFlag, *keyStdinFlag, inputPath == "-", true)
 	if err != nil {
 		return err
 	}
 	defer priv.Zeroize()
-
-	inputPath := fs.Arg(0)
-	outputPath := fs.Arg(1)
 
 	if inputPath != "-" && outputPath != "-" {
 		absIn, errIn := filepath.Abs(inputPath)

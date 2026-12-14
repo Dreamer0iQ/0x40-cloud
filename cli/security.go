@@ -199,3 +199,76 @@ func rootCreateTemp(root *os.Root, dirRel, prefix, suffix string, perm os.FileMo
 	}
 	return nil, "", errors.New("failed to allocate unique temp file name in root")
 }
+
+const maxFilenameBytes = 255
+
+// truncateUTF8Bytes returns the longest valid UTF-8 prefix of s whose byte length <= maxBytes.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for idx, r := range s {
+		sz := utf8.RuneLen(r)
+		if sz < 0 {
+			sz = 1
+		}
+		if idx+sz > maxBytes {
+			break
+		}
+		end = idx + sz
+	}
+	return s[:end]
+}
+
+// clampFilenameWithSuffix constructs stem + suffix + ext guaranteed to be <= maxBytes UTF-8 bytes
+// (default 255 for POSIX/NTFS/APFS filename limits), preserving suffix intact and truncating stem
+// (and only if unavoidable, ext) cleanly on UTF-8 rune boundaries.
+func clampFilenameWithSuffix(stem, suffix, ext string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxFilenameBytes
+	}
+	if len(stem)+len(suffix)+len(ext) <= maxBytes {
+		return stem + suffix + ext
+	}
+
+	availForStemAndExt := maxBytes - len(suffix)
+	if availForStemAndExt <= 0 {
+		return truncateUTF8Bytes(suffix, maxBytes)
+	}
+
+	if len(ext) >= availForStemAndExt {
+		// Reserve at least 1 byte for stem when possible, otherwise clamp ext to fit.
+		if availForStemAndExt > 1 {
+			ext = truncateUTF8Bytes(ext, availForStemAndExt-1)
+		} else {
+			ext = ""
+		}
+	}
+
+	availForStem := availForStemAndExt - len(ext)
+	clampedStem := truncateUTF8Bytes(stem, availForStem)
+	clampedStem = strings.TrimRight(clampedStem, " .")
+	if clampedStem == "" || clampedStem == "." || clampedStem == ".." {
+		if availForStem >= 4 {
+			clampedStem = "file"
+		} else if availForStem >= 1 {
+			clampedStem = "f"
+		}
+	}
+	candidate := clampedStem + suffix + ext
+	if isWindowsReservedName(candidate) && len(candidate) < maxBytes {
+		candidate = "_" + candidate
+	}
+	if len(candidate) > maxBytes {
+		// Final safety guard if prefixing "_" pushed over maxBytes.
+		if availForStem > 1 {
+			clampedStem = "_" + truncateUTF8Bytes(clampedStem, availForStem-1)
+			candidate = clampedStem + suffix + ext
+		}
+	}
+	return candidate
+}

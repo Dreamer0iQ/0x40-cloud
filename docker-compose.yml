@@ -1,17 +1,30 @@
 services:
-  # PostgreSQL 16 (internal network only, SCRAM-SHA-256 auth)
+  # PostgreSQL 16 (strictly internal network only, SCRAM-SHA-256 auth)
   postgres:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: 0x40-postgres
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-      - /var/run/postgresql:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=16m
     pids_limit: 256
     mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_DB: 0x40_cloud
       POSTGRES_USER: postgres
@@ -27,20 +40,32 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - 0x40-network
+      - 0x40-internal
 
-  # Redis 7 (internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence)
+  # Redis 7 (strictly internal network only, password loaded via 0600 config file instead of CLI argv, AOF persistence)
   redis:
     image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: 0x40-redis
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
     pids_limit: 128
     mem_limit: ${REDIS_MEM_LIMIT:-512m}
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+      - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     command:
       - sh
       - -eu
@@ -64,16 +89,16 @@ services:
       retries: 5
       start_period: 5s
     networks:
-      - 0x40-network
+      - 0x40-internal
 
-  # Backend API (internal network only, proxied by Caddy)
+  # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.6.3}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.7.0}
     container_name: 0x40-backend
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     pids_limit: 512
     mem_limit: ${BACKEND_MEM_LIMIT:-1g}
     security_opt:
@@ -85,6 +110,11 @@ services:
       - SETUID
       - SETGID
       - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       # Server
       - ENV=production
@@ -102,7 +132,8 @@ services:
       - DB_NAME=0x40_cloud
       - DB_SSLMODE=disable
 
-      # Redis
+      # Redis / Cache
+      - CACHE_DRIVER=${CACHE_DRIVER:-}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD:?REDIS_PASSWORD is required}
@@ -114,7 +145,7 @@ services:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?ENCRYPTION_KEY is required}
       - ENCRYPTION_KEY_PREVIOUS=${ENCRYPTION_KEY_PREVIOUS:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost}
-      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
+      - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-true}
 
       # OIDC / SSO (optional — Authelia, Authentik, Keycloak, Pocket ID, Zitadel, Google)
       - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
@@ -123,6 +154,7 @@ services:
       - OIDC_REDIRECT_URL=${OIDC_REDIRECT_URL:-}
       - OIDC_DISPLAY_NAME=${OIDC_DISPLAY_NAME:-SSO}
       - OIDC_AUTO_REGISTER=${OIDC_AUTO_REGISTER:-false}
+      - OIDC_AUTO_LINK_BY_EMAIL=${OIDC_AUTO_LINK_BY_EMAIL:-false}
 
       # ForwardAuth (optional — fail-closed unless TRUSTED_PROXY_CIDRS is explicitly set)
       - TRUSTED_PROXY_AUTH_HEADER=${TRUSTED_PROXY_AUTH_HEADER:-}
@@ -170,42 +202,57 @@ services:
       redis:
         condition: service_healthy
     networks:
-      - 0x40-network
+      - 0x40-edge
+      - 0x40-internal
 
-  # Frontend SPA (internal network only, unprivileged nginx on port 8080)
+  # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.6.3}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.7.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
-      - /var/cache/nginx:rw,noexec,nosuid,size=32m
-      - /var/run:rw,noexec,nosuid,size=4m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m
+      - /var/run:rw,noexec,nosuid,nodev,size=4m
     pids_limit: 128
     mem_limit: ${FRONTEND_MEM_LIMIT:-256m}
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       backend:
         condition: service_healthy
     networks:
-      - 0x40-network
+      - 0x40-edge
 
-  # Caddy 2 Reverse Proxy (automatic HTTPS when DOMAIN is configured)
+  # Caddy 2 Reverse Proxy (automatic HTTPS when DOMAIN is configured; edge network only)
   caddy:
     image: caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0
     container_name: 0x40-caddy
     restart: unless-stopped
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
     pids_limit: 256
     mem_limit: ${CADDY_MEM_LIMIT:-256m}
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "${HTTP_PORT:-80}:80"
       - "${HTTPS_PORT:-443}:443"
@@ -216,13 +263,19 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:2019/config/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       backend:
         condition: service_healthy
       frontend:
-        condition: service_started
+        condition: service_healthy
     networks:
-      - 0x40-network
+      - 0x40-edge
 
 volumes:
   postgres_data:
@@ -237,5 +290,8 @@ volumes:
     driver: local
 
 networks:
-  0x40-network:
+  0x40-edge:
     driver: bridge
+  0x40-internal:
+    driver: bridge
+    internal: true

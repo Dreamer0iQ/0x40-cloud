@@ -104,6 +104,7 @@ func fileInfoFromModel(file *models.File, isDir bool, cleanPath string, fallback
 
 // davDirFile implements webdav.File for virtual directories.
 type davDirFile struct {
+	ctx             context.Context
 	files           FileBackend
 	userID          uint
 	dirPath         string
@@ -118,8 +119,9 @@ type davDirFile struct {
 
 var _ xwebdav.File = (*davDirFile)(nil)
 
-func newDavDirFile(files FileBackend, userID uint, dirPath string, info *davFileInfo, fallbackModTime time.Time) *davDirFile {
+func newDavDirFile(ctx context.Context, files FileBackend, userID uint, dirPath string, info *davFileInfo, fallbackModTime time.Time) *davDirFile {
 	return &davDirFile{
+		ctx:             ctx,
 		files:           files,
 		userID:          userID,
 		dirPath:         dirPath,
@@ -164,7 +166,15 @@ func (d *davDirFile) Readdir(count int) ([]os.FileInfo, error) {
 		return nil, os.ErrClosed
 	}
 	if !d.loaded {
-		items, err := d.files.GetFilesByPath(d.userID, d.dirPath)
+		var (
+			items []models.File
+			err   error
+		)
+		if cb, ok := d.files.(contextGetFilesByPathBackend); ok && d.ctx != nil {
+			items, err = cb.GetFilesByPathContext(d.ctx, d.userID, d.dirPath)
+		} else {
+			items, err = d.files.GetFilesByPath(d.userID, d.dirPath)
+		}
 		if err != nil {
 			return nil, mapServiceErr(err)
 		}
@@ -273,6 +283,28 @@ func newDavReadFile(ctx context.Context, files FileBackend, file *models.File, i
 	}
 }
 
+type skipPrefixWriter struct {
+	skip int64
+	dst  io.Writer
+}
+
+func (w *skipPrefixWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	if w.skip > 0 {
+		if int64(len(p)) <= w.skip {
+			w.skip -= int64(len(p))
+			return total, nil
+		}
+		p = p[w.skip:]
+		w.skip = 0
+	}
+	n, err := w.dst.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return total, nil
+}
+
 func (r *davReadFile) openStream(startOffset int64) io.ReadCloser {
 	parentCtx := r.ctx
 	if parentCtx == nil {
@@ -282,14 +314,22 @@ func (r *davReadFile) openStream(startOffset int64) io.ReadCloser {
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 
-	var byteRange *utils.ByteRange
+	var (
+		byteRange *utils.ByteRange
+		streamDst io.Writer = pw
+	)
 	if startOffset > 0 {
-		byteRange = &utils.ByteRange{Start: startOffset, End: r.file.Size - 1}
+		if r.file.IsCompressed {
+			// Compressed streams ignore Range parameters; skip prefix locally on WebDAV Seek.
+			streamDst = &skipPrefixWriter{skip: startOffset, dst: pw}
+		} else {
+			byteRange = &utils.ByteRange{Start: startOffset, End: r.file.Size - 1}
+		}
 	}
 
 	go func() {
 		defer close(done)
-		err := r.files.StreamFile(streamCtx, r.file, byteRange, pw)
+		err := r.files.StreamFile(streamCtx, r.file, byteRange, streamDst)
 		if err != nil {
 			_ = pw.CloseWithError(mapServiceErr(err))
 			return
@@ -400,6 +440,7 @@ type davWriteFile struct {
 	tmpPath          string
 	maxUploadSize    int64
 	hasMaxUploadSize bool
+	onErr            func(error)
 
 	written     int64
 	modTime     time.Time
@@ -419,6 +460,7 @@ func newDavWriteFile(
 	tempDir string,
 	maxUploadSize int64,
 	hasMaxUploadSize bool,
+	onErr func(error),
 ) (*davWriteFile, error) {
 	if tempDir != "" {
 		if err := os.MkdirAll(tempDir, 0700); err != nil {
@@ -446,9 +488,16 @@ func newDavWriteFile(
 		tmpPath:          tmpPath,
 		maxUploadSize:    maxUploadSize,
 		hasMaxUploadSize: hasMaxUploadSize,
+		onErr:            onErr,
 		modTime:          time.Now().UTC(),
 		hasher:           sha256.New(),
 	}, nil
+}
+
+func (w *davWriteFile) recordErr(err error) {
+	if err != nil && w.onErr != nil {
+		w.onErr(err)
+	}
 }
 
 func (w *davWriteFile) Write(p []byte) (int, error) {
@@ -457,6 +506,7 @@ func (w *davWriteFile) Write(p []byte) (int, error) {
 	}
 	if w.hasMaxUploadSize && w.written+int64(len(p)) > w.maxUploadSize {
 		w.writeFailed = true
+		w.recordErr(services.ErrFileTooLarge)
 		return 0, services.ErrFileTooLarge
 	}
 
@@ -468,6 +518,7 @@ func (w *davWriteFile) Write(p []byte) (int, error) {
 	}
 	if err != nil {
 		w.writeFailed = true
+		w.recordErr(err)
 		return n, err
 	}
 	return n, nil
@@ -520,24 +571,30 @@ func (w *davWriteFile) Close() error {
 		return nil
 	}
 	if err := w.ctx.Err(); err != nil {
+		w.recordErr(err)
 		return err
 	}
 
 	fi, err := w.tmpFile.Stat()
 	if err != nil {
+		w.recordErr(err)
 		return fmt.Errorf("webdav: stat temp upload file: %w", err)
 	}
 	size := fi.Size()
 	if w.hasMaxUploadSize && size > w.maxUploadSize {
+		w.recordErr(services.ErrFileTooLarge)
 		return services.ErrFileTooLarge
 	}
 
 	if _, err := w.tmpFile.Seek(0, io.SeekStart); err != nil {
+		w.recordErr(err)
 		return fmt.Errorf("webdav: rewind temp upload file: %w", err)
 	}
 
 	if _, err := w.files.ReplaceOrUploadStream(w.ctx, w.userID, w.virtualDir, w.filename, size, w.tmpFile); err != nil {
-		return mapServiceErr(err)
+		mapped := mapServiceErr(err)
+		w.recordErr(mapped)
+		return mapped
 	}
 	return nil
 }
