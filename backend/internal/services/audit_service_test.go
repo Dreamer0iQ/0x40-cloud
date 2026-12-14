@@ -356,3 +356,124 @@ func TestAuditService_ErrorHookAndEmptyWarning(t *testing.T) {
 	}
 }
 
+func TestAuditService_SnapshotIsolationAndInitializedEmptyTableDetection(t *testing.T) {
+	db := openAuditTestDB(t)
+	if err := db.AutoMigrate(&models.User{}, &models.SystemSetting{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	repo := repositories.NewAuditRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	svc := NewAuditService(repo)
+	svc.SetDB(db)
+	svc.SetInitializedChecker(func() (bool, error) {
+		if completed, err := userRepo.IsSetupCompleted(); err != nil {
+			return false, err
+		} else if completed {
+			return true, nil
+		}
+		count, err := userRepo.Count()
+		return count > 0, err
+	})
+
+	// 1. Brand-new uninitialized instance (no users, setup not completed): empty audit table is Valid=true, Empty=true with warning.
+	resUninit, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(uninitialized empty): %v", err)
+	}
+	if !resUninit.Valid || !resUninit.Empty || resUninit.EmptyWarning == "" || resUninit.CheckedEntries != 0 {
+		t.Fatalf("expected Valid=true, Empty=true with warning on uninitialized instance, got %+v", resUninit)
+	}
+
+	// 2. Initialize instance (create admin user) and record an audit entry, then wipe audit_logs!
+	admin := &models.User{
+		Username: "rootadmin",
+		Email:    "root@example.com",
+		Password: "hash",
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	if err := userRepo.CreateFirstAdminIfEmpty(admin); err != nil {
+		t.Fatalf("CreateFirstAdminIfEmpty: %v", err)
+	}
+	if err := svc.RecordWithError(admin.ID, admin.Username, "setup.init", admin.Email, "127.0.0.1", nil); err != nil {
+		t.Fatalf("RecordWithError: %v", err)
+	}
+
+	// Valid while populated (also exercising snapshot read tx on SQLite).
+	resPopulated, err := svc.VerifyChain()
+	if err != nil || !resPopulated.Valid || resPopulated.Empty || resPopulated.CheckedEntries != 1 {
+		t.Fatalf("expected Valid=true with 1 entry, got %+v err=%v", resPopulated, err)
+	}
+
+	// Attacker wipes audit_logs table completely!
+	if err := db.Exec("DELETE FROM audit_logs").Error; err != nil {
+		t.Fatalf("DELETE FROM audit_logs: %v", err)
+	}
+	resWiped, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(wiped): %v", err)
+	}
+	if resWiped.Valid || !resWiped.Empty || resWiped.CheckedEntries != 0 {
+		t.Fatalf("expected Valid=false, Empty=true when audit_logs is wiped on initialized instance, got %+v", resWiped)
+	}
+	wantErr := "audit log is empty on an initialized instance (possible tampering or truncation)"
+	if resWiped.Error != wantErr {
+		t.Fatalf("Error = %q, want %q", resWiped.Error, wantErr)
+	}
+
+	// Even if attacker also deletes all users, setup_completed keeps initialized==true so wipe is STILL detected!
+	if err := db.Unscoped().Where("1 = 1").Delete(&models.User{}).Error; err != nil {
+		t.Fatalf("delete users: %v", err)
+	}
+	resWipedNoUsers, err := svc.VerifyChain()
+	if err != nil {
+		t.Fatalf("VerifyChain(wiped + no users): %v", err)
+	}
+	if resWipedNoUsers.Valid || !resWipedNoUsers.Empty || resWipedNoUsers.Error != wantErr {
+		t.Fatalf("expected Valid=false even after user deletion once setup_completed is set, got %+v", resWipedNoUsers)
+	}
+
+	// 3. Concurrent appends during batched VerifyChain inside read tx produce consistent valid snapshots.
+	origBatch := auditVerifyBatchSize
+	auditVerifyBatchSize = 2
+	defer func() { auditVerifyBatchSize = origBatch }()
+
+	for i := 0; i < 6; i++ {
+		if err := svc.RecordWithError(1, "admin", "seed.event", fmt.Sprintf("seed-%d", i), "127.0.0.1", nil); err != nil {
+			t.Fatalf("seed RecordWithError: %v", err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			if err := svc.RecordWithError(1, "admin", "concurrent.write", fmt.Sprintf("w-%d", i), "127.0.0.1", nil); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			r, err := svc.VerifyChain()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if !r.Valid || r.CheckedEntries < 6 {
+				errCh <- fmt.Errorf("torn snapshot during concurrent verify: %+v", r)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent snapshot verify failed: %v", err)
+	}
+}
+

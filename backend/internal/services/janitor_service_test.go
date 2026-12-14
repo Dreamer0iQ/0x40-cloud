@@ -44,12 +44,15 @@ func (m *memJanitorFileStore) FindTrashedOlderThan(cutoff time.Time) ([]models.F
 	return out, nil
 }
 
-func (m *memJanitorFileStore) DeleteTrashedPermanently(_ context.Context, id uuid.UUID) (bool, error) {
+func (m *memJanitorFileStore) DeleteTrashedPermanently(_ context.Context, id uuid.UUID, cutoff time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	f, ok := m.files[id]
 	if !ok || !f.DeletedAt.Valid {
+		return false, nil
+	}
+	if !cutoff.IsZero() && !f.DeletedAt.Time.Before(cutoff) {
 		return false, nil
 	}
 	delete(m.files, id)
@@ -632,14 +635,14 @@ func (r *restoringOnDeleteFileStore) ListAllReferencedKeys() (map[string]struct{
 	return r.repo.ListAllReferencedKeys()
 }
 
-func (r *restoringOnDeleteFileStore) DeleteTrashedPermanently(ctx context.Context, id uuid.UUID) (bool, error) {
+func (r *restoringOnDeleteFileStore) DeleteTrashedPermanently(ctx context.Context, id uuid.UUID, cutoff time.Time) (bool, error) {
 	if id == r.restoreID && !r.restored {
 		r.restored = true
 		if err := r.repo.Restore(id); err != nil {
 			return false, err
 		}
 	}
-	return r.repo.DeleteTrashedPermanently(ctx, id)
+	return r.repo.DeleteTrashedPermanently(ctx, id, cutoff)
 }
 
 func TestJanitorService_RestoredFileRaceNeverDeletesActiveBlobs(t *testing.T) {

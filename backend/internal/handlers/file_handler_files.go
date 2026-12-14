@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
@@ -25,7 +23,6 @@ const (
 	uploadMultipartOverheadBytes int64 = 4 << 20 // 4 MiB for multipart headers & form metadata (SEC-10)
 	maxFileListLimit             int   = 200     // upper cap for ?limit= query parameters (SEC-68)
 	svgSandboxCSP                      = "default-src 'none'; frame-ancestors 'none'; sandbox"
-	activityRecordTimeout              = 5 * time.Second
 )
 
 func (h *FileHandler) Upload(c *gin.Context) {
@@ -151,13 +148,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		defer prepared.Close()
 
 		if h.activityService != nil {
-			go func(uid uint, fid uuid.UUID) {
-				actCtx, cancel := context.WithTimeout(context.Background(), activityRecordTimeout)
-				defer cancel()
-				if recErr := h.activityService.RecordActivity(actCtx, uid, fid, services.ActivityDownload); recErr != nil {
-					log.Printf("Warning: failed to record %s activity: %v", services.ActivityDownload, recErr)
-				}
-			}(userID, fileID)
+			h.activityService.RecordActivityAsync(userID, fileID, services.ActivityDownload)
 		}
 
 		encFilename := file.OriginalName
@@ -216,13 +207,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		if inline {
 			actType = services.ActivityView
 		}
-		go func(uid uint, fid uuid.UUID, t services.ActivityType) {
-			actCtx, cancel := context.WithTimeout(context.Background(), activityRecordTimeout)
-			defer cancel()
-			if recErr := h.activityService.RecordActivity(actCtx, uid, fid, t); recErr != nil {
-				log.Printf("Warning: failed to record %s activity: %v", t, recErr)
-			}
-		}(userID, fileID, actType)
+		h.activityService.RecordActivityAsync(userID, fileID, actType)
 	}
 
 	mimeType := file.MimeType

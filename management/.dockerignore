@@ -10,9 +10,12 @@
 *.bak.*
 *.tmp.*
 
-# Local prebuilt binary & test files
+# Local prebuilt binaries, test files & docs
 management
+*.exe
 *_test.go
+testdata/
+docs/
 
 # Logs & editor/OS noise
 *.log

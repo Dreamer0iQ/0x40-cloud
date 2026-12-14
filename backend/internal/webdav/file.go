@@ -19,14 +19,15 @@ import (
 )
 
 type davFileInfo struct {
-	name       string
-	size       int64
-	mode       os.FileMode
-	modTime    time.Time
-	hasModTime bool
-	isDir      bool
-	mimeType   string
-	sha256     string
+	name         string
+	size         int64
+	mode         os.FileMode
+	modTime      time.Time
+	hasModTime   bool
+	isDir        bool
+	isCompressed bool
+	mimeType     string
+	sha256       string
 }
 
 var (
@@ -91,14 +92,15 @@ func fileInfoFromModel(file *models.File, isDir bool, cleanPath string, fallback
 	}
 
 	return &davFileInfo{
-		name:       file.OriginalName,
-		size:       file.Size,
-		mode:       0644,
-		modTime:    modTime,
-		hasModTime: hasModTime,
-		isDir:      false,
-		mimeType:   file.MimeType,
-		sha256:     file.SHA256,
+		name:         file.OriginalName,
+		size:         file.Size,
+		mode:         0644,
+		modTime:      modTime,
+		hasModTime:   hasModTime,
+		isDir:        false,
+		isCompressed: file.IsCompressed,
+		mimeType:     file.MimeType,
+		sha256:       file.SHA256,
 	}
 }
 
@@ -283,28 +285,6 @@ func newDavReadFile(ctx context.Context, files FileBackend, file *models.File, i
 	}
 }
 
-type skipPrefixWriter struct {
-	skip int64
-	dst  io.Writer
-}
-
-func (w *skipPrefixWriter) Write(p []byte) (int, error) {
-	total := len(p)
-	if w.skip > 0 {
-		if int64(len(p)) <= w.skip {
-			w.skip -= int64(len(p))
-			return total, nil
-		}
-		p = p[w.skip:]
-		w.skip = 0
-	}
-	n, err := w.dst.Write(p)
-	if err != nil {
-		return n, err
-	}
-	return total, nil
-}
-
 func (r *davReadFile) openStream(startOffset int64) io.ReadCloser {
 	parentCtx := r.ctx
 	if parentCtx == nil {
@@ -314,22 +294,14 @@ func (r *davReadFile) openStream(startOffset int64) io.ReadCloser {
 	pr, pw := io.Pipe()
 	done := make(chan struct{})
 
-	var (
-		byteRange *utils.ByteRange
-		streamDst io.Writer = pw
-	)
-	if startOffset > 0 {
-		if r.file.IsCompressed {
-			// Compressed streams ignore Range parameters; skip prefix locally on WebDAV Seek.
-			streamDst = &skipPrefixWriter{skip: startOffset, dst: pw}
-		} else {
-			byteRange = &utils.ByteRange{Start: startOffset, End: r.file.Size - 1}
-		}
+	var byteRange *utils.ByteRange
+	if startOffset > 0 && !r.file.IsCompressed {
+		byteRange = &utils.ByteRange{Start: startOffset, End: r.file.Size - 1}
 	}
 
 	go func() {
 		defer close(done)
-		err := r.files.StreamFile(streamCtx, r.file, byteRange, streamDst)
+		err := r.files.StreamFile(streamCtx, r.file, byteRange, pw)
 		if err != nil {
 			_ = pw.CloseWithError(mapServiceErr(err))
 			return
@@ -411,6 +383,10 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 	if r.pos >= r.file.Size {
 		return 0, io.EOF
 	}
+	if r.stream == nil && r.file.IsCompressed && r.pos > 0 {
+		// Refuse arbitrary offset reads on Zstd-compressed streams to prevent decompression amplification.
+		return 0, os.ErrInvalid
+	}
 
 	if r.stream == nil {
 		r.stream = r.openStream(r.pos)
@@ -429,18 +405,21 @@ func (r *davReadFile) Read(p []byte) (int, error) {
 }
 
 // davWriteFile buffers a WebDAV PUT/COPY payload to a 0600 temporary file while
-// enforcing maxUploadSize, then encrypts and stores it atomically on Close().
+// enforcing maxFileSize (ErrFileTooLarge -> 413) and maxQuotaBytes (ErrQuotaExceeded -> 507)
+// independently, then encrypts and stores it atomically on Close().
 type davWriteFile struct {
-	ctx              context.Context
-	files            FileBackend
-	userID           uint
-	virtualDir       string
-	filename         string
-	tmpFile          *os.File
-	tmpPath          string
-	maxUploadSize    int64
-	hasMaxUploadSize bool
-	onErr            func(error)
+	ctx            context.Context
+	files          FileBackend
+	userID         uint
+	virtualDir     string
+	filename       string
+	tmpFile        *os.File
+	tmpPath        string
+	maxFileSize    int64
+	hasMaxFileSize bool
+	maxQuotaBytes  int64
+	hasMaxQuota    bool
+	onErr          func(error)
 
 	written     int64
 	modTime     time.Time
@@ -458,8 +437,10 @@ func newDavWriteFile(
 	virtualDir string,
 	filename string,
 	tempDir string,
-	maxUploadSize int64,
-	hasMaxUploadSize bool,
+	maxFileSize int64,
+	hasMaxFileSize bool,
+	maxQuotaBytes int64,
+	hasMaxQuota bool,
 	onErr func(error),
 ) (*davWriteFile, error) {
 	if tempDir != "" {
@@ -479,18 +460,20 @@ func newDavWriteFile(
 	}
 
 	return &davWriteFile{
-		ctx:              ctx,
-		files:            files,
-		userID:           userID,
-		virtualDir:       virtualDir,
-		filename:         filename,
-		tmpFile:          tmpFile,
-		tmpPath:          tmpPath,
-		maxUploadSize:    maxUploadSize,
-		hasMaxUploadSize: hasMaxUploadSize,
-		onErr:            onErr,
-		modTime:          time.Now().UTC(),
-		hasher:           sha256.New(),
+		ctx:            ctx,
+		files:          files,
+		userID:         userID,
+		virtualDir:     virtualDir,
+		filename:       filename,
+		tmpFile:        tmpFile,
+		tmpPath:        tmpPath,
+		maxFileSize:    maxFileSize,
+		hasMaxFileSize: hasMaxFileSize,
+		maxQuotaBytes:  maxQuotaBytes,
+		hasMaxQuota:    hasMaxQuota,
+		onErr:          onErr,
+		modTime:        time.Now().UTC(),
+		hasher:         sha256.New(),
 	}, nil
 }
 
@@ -500,14 +483,24 @@ func (w *davWriteFile) recordErr(err error) {
 	}
 }
 
+func (w *davWriteFile) checkLimits(newSize int64) error {
+	if w.hasMaxFileSize && newSize > w.maxFileSize {
+		return services.ErrFileTooLarge
+	}
+	if w.hasMaxQuota && newSize > w.maxQuotaBytes {
+		return services.ErrQuotaExceeded
+	}
+	return nil
+}
+
 func (w *davWriteFile) Write(p []byte) (int, error) {
 	if w.closed {
 		return 0, os.ErrClosed
 	}
-	if w.hasMaxUploadSize && w.written+int64(len(p)) > w.maxUploadSize {
+	if limitErr := w.checkLimits(w.written + int64(len(p))); limitErr != nil {
 		w.writeFailed = true
-		w.recordErr(services.ErrFileTooLarge)
-		return 0, services.ErrFileTooLarge
+		w.recordErr(limitErr)
+		return 0, limitErr
 	}
 
 	n, err := w.tmpFile.Write(p)
@@ -581,9 +574,9 @@ func (w *davWriteFile) Close() error {
 		return fmt.Errorf("webdav: stat temp upload file: %w", err)
 	}
 	size := fi.Size()
-	if w.hasMaxUploadSize && size > w.maxUploadSize {
-		w.recordErr(services.ErrFileTooLarge)
-		return services.ErrFileTooLarge
+	if limitErr := w.checkLimits(size); limitErr != nil {
+		w.recordErr(limitErr)
+		return limitErr
 	}
 
 	if _, err := w.tmpFile.Seek(0, io.SeekStart); err != nil {

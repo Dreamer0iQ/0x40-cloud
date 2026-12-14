@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import {
+    lazy,
+    Suspense,
+    useCallback,
+    useEffect,
+    useRef,
+    useState,
+    type ChangeEvent,
+    type DragEvent,
+} from 'react';
 import api from '../../api/axios';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
@@ -12,6 +21,8 @@ import {
 } from '../../utils/previewSafety';
 import { useToast } from '../../contexts/useToast';
 import styles from './pqDecryptModal.module.scss';
+
+const PdfViewer = lazy(() => import('../filePreview/PdfViewer'));
 
 export interface PQDecryptModalProps {
     file: FileMetadata;
@@ -189,8 +200,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
         setStage('Downloading encrypted ciphertext...');
 
         let ctBytes: Uint8Array | null = null;
-        let decryptedPlain: Uint8Array | null = null;
-        let plainCopy: Uint8Array<ArrayBuffer> | null = null;
+        let decryptedPlain: Uint8Array<ArrayBuffer> | null = null;
 
         try {
             const resp = await api.get<ArrayBuffer>(
@@ -219,7 +229,9 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
 
             setStage('Decrypting locally via WebAssembly (X25519 + ML-KEM-768)...');
             ctBytes = new Uint8Array(resp.data);
-            const result = await wasmCrypto.decryptPQFile(ctBytes, extracted, objectKey);
+            const result = await wasmCrypto.decryptPQFile(ctBytes, extracted, objectKey, {
+                transferInput: true,
+            });
             decryptedPlain = result.plaintext;
 
             if (!mountedRef.current || controller.signal.aborted) {
@@ -236,18 +248,17 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 );
             }
 
-            plainCopy = new Uint8Array(result.plaintext);
-            const plainSize = plainCopy.byteLength;
+            const plainSize = decryptedPlain.byteLength;
             const { kind: previewKind, blobMime } = classifyDecryptedPreview(
                 cleanName,
                 file.mime_type,
-                plainCopy
+                decryptedPlain
             );
-            const blob = new Blob([plainCopy], { type: blobMime });
+            const blob = new Blob([decryptedPlain], { type: blobMime });
 
             let textPreview: string | undefined;
             if (previewKind === 'text' && plainSize <= MAX_TEXT_PREVIEW_BYTES) {
-                textPreview = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
+                textPreview = new TextDecoder('utf-8', { fatal: false }).decode(decryptedPlain);
             }
 
             if (!mountedRef.current || controller.signal.aborted) {
@@ -286,9 +297,12 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 'Decryption failed. Verify that you supplied the matching offline private key.';
             setError(msg);
         } finally {
-            ctBytes?.fill(0);
+            try {
+                ctBytes?.fill(0);
+            } catch {
+                // Buffer may be detached after Worker transfer
+            }
             decryptedPlain?.fill(0);
-            plainCopy?.fill(0);
             if (abortControllerRef.current === controller) {
                 abortControllerRef.current = null;
             }
@@ -441,6 +455,8 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                                 type="file"
                                                 accept=".txt,.key,.pem,text/plain"
                                                 className={styles.hiddenInput}
+                                                tabIndex={-1}
+                                                aria-hidden="true"
                                                 onChange={handleKeyFileChange}
                                             />
                                         </div>
@@ -556,24 +572,14 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                     />
                                 )}
                                 {decrypted.previewKind === 'pdf' && (
-                                    <div className={styles.previewPdfWrap}>
-                                        <div className={styles.pdfFallbackBar}>
-                                            <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download the file directly.</span>
-                                            <button
-                                                type="button"
-                                                className={styles.pickFileBtn}
-                                                onClick={handleSaveDecrypted}
-                                            >
-                                                Download PDF
-                                            </button>
-                                        </div>
-                                        <iframe
-                                            sandbox=""
-                                            src={decrypted.blobUrl}
+                                    <Suspense fallback={<div className={styles.stageBar}>Loading PDF renderer...</div>}>
+                                        <PdfViewer
+                                            data={decrypted.blob}
                                             title={decrypted.filename}
-                                            className={styles.previewPdf}
+                                            onDownload={handleSaveDecrypted}
+                                            compact
                                         />
-                                    </div>
+                                    </Suspense>
                                 )}
                                 {decrypted.previewKind === 'text' && decrypted.textPreview !== undefined && (
                                     <pre className={styles.previewText}>{decrypted.textPreview}</pre>

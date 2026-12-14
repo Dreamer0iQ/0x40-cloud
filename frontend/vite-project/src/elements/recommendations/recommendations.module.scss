@@ -203,8 +203,11 @@
   padding: 3px 7px;
   font-size: 13px;
   color: var(--text-primary);
-  outline: none;
   font-family: inherit;
+
+  &:focus:not(:focus-visible) {
+    outline: none;
+  }
 
   &:focus {
     border-color: var(--accent-primary);

@@ -61,11 +61,14 @@ representative at an online or offline event.
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported privately to the project maintainers without opening a public issue:
 
-* Open a private report via GitHub's private reporting channel at
-  `https://github.com/Dreamer0iQ/0x40-cloud/security/advisories/new` (visible
-  only to repository maintainers — prefix the title with `[Code of Conduct]`).
-* Or reach the project maintainer directly via the contact information listed on
-  `@Dreamer0iQ`'s GitHub profile (`https://github.com/Dreamer0iQ`).
+* Email the project maintainers directly at the private maintainer contact address
+  listed on `@Dreamer0iQ`'s GitHub profile (`https://github.com/Dreamer0iQ`) — or
+  for forks/self-hosted community deployments, configure your project's private
+  conduct contact (e.g., `<conduct@your-project-domain>`).
+* For general non-private community questions or feedback on guidelines, open a
+  thread in [GitHub Discussions](https://github.com/Dreamer0iQ/0x40-cloud/discussions).
+  *(Do not post private harassment reports publicly; security vulnerabilities
+  should be reported separately per [SECURITY.md](SECURITY.md).)*
 
 All complaints will be reviewed and investigated promptly and fairly. All
 community leaders are obligated to respect the privacy and security of the

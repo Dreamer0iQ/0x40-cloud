@@ -12,6 +12,7 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -574,3 +575,145 @@ func TestEmptyTrashAndJanitor_UseDeleteBatch(t *testing.T) {
 			spy.deleteBatchCalls.Load(), spy.deleteBatchKeys.Load(), spy.deleteCalls.Load())
 	}
 }
+
+type putSizeRecordingBackend struct {
+	storage.Backend
+	lastPutSize atomic.Int64
+}
+
+func (p *putSizeRecordingBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	p.lastPutSize.Store(size)
+	return p.Backend.Put(ctx, key, r, size)
+}
+
+func TestFileService_SmallCompressibleSingleShotPutAndThumbnailOrphanGuard(t *testing.T) {
+	ctx := context.Background()
+	db, fileSvc, _, spy, user, _ := setupSQLiteFileAndUploadServices(t)
+
+	// 1. Small compressible file (<= 2 MiB) MUST pass exact positive encrypted size (> 0, NOT -1)
+	//    to storageBackend.Put so S3 hits single-shot PutObject instead of multipart upload.
+	recBackend := &putSizeRecordingBackend{Backend: spy}
+	fileSvc.storageBackend = recBackend
+
+	plainText := bytes.Repeat([]byte("compressible-json-payload-line\n"), 400) // ~12 KiB
+	f, err := fileSvc.StoreFromReader(ctx, user.ID, "small.json", "/", "", int64(len(plainText)), "application/json", bytes.NewReader(plainText))
+	if err != nil {
+		t.Fatalf("StoreFromReader(small.json): %v", err)
+	}
+	if !f.IsCompressed {
+		t.Fatalf("expected small.json to be compressed")
+	}
+	if putSz := recBackend.lastPutSize.Load(); putSz <= 0 || putSz != f.EncryptedSize {
+		t.Fatalf("expected positive exact Put size=%d for small compressible file, got %d", f.EncryptedSize, putSz)
+	}
+
+	// 2. persistThumbnailIfCurrent MUST delete orphaned thumbKey when file.ObjectKey changed concurrently!
+	const orphanThumbKey = "thumbs/1/orphan-stale.jpg.enc"
+	if err := spy.LocalBackend.Put(ctx, orphanThumbKey, bytes.NewReader([]byte("stale-thumb")), 11); err != nil {
+		t.Fatalf("seed orphan thumb: %v", err)
+	}
+	matched, err := fileSvc.persistThumbnailIfCurrent(ctx, f.ID, "users/1/old-overwritten-key.enc", orphanThumbKey)
+	if err != nil || matched {
+		t.Fatalf("persistThumbnailIfCurrent(stale object_key) = (%v, %v), want (false, nil)", matched, err)
+	}
+	if _, statErr := spy.LocalBackend.Stat(ctx, orphanThumbKey); !errors.Is(statErr, storage.ErrNotFound) {
+		t.Fatalf("expected stale orphan thumbnail %q to be deleted from storage, err=%v", orphanThumbKey, statErr)
+	}
+
+	// 3. ThumbnailService.Close cancels/rejects new background generations cleanly.
+	if err := fileSvc.thumbnailService.Close(ctx); err != nil {
+		t.Fatalf("thumbnailService.Close: %v", err)
+	}
+	imgFile := &models.File{ID: uuid.New(), UserID: user.ID, ObjectKey: f.ObjectKey, MimeType: "image/jpeg", Size: 1024}
+	if _, err := fileSvc.thumbnailService.GenerateForFile(ctx, imgFile); !errors.Is(err, context.Canceled) {
+		t.Fatalf("GenerateForFile after Close = %v, want context.Canceled", err)
+	}
+
+	// 4. SettingsService transactional UpdateSettings + GetUserStorageLimitWithError error propagation.
+	userRepo := repositories.NewUserRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{Limit: 100 << 20, MaxUploadSize: 50 << 20},
+	})
+	newLimit := int64(250 << 20)
+	newRetention := 45
+	updated, err := settingsSvc.UpdateSettings(&models.UpdateSystemSettingsRequest{
+		DefaultStorageLimit: &newLimit,
+		TrashRetentionDays:  &newRetention,
+	})
+	if err != nil || updated.DefaultStorageLimit != newLimit || updated.TrashRetentionDays != newRetention {
+		t.Fatalf("UpdateSettings = (%+v, %v), want limit=%d retention=%d", updated, err, newLimit, newRetention)
+	}
+	gotLimit, err := settingsSvc.GetUserStorageLimitWithError(user.ID)
+	if err != nil || gotLimit != newLimit {
+		t.Fatalf("GetUserStorageLimitWithError(valid) = (%d, %v), want (%d, nil)", gotLimit, err, newLimit)
+	}
+	// Database failure MUST surface an error rather than silently returning fallback defaults!
+	brokenDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(broken): %v", err)
+	}
+	if brokenSQL, sqlErr := brokenDB.DB(); sqlErr == nil {
+		_ = brokenSQL.Close()
+	}
+	brokenSettingsSvc := NewSettingsService(
+		repositories.NewSettingsRepository(brokenDB),
+		repositories.NewUserRepository(brokenDB),
+		&config.Config{Storage: config.StorageConfig{Limit: 100 << 20}},
+	)
+	if _, err := brokenSettingsSvc.GetUserStorageLimitWithError(user.ID); err == nil {
+		t.Fatalf("GetUserStorageLimitWithError(closed DB) expected error, got nil")
+	}
+}
+
+func TestNotificationService_CloseCancelsInFlightDelivery(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	svc := NewNotificationServiceWithContext(context.Background(), &staticNotificationConfigProvider{
+		cfg: NotificationConfig{
+			WebhookURL: "http://127.0.0.1:1/hook",
+		},
+	})
+	// Allow test loopback URL and inject a blocking RoundTripper until req.Context() is canceled.
+	svc.AllowPrivateTargets = true
+	svc.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-req.Context().Done()
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+			return nil, req.Context().Err()
+		}),
+	}
+	svc.Notify("test.event", "title", "msg", nil)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for in-flight notification delivery to start")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := svc.CloseWithContext(closeCtx); err != nil {
+		t.Fatalf("CloseWithContext: %v", err)
+	}
+
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatalf("expected in-flight notification context to be canceled by Close")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+

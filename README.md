@@ -43,11 +43,11 @@
 ## Features
 
 - **Storage & encryption**: Local disk or S3-compatible backends (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Yandex Cloud, Selectel). Files are encrypted with per-object AES-256-GCM keys in 64 KiB chunks (`0X40V2`), automatic adaptive Zstd compression before encryption (for compressible types shrinking by ≥10%), HTTP Range (`206`) seeking, 128B header LRU caching, pre-upload SHA-256 deduplication, and S3 batch `DeleteObjects`.
-- **Client-side cryptography (WASM)**: `backend/internal/crypto` compiles to WebAssembly (`0x40-crypto.wasm`, running in a Web Worker with build-time SHA-384 SRI) for browser-side `X25519 + ML-KEM-768` Drop-Box encryption (`≤100 MiB`), in-browser decryption of `.0x40enc` files, local recovery key generation, and Zero-Knowledge share links where the decryption key stays in the URL `#key=` fragment.
+- **Client-side cryptography (WASM)**: `backend/internal/crypto` compiles to WebAssembly (`0x40-crypto.wasm`, running in a bundled Vite module Web Worker with build-time SHA-384 SRI) for browser-side `X25519 + ML-KEM-768` Drop-Box encryption (`≤100 MiB`), in-browser decryption of `.0x40enc` files, local recovery key generation, and Zero-Knowledge share links where the decryption key stays in the URL `#key=` fragment.
 - **File management**: List and grid views, column sorting, keyboard navigation, context menus, slide-over file inspector, move/copy modal, inline text/Markdown editor with copy-on-write version history, operator search (`type:`, `>10mb`, `is:e2ee`, `is:starred`, `in:`), SHA-256 duplicate finder, recursive folder uploads, and trash retention with background garbage collection.
 - **Media**: Pure-Go JPEG EXIF parsing (capture time, camera make/model, dimensions, GPS, orientation auto-rotate), cursor-paginated photo and video timeline, lightbox with EXIF drawer, and multi-select batch actions.
 - **Sharing & file requests**: Password-protected, expiring, download-limited, and burn-after-read links; public folder photo galleries with sender notes and OpenGraph tags; write-only Drop-Boxes with signed delivery receipts; optional Webhook (HMAC-SHA256), ntfy, and Telegram notifications.
-- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes, WebAuthn Passkeys (`UV=1`), OIDC (Discovery + PKCE `S256` + JWKS for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
+- **Auth & access**: Argon2id password hashing, TOTP 2FA with backup codes (enforced on password changes when enabled), WebAuthn Passkeys (`UV=1`), OIDC (Discovery + PKCE `S256` + JWKS `RS256/384/512` & `ES256/384/512` for Pocket ID, Authentik, Authelia, Keycloak), fail-closed reverse-proxy ForwardAuth, scoped Personal Access Tokens (`0x40_pat_*`), WebDAV (`/dav/`), and an append-only `HMAC-SHA256` hash-chained audit log.
 - **Deployment & CLI**: Single-container all-in-one mode (SQLite WAL + in-memory cache + embedded SPA + first-run setup wizard) or Docker Compose with PostgreSQL 16, Redis 7, and Caddy 2.9. Includes a static Go CLI (`0x40`) with two-way sync (`bisync --watch`) and offline S3 recovery (`rescue --s3`).
 
 ---
@@ -57,7 +57,7 @@
 - **Single-node personal cloud, not a groupware suite**: Designed for fast, low-footprint personal file storage, encrypted S3 proxying, and sharing — not collaborative document editing, calendars, or contacts like Nextcloud.
 - **Browser WASM `100 MiB` cap**: In-browser WASM decryption (`.0x40enc` files and `#key=` shares) and `#key=` share creation cap at `100 MiB` to keep tab memory bounded. Browser uploads to offline-key PQ Drop-Boxes larger than `100 MiB` fall back to server-side PQ encapsulation over TLS; use the `0x40` CLI for strict client-side E2EE above `100 MiB` or compromised-host resistance.
 - **Server-managed vs. offline-key files**: Standard uploaded files are encrypted at rest with server-managed KEKs so web previews, thumbnails, search, and WebDAV work directly (protecting against leaked disks or S3 buckets). Offline-key PQ Drop-Boxes (`FlagE2EE`) and `_0x40/manifest.enc` recovery kits keep private keys strictly off the server.
-- **Host TUI scope**: The interactive `0x40-cloud` management TUI manages multi-container Compose stacks (`docker-compose.yml` + `.env`); single-container AIO deployments are configured directly via environment variables in `docker-compose.aio.yml`.
+- **Host TUI scope**: The interactive `0x40-cloud` management TUI manages multi-container Compose stacks (`docker-compose.yml` + `.env`); single-container AIO deployments are configured directly via environment variables in `docker-compose.aio.yml` (or a co-located `.env`).
 
 ---
 
@@ -70,7 +70,7 @@ Starts the API, web UI, WebDAV, SQLite WAL database, and in-memory cache in one 
 One-command launch:
 
 ```bash
-curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/main/docker-compose.aio.yml
+curl -O https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/docker-compose.aio.yml
 docker compose -f docker-compose.aio.yml up -d
 ```
 
@@ -86,10 +86,12 @@ Open `http://localhost:8080` to create the initial administrator account via `/s
 
 ### Option 2: Production stack (Caddy + PostgreSQL + Redis)
 
-Interactive installer (configures `.env`, generates secrets, sets up domain/HTTPS and local or S3 storage):
+Interactive installer (configures `.env`, generates secrets, sets up domain/HTTPS and local or S3 storage — pass `--offline` to skip outbound public IP lookup on air-gapped or LAN hosts):
 
 ```bash
-bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/refs/heads/main/install.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/install.sh)
+# Air-gapped / LAN install (skips public IP lookup):
+# bash <(curl -Ls https://raw.githubusercontent.com/Dreamer0iQ/0x40-cloud/v2.8.0/install.sh) --offline
 ```
 
 Or configure manually:
@@ -111,7 +113,7 @@ sudo chown -R 1000:1000 ./backend/storage
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=v2.7.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=v2.8.0` by default. Pin any release tag in `.env`, or set `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -150,10 +152,10 @@ Full threat model, binary header layout, HKDF key separation, and vulnerability 
 | --- | --- |
 | Transport | TLS 1.3 via Caddy 2.9 (`X25519MLKEM768` dependent on proxy TLS/Go runtime) or external TLS reverse proxy, HSTS, first-party CSP with self-hosted fonts |
 | At-rest encryption | `0X40V2` envelope format: random 256-bit DEK per file, AES-256-GCM 64 KiB chunks, full-header AAD, `HKDF-SHA256` subkeys, O(1) KEK epoch rotation |
-| Client-side E2EE | `X25519 + ML-KEM-768` (Go stdlib `crypto/mlkem`) compiled to `0x40-crypto.wasm` (Web Worker + build-time SHA-384 SRI) for Drop-Box uploads (`≤100 MiB`), `.0x40enc` decryption, and `#key=` shares |
+| Client-side E2EE | `X25519 + ML-KEM-768` (Go stdlib `crypto/mlkem`) compiled to `0x40-crypto.wasm` (bundled Vite module Web Worker + build-time SHA-384 SRI) for Drop-Box uploads (`≤100 MiB`), `.0x40enc` decryption, and `#key=` shares |
 | Passwords & tokens | Argon2id (`m=65536, t=3, p=1`), transparent bcrypt upgrade on login, `HMAC-SHA256` hashed PATs and 2FA backup codes |
 | Offline recovery | Encrypted catalog and KEKs sealed in `_0x40/manifest.enc`; recoverable via `0x40 rescue` without a running server or database |
-| Audit log | Append-only `audit_logs` table with canonical JSON `HMAC-SHA256` hash chaining (`GET /api/admin/audit/verify`) |
+| Audit log | Append-only `audit_logs` table with canonical JSON `HMAC-SHA256` hash chaining (`GET /api/admin/audit/verify`, `REPEATABLE READ` verification) |
 
 ---
 
@@ -170,8 +172,8 @@ Mount `https://<your-domain>/dav/` in macOS Finder, Windows Explorer, Linux file
 Prebuilt binaries for Linux, macOS, and Windows are attached to [GitHub Releases](https://github.com/Dreamer0iQ/0x40-cloud/releases).
 
 ```bash
-# Save server URL and PAT (mode 0600)
-0x40 login --url https://cloud.example.com --token 0x40_pat_...
+# Save server URL and PAT (mode 0600, passing token via stdin to keep it out of shell argv/history)
+printf '%s\n' "$OX40_TOKEN" | 0x40 login --url https://cloud.example.com --token-stdin
 
 # Upload stdin into encrypted storage and copy a 1h burn-after-read link
 pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn --copy
@@ -228,11 +230,19 @@ Repository layout:
 - **Metrics**: `GET /metrics` exposes `ox40_*` Prometheus text metrics (restricted to loopback/RFC1918 by default, or authenticated via `METRICS_TOKEN`).
 - **Host TUI**: `0x40-cloud` manages stack status, storage presets, domain/HTTPS, registration lock, quotas, and secret rotation on the host.
 
+### Upgrading from `v2.6.x`
+
+Before updating `IMAGE_TAG=v2.8.0`, review the **Upgrading / Breaking Notes** in [CHANGELOG.md](CHANGELOG.md). Key behavioral changes since `v2.6.x`:
+- `DISABLE_REGISTRATION=true` and `OIDC_AUTO_LINK_BY_EMAIL=false` now default fail-closed (set explicitly in `.env` if you intentionally rely on open registration or email-based OIDC linking).
+- Multi-container Compose uses two-tier networks (`0x40-edge` + internal-only `0x40-internal`); update any custom Compose override referencing the legacy `0x40-network`.
+- `POST /api/auth/change-password` requires 2FA step-up (TOTP or backup code) whenever TOTP is enabled on the account.
+- CLI guardrails: `0x40 rescue --verify-only` exits non-zero on missing or corrupted objects, and `0x40 keygen --out` refuses to overwrite existing files without `--force`.
+
 ---
 
 ## Documentation
 
-Operational runbooks:
+Browse the full [Documentation Index](docs/README.md) (including CLI quick reference) or jump straight to an operational runbook:
 - [Backup & Restore](docs/backup-and-restore.md) — secret separation, online SQLite WAL & PostgreSQL backups, local/S3 sync, and restore verification.
 - [External Reverse Proxy](docs/reverse-proxy.md) — running AIO behind external Caddy, Nginx, or Traefik with streaming and WebDAV support.
 - [SSO (OIDC), ForwardAuth & Passkeys](docs/sso-oidc-passkeys.md) — Pocket ID, Authentik, Authelia, Keycloak, `/32` ForwardAuth, and `UV=1` Passkeys.

@@ -723,6 +723,9 @@ func (a *App) cmdRescue(args []string) error {
 		if err := writeJSONOutput(a.Stdout, summary); err != nil {
 			return err
 		}
+		if verifyOnly && (skippedCount > 0 || failedCount > 0) {
+			return fmt.Errorf("rescue verification failed: %d missing (skipped) and %d failed file(s)", skippedCount, failedCount)
+		}
 		if failedCount > 0 {
 			return fmt.Errorf("rescue finished with %d failed file(s)", failedCount)
 		}
@@ -745,6 +748,9 @@ func (a *App) cmdRescue(args []string) error {
 	fmt.Fprintf(a.Stdout, "Failed:                %d\n", failedCount)
 	fmt.Fprintf(a.Stdout, "Total bytes:           %s (%d bytes)\n", humanBytes(totalBytes), totalBytes)
 
+	if verifyOnly && (skippedCount > 0 || failedCount > 0) {
+		return fmt.Errorf("rescue verification failed: %d missing (skipped) and %d failed file(s)", skippedCount, failedCount)
+	}
 	if failedCount > 0 {
 		return fmt.Errorf("rescue finished with %d failed file(s)", failedCount)
 	}

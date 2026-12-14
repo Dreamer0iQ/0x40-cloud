@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -103,7 +104,7 @@ type OIDCConfig struct {
 }
 
 func (c OIDCConfig) Enabled() bool {
-	return c.IssuerURL != "" && c.ClientID != "" && c.ClientSecret != ""
+	return strings.TrimSpace(c.IssuerURL) != "" && strings.TrimSpace(c.ClientID) != ""
 }
 
 type ForwardAuthConfig struct {
@@ -171,9 +172,26 @@ func ValidateJWTSecret(raw string) error {
 	return nil
 }
 
+// isCatchAllProxyCIDR reports whether raw parses as a catch-all CIDR covering the entire
+// IPv4 or IPv6 address space (e.g., 0.0.0.0/0, ::/0, ::ffff:0:0/96), mirroring
+// utils.ParseTrustedProxyCIDRs so Gin's SetTrustedProxies and utils stay 100% symmetric.
+func isCatchAllProxyCIDR(raw string) bool {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	bits := prefix.Bits()
+	if prefix.Addr().Is4In6() && bits >= 96 {
+		bits -= 96
+	}
+	return bits <= 0
+}
+
 // ParseTrustedProxies parses GIN_TRUSTED_PROXIES.
 // Defaults to loopback only ("127.0.0.1/8", "::1/128") when empty/unset.
 // Passing "none" disables proxy header trust completely (returns nil).
+// Catch-all wildcards (0.0.0.0/0, ::/0, ::ffff:0:0/96) are stripped to prevent
+// X-Forwarded-For / c.ClientIP() spoofing from arbitrary internet peers.
 func ParseTrustedProxies(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -186,6 +204,10 @@ func ParseTrustedProxies(raw string) []string {
 	filtered := make([]string, 0, len(items))
 	for _, item := range items {
 		if strings.EqualFold(item, "none") {
+			continue
+		}
+		if isCatchAllProxyCIDR(item) {
+			log.Printf("Warning: ignoring catch-all wildcard %q in GIN_TRUSTED_PROXIES", item)
 			continue
 		}
 		filtered = append(filtered, item)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 const (
 	defaultMigrateConcurrency = 4
 	maxMigrateConcurrency     = 32
+	migrateDeleteBatchSize    = 1000
 )
 
 // defaultMigratePrefixes restricts unscoped migrations to 0x40-cloud object namespaces,
@@ -40,13 +42,14 @@ type MigrateProgress struct {
 
 // MigrateReport summarizes the results of a Migrate run.
 type MigrateReport struct {
-	Scanned     int64
-	Copied      int64
-	Skipped     int64
-	Deleted     int64
-	Failed      int64
-	BytesCopied int64
-	Duration    time.Duration
+	Scanned            int64
+	Copied             int64
+	Skipped            int64
+	Deleted            int64
+	Failed             int64
+	BytesCopied        int64
+	Duration           time.Duration
+	VerifiedSourceKeys []string
 }
 
 type countingReader struct {
@@ -77,11 +80,28 @@ func hashBackendObject(ctx context.Context, b Backend, key string) (digest strin
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
+// resolveBackendObjectSHA256 verifies an object's SHA-256 digest via ChecksumProvider
+// metadata (e.g. S3 HeadObject ChecksumSHA256) when available to avoid 2x egress,
+// transparently falling back to full stream hashing when metadata checksums are absent.
+func resolveBackendObjectSHA256(ctx context.Context, b Backend, key string) (digest string, size int64, err error) {
+	if cp, ok := b.(ChecksumProvider); ok {
+		sz, metaDigest, hasDigest, statErr := cp.StatSHA256(ctx, key)
+		if statErr == nil && hasDigest && metaDigest != "" {
+			return metaDigest, sz, nil
+		}
+		if statErr != nil && (errors.Is(statErr, ErrNotFound) || ctx.Err() != nil) {
+			return "", 0, statErr
+		}
+	}
+	return hashBackendObject(ctx, b, key)
+}
+
 // Migrate streams raw ciphertext objects from src to dst using a bounded worker pool.
 // It verifies end-to-end SHA-256 digests on both newly copied objects and skipped
-// destination objects, restricts empty-prefix crawls to users/, thumbs/, and _0x40/,
-// and executes DeleteSource in a second pass ONLY when Pass 1 completes with zero
-// failures (SEC-42). Objects are never decrypted during transfer.
+// destination objects (using ChecksumProvider metadata when available to eliminate
+// redundant downloads), restricts empty-prefix crawls to users/, thumbs/, and _0x40/,
+// and executes DeleteSource in a second pass via chunked DeleteBatch ONLY when Pass 1
+// completes with zero failures (SEC-42, P1-5). Objects are never decrypted during transfer.
 func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*MigrateReport, error) {
 	start := time.Now()
 	report := &MigrateReport{}
@@ -123,7 +143,7 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 	}
 
 	recordVerified := func(obj ObjectInfo) {
-		if !opts.DeleteSource || opts.DryRun {
+		if opts.DryRun {
 			return
 		}
 		verifiedMu.Lock()
@@ -162,15 +182,15 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 				emitProgress(obj.Key, "skipped", dstSize)
 				return
 			}
-			// Verify SHA-256 of both source and destination before skipping (SEC-42).
-			srcHash, srcReadSize, srcHashErr := hashBackendObject(ctx, src, obj.Key)
+			// Verify SHA-256 of both source and destination before skipping (SEC-42 / P1-5).
+			srcHash, srcReadSize, srcHashErr := resolveBackendObjectSHA256(ctx, src, obj.Key)
 			if srcHashErr != nil {
 				failed.Add(1)
 				recordErr(fmt.Errorf("hash source %q: %w", obj.Key, srcHashErr))
 				emitProgress(obj.Key, "failed", obj.Size)
 				return
 			}
-			dstHash, dstReadSize, dstHashErr := hashBackendObject(ctx, dst, obj.Key)
+			dstHash, dstReadSize, dstHashErr := resolveBackendObjectSHA256(ctx, dst, obj.Key)
 			if dstHashErr != nil {
 				failed.Add(1)
 				recordErr(fmt.Errorf("hash destination %q: %w", obj.Key, dstHashErr))
@@ -229,7 +249,7 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 		}
 
 		srcDigest := hex.EncodeToString(srcHasher.Sum(nil))
-		dstDigest, verifiedSize, verifyErr := hashBackendObject(ctx, dst, obj.Key)
+		dstDigest, verifiedSize, verifyErr := resolveBackendObjectSHA256(ctx, dst, obj.Key)
 		if verifyErr != nil {
 			failed.Add(1)
 			recordErr(fmt.Errorf("verify destination sha256 %q: %w", obj.Key, verifyErr))
@@ -292,37 +312,60 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 	close(jobs)
 	wg.Wait()
 
-	// Pass 2: delete source objects ONLY after Pass 1 completed with zero failures (SEC-42).
-	if opts.DeleteSource && !opts.DryRun && listErr == nil && failed.Load() == 0 && ctx.Err() == nil && len(verifiedObjs) > 0 {
-		delJobs := make(chan ObjectInfo, concurrency*2)
-		var delWG sync.WaitGroup
-		for range concurrency {
-			delWG.Add(1)
-			go func() {
-				defer delWG.Done()
-				for obj := range delJobs {
-					if err := ctx.Err(); err != nil {
-						failed.Add(1)
-						recordErr(fmt.Errorf("delete source %q: %w", obj.Key, err))
-						emitProgress(obj.Key, "failed", obj.Size)
-						continue
-					}
-					if delErr := src.Delete(ctx, obj.Key); delErr != nil {
-						failed.Add(1)
-						recordErr(fmt.Errorf("delete source %q: %w", obj.Key, delErr))
-						emitProgress(obj.Key, "failed", obj.Size)
-						continue
-					}
-					deleted.Add(1)
-					emitProgress(obj.Key, "deleted", obj.Size)
-				}
-			}()
-		}
+	if len(verifiedObjs) > 0 {
+		keys := make([]string, 0, len(verifiedObjs))
 		for _, obj := range verifiedObjs {
-			delJobs <- obj
+			keys = append(keys, obj.Key)
 		}
-		close(delJobs)
-		delWG.Wait()
+		sort.Strings(keys)
+		report.VerifiedSourceKeys = keys
+	}
+
+	// Pass 2: delete source objects in chunks via DeleteBatch ONLY after Pass 1 completed
+	// with zero failures (SEC-42, P1-5).
+	if opts.DeleteSource && !opts.DryRun && listErr == nil && failed.Load() == 0 && ctx.Err() == nil && len(verifiedObjs) > 0 {
+		for startIdx := 0; startIdx < len(verifiedObjs); startIdx += migrateDeleteBatchSize {
+			endIdx := startIdx + migrateDeleteBatchSize
+			if endIdx > len(verifiedObjs) {
+				endIdx = len(verifiedObjs)
+			}
+			chunkObjs := verifiedObjs[startIdx:endIdx]
+			if err := ctx.Err(); err != nil {
+				failed.Add(int64(len(chunkObjs)))
+				recordErr(fmt.Errorf("delete source batch: %w", err))
+				for _, obj := range chunkObjs {
+					emitProgress(obj.Key, "failed", obj.Size)
+				}
+				break
+			}
+
+			chunkKeys := make([]string, 0, len(chunkObjs))
+			for _, obj := range chunkObjs {
+				chunkKeys = append(chunkKeys, obj.Key)
+			}
+
+			delCount, delErr := DeleteBatch(ctx, src, chunkKeys)
+			deleted.Add(int64(delCount))
+			if delErr != nil {
+				recordErr(fmt.Errorf("delete source batch [%d:%d]: %w", startIdx, endIdx, delErr))
+				failedInChunk := len(chunkObjs) - delCount
+				if failedInChunk < 1 {
+					failedInChunk = 1
+				}
+				failed.Add(int64(failedInChunk))
+				for _, obj := range chunkObjs {
+					if _, statErr := src.Stat(ctx, obj.Key); errors.Is(statErr, ErrNotFound) {
+						emitProgress(obj.Key, "deleted", obj.Size)
+					} else {
+						emitProgress(obj.Key, "failed", obj.Size)
+					}
+				}
+				continue
+			}
+			for _, obj := range chunkObjs {
+				emitProgress(obj.Key, "deleted", obj.Size)
+			}
+		}
 	}
 
 	report.Scanned = scanned.Load()

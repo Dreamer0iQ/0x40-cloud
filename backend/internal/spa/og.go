@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 )
 
 const (
@@ -169,16 +171,7 @@ func buildPublicRequestURL(r *http.Request) string {
 	host := strings.TrimSpace(r.Host)
 	if host != "" && !strings.ContainsAny(host, " \t\r\n/\\@") {
 		lowerHost := strings.ToLower(host)
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		} else if proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			parts := strings.Split(proto, ",")
-			candidate := strings.ToLower(strings.TrimSpace(parts[0]))
-			if candidate == "http" || candidate == "https" {
-				scheme = candidate
-			}
-		}
+		scheme := utils.RequestSchemeDefault(r)
 
 		if canonical, ok := allowedSet[scheme+"://"+lowerHost]; ok {
 			return canonical + reqPath

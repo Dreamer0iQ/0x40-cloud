@@ -432,11 +432,11 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 	}
 }
 
-// --- v2.7.0 Hardening Tests ---
+// --- v2.8.0 Hardening Tests ---
 
-func TestVersionIs270(t *testing.T) {
-	if Version != "2.7.0" {
-		t.Fatalf("Version = %q, want 2.7.0", Version)
+func TestVersionIs280(t *testing.T) {
+	if Version != "2.8.0" {
+		t.Fatalf("Version = %q, want 2.8.0", Version)
 	}
 }
 
@@ -579,7 +579,72 @@ func TestValidateS3EndpointAndBucket(t *testing.T) {
 	}
 }
 
-func TestRestartContainerPropagatesUpError(t *testing.T) {
+func TestP0_WriteFileAtomic0600_ChmodBeforeChown(t *testing.T) {
+	origChmod := chmodTempFileFn
+	origPreserve := preserveOwnerFn
+	defer func() {
+		chmodTempFileFn = origChmod
+		preserveOwnerFn = origPreserve
+	}()
+
+	var events []string
+	var chmodMode os.FileMode
+	chmodTempFileFn = func(tmp *os.File, mode os.FileMode) error {
+		events = append(events, "chmod")
+		chmodMode = mode
+		return tmp.Chmod(mode)
+	}
+	preserveOwnerFn = func(tmp *os.File, targetPath string) {
+		events = append(events, "chown")
+		origPreserve(tmp, targetPath)
+	}
+
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	if err := writeFileAtomic0600(envPath, []byte("KEY=val\n")); err != nil {
+		t.Fatalf("writeFileAtomic0600 failed: %v", err)
+	}
+	if len(events) != 2 || events[0] != "chmod" || events[1] != "chown" {
+		t.Fatalf("expected strict [chmod, chown] ordering (P0-1 without CAP_FOWNER), got %v", events)
+	}
+	if chmodMode != 0o600 {
+		t.Fatalf("chmod mode = %04o, want 0600", chmodMode)
+	}
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat written .env: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf(".env permissions = %04o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestRunEnvWriteSelfTest(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte("EXISTING=keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runEnvWriteSelfTest(envPath); err != nil {
+		t.Fatalf("runEnvWriteSelfTest failed: %v", err)
+	}
+	parsed, err := parseEnvFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed["EXISTING"] != "keep" || parsed["OX40_SELF_TEST"] != "ok" {
+		t.Fatalf("unexpected parsed .env after self-test: %+v", parsed)
+	}
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("self-test .env mode = %04o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestRestartContainerPropagatesUpErrorWithoutDown(t *testing.T) {
 	orig := runComposeFn
 	defer func() { runComposeFn = orig }()
 
@@ -587,17 +652,159 @@ func TestRestartContainerPropagatesUpError(t *testing.T) {
 	wantErr := errors.New("compose up failed: port already allocated")
 	runComposeFn = func(_ string, args ...string) error {
 		calls = append(calls, append([]string(nil), args...))
-		if len(args) > 0 && args[0] == "up" {
-			return wantErr
-		}
-		return nil
+		return wantErr
 	}
 
 	err := restartContainer()
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("restartContainer() error = %v, want wrapped %v", err, wantErr)
 	}
-	if len(calls) != 3 {
-		t.Fatalf("expected 3 compose calls (up --force-recreate, down, up -d), got %d: %v", len(calls), calls)
+	if len(calls) != 1 {
+		t.Fatalf("restartContainer must NOT escalate to docker compose down; expected 1 call, got %d: %v", len(calls), calls)
+	}
+	if strings.Join(calls[0], " ") != "up -d --force-recreate --remove-orphans" {
+		t.Fatalf("unexpected compose args: %v", calls[0])
+	}
+}
+
+func TestRestartServicesDoesNotEscalateToFullRestartOrDown(t *testing.T) {
+	origCompose := runComposeFn
+	origRunning := isCloudRunningFn
+	defer func() {
+		runComposeFn = origCompose
+		isCloudRunningFn = origRunning
+	}()
+
+	isCloudRunningFn = func() bool { return true }
+
+	var calls [][]string
+	wantErr := errors.New("backend unhealthy")
+	runComposeFn = func(_ string, args ...string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return wantErr
+	}
+
+	err := restartServices("backend")
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("restartServices() error = %v, want wrapped %v", err, wantErr)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("restartServices must NOT escalate to full stack recreate or down; expected 1 call, got %d: %v", len(calls), calls)
+	}
+	if strings.Join(calls[0], " ") != "up -d --force-recreate --no-deps backend" {
+		t.Fatalf("unexpected compose args: %v", calls[0])
+	}
+}
+
+func TestComposeTimeoutForArgs(t *testing.T) {
+	if got := composeTimeoutForArgs([]string{"pull"}); got != composePullTimeout {
+		t.Errorf("pull timeout = %v, want %v", got, composePullTimeout)
+	}
+	for _, args := range [][]string{{"up", "-d"}, {"down"}, {"restart", "backend"}, nil} {
+		if got := composeTimeoutForArgs(args); got != composeActionTimeout {
+			t.Errorf("composeTimeoutForArgs(%v) = %v, want %v", args, got, composeActionTimeout)
+		}
+	}
+}
+
+func TestOfflineModeAndSkipIPLookup(t *testing.T) {
+	origOffline := offlineMode
+	defer func() { offlineMode = origOffline }()
+
+	offlineMode = false
+	t.Setenv("SKIP_IP_LOOKUP", "1")
+	if !isIPLookupSkipped() {
+		t.Fatal("expected SKIP_IP_LOOKUP=1 to skip IP lookup")
+	}
+	if got := detectPublicIP(); got != "localhost" {
+		t.Fatalf("detectPublicIP() with SKIP_IP_LOOKUP=1 = %q, want localhost", got)
+	}
+
+	t.Setenv("SKIP_IP_LOOKUP", "")
+	offlineMode = true
+	if !isIPLookupSkipped() {
+		t.Fatal("expected --offline mode to skip IP lookup")
+	}
+	if got := detectPublicIP(); got != "localhost" {
+		t.Fatalf("detectPublicIP() with --offline = %q, want localhost", got)
+	}
+}
+
+func TestMergeAllowedOriginsPreservesCustomOrigins(t *testing.T) {
+	cases := []struct {
+		name          string
+		existing      string
+		prevDomain    string
+		prevHTTPPort  string
+		prevHTTPSPort string
+		newDomain     string
+		newHTTPPort   string
+		newHTTPSPort  string
+		publicIP      string
+		want          string
+	}{
+		{
+			name:          "domain change preserves custom non-domain origins",
+			existing:      "https://old.example.com,https://nas.tailnet.ts.net,http://localhost:5173",
+			prevDomain:    "old.example.com",
+			prevHTTPPort:  "80",
+			prevHTTPSPort: "443",
+			newDomain:     "cloud.example.com",
+			newHTTPPort:   "80",
+			newHTTPSPort:  "443",
+			want:          "https://cloud.example.com,https://nas.tailnet.ts.net,http://localhost:5173",
+		},
+		{
+			name:          "HTTP to HTTPS drops bare default localhost but preserves custom origins",
+			existing:      "http://localhost,http://127.0.0.1,https://partner.internal,http://192.168.1.50:8080",
+			prevDomain:    ":80",
+			prevHTTPPort:  "80",
+			prevHTTPSPort: "443",
+			newDomain:     "cloud.example.com",
+			newHTTPPort:   "80",
+			newHTTPSPort:  "443",
+			want:          "https://cloud.example.com,https://partner.internal,http://192.168.1.50:8080",
+		},
+		{
+			name:          "HTTPS to HTTP preserves custom origins and deduplicates",
+			existing:      "https://cloud.example.com,https://extra.org,http://localhost",
+			prevDomain:    "cloud.example.com",
+			prevHTTPPort:  "80",
+			prevHTTPSPort: "443",
+			newDomain:     ":80",
+			newHTTPPort:   "80",
+			newHTTPSPort:  "443",
+			publicIP:      "localhost",
+			want:          "http://localhost,http://127.0.0.1,https://extra.org",
+		},
+		{
+			name:          "custom HTTPS port replaces old port origin and preserves others",
+			existing:      "https://cloud.example.com,https://app.example.org",
+			prevDomain:    "cloud.example.com",
+			prevHTTPPort:  "80",
+			prevHTTPSPort: "443",
+			newDomain:     "cloud.example.com",
+			newHTTPPort:   "80",
+			newHTTPSPort:  "8443",
+			want:          "https://cloud.example.com:8443,https://app.example.org",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mergeAllowedOrigins(
+				tc.existing,
+				tc.prevDomain,
+				tc.prevHTTPPort,
+				tc.prevHTTPSPort,
+				tc.newDomain,
+				tc.newHTTPPort,
+				tc.newHTTPSPort,
+				tc.publicIP,
+			)
+			if got != tc.want {
+				t.Fatalf("mergeAllowedOrigins() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

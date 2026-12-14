@@ -242,6 +242,26 @@ func (r *FileRepository) UpdateThumbnail(fileID uuid.UUID, thumbnailKey string) 
 		}).Error
 }
 
+// UpdateThumbnailIfObjectKeyMatches atomically updates has_thumbnail and thumbnail_key ONLY
+// when the active (non-deleted) file row still references expectedObjectKey (P1-2).
+// Returns (true, nil) when matched and updated, or (false, nil) if the file was overwritten,
+// restored to another version, or deleted while thumbnail generation was in flight.
+func (r *FileRepository) UpdateThumbnailIfObjectKeyMatches(fileID uuid.UUID, expectedObjectKey, thumbnailKey string) (bool, error) {
+	if expectedObjectKey == "" {
+		return false, nil
+	}
+	res := r.db.Model(&models.File{}).
+		Where("id = ? AND object_key = ?", fileID, expectedObjectKey).
+		Updates(map[string]any{
+			"has_thumbnail": thumbnailKey != "",
+			"thumbnail_key": thumbnailKey,
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
 func (r *FileRepository) Delete(id uuid.UUID) error {
 	return r.db.Where("id = ?", id).Delete(&models.File{}).Error
 }
@@ -544,10 +564,21 @@ func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
 }
 
 // DeleteTrashedPermanently atomically deletes a soft-deleted file (and its dependent versions,
-// shares, folder shares, and stars) ONLY if deleted_at IS NOT NULL inside a single transaction.
+// shares, folder shares, and stars) ONLY if deleted_at IS NOT NULL (and deleted_at < cutoff
+// when cutoff is non-zero) inside a single transaction.
 // Returns (true, nil) iff exactly 1 trashed file row was deleted; returns (false, nil) if the
-// file was concurrently restored or already deleted, rolling back any child deletes (P0-1).
-func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.UUID) (bool, error) {
+// file was concurrently restored, re-trashed past cutoff, or already deleted, rolling back any
+// child deletes (P0-1 / P1-4).
+func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.UUID, cutoff time.Time) (bool, error) {
+	deleted, _, err := r.DeleteTrashedPermanentlyWithVersions(ctx, id, cutoff)
+	return deleted, err
+}
+
+// DeleteTrashedPermanentlyWithVersions atomically deletes a soft-deleted file matching
+// deleted_at IS NOT NULL (and deleted_at < cutoff when cutoff is non-zero) inside a single
+// transaction, collecting its FileVersion rows inside the same transaction prior to deletion
+// so callers never leak version objects or unlink blobs for concurrently restored files (P1-4).
+func (r *FileRepository) DeleteTrashedPermanentlyWithVersions(ctx context.Context, id uuid.UUID, cutoff time.Time) (bool, []models.FileVersion, error) {
 	db := r.db
 	if ctx != nil {
 		db = db.WithContext(ctx)
@@ -555,10 +586,21 @@ func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.U
 	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
 	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
 	hasStars := r.hasTable(&models.StarredFile{}, "starred_files")
-	var deleted bool
+
+	whereCond := "id = ? AND deleted_at IS NOT NULL"
+	whereArgs := []any{id}
+	if !cutoff.IsZero() {
+		whereCond = "id = ? AND deleted_at IS NOT NULL AND deleted_at < ?"
+		whereArgs = []any{id, cutoff.UTC()}
+	}
+
+	var (
+		deleted  bool
+		versions []models.FileVersion
+	)
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var target models.File
-		q := tx.Unscoped().Where("id = ? AND deleted_at IS NOT NULL", id)
+		q := tx.Unscoped().Where(whereCond, whereArgs...)
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -567,6 +609,12 @@ func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.U
 				return nil
 			}
 			return err
+		}
+
+		if hasVersions {
+			if err := tx.Where("file_id = ?", id).Find(&versions).Error; err != nil {
+				return err
+			}
 		}
 
 		if hasShares && target.MimeType == "inode/directory" && target.OriginalName != "" {
@@ -591,7 +639,7 @@ func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.U
 			}
 		}
 
-		res := tx.Unscoped().Where("id = ? AND deleted_at IS NOT NULL", id).Delete(&models.File{})
+		res := tx.Unscoped().Where(whereCond, whereArgs...).Delete(&models.File{})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -602,12 +650,15 @@ func (r *FileRepository) DeleteTrashedPermanently(ctx context.Context, id uuid.U
 		return nil
 	})
 	if errors.Is(err, errTrashedFileRestored) {
-		return false, nil
+		return false, nil, nil
 	}
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return deleted, nil
+	if !deleted {
+		return false, nil, nil
+	}
+	return true, versions, nil
 }
 
 func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
@@ -1272,31 +1323,146 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 	return stats, nil
 }
 
+// GetGlobalFileStats returns the active non-directory file count and total billed storage bytes
+// across active files, trashed files, file_versions, and active ZK shares so admin dashboards,
+// per-user usage, and Prometheus metrics stay 100% consistent with GetStorageStats (P1-6).
 func (r *FileRepository) GetGlobalFileStats() (totalFiles int64, totalUsed int64, err error) {
 	var row struct {
-		TotalFiles int64
-		TotalUsed  int64
+		TotalFiles int64 `gorm:"column:total_files"`
+		TotalUsed  int64 `gorm:"column:total_used"`
 	}
-	err = r.db.Model(&models.File{}).
-		Select("COUNT(*) AS total_files, COALESCE(SUM("+billedSizeExpr+"), 0) AS total_used").
-		Where("COALESCE(mime_type, '') != ?", "inode/directory").
+	err = r.db.Unscoped().Model(&models.File{}).
+		Select(`
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL AND COALESCE(mime_type, '') != 'inode/directory' THEN 1 ELSE 0 END), 0) AS total_files,
+			COALESCE(SUM(CASE WHEN COALESCE(mime_type, '') != 'inode/directory' THEN `+billedSizeExpr+` ELSE 0 END), 0) AS total_used
+		`).
 		Scan(&row).Error
 	if err != nil {
 		return 0, 0, err
 	}
-	return row.TotalFiles, row.TotalUsed, nil
+	totalFiles = row.TotalFiles
+	totalUsed = row.TotalUsed
+
+	if r.hasTable(&models.FileVersion{}, "file_versions") {
+		var verRow struct {
+			TotalSize int64 `gorm:"column:total_size"`
+		}
+		if err := r.db.Model(&models.FileVersion{}).
+			Select("COALESCE(SUM(" + billedSizeExpr + "), 0) AS total_size").
+			Scan(&verRow).Error; err != nil {
+			return 0, 0, err
+		}
+		totalUsed += verRow.TotalSize
+	}
+
+	if r.hasTable(&models.SharedFile{}, "shared_files") {
+		var zkRow struct {
+			TotalSize int64 `gorm:"column:total_size"`
+		}
+		if err := r.db.Model(&models.SharedFile{}).
+			Select("COALESCE(SUM(zk_size), 0) AS total_size").
+			Where("is_zk = ?", true).
+			Scan(&zkRow).Error; err != nil {
+			return 0, 0, err
+		}
+		totalUsed += zkRow.TotalSize
+	}
+
+	return totalFiles, totalUsed, nil
 }
 
+// GetTotalBilledStorageBytes returns the total billed storage bytes across active files,
+// trashed files, file_versions, and active ZK shares (matching GetStorageStats & GetGlobalFileStats).
+func (r *FileRepository) GetTotalBilledStorageBytes() (int64, error) {
+	_, totalUsed, err := r.GetGlobalFileStats()
+	return totalUsed, err
+}
+
+// GetTotalBilledStorageBytesContext is the context-aware counterpart of GetTotalBilledStorageBytes.
+func (r *FileRepository) GetTotalBilledStorageBytesContext(ctx context.Context) (int64, error) {
+	return r.WithContext(ctx).GetTotalBilledStorageBytes()
+}
+
+// GetAllUsersStorageUsage aggregates per-user active file count and total billed bytes across
+// active files, trashed files, file_versions, and active ZK shares (matching GetStorageStats) (P1-6).
 func (r *FileRepository) GetAllUsersStorageUsage() ([]UserStorageUsageRow, error) {
-	var rows []UserStorageUsageRow
-	err := r.db.Model(&models.File{}).
-		Select("user_id, COALESCE(SUM("+billedSizeExpr+"), 0) AS used_bytes, COUNT(*) AS file_count").
-		Where("COALESCE(mime_type, '') != ?", "inode/directory").
+	var fileRows []UserStorageUsageRow
+	err := r.db.Unscoped().Model(&models.File{}).
+		Select(`
+			user_id,
+			COALESCE(SUM(CASE WHEN COALESCE(mime_type, '') != 'inode/directory' THEN `+billedSizeExpr+` ELSE 0 END), 0) AS used_bytes,
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL AND COALESCE(mime_type, '') != 'inode/directory' THEN 1 ELSE 0 END), 0) AS file_count
+		`).
 		Group("user_id").
-		Scan(&rows).Error
+		Scan(&fileRows).Error
 	if err != nil {
 		return nil, err
 	}
+
+	byUser := make(map[uint]*UserStorageUsageRow, len(fileRows))
+	ensureUser := func(uid uint) *UserStorageUsageRow {
+		row, ok := byUser[uid]
+		if !ok {
+			row = &UserStorageUsageRow{UserID: uid}
+			byUser[uid] = row
+		}
+		return row
+	}
+	for _, fr := range fileRows {
+		if fr.UsedBytes == 0 && fr.FileCount == 0 {
+			continue
+		}
+		u := ensureUser(fr.UserID)
+		u.UsedBytes += fr.UsedBytes
+		u.FileCount += fr.FileCount
+	}
+
+	type userBytesRow struct {
+		UserID    uint  `gorm:"column:user_id"`
+		UsedBytes int64 `gorm:"column:used_bytes"`
+	}
+
+	if r.hasTable(&models.FileVersion{}, "file_versions") {
+		var verRows []userBytesRow
+		if err := r.db.Model(&models.FileVersion{}).
+			Select("user_id, COALESCE(SUM(" + billedSizeExpr + "), 0) AS used_bytes").
+			Group("user_id").
+			Scan(&verRows).Error; err != nil {
+			return nil, err
+		}
+		for _, vr := range verRows {
+			if vr.UsedBytes > 0 {
+				ensureUser(vr.UserID).UsedBytes += vr.UsedBytes
+			}
+		}
+	}
+
+	if r.hasTable(&models.SharedFile{}, "shared_files") {
+		var zkRows []userBytesRow
+		if err := r.db.Model(&models.SharedFile{}).
+			Select("user_id, COALESCE(SUM(zk_size), 0) AS used_bytes").
+			Where("is_zk = ?", true).
+			Group("user_id").
+			Scan(&zkRows).Error; err != nil {
+			return nil, err
+		}
+		for _, zr := range zkRows {
+			if zr.UsedBytes > 0 {
+				ensureUser(zr.UserID).UsedBytes += zr.UsedBytes
+			}
+		}
+	}
+
+	rows := make([]UserStorageUsageRow, 0, len(byUser))
+	for _, row := range byUser {
+		if row.UsedBytes == 0 && row.FileCount == 0 {
+			continue
+		}
+		rows = append(rows, *row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].UserID < rows[j].UserID
+	})
 	return rows, nil
 }
 
@@ -1305,8 +1471,38 @@ func (r *FileRepository) FindTrashedOlderThan(cutoff time.Time) ([]models.File, 
 	var files []models.File
 	err := r.db.Unscoped().
 		Where("deleted_at IS NOT NULL AND deleted_at < ?", cutoff).
-		Order("deleted_at ASC").
+		Order("deleted_at ASC, id ASC").
 		Find(&files).Error
+	return files, err
+}
+
+// FindTrashedOlderThanBatch returns up to limit soft-deleted files whose deleted_at timestamp
+// is earlier than cutoff using keyset cursor pagination ordered by (deleted_at ASC, id ASC) (P1-4).
+func (r *FileRepository) FindTrashedOlderThanBatch(
+	ctx context.Context,
+	cutoff time.Time,
+	afterDeletedAt *time.Time,
+	afterID *uuid.UUID,
+	limit int,
+) ([]models.File, error) {
+	if limit <= 0 {
+		limit = sqlInBatchSize
+	}
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	q := db.Unscoped().Where("deleted_at IS NOT NULL AND deleted_at < ?", cutoff.UTC())
+	if afterDeletedAt != nil {
+		at := afterDeletedAt.UTC()
+		if afterID != nil && *afterID != uuid.Nil {
+			q = q.Where("(deleted_at, id) > (?, ?)", at, *afterID)
+		} else {
+			q = q.Where("deleted_at > ?", at)
+		}
+	}
+	var files []models.File
+	err := q.Order("deleted_at ASC, id ASC").Limit(limit).Find(&files).Error
 	return files, err
 }
 
@@ -1317,6 +1513,141 @@ func (r *FileRepository) FindAllActiveForManifest() ([]models.File, error) {
 		Order("user_id ASC, virtual_path ASC, original_name ASC").
 		Find(&files).Error
 	return files, err
+}
+
+// FindExistingReferencedKeys checks which keys in candidateKeys are currently referenced by
+// files (including soft-deleted trashed files, object_key or thumbnail_key), file_versions
+// (object_key or thumbnail_key), or active zero-knowledge shares (zk_object_key), querying in
+// bounded chunks of 500 to eliminate O(N) full-table RAM usage during orphan GC (P1-4).
+func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candidateKeys []string) (map[string]struct{}, error) {
+	found := make(map[string]struct{})
+	if len(candidateKeys) == 0 {
+		return found, nil
+	}
+
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
+	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+
+	seenInput := make(map[string]struct{}, len(candidateKeys))
+	unique := make([]string, 0, len(candidateKeys))
+	for _, k := range candidateKeys {
+		if k == "" {
+			continue
+		}
+		if _, dup := seenInput[k]; dup {
+			continue
+		}
+		seenInput[k] = struct{}{}
+		unique = append(unique, k)
+	}
+	if len(unique) == 0 {
+		return found, nil
+	}
+
+	filterRemaining := func(keys []string) []string {
+		out := keys[:0]
+		for _, k := range keys {
+			if _, ok := found[k]; !ok {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+
+	for start := 0; start < len(unique); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		remaining := make([]string, end-start)
+		copy(remaining, unique[start:end])
+
+		var matched []string
+		if err := db.Unscoped().Model(&models.File{}).
+			Where("object_key IN ?", remaining).
+			Pluck("object_key", &matched).Error; err != nil {
+			return nil, err
+		}
+		for _, k := range matched {
+			if k != "" {
+				found[k] = struct{}{}
+			}
+		}
+		remaining = filterRemaining(remaining)
+		if len(remaining) == 0 {
+			continue
+		}
+
+		matched = matched[:0]
+		if err := db.Unscoped().Model(&models.File{}).
+			Where("thumbnail_key IN ?", remaining).
+			Pluck("thumbnail_key", &matched).Error; err != nil {
+			return nil, err
+		}
+		for _, k := range matched {
+			if k != "" {
+				found[k] = struct{}{}
+			}
+		}
+		remaining = filterRemaining(remaining)
+		if len(remaining) == 0 {
+			continue
+		}
+
+		if hasVersions {
+			matched = matched[:0]
+			if err := db.Model(&models.FileVersion{}).
+				Where("object_key IN ?", remaining).
+				Pluck("object_key", &matched).Error; err != nil {
+				return nil, err
+			}
+			for _, k := range matched {
+				if k != "" {
+					found[k] = struct{}{}
+				}
+			}
+			remaining = filterRemaining(remaining)
+			if len(remaining) == 0 {
+				continue
+			}
+
+			matched = matched[:0]
+			if err := db.Model(&models.FileVersion{}).
+				Where("thumbnail_key IN ?", remaining).
+				Pluck("thumbnail_key", &matched).Error; err != nil {
+				return nil, err
+			}
+			for _, k := range matched {
+				if k != "" {
+					found[k] = struct{}{}
+				}
+			}
+			remaining = filterRemaining(remaining)
+			if len(remaining) == 0 {
+				continue
+			}
+		}
+
+		if hasShares {
+			matched = matched[:0]
+			if err := db.Model(&models.SharedFile{}).
+				Where("is_zk = ? AND zk_object_key IN ?", true, remaining).
+				Pluck("zk_object_key", &matched).Error; err != nil {
+				return nil, err
+			}
+			for _, k := range matched {
+				if k != "" {
+					found[k] = struct{}{}
+				}
+			}
+		}
+	}
+
+	return found, nil
 }
 
 // ListAllReferencedKeys collects all non-empty object_key, thumbnail_key, and zk_object_key
@@ -1403,13 +1734,14 @@ func (r *FileRepository) FindMediaTimeline(
 	cursorID *uuid.UUID,
 	limit int,
 ) ([]models.File, int64, error) {
-	files, total, _, err := r.FindMediaTimelinePage(nil, userID, mediaType, cursorTime, cursorID, limit)
+	files, total, _, err := r.findMediaTimelinePage(nil, userID, mediaType, cursorTime, cursorID, limit, true)
 	return files, total, err
 }
 
-// FindMediaTimelinePage fetches limit+1 rows in ONE query to determine hasMore cleanly
-// without issuing a second FindMediaTimeline(..., 1) peek query or redundant COUNT(*) (P1-7).
-// On the first page (cursorTime == nil) when all rows fit within limit, COUNT(*) is skipped completely.
+// FindMediaTimelinePage fetches limit+1 rows in ONE query using a row-value cursor seek
+// `(COALESCE(taken_at, created_at), id) < (?, ?)` to determine hasMore cleanly without
+// issuing a second peek query or redundant COUNT(*) on paginated pages (P1-7 / P2).
+// COUNT(*) is executed ONLY on the first page (cursorTime == nil) when hasMore == true.
 func (r *FileRepository) FindMediaTimelinePage(
 	ctx context.Context,
 	userID uint,
@@ -1417,6 +1749,18 @@ func (r *FileRepository) FindMediaTimelinePage(
 	cursorTime *time.Time,
 	cursorID *uuid.UUID,
 	limit int,
+) ([]models.File, int64, bool, error) {
+	return r.findMediaTimelinePage(ctx, userID, mediaType, cursorTime, cursorID, limit, false)
+}
+
+func (r *FileRepository) findMediaTimelinePage(
+	ctx context.Context,
+	userID uint,
+	mediaType string,
+	cursorTime *time.Time,
+	cursorID *uuid.UUID,
+	limit int,
+	countOnCursorPage bool,
 ) ([]models.File, int64, bool, error) {
 	if limit <= 0 {
 		limit = 60
@@ -1444,10 +1788,7 @@ func (r *FileRepository) FindMediaTimelinePage(
 	if cursorTime != nil {
 		ct := cursorTime.UTC()
 		if cursorID != nil && *cursorID != uuid.Nil {
-			q = q.Where(
-				"(COALESCE(taken_at, created_at) < ? OR (COALESCE(taken_at, created_at) = ? AND id < ?))",
-				ct, ct, *cursorID,
-			)
+			q = q.Where("(COALESCE(taken_at, created_at), id) < (?, ?)", ct, *cursorID)
 		} else {
 			q = q.Where("COALESCE(taken_at, created_at) < ?", ct)
 		}
@@ -1467,9 +1808,10 @@ func (r *FileRepository) FindMediaTimelinePage(
 	}
 
 	var total int64
-	if cursorTime == nil && !hasMore {
+	switch {
+	case cursorTime == nil && !hasMore:
 		total = int64(len(files))
-	} else {
+	case cursorTime == nil || countOnCursorPage:
 		if err := base.Session(&gorm.Session{}).Count(&total).Error; err != nil {
 			return nil, 0, false, err
 		}

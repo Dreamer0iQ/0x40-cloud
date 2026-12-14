@@ -181,6 +181,31 @@ func TestBuildPublicRequestURL_AllowedOriginsValidation(t *testing.T) {
 	if got := buildPublicRequestURL(reqSpoof); got != "https://cloud.example.com/share/tok3" {
 		t.Fatalf("expected spoofed host to fall back to primary allowed origin, got %q", got)
 	}
+
+	// When both http and https origins exist for the same host, buildPublicRequestURL MUST use
+	// utils.RequestSchemeDefault (ignoring untrusted peers and honoring only the rightmost trusted hop).
+	SetAllowedOrigins([]string{"http://dual.example.com", "https://dual.example.com"})
+
+	reqUntrustedPeer := httptest.NewRequest(http.MethodGet, "http://dual.example.com/share/tok4", nil)
+	reqUntrustedPeer.RemoteAddr = "203.0.113.55:44321"
+	reqUntrustedPeer.Header.Set("X-Forwarded-Proto", "https")
+	if got := buildPublicRequestURL(reqUntrustedPeer); got != "http://dual.example.com/share/tok4" {
+		t.Fatalf("expected untrusted peer X-Forwarded-Proto to be ignored, got %q", got)
+	}
+
+	reqTrustedSpoofLeft := httptest.NewRequest(http.MethodGet, "http://dual.example.com/share/tok5", nil)
+	reqTrustedSpoofLeft.RemoteAddr = "127.0.0.1:44322"
+	reqTrustedSpoofLeft.Header.Set("X-Forwarded-Proto", "https, http")
+	if got := buildPublicRequestURL(reqTrustedSpoofLeft); got != "http://dual.example.com/share/tok5" {
+		t.Fatalf("expected rightmost trusted proxy hop (http) to win over spoofed leftmost (https), got %q", got)
+	}
+
+	reqTrustedRightHTTPS := httptest.NewRequest(http.MethodGet, "http://dual.example.com/share/tok6", nil)
+	reqTrustedRightHTTPS.RemoteAddr = "127.0.0.1:44323"
+	reqTrustedRightHTTPS.Header.Set("X-Forwarded-Proto", "http, https")
+	if got := buildPublicRequestURL(reqTrustedRightHTTPS); got != "https://dual.example.com/share/tok6" {
+		t.Fatalf("expected rightmost trusted proxy hop (https) to select https origin, got %q", got)
+	}
 }
 
 func TestRegisterOGCrawlerFallback(t *testing.T) {

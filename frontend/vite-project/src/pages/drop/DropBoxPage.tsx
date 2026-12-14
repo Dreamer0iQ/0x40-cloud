@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { dropboxService } from '../../services/dropboxService';
 import type { DropBoxUploadReceipt, PublicDropBoxInfo } from '../../services/dropboxService';
@@ -21,6 +21,12 @@ interface QueueItem {
     statusNote?: string;
     error?: string;
     receipt?: DropBoxUploadReceipt;
+}
+
+interface PendingQueueEntry {
+    item: QueueItem;
+    file: File;
+    allowServerFallback?: boolean;
 }
 
 function sanitizeReceiptFilenamePart(filename: string): string {
@@ -65,6 +71,7 @@ function buildDeliveryReceiptText(
 export default function DropBoxPage() {
     const { token } = useParams<{ token: string }>();
     const { theme, toggleTheme } = useTheme();
+    const consentTitleId = useId();
     const [brandName, setBrandName] = useState('0x40 Cloud');
     const [dropBox, setDropBox] = useState<PublicDropBoxInfo | null>(null);
     const [loading, setLoading] = useState(true);
@@ -78,13 +85,41 @@ export default function DropBoxPage() {
     const [isDragging, setIsDragging] = useState(false);
     const [queue, setQueue] = useState<QueueItem[]>([]);
     const [isUploading, setIsUploading] = useState(false);
+    const [pendingLargeConsent, setPendingLargeConsent] = useState<File[]>([]);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
     const dragCounterRef = useRef(0);
-    const pendingQueueRef = useRef<Array<{ item: QueueItem; file: File }>>([]);
+    const pendingQueueRef = useRef<PendingQueueEntry[]>([]);
     const uploadingRef = useRef(false);
     const dropBoxRef = useRef<PublicDropBoxInfo | null>(null);
     const senderNameRef = useRef(senderName);
+    const mountedRef = useRef(true);
+    const loadAbortRef = useRef<AbortController | null>(null);
+    const uploadAbortRef = useRef<AbortController | null>(null);
+    const receiptUrlsRef = useRef<Set<string>>(new Set());
+    const receiptTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+    useEffect(() => {
+        mountedRef.current = true;
+        const receiptUrls = receiptUrlsRef.current;
+        const receiptTimers = receiptTimersRef.current;
+        return () => {
+            mountedRef.current = false;
+            loadAbortRef.current?.abort();
+            loadAbortRef.current = null;
+            uploadAbortRef.current?.abort();
+            uploadAbortRef.current = null;
+            pendingQueueRef.current = [];
+            for (const timer of receiptTimers) {
+                clearTimeout(timer);
+            }
+            receiptTimers.clear();
+            for (const url of receiptUrls) {
+                window.URL.revokeObjectURL(url);
+            }
+            receiptUrls.clear();
+        };
+    }, []);
 
     useEffect(() => {
         dropBoxRef.current = dropBox;
@@ -95,20 +130,27 @@ export default function DropBoxPage() {
     }, [senderName]);
 
     useEffect(() => {
+        let cancelled = false;
         adminService
             .getPublicBranding()
             .then((b) => {
-                if (b?.instance_name?.trim()) {
+                if (!cancelled && mountedRef.current && b?.instance_name?.trim()) {
                     setBrandName(b.instance_name.trim());
                 }
             })
             .catch(() => {
                 // Keep default branding if endpoint is unavailable
             });
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
     useEffect(() => {
+        uploadAbortRef.current?.abort();
+        uploadAbortRef.current = null;
         pendingQueueRef.current = [];
+        setPendingLargeConsent([]);
         if (token) {
             void loadDropBox(token);
         }
@@ -118,6 +160,7 @@ export default function DropBoxPage() {
         const text = buildDeliveryReceiptText(brandName, dropBox?.title || 'Drop-Box', receipt);
         const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
         const url = window.URL.createObjectURL(blob);
+        receiptUrlsRef.current.add(url);
         const link = document.createElement('a');
         link.href = url;
         link.setAttribute(
@@ -128,20 +171,33 @@ export default function DropBoxPage() {
         document.body.appendChild(link);
         link.click();
         link.remove();
-        setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+        const timer = setTimeout(() => {
+            receiptTimersRef.current.delete(timer);
+            receiptUrlsRef.current.delete(url);
+            window.URL.revokeObjectURL(url);
+        }, 5000);
+        receiptTimersRef.current.add(timer);
     };
 
     const loadDropBox = async (dropToken: string, silent = false) => {
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
+
         try {
             if (!silent) setLoading(true);
             setError(null);
-            const data = await dropboxService.getPublicDropBox(dropToken);
+            const data = await dropboxService.getPublicDropBox(dropToken, controller.signal);
+            if (!mountedRef.current || controller.signal.aborted) return;
             dropBoxRef.current = data;
             setDropBox(data);
             if (data.instance_name?.trim()) {
                 setBrandName(data.instance_name.trim());
             }
         } catch (err: unknown) {
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(err)) {
+                return;
+            }
             console.error('Failed to load drop-box:', err);
             const axiosErr = err as { response?: { status?: number; data?: { error?: string } } };
             const status = axiosErr?.response?.status;
@@ -154,7 +210,9 @@ export default function DropBoxPage() {
                 setError('Drop-Box not found. Please check the link and try again.');
             }
         } finally {
-            if (!silent) setLoading(false);
+            if (!silent && mountedRef.current && !controller.signal.aborted) {
+                setLoading(false);
+            }
         }
     };
 
@@ -165,28 +223,37 @@ export default function DropBoxPage() {
             setUnlocking(true);
             setUnlockError(null);
             await dropboxService.unlockDropBox(token, password);
+            if (!mountedRef.current) return;
             setPassword('');
             await loadDropBox(token);
         } catch (err: unknown) {
+            if (!mountedRef.current) return;
             const msg =
                 (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                 'Incorrect password';
             setUnlockError(msg);
         } finally {
-            setUnlocking(false);
+            if (mountedRef.current) {
+                setUnlocking(false);
+            }
         }
     };
 
     const drainUploadQueue = async (dropToken: string) => {
         if (uploadingRef.current) return;
         uploadingRef.current = true;
-        setIsUploading(true);
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
+        if (mountedRef.current) {
+            setIsUploading(true);
+        }
 
         try {
             while (pendingQueueRef.current.length > 0) {
+                if (!mountedRef.current || controller.signal.aborted) break;
                 const nextEntry = pendingQueueRef.current.shift();
                 if (!nextEntry) break;
-                const { item, file } = nextEntry;
+                const { item, file, allowServerFallback } = nextEntry;
 
                 const liveDropBox = dropBoxRef.current;
                 if (!liveDropBox || liveDropBox.locked) {
@@ -249,6 +316,22 @@ export default function DropBoxPage() {
                     continue;
                 }
 
+                // Defense-in-depth: never silently upload >100 MiB plaintext when PQ E2EE is active
+                if (canClientPQ && file.size > MAX_CLIENT_WASM_BYTES && !allowServerFallback) {
+                    setQueue((prev) =>
+                        prev.map((q) =>
+                            q.id === item.id
+                                ? {
+                                      ...q,
+                                      status: 'error',
+                                      error: 'Explicit confirmation required before uploading >100 MiB via server-side PQ encapsulation',
+                                  }
+                                : q
+                        )
+                    );
+                    continue;
+                }
+
                 try {
                     let receipt;
                     const activeSender = senderNameRef.current;
@@ -262,23 +345,42 @@ export default function DropBoxPage() {
                             )
                         );
 
-                        const initRes = await dropboxService.initPreEncryptedUpload(dropToken);
+                        const initRes = await dropboxService.initPreEncryptedUpload(
+                            dropToken,
+                            controller.signal
+                        );
+                        if (!mountedRef.current || controller.signal.aborted) break;
+
                         const plainBytes = new Uint8Array(await file.arrayBuffer());
+                        if (!mountedRef.current || controller.signal.aborted) {
+                            plainBytes.fill(0);
+                            break;
+                        }
                         const targetPubKey = initRes.pq_public_key || liveDropBox.pq_public_key!;
                         let encResult;
                         try {
                             encResult = await wasmCrypto.encryptPQFile(
                                 plainBytes,
                                 targetPubKey,
-                                initRes.object_key
+                                initRes.object_key,
+                                { transferInput: true }
                             );
                         } finally {
-                            plainBytes.fill(0);
+                            try {
+                                plainBytes.fill(0);
+                            } catch {
+                                // Buffer may already be detached after Worker transfer
+                            }
                         }
 
-                        const ctBuffer = new Uint8Array(encResult.ciphertext);
-                        const encryptedBlob = new Blob([ctBuffer], { type: 'application/octet-stream' });
-                        ctBuffer.fill(0);
+                        if (!mountedRef.current || controller.signal.aborted) {
+                            encResult.ciphertext.fill(0);
+                            break;
+                        }
+
+                        const encryptedBlob = new Blob([encResult.ciphertext], {
+                            type: 'application/octet-stream',
+                        });
                         encResult.ciphertext.fill(0);
 
                         setQueue((prev) =>
@@ -301,15 +403,17 @@ export default function DropBoxPage() {
                                 senderName: activeSender,
                             },
                             (percent) => {
+                                if (!mountedRef.current || controller.signal.aborted) return;
                                 setQueue((prev) =>
                                     prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
                                 );
-                            }
+                            },
+                            controller.signal
                         );
                     } else {
                         const fallbackNote =
                             canClientPQ && file.size > MAX_CLIENT_WASM_BYTES
-                                ? 'File exceeds 100 MiB browser limit — using server-side PQ encapsulation'
+                                ? 'Confirmed >100 MiB upload — using server-side PQ encapsulation over TLS'
                                 : undefined;
 
                         setQueue((prev) =>
@@ -324,13 +428,17 @@ export default function DropBoxPage() {
                             dropToken,
                             file,
                             (percent) => {
+                                if (!mountedRef.current || controller.signal.aborted) return;
                                 setQueue((prev) =>
                                     prev.map((q) => (q.id === item.id ? { ...q, percent } : q))
                                 );
                             },
-                            activeSender
+                            activeSender,
+                            controller.signal
                         );
                     }
+
+                    if (!mountedRef.current || controller.signal.aborted) break;
 
                     const uploadedSize = receipt.size ?? file.size;
                     if (dropBoxRef.current) {
@@ -373,6 +481,9 @@ export default function DropBoxPage() {
                             : prev
                     );
                 } catch (err: unknown) {
+                    if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(err)) {
+                        break;
+                    }
                     const msg =
                         (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
                             ?.error ||
@@ -387,17 +498,19 @@ export default function DropBoxPage() {
             }
         } finally {
             uploadingRef.current = false;
-            setIsUploading(false);
+            if (uploadAbortRef.current === controller) {
+                uploadAbortRef.current = null;
+            }
+            if (mountedRef.current) {
+                setIsUploading(false);
+            }
         }
     };
 
-    const enqueueAndUpload = (fileList: FileList | File[]) => {
-        const liveDropBox = dropBoxRef.current;
-        if (!token || !liveDropBox || liveDropBox.locked) return;
-        const incoming = Array.from(fileList);
-        if (incoming.length === 0) return;
+    const enqueueConfirmedBatch = (files: File[], allowServerFallback: boolean) => {
+        if (!token || files.length === 0) return;
 
-        const batch: Array<{ item: QueueItem; file: File }> = incoming.map((file, idx) => ({
+        const batch: PendingQueueEntry[] = files.map((file, idx) => ({
             item: {
                 id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
                 name: file.name,
@@ -406,16 +519,56 @@ export default function DropBoxPage() {
                 status: 'queued',
             },
             file,
+            allowServerFallback,
         }));
 
         pendingQueueRef.current.push(...batch);
         setQueue((prev) => [...batch.map((b) => b.item), ...prev]);
+        void drainUploadQueue(token);
+    };
+
+    const enqueueAndUpload = (fileList: FileList | File[]) => {
+        const liveDropBox = dropBoxRef.current;
+        if (!token || !liveDropBox || liveDropBox.locked) return;
+        const incoming = Array.from(fileList);
+        if (incoming.length === 0) return;
 
         if (fileInputRef.current) {
             fileInputRef.current.value = '';
         }
 
-        void drainUploadQueue(token);
+        const canClientPQ = Boolean(liveDropBox.is_pq_encrypted && liveDropBox.pq_public_key);
+        if (canClientPQ) {
+            const underCap: File[] = [];
+            const overCap: File[] = [];
+            for (const file of incoming) {
+                if (file.size > MAX_CLIENT_WASM_BYTES) {
+                    overCap.push(file);
+                } else {
+                    underCap.push(file);
+                }
+            }
+
+            if (underCap.length > 0) {
+                enqueueConfirmedBatch(underCap, false);
+            }
+            if (overCap.length > 0) {
+                setPendingLargeConsent((prev) => [...prev, ...overCap]);
+            }
+            return;
+        }
+
+        enqueueConfirmedBatch(incoming, false);
+    };
+
+    const handleConfirmLargeFallback = () => {
+        const filesToUpload = pendingLargeConsent;
+        setPendingLargeConsent([]);
+        enqueueConfirmedBatch(filesToUpload, true);
+    };
+
+    const handleCancelLargeFallback = () => {
+        setPendingLargeConsent([]);
     };
 
     const handleDragEnter = (e: React.DragEvent) => {
@@ -446,7 +599,7 @@ export default function DropBoxPage() {
         dragCounterRef.current = 0;
         setIsDragging(false);
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            void enqueueAndUpload(e.dataTransfer.files);
+            enqueueAndUpload(e.dataTransfer.files);
         }
     };
 
@@ -481,7 +634,7 @@ export default function DropBoxPage() {
     const techFooterText = dropBox?.locked
         ? '0X40V2 · Encrypted File Request'
         : isClientSidePQ
-          ? `WASM E2EE · X25519 + ML-KEM-768${dropBox?.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
+          ? `WASM E2EE (<=100 MiB) · X25519 + ML-KEM-768${dropBox?.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
           : dropBox?.is_pq_encrypted
             ? `X25519 + ML-KEM-768${dropBox.pq_fingerprint ? ` · fp ${dropBox.pq_fingerprint}` : ''}`
             : '0X40V2 · AES-256-GCM';
@@ -499,13 +652,14 @@ export default function DropBoxPage() {
                     onClick={toggleTheme}
                     title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                     aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                    aria-pressed={theme === 'dark'}
                 >
                     {theme === 'dark' ? (
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
                         </svg>
                     ) : (
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <circle cx="12" cy="12" r="5" />
                             <line x1="12" y1="1" x2="12" y2="3" />
                             <line x1="12" y1="21" x2="12" y2="23" />
@@ -525,7 +679,7 @@ export default function DropBoxPage() {
                     <div className={styles.card}>
                         <div className={styles.errorBox}>
                             <span className={styles.eyebrow}>File Request</span>
-                            <h3>Unavailable</h3>
+                            <h1>Unavailable</h1>
                             <p>{error}</p>
                         </div>
                     </div>
@@ -533,7 +687,7 @@ export default function DropBoxPage() {
                     <div className={styles.card}>
                         <div className={styles.errorBox}>
                             <span className={styles.eyebrow}>File Request</span>
-                            <h3>Not found</h3>
+                            <h1>Not found</h1>
                             <p>Drop-Box not found</p>
                         </div>
                     </div>
@@ -541,7 +695,7 @@ export default function DropBoxPage() {
                     <div className={styles.card}>
                         <div className={styles.lockedHeader}>
                             <div className={styles.lockIconBox}>
-                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                                     <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                                 </svg>
@@ -557,7 +711,11 @@ export default function DropBoxPage() {
                             </div>
                         </div>
 
-                        {unlockError && <div className={styles.inlineError}>{unlockError}</div>}
+                        {unlockError && (
+                            <div className={styles.inlineError} role="alert">
+                                {unlockError}
+                            </div>
+                        )}
 
                         <form className={styles.unlockForm} onSubmit={handleUnlock}>
                             <input
@@ -577,7 +735,7 @@ export default function DropBoxPage() {
                         </form>
 
                         <footer className={styles.techFooter}>
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                             </svg>
@@ -611,8 +769,44 @@ export default function DropBoxPage() {
                                     <span>Client-Side Post-Quantum E2EE · X25519 + ML-KEM-768</span>
                                 </div>
                                 <p className={styles.pqWasmSub}>
-                                    Files are encrypted in your browser via WebAssembly before upload. Even the server never sees plaintext.
+                                    Files up to 100 MiB are encrypted in your browser via WebAssembly before upload so the server never sees plaintext. Larger files require explicit confirmation to use server-side PQ encapsulation over TLS.
                                 </p>
+                            </div>
+                        )}
+
+                        {pendingLargeConsent.length > 0 && (
+                            <div
+                                className={styles.consentGate}
+                                role="alertdialog"
+                                aria-labelledby={consentTitleId}
+                            >
+                                <div className={styles.consentHeader}>
+                                    <strong id={consentTitleId}>
+                                        File exceeds the 100 MiB browser E2EE limit
+                                    </strong>
+                                    <p>
+                                        {pendingLargeConsent.length === 1
+                                            ? `"${pendingLargeConsent[0].name}" (${fileService.formatFileSize(pendingLargeConsent[0].size)})`
+                                            : `${pendingLargeConsent.length} selected files`}{' '}
+                                        cannot be encrypted in browser RAM. If you continue, the file will be sent over TLS and sealed server-side with the recipient&apos;s PQ public key (the server transiently handles plaintext in memory). For strict offline E2EE on large files, cancel and encrypt locally with the <code>0x40</code> CLI first.
+                                    </p>
+                                </div>
+                                <div className={styles.consentActions}>
+                                    <button
+                                        type="button"
+                                        className={styles.consentCancelBtn}
+                                        onClick={handleCancelLargeFallback}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={styles.consentConfirmBtn}
+                                        onClick={handleConfirmLargeFallback}
+                                    >
+                                        Upload with server-side PQ encapsulation
+                                    </button>
+                                </div>
                             </div>
                         )}
 
@@ -631,6 +825,21 @@ export default function DropBoxPage() {
                             />
                         </div>
 
+                        <input
+                            ref={fileInputRef}
+                            type="file"
+                            multiple
+                            className={styles.hiddenInput}
+                            tabIndex={-1}
+                            aria-hidden="true"
+                            disabled={quotaExhausted}
+                            onChange={(e) => {
+                                if (e.target.files) {
+                                    enqueueAndUpload(e.target.files);
+                                }
+                            }}
+                        />
+
                         <div
                             className={`${styles.dropZone} ${isDragging ? styles.dropZoneDragging : ''} ${quotaExhausted ? styles.dropZoneDisabled : ''}`}
                             onDragEnter={!quotaExhausted ? handleDragEnter : undefined}
@@ -640,6 +849,7 @@ export default function DropBoxPage() {
                             onClick={() => !quotaExhausted && fileInputRef.current?.click()}
                             role="button"
                             tabIndex={quotaExhausted ? -1 : 0}
+                            aria-disabled={quotaExhausted || undefined}
                             onKeyDown={(e) => {
                                 if (!quotaExhausted && (e.key === 'Enter' || e.key === ' ')) {
                                     e.preventDefault();
@@ -647,19 +857,7 @@ export default function DropBoxPage() {
                                 }
                             }}
                         >
-                            <input
-                                ref={fileInputRef}
-                                type="file"
-                                multiple
-                                className={styles.hiddenInput}
-                                disabled={quotaExhausted}
-                                onChange={(e) => {
-                                    if (e.target.files) {
-                                        void enqueueAndUpload(e.target.files);
-                                    }
-                                }}
-                            />
-                            <div className={styles.dropZoneIcon}>
+                            <div className={styles.dropZoneIcon} aria-hidden="true">
                                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                     <polyline points="17 8 12 3 7 8" />
@@ -680,7 +878,7 @@ export default function DropBoxPage() {
                                     </span>
                                     <span className={styles.dropZoneSub}>
                                         {isClientSidePQ
-                                            ? 'Sealed locally in your browser to the recipient’s offline PQ key (files >100 MiB fall back to server-side PQ encapsulation).'
+                                            ? 'Files <=100 MiB are sealed locally in your browser to the recipient’s offline PQ key; larger files prompt before server-side PQ encapsulation.'
                                             : dropBox.is_pq_encrypted
                                               ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
                                               : 'Files are encrypted immediately. Other uploaded files remain private.'}
@@ -707,7 +905,7 @@ export default function DropBoxPage() {
                                                 <span className={styles.queueStatus}>
                                                     {item.status === 'done' && (
                                                         <span className={styles.statusDone}>
-                                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                                                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                                                 <polyline points="20 6 9 17 4 12" />
                                                             </svg>
                                                             Uploaded
@@ -756,7 +954,7 @@ export default function DropBoxPage() {
                                                         className={styles.receiptBtn}
                                                         onClick={() => handleDownloadReceipt(item.receipt!)}
                                                     >
-                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                                             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                                                             <polyline points="14 2 14 8 20 8" />
                                                             <line x1="12" y1="18" x2="12" y2="12" />
@@ -773,7 +971,7 @@ export default function DropBoxPage() {
                         )}
 
                         <footer className={styles.techFooter}>
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
                                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
                             </svg>
@@ -785,5 +983,3 @@ export default function DropBoxPage() {
         </div>
     );
 }
-
-

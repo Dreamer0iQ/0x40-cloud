@@ -19,6 +19,8 @@ import (
 	"gorm.io/gorm"
 )
 
+const migrateDeleteChunkSize = 1000
+
 func main() {
 	var (
 		direction    string
@@ -33,8 +35,8 @@ func main() {
 	flag.StringVar(&prefix, "prefix", "", "Optional object key prefix to migrate (default \"\" migrates users/, thumbs/, _0x40/)")
 	flag.IntVar(&concurrency, "concurrency", 4, "Number of concurrent transfer workers (1-32)")
 	flag.BoolVar(&dryRun, "dry-run", false, "Scan and report actions without copying, deleting, or updating the database")
-	flag.BoolVar(&deleteSource, "delete-source", false, "Delete source objects after verified copy (or when already present with matching size)")
-	flag.BoolVar(&updateDB, "update-db", false, "Connect to Postgres and update files.storage_backend and file_versions.storage_backend to target backend")
+	flag.BoolVar(&deleteSource, "delete-source", false, "Delete source objects after verified copy (and after DB update when --update-db is set)")
+	flag.BoolVar(&updateDB, "update-db", false, "Connect to database (PostgreSQL or SQLite) and update files.storage_backend and file_versions.storage_backend to target backend")
 	flag.Parse()
 
 	direction = strings.ToLower(strings.TrimSpace(direction))
@@ -71,6 +73,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize local backend (%s): %v", storagePath, err)
 	}
+	defer func() {
+		if closeErr := localBackend.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close local backend cleanly: %v", closeErr)
+		}
+	}()
 
 	s3Backend, err := storage.NewS3Backend(ctx, s3Cfg)
 	if err != nil {
@@ -99,7 +106,7 @@ func main() {
 	log.Printf("Starting raw-ciphertext migration: %s -> %s (prefix=%q, concurrency=%d, dry_run=%v, delete_source=%v, update_db=%v)",
 		src.Name(), dst.Name(), prefix, concurrency, dryRun, deleteSource, updateDB)
 
-	report, migrateErr := storage.Migrate(ctx, src, dst, storage.MigrateOptions{
+	opts := storage.MigrateOptions{
 		Prefix:       prefix,
 		Concurrency:  concurrency,
 		DryRun:       dryRun,
@@ -107,24 +114,111 @@ func main() {
 		ProgressFn: func(p storage.MigrateProgress) {
 			log.Printf("[%s] %s (%d bytes)", p.Action, p.Key, p.Size)
 		},
+	}
+
+	report, err := runMigration(ctx, src, dst, opts, updateDB, func() error {
+		return updateDatabaseBackend(targetBackendName, prefix)
 	})
+	if report != nil {
+		log.Printf("Migration summary: scanned=%d copied=%d skipped=%d deleted=%d failed=%d bytes_copied=%d duration=%s",
+			report.Scanned, report.Copied, report.Skipped, report.Deleted, report.Failed, report.BytesCopied, report.Duration.Round(1e6))
+	}
+	if err != nil {
+		log.Fatalf("migration failed: %v", err)
+	}
+}
 
-	log.Printf("Migration summary: scanned=%d copied=%d skipped=%d deleted=%d failed=%d bytes_copied=%d duration=%s",
-		report.Scanned, report.Copied, report.Skipped, report.Deleted, report.Failed, report.BytesCopied, report.Duration.Round(1e6))
+// runMigration executes the migration pipeline with strict crash-safe ordering (P1-5):
+// When both updateDB and DeleteSource are enabled (and not dry-run), it performs:
+//  1. Copy + SHA-256 verification (DeleteSource=false)
+//  2. Database storage_backend update
+//  3. Batched source deletion (chunks of 1000 via storage.DeleteBatch) ONLY if step 2 succeeds.
+func runMigration(
+	ctx context.Context,
+	src, dst storage.Backend,
+	opts storage.MigrateOptions,
+	updateDB bool,
+	updateDBFn func() error,
+) (*storage.MigrateReport, error) {
+	deferDeleteUntilAfterDB := updateDB && opts.DeleteSource && !opts.DryRun
 
-	if migrateErr != nil || report.Failed > 0 {
-		log.Fatalf("migration completed with errors (database not updated): %v", migrateErr)
+	migrateOpts := opts
+	if deferDeleteUntilAfterDB {
+		migrateOpts.DeleteSource = false
+	}
+
+	report, migrateErr := storage.Migrate(ctx, src, dst, migrateOpts)
+	if migrateErr != nil || (report != nil && report.Failed > 0) {
+		if migrateErr != nil {
+			return report, fmt.Errorf("migration completed with errors (database not updated): %w", migrateErr)
+		}
+		return report, fmt.Errorf("migration completed with %d failed object(s) (database not updated)", report.Failed)
 	}
 
 	if updateDB {
-		if dryRun {
+		if opts.DryRun {
 			log.Println("Dry-run enabled: skipping database storage_backend update")
-			return
+			return report, nil
 		}
-		if err := updateDatabaseBackend(targetBackendName, prefix); err != nil {
-			log.Fatalf("failed to update database storage_backend: %v", err)
+		if updateDBFn == nil {
+			return report, fmt.Errorf("update-db enabled but database updater is nil")
+		}
+		if err := updateDBFn(); err != nil {
+			return report, fmt.Errorf("failed to update database storage_backend (source objects preserved): %w", err)
 		}
 	}
+
+	if deferDeleteUntilAfterDB && report != nil && len(report.VerifiedSourceKeys) > 0 {
+		deletedTotal, delFailed, delErr := deleteVerifiedSourceKeys(ctx, src, report.VerifiedSourceKeys, opts.ProgressFn)
+		report.Deleted += int64(deletedTotal)
+		report.Failed += int64(delFailed)
+		if delErr != nil {
+			return report, fmt.Errorf("database updated, but post-update source cleanup had errors: %w", delErr)
+		}
+	}
+
+	return report, nil
+}
+
+func deleteVerifiedSourceKeys(
+	ctx context.Context,
+	src storage.Backend,
+	keys []string,
+	progressFn func(storage.MigrateProgress),
+) (deletedTotal int, failedTotal int, err error) {
+	var errs []error
+	for start := 0; start < len(keys); start += migrateDeleteChunkSize {
+		end := start + migrateDeleteChunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[start:end]
+		n, delErr := storage.DeleteBatch(ctx, src, chunk)
+		deletedTotal += n
+		if delErr != nil {
+			errs = append(errs, delErr)
+			chunkFailed := len(chunk) - n
+			if chunkFailed < 1 {
+				chunkFailed = 1
+			}
+			failedTotal += chunkFailed
+			if progressFn != nil {
+				for _, k := range chunk {
+					progressFn(storage.MigrateProgress{Key: k, Action: "failed"})
+				}
+			}
+			continue
+		}
+		if progressFn != nil {
+			for _, k := range chunk {
+				progressFn(storage.MigrateProgress{Key: k, Action: "deleted"})
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return deletedTotal, failedTotal, fmt.Errorf("%v", errs)
+	}
+	return deletedTotal, failedTotal, nil
 }
 
 func updateDatabaseBackend(targetBackendName, prefix string) error {
@@ -156,8 +250,18 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 		}()
 	}
 
+	filesUpdated, versionsUpdated, err := updateDatabaseBackendWithDB(db, targetBackendName, prefix)
+	if err != nil {
+		return err
+	}
+
+	log.Printf("✓ Updated database storage_backend=%q (files=%d, file_versions=%d)",
+		targetBackendName, filesUpdated, versionsUpdated)
+	return nil
+}
+
+func updateDatabaseBackendWithDB(db *gorm.DB, targetBackendName, prefix string) (filesUpdated, versionsUpdated int64, err error) {
 	cleanPrefix := strings.TrimPrefix(prefix, "/")
-	var filesUpdated, versionsUpdated int64
 
 	err = db.Transaction(func(tx *gorm.DB) error {
 		fileQ := tx.Unscoped().Model(&models.File{}).Where("storage_backend != ?", targetBackendName)
@@ -182,13 +286,7 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-
-	log.Printf("✓ Updated database storage_backend=%q (files=%d, file_versions=%d)",
-		targetBackendName, filesUpdated, versionsUpdated)
-	return nil
+	return filesUpdated, versionsUpdated, err
 }
 
 func prefixUpperBound(prefix string) (string, bool) {

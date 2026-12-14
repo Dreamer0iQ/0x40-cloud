@@ -16,16 +16,17 @@
 | --- | --- |
 | **Callback / Redirect URI** | `https://<your-domain>/api/auth/oidc/callback` |
 | **Grant Type** | Authorization Code (`response_type=code`) |
-| **PKCE** | Required (`S256`) |
+| **PKCE** | Required (`S256` always enforced) |
 | **Scopes** | `openid profile email` |
-| **Token Signing** | `RS256` (RSA ≥ 2048-bit) or `ES256`, verified against the IdP's JWKS |
-| **Client Type** | Confidential (`OIDC_CLIENT_ID` + `OIDC_CLIENT_SECRET` required) |
+| **Token Signing** | `RS256` / `RS384` / `RS512` (RSA ≥ 2048-bit) or `ES256` / `ES384` / `ES512`, verified against the IdP's JWKS |
+| **Client Type** | Confidential (`OIDC_CLIENT_ID` + `OIDC_CLIENT_SECRET`, recommended) or PKCE Public Client (`OIDC_CLIENT_SECRET` optional) |
 
 ### Environment Variables & Fail-Closed Defaults
 
 ```env
 OIDC_ISSUER_URL=https://auth.example.com
 OIDC_CLIENT_ID=0x40-cloud
+# Recommended for confidential clients; optional for PKCE public clients (PKCE S256 is always enforced)
 OIDC_CLIENT_SECRET=<your-client-secret>
 OIDC_REDIRECT_URL=https://cloud.example.com/api/auth/oidc/callback
 OIDC_DISPLAY_NAME=SSO
@@ -35,6 +36,8 @@ OIDC_AUTO_REGISTER=false
 OIDC_AUTO_LINK_BY_EMAIL=false
 ```
 
+- **`OIDC_CLIENT_SECRET`**: Recommended for confidential server-side clients (`client_secret_post`), and optional for PKCE public clients (PKCE `S256` is always enforced regardless of whether a client secret is configured).
+- **ID Token Verification (`RS256/384/512`, `ES256/384/512` & `azp`)**: ID tokens are verified against the IdP's JWKS (`RS256/384/512` with RSA ≥ 2048-bit, or `ES256/384/512`; unsigned and symmetric `HS*` tokens are rejected). 0x40 Cloud validates `iss`, `exp`, `nonce` (constant-time), `sub`, and `aud` containing `OIDC_CLIENT_ID`, and validates `azp` (Authorized Party) against `OIDC_CLIENT_ID` whenever `azp` is present (and requires it when multiple audiences are present).
 - **`OIDC_AUTO_REGISTER=false` (default)**: Unknown OIDC subjects are rejected unless you explicitly set `true` and restrict application access inside your IdP (e.g., via groups or policies).
 - **`OIDC_AUTO_LINK_BY_EMAIL=false` (default)**: Prevents an IdP login from silently attaching to an existing local account solely by matching email address.
 - **Protected Accounts**: Even when `OIDC_AUTO_LINK_BY_EMAIL=true`, 0x40 Cloud **requires `email_verified: true`** from the IdP and **always blocks email auto-linking** onto **admin**, **TOTP-enabled**, **Passkey-protected**, or **inactive** accounts.
@@ -46,7 +49,7 @@ OIDC_AUTO_LINK_BY_EMAIL=false
 #### Pocket ID
 1. In Pocket ID, open **OIDC Clients → Add OIDC Client**.
 2. Set **Callback URLs** to `https://cloud.example.com/api/auth/oidc/callback`.
-3. Keep **Public Client** disabled (0x40 Cloud requires a client secret) and **PKCE** enabled.
+3. Keep **PKCE** enabled. Keeping **Public Client** disabled (confidential client with `OIDC_CLIENT_SECRET`) is recommended, though PKCE public clients are also supported if you leave `OIDC_CLIENT_SECRET` empty.
 4. Copy the generated **Client ID** and **Client Secret** into `.env`:
    ```env
    OIDC_ISSUER_URL=https://id.example.com
@@ -58,9 +61,9 @@ OIDC_AUTO_LINK_BY_EMAIL=false
 
 #### Authentik
 1. Create an **OAuth2/OpenID Provider**:
-   - **Client type**: `Confidential`
+   - **Client type**: `Confidential` (recommended; or `Public` with PKCE `S256`)
    - **Redirect URIs/Origins (Strict)**: `https://cloud.example.com/api/auth/oidc/callback`
-   - **Signing Key**: select an RSA (≥ 2048-bit) or ECDSA certificate (do not leave unset — unsigned/HS256 ID tokens are rejected).
+   - **Signing Key**: select an RSA (≥ 2048-bit, `RS256/384/512`) or ECDSA (`ES256/384/512`) certificate (do not leave unset — unsigned/`HS*` ID tokens are rejected).
    - **Scopes**: `openid`, `email`, `profile`.
 2. Attach the provider to an **Application** (e.g., slug `0x40-cloud`).
 3. Set `OIDC_ISSUER_URL` to match the exact `issuer` field in Authentik's `.well-known/openid-configuration` (note the trailing slash):

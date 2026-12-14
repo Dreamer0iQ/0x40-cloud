@@ -16,7 +16,9 @@ import (
 
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -818,8 +820,100 @@ func TestCryptoService_HonestTLSPQCGroupLabel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCryptoStatus: %v", err)
 	}
-	if status.TLSPQCGroup != "X25519MLKEM768 (TLS 1.3 via reverse proxy)" {
+	if status.TLSPQCGroup != "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)" {
 		t.Fatalf("expected honest reverse-proxy TLS PQC label, got %q", status.TLSPQCGroup)
+	}
+}
+
+func TestCryptoService_MultiReplicaOnDemandReloadAndDBRotation(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	masterKey := makeTestMasterKey(0x55)
+
+	keyRepo := repositories.NewEncryptionKeyRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	// Replica A and Replica B boot with the same shared database and masterKey.
+	replicaA := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, backend)
+	replicaA.SetDB(db)
+	ringA, _, err := replicaA.BootstrapKeyRing(ctx, masterKey, nil)
+	if err != nil {
+		t.Fatalf("Replica A BootstrapKeyRing: %v", err)
+	}
+
+	replicaB := NewCryptoService(keyRepo, settingsRepo, nil, nil, nil, backend)
+	replicaB.SetDB(db)
+	ringB, _, err := replicaB.BootstrapKeyRing(ctx, masterKey, nil)
+	if err != nil {
+		t.Fatalf("Replica B BootstrapKeyRing: %v", err)
+	}
+
+	// Replica A rotates active KEK to ID 1 and encrypts a new file under KEK 1.
+	rot1, err := replicaA.RotateActiveKEK(ctx)
+	if err != nil || rot1.ActiveKEKID != 1 {
+		t.Fatalf("Replica A RotateActiveKEK: res=%+v err=%v", rot1, err)
+	}
+	plain1 := []byte("replica-A encrypted file under newly rotated KEK 1")
+	encryptToLocalBackend(t, backend, ringA, "users/1/from-replica-a.enc", plain1)
+
+	// Replica B has NOT been restarted or notified — its KeyRing only had KEK 0.
+	// On first read, ringB transparently reloads KEK 1 from DB and decrypts cleanly!
+	got := decryptFromLocalBackend(t, backend, ringB, "users/1/from-replica-a.enc")
+	if !bytes.Equal(got, plain1) {
+		t.Fatalf("Replica B decrypted mismatch: got %q, want %q", string(got), string(plain1))
+	}
+	if activeB, _ := ringB.Active(); activeB != 1 {
+		t.Fatalf("expected Replica B active KEKID to advance to 1 after reload, got %d", activeB)
+	}
+
+	// Concurrent rotations across BOTH Replica A and Replica B sharing the DB allocate distinct sequential KEKIDs without PK collision!
+	const perReplica = 4
+	var wg sync.WaitGroup
+	idsCh := make(chan uint32, perReplica*2)
+	errCh := make(chan error, perReplica*2)
+	for _, rep := range []*CryptoService{replicaA, replicaB} {
+		for range perReplica {
+			wg.Add(1)
+			go func(svc *CryptoService) {
+				defer wg.Done()
+				res, rErr := svc.RotateActiveKEK(ctx)
+				if rErr != nil {
+					errCh <- rErr
+					return
+				}
+				idsCh <- res.ActiveKEKID
+			}(rep)
+		}
+	}
+	wg.Wait()
+	close(idsCh)
+	close(errCh)
+
+	for rErr := range errCh {
+		t.Fatalf("multi-replica RotateActiveKEK failed: %v", rErr)
+	}
+	seen := make(map[uint32]bool)
+	for id := range idsCh {
+		if seen[id] {
+			t.Fatalf("duplicate KEKID %d across replicas", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != perReplica*2 {
+		t.Fatalf("expected %d distinct KEKIDs across replicas, got %d", perReplica*2, len(seen))
 	}
 }
 

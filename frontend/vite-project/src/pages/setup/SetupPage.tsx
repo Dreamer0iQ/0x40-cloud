@@ -122,6 +122,7 @@ export default function SetupPage() {
                     onClick={toggleTheme}
                     title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                     aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                    aria-pressed={theme === 'dark'}
                 >
                     {theme === 'dark' ? (
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

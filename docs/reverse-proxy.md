@@ -150,14 +150,14 @@ sudo nginx -t && sudo systemctl reload nginx
 
 ## 5. Traefik (v3)
 
-### Option A: Docker Labels (Traefik & 0x40 AIO on a shared `proxy` network)
+### Option A: Docker Labels (Standalone — Traefik & 0x40 AIO on a shared `proxy` network)
 
-Remove `ports:` from `docker-compose.aio.yml`, attach `0x40-cloud` to your external `proxy` network, set `GIN_TRUSTED_PROXIES=<traefik-container-ip>/32`, and add these labels:
+Remove `ports:` from `docker-compose.aio.yml`, attach `0x40-cloud` to your external `proxy` network, set `GIN_TRUSTED_PROXIES=<traefik-container-ip>/32`, and add these labels. This configuration works standalone with Traefik's Docker provider without any additional file provider config:
 
 ```yaml
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.7.0
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.8.0
     # No host ports needed when attached to Traefik's Docker network
     environment:
       - ALLOWED_ORIGINS=https://cloud.example.com
@@ -178,12 +178,11 @@ services:
       - "traefik.http.services.ox40.loadbalancer.server.port=8080"
       - "traefik.http.services.ox40.loadbalancer.passhostheader=true"
       - "traefik.http.services.ox40.loadbalancer.responseforwarding.flushinterval=-1"
-      - "traefik.http.services.ox40.loadbalancer.serversTransport=ox40-long@file"
 ```
 
-### Option B: Dynamic File Provider (`serversTransport` for Long Timeouts)
+### Optional Companion: Dynamic File Provider (`ox40-long` 30-Minute Streaming Transport)
 
-Define the `ox40-long` transport in your Traefik dynamic config file so large uploads and WebDAV streams do not time out:
+For multi-GB uploads and long-running WebDAV transfers that exceed Traefik's default forwarding timeouts, enable Traefik's file provider (`--providers.file.directory=...`) and define a reusable `ox40-long` transport in a dynamic YAML file (for example, `dynamic/ox40-transport.yml`):
 
 ```yaml
 http:
@@ -194,6 +193,14 @@ http:
         responseHeaderTimeout: 10m
         idleConnTimeout: 30m
 ```
+
+Once Traefik loads that dynamic file, add this single label under `0x40-cloud.labels` in Option A above:
+
+```yaml
+      - "traefik.http.services.ox40.loadbalancer.serversTransport=ox40-long@file"
+```
+
+*(Do not add the `serversTransport=ox40-long@file` label until Traefik's file provider is configured and serving `ox40-long`, otherwise Traefik will reject the service definition.)*
 
 ---
 

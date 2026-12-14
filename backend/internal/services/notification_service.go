@@ -118,18 +118,33 @@ type NotificationService struct {
 	httpTransport *http.Transport
 	httpClient    *http.Client
 
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	closeOnce  sync.Once
 }
 
 var _ Notifier = (*NotificationService)(nil)
 
 func NewNotificationService(configProvider NotificationConfigProvider) *NotificationService {
+	return NewNotificationServiceWithContext(context.Background(), configProvider)
+}
+
+// NewNotificationServiceWithContext constructs a NotificationService whose background worker
+// derives per-delivery HTTP/DB contexts from parentCtx so server shutdown cancels in-flight
+// outbound calls immediately before database and storage backends are closed (P1-3).
+func NewNotificationServiceWithContext(parentCtx context.Context, configProvider NotificationConfigProvider) *NotificationService {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	baseCtx, baseCancel := context.WithCancel(parentCtx)
 	s := &NotificationService{
 		configProvider:     configProvider,
 		queue:              make(chan NotificationPayload, notificationQueueCapacity),
 		telegramAPIBaseURL: defaultTelegramAPIBaseURL,
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
@@ -138,30 +153,58 @@ func NewNotificationService(configProvider NotificationConfigProvider) *Notifica
 	return s
 }
 
-// Close stops the background dispatcher goroutine, waits for in-flight work to exit,
-// and closes idle outbound HTTP connections.
+// Close cancels in-flight notification deliveries, stops the background dispatcher goroutine,
+// waits for the worker to exit cleanly, and closes idle outbound HTTP connections (P1-3).
 func (s *NotificationService) Close() {
+	_ = s.CloseWithContext(context.Background())
+}
+
+// CloseWithContext cancels in-flight notification deliveries and waits for the background
+// worker to exit until ctx expires.
+func (s *NotificationService) CloseWithContext(ctx context.Context) error {
 	if s == nil {
-		return
+		return nil
 	}
 	s.closeOnce.Do(func() {
-		close(s.stopCh)
-		<-s.doneCh
-		if s.httpTransport != nil {
-			s.httpTransport.CloseIdleConnections()
+		if s.baseCancel != nil {
+			s.baseCancel()
 		}
+		close(s.stopCh)
 	})
+	var waitErr error
+	if ctx == nil {
+		<-s.doneCh
+	} else {
+		select {
+		case <-s.doneCh:
+		case <-ctx.Done():
+			waitErr = ctx.Err()
+		}
+	}
+	if s.httpTransport != nil {
+		s.httpTransport.CloseIdleConnections()
+	}
+	return waitErr
 }
 
 func (s *NotificationService) worker() {
 	defer close(s.doneCh)
+	baseCtx := s.baseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	for {
 		select {
 		case <-s.stopCh:
 			return
+		case <-baseCtx.Done():
+			return
 		case payload := <-s.queue:
-			ctx, cancel := context.WithTimeout(context.Background(), notificationHTTPTimeout)
-			if err := s.dispatch(ctx, payload); err != nil {
+			if baseCtx.Err() != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, notificationHTTPTimeout)
+			if err := s.dispatch(ctx, payload); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("Warning: notification delivery failed (%s): %v", payload.Event, err)
 			}
 			cancel()
@@ -173,6 +216,9 @@ func (s *NotificationService) worker() {
 // If the bounded queue (128) is full, the notification is dropped with a warning log.
 func (s *NotificationService) Notify(event, title, message string, details map[string]any) {
 	if s == nil || s.configProvider == nil {
+		return
+	}
+	if s.baseCtx != nil && s.baseCtx.Err() != nil {
 		return
 	}
 	cfg := s.configProvider.GetNotificationConfig()
@@ -246,6 +292,9 @@ func (s *NotificationService) SendTest(ctx context.Context) error {
 func (s *NotificationService) dispatch(ctx context.Context, payload NotificationPayload) error {
 	if s.configProvider == nil {
 		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	cfg := s.configProvider.GetNotificationConfig()
 	if !cfg.HasAnyChannel() {

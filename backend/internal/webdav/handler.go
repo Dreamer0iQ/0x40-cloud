@@ -604,6 +604,21 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, clientIP string)
 	}
 
 	userFS := newUserFileSystem(h.files, h.quotaProvider, userID, h.tempDir)
+
+	// Match HTTP API behavior: bypass Range requests on Zstd-compressed files so tiny
+	// byte-range probes cannot trigger full-file Zstd decompression amplification (P2).
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.Header.Get("Range") != "" {
+		davPath := strings.TrimPrefix(r.URL.Path, h.prefix)
+		if davPath == "" {
+			davPath = "/"
+		}
+		if file, isDir, lookupErr := userFS.prefetchPath(r.Context(), davPath); lookupErr == nil && !isDir && file != nil && file.IsCompressed {
+			r = r.Clone(r.Context())
+			r.Header.Del("Range")
+			r.Header.Del("If-Range")
+		}
+	}
+
 	davHandler := &xwebdav.Handler{
 		Prefix:     h.prefix,
 		FileSystem: userFS,
@@ -701,6 +716,9 @@ func (w *davMetadataResponseWriter) applyMetadataHeaders(statusCode int) {
 	info := w.infoFn()
 	if info == nil || info.isDir {
 		return
+	}
+	if info.isCompressed {
+		w.Header().Set("Accept-Ranges", "none")
 	}
 	if info.sha256 != "" && w.Header().Get("OC-Checksum") == "" {
 		w.Header().Set("OC-Checksum", "SHA256:"+info.sha256)

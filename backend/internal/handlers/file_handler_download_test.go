@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
@@ -536,3 +540,69 @@ func TestDownloadFileCompressedRangeReturns200FullBody(t *testing.T) {
 		t.Fatalf("expected full uncompressed body (%d bytes), got %d bytes", len(payload), rec.Body.Len())
 	}
 }
+
+type spyHealthStorageBackend struct {
+	storage.Backend
+	healthCalls atomic.Int32
+	fail        atomic.Bool
+}
+
+func (s *spyHealthStorageBackend) HealthCheck(ctx context.Context) error {
+	s.healthCalls.Add(1)
+	if s.fail.Load() {
+		return errors.New("storage unreachable")
+	}
+	return s.Backend.HealthCheck(ctx)
+}
+
+func TestHealthHandler_ReadyzStorageHealthCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer local.Close()
+
+	spy := &spyHealthStorageBackend{Backend: local}
+	h := NewHealthHandler(db, nil, spy, &config.Config{
+		Storage: config.StorageConfig{Backend: "local"},
+	})
+	if h.storageHealthCacheTTL() != 5*time.Second {
+		t.Fatalf("default storage health cache TTL = %v, want 5s", h.storageHealthCacheTTL())
+	}
+	// Shorten TTL in test to verify cache hit AND expiry cleanly.
+	h.storageHealthTTL = 80 * time.Millisecond
+
+	r := gin.New()
+	r.GET("/readyz", h.Readyz)
+
+	for i := 0; i < 5; i++ {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("probe %d: status=%d, want 200", i, rec.Code)
+		}
+	}
+	if calls := spy.healthCalls.Load(); calls != 1 {
+		t.Fatalf("expected 5 rapid /readyz probes to hit storageBackend.HealthCheck only ONCE, got %d", calls)
+	}
+
+	// After TTL elapses, next probe re-checks storage and reflects degraded state (503).
+	time.Sleep(100 * time.Millisecond)
+	spy.fail.Store(true)
+	recFail := httptest.NewRecorder()
+	r.ServeHTTP(recFail, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recFail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after storage health failure post-TTL, got %d", recFail.Code)
+	}
+	if calls := spy.healthCalls.Load(); calls != 2 {
+		t.Fatalf("expected exactly 2 HealthCheck calls after TTL expiry, got %d", calls)
+	}
+}
+

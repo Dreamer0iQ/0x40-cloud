@@ -934,6 +934,9 @@ func (s *OIDCService) verifyIDToken(
 	if len(claims.Audience) > 1 && claims.AuthorizedParty != s.oidcCfg.ClientID {
 		return nil, fmt.Errorf("%w: authorized party mismatch", ErrOIDCInvalidIDToken)
 	}
+	if claims.AuthorizedParty != "" && claims.AuthorizedParty != s.oidcCfg.ClientID {
+		return nil, fmt.Errorf("%w: authorized party mismatch", ErrOIDCInvalidIDToken)
+	}
 
 	// Verify nonce in constant time.
 	if expectedNonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
@@ -1312,10 +1315,14 @@ func parsePeerIP(remoteAddr string) (netip.Addr, bool) {
 
 var oidcBlockedMetadataPrefixes = func() []netip.Prefix {
 	raw := []string{
-		"169.254.0.0/16",  // AWS / GCP / Azure / ECS link-local metadata (169.254.169.254, 169.254.170.2)
+		"169.254.0.0/16",     // AWS / GCP / Azure / ECS link-local metadata (169.254.169.254, 169.254.170.2)
 		"100.100.100.200/32", // Alibaba Cloud metadata
 		"fd00:ec2::254/128",  // AWS IMDSv2 IPv6
 		"fe80::/10",          // IPv6 link-local
+		"64:ff9b::/96",       // RFC 6052 Well-Known NAT64 IPv4-embedded IPv6
+		"64:ff9b:1::/48",     // RFC 8215 Local-Use NAT64
+		"2002::/16",          // RFC 3056 6to4 IPv4-embedded IPv6
+		"2001::/32",          // RFC 4380 Teredo IPv4-tunneled IPv6
 	}
 	out := make([]netip.Prefix, 0, len(raw))
 	for _, s := range raw {

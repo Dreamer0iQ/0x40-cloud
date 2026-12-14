@@ -332,8 +332,11 @@
         color: var(--text-primary);
         font-family: inherit;
         font-size: 13.5px;
-        outline: none;
         transition: border-color 0.15s ease, box-shadow 0.15s ease;
+
+        &:focus:not(:focus-visible) {
+            outline: none;
+        }
 
         &::placeholder {
             color: var(--text-muted);
@@ -1090,8 +1093,11 @@
         color: var(--text-primary);
         font-family: inherit;
         font-size: 13px;
-        outline: none;
         transition: border-color 0.15s ease;
+
+        &:focus:not(:focus-visible) {
+            outline: none;
+        }
 
         &::placeholder {
             color: var(--text-muted);

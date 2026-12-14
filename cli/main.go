@@ -16,8 +16,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.7.0" .
-var Version = "2.7.0"
+// go build -ldflags "-X main.Version=2.8.0" .
+var Version = "2.8.0"
 
 // App encapsulates CLI dependencies for clean execution and race-free testing.
 type App struct {
@@ -295,8 +295,8 @@ Commands:
              Print shell autocompletion script covering all commands and flags
 
 Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required):
-  keygen     [--out <file>]
-             Generate a hybrid X25519 + ML-KEM-768 keypair locally (writes 0600 Recovery Kit with --out)
+  keygen     [--out <file>] [--force]
+             Generate a hybrid X25519 + ML-KEM-768 keypair locally (writes 0600 Recovery Kit with --out; refuses overwrite unless --force)
 
   decrypt    (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output>
              Decrypt (and auto-decompress Zstd) a .0x40enc Post-Quantum E2EE file locally (also reads OX40_PQ_KEY)

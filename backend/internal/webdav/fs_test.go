@@ -1337,13 +1337,114 @@ func TestWebDAV_OverwriteReclaimAndChunkedPut413(t *testing.T) {
 		t.Fatalf("P1-6: chunked oversized PUT expected 413 Request Entity Too Large, got %d", rChunked.StatusCode)
 	}
 
-	// 3. When versioning IS enabled, overwriting near quota does NOT reclaim old version size -> fails cleanly (413, not 201).
+	// 3. When versioning IS enabled, overwriting near quota does NOT reclaim old version size -> returns 507 Insufficient Storage.
 	qaBackend.versioningEnabled = true
 	p800 := bytes.Repeat([]byte("V"), 800)
 	rVer := put("/dav/report.bin", bytes.NewReader(p800), int64(len(p800)))
 	rVer.Body.Close()
-	if rVer.StatusCode != http.StatusRequestEntityTooLarge && rVer.StatusCode != http.StatusInsufficientStorage {
-		t.Fatalf("P1-6: overwrite with versioning enabled near quota expected 413/507, got %d", rVer.StatusCode)
+	if rVer.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("P2: overwrite with versioning enabled near quota expected 507 Insufficient Storage, got %d", rVer.StatusCode)
 	}
 }
+
+func TestWebDAV_CompressedRangeDisabledAnd507Vs413(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	base := newMemEncryptedBackend(t, 2048, 1200)
+	qaBackend := &quotaAwareMemBackend{memEncryptedBackend: base, versioningEnabled: false}
+	quota := &mockQuotaProvider{maxUploadSize: 2048, userLimit: 1200}
+	h := newHandlerWithBackend(qaBackend, func(_ context.Context, user, pass string) (uint, bool, error) {
+		if user == "alice" && pass == "pw" {
+			return 1, true, nil
+		}
+		return 0, false, errors.New("denied")
+	}, quota, nil, t.TempDir())
+	r := gin.New()
+	h.RegisterRoutes(r)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	// 1. Seed a real Zstd-compressed 0X40V2 file directly in storage + catalog.
+	plain := bytes.Repeat([]byte("webdav-compressible-line-0123456789\n"), 200)
+	kr, err := crypto.NewKeyRing(0, base.kek)
+	if err != nil {
+		t.Fatalf("NewKeyRing: %v", err)
+	}
+	fileID := uuid.New()
+	objKey := fmt.Sprintf("users/1/%s.enc", fileID)
+	var ctBuf bytes.Buffer
+	encSize, shaHex, compressed, err := crypto.EncryptStreamAdaptiveWithKeyRing(kr, objKey, "text/plain", "notes.txt", int64(len(plain)), bytes.NewReader(plain), &ctBuf)
+	if err != nil || !compressed {
+		t.Fatalf("EncryptStreamAdaptiveWithKeyRing: compressed=%v err=%v", compressed, err)
+	}
+	if err := base.store.Put(context.Background(), objKey, bytes.NewReader(ctBuf.Bytes()), int64(ctBuf.Len())); err != nil {
+		t.Fatalf("store.Put: %v", err)
+	}
+	now := time.Now().UTC()
+	base.mu.Lock()
+	base.files[fileID] = &models.File{
+		ID:             fileID,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		UserID:         1,
+		Filename:       fileID.String() + ".txt",
+		OriginalName:   "notes.txt",
+		ObjectKey:      objKey,
+		StorageBackend: base.store.Name(),
+		VirtualPath:    "/",
+		SHA256:         shaHex,
+		MimeType:       "text/plain",
+		Size:           int64(len(plain)),
+		EncryptedSize:  encSize,
+		IsCompressed:   true,
+	}
+	base.mu.Unlock()
+
+	// GET with Range on compressed file MUST bypass Range -> 200 OK full body + Accept-Ranges: none.
+	getReq, err := http.NewRequest(http.MethodGet, srv.URL+"/dav/notes.txt", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	getReq.SetBasicAuth("alice", "pw")
+	getReq.Header.Set("Range", "bytes=0-15")
+	getResp, err := srv.Client().Do(getReq)
+	if err != nil {
+		t.Fatalf("Do GET: %v", err)
+	}
+	body, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("compressed WebDAV Range GET status = %d, want 200 OK", getResp.StatusCode)
+	}
+	if got := getResp.Header.Get("Accept-Ranges"); got != "none" {
+		t.Fatalf("Accept-Ranges = %q, want none", got)
+	}
+	if !bytes.Equal(body, plain) {
+		t.Fatalf("compressed WebDAV GET body mismatch: got %d bytes, want %d", len(body), len(plain))
+	}
+
+	// 2. PUT <= maxUploadSize (2048) but > remaining quota -> 507 Insufficient Storage.
+	//    PUT > maxUploadSize (2048) -> 413 Request Entity Too Large.
+	putStatus := func(name string, sz int) int {
+		req, err := http.NewRequest(http.MethodPut, srv.URL+"/dav/"+name, bytes.NewReader(bytes.Repeat([]byte("Q"), sz)))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.SetBasicAuth("alice", "pw")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do PUT: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := putStatus("over-quota.bin", 1500); code != http.StatusInsufficientStorage {
+		t.Fatalf("PUT exceeding user quota (<= maxUploadSize) status = %d, want 507", code)
+	}
+	if code := putStatus("over-maxfile.bin", 2500); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT exceeding maxUploadSize status = %d, want 413", code)
+	}
+}
+
 

@@ -163,9 +163,15 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 setZkStatus('Re-encrypting in browser via WebAssembly...');
                 let encResult;
                 try {
-                    encResult = await wasmCrypto.encryptZKFile(plainBytes, objectKey);
+                    encResult = await wasmCrypto.encryptZKFile(plainBytes, objectKey, {
+                        transferInput: true,
+                    });
                 } finally {
-                    plainBytes.fill(0);
+                    try {
+                        plainBytes.fill(0);
+                    } catch {
+                        // Buffer may be detached after Worker transfer
+                    }
                 }
                 if (!mountedRef.current || controller.signal.aborted) {
                     encResult.ciphertext.fill(0);
@@ -173,11 +179,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 }
 
                 setZkStatus('Uploading encrypted ciphertext...');
-                const ctCopy = new Uint8Array(encResult.ciphertext);
-                const encryptedBlob = new Blob([ctCopy], {
+                const encryptedBlob = new Blob([encResult.ciphertext], {
                     type: 'application/octet-stream',
                 });
-                ctCopy.fill(0);
                 encResult.ciphertext.fill(0);
 
                 const response = await shareService.createZKShare(

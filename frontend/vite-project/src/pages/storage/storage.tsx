@@ -123,6 +123,7 @@ export default function Storage() {
                 </div>
             )}
             <div className={styles.container}>
+                <h1 className="srOnly">All files</h1>
                 <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
 
                 <FileList

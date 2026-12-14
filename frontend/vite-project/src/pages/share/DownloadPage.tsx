@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import api from '../../api/axios';
 import { shareService } from '../../services/shareService';
@@ -18,10 +18,12 @@ import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useTheme } from '../../contexts/useTheme';
 
 const FilePreview = lazy(() => import('../../elements/filePreview/filePreview'));
+const PdfViewer = lazy(() => import('../../elements/filePreview/PdfViewer'));
 
 type FolderViewMode = 'gallery' | 'list';
 
 interface ZKDecryptedPreview {
+    blob: Blob;
     blobUrl: string;
     kind: DecryptedPreviewKind;
     text?: string;
@@ -359,6 +361,7 @@ function PublicGalleryLightbox({
 export default function DownloadPage() {
     const { token } = useParams<{ token: string }>();
     const { theme, toggleTheme } = useTheme();
+    const folderTabsId = useId();
     const [share, setShare] = useState<PublicShareInfo | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
@@ -371,6 +374,8 @@ export default function DownloadPage() {
     const [folderViewMode, setFolderViewMode] = useState<FolderViewMode>('list');
     const [galleryLightboxIndex, setGalleryLightboxIndex] = useState<number | null>(null);
     const [burned, setBurned] = useState(false);
+    const [downloadBusy, setDownloadBusy] = useState(false);
+    const [downloadError, setDownloadError] = useState<string | null>(null);
 
     // Zero-Knowledge (#key=) state — key stays strictly client-side.
     const [hashKey, setHashKey] = useState<string>(() => extractKeyFromHash());
@@ -380,6 +385,13 @@ export default function DownloadPage() {
     const [zkError, setZkError] = useState<string | null>(null);
     const [zkPreview, setZkPreview] = useState<ZKDecryptedPreview | null>(null);
     const zkBlobUrlRef = useRef<string | null>(null);
+    const mountedRef = useRef(true);
+    const zkAbortRef = useRef<AbortController | null>(null);
+    const downloadAbortRef = useRef<AbortController | null>(null);
+    const tempUrlsRef = useRef<Set<string>>(new Set());
+    const tempTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+    const galleryTabRef = useRef<HTMLButtonElement>(null);
+    const listTabRef = useRef<HTMLButtonElement>(null);
 
     useEffect(() => {
         const consumeHashKey = () => {
@@ -403,16 +415,38 @@ export default function DownloadPage() {
     }, []);
 
     useEffect(() => {
+        mountedRef.current = true;
+        const tempUrls = tempUrlsRef.current;
+        const tempTimers = tempTimersRef.current;
         return () => {
+            mountedRef.current = false;
+            zkAbortRef.current?.abort();
+            zkAbortRef.current = null;
+            downloadAbortRef.current?.abort();
+            downloadAbortRef.current = null;
             if (zkBlobUrlRef.current) {
                 window.URL.revokeObjectURL(zkBlobUrlRef.current);
                 zkBlobUrlRef.current = null;
             }
+            for (const timer of tempTimers) {
+                clearTimeout(timer);
+            }
+            tempTimers.clear();
+            for (const url of tempUrls) {
+                window.URL.revokeObjectURL(url);
+            }
+            tempUrls.clear();
         };
     }, []);
 
     useEffect(() => {
+        zkAbortRef.current?.abort();
+        zkAbortRef.current = null;
+        downloadAbortRef.current?.abort();
+        downloadAbortRef.current = null;
         setBurned(false);
+        setDownloadError(null);
+        setDownloadBusy(false);
         setZkError(null);
         setZkStage(null);
         setGalleryLightboxIndex(null);
@@ -431,6 +465,7 @@ export default function DownloadPage() {
             setLoading(true);
             setError(null);
             const data = await shareService.getPublicShare(shareToken);
+            if (!mountedRef.current) return;
             setShare(data);
 
             // Default shared folders to Gallery view when >= 50% of files are images and preview is allowed.
@@ -442,13 +477,16 @@ export default function DownloadPage() {
                 setFolderViewMode('list');
             }
         } catch (err: unknown) {
+            if (!mountedRef.current) return;
             console.error('Failed to load shared item:', err);
             const msg =
                 (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                 'Failed to load shared link. It may have expired or been revoked.';
             setError(msg);
         } finally {
-            setLoading(false);
+            if (mountedRef.current) {
+                setLoading(false);
+            }
         }
     };
 
@@ -459,15 +497,19 @@ export default function DownloadPage() {
             setUnlocking(true);
             setUnlockError(null);
             await shareService.unlockShare(token, password);
+            if (!mountedRef.current) return;
             setPassword('');
             await loadShare(token);
         } catch (err: unknown) {
+            if (!mountedRef.current) return;
             const msg =
                 (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
                 'Incorrect password';
             setUnlockError(msg);
         } finally {
-            setUnlocking(false);
+            if (mountedRef.current) {
+                setUnlocking(false);
+            }
         }
     };
 
@@ -483,25 +525,88 @@ export default function DownloadPage() {
         link.remove();
     };
 
+    const triggerTempBlobDownload = (blob: Blob, filename: string) => {
+        const url = window.URL.createObjectURL(blob);
+        tempUrlsRef.current.add(url);
+        triggerDownload(url, filename);
+        const timer = setTimeout(() => {
+            tempTimersRef.current.delete(timer);
+            tempUrlsRef.current.delete(url);
+            window.URL.revokeObjectURL(url);
+        }, 5000);
+        tempTimersRef.current.add(timer);
+    };
+
+    const performBurnAwareDownload = async (url: string, filename: string, knownSize: number) => {
+        if (!share?.burn_after_read) {
+            triggerDownload(url, filename);
+            return;
+        }
+        // Large files (>100 MiB) stream natively to avoid browser RAM exhaustion.
+        if (knownSize > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+            triggerDownload(url, filename);
+            setBurned(true);
+            return;
+        }
+
+        downloadAbortRef.current?.abort();
+        const controller = new AbortController();
+        downloadAbortRef.current = controller;
+
+        setDownloadBusy(true);
+        setDownloadError(null);
+        try {
+            const resp = await fetch(url, {
+                credentials: 'same-origin',
+                signal: controller.signal,
+            });
+            if (!resp.ok) {
+                throw new Error(
+                    resp.status === 410 || resp.status === 404
+                        ? 'This link has already expired or been burned.'
+                        : `Download failed (HTTP ${resp.status}). Please try again.`
+                );
+            }
+            const blob = await resp.blob();
+            if (!mountedRef.current || controller.signal.aborted) return;
+            triggerTempBlobDownload(blob, filename);
+            setBurned(true);
+        } catch (err: unknown) {
+            if (
+                !mountedRef.current ||
+                controller.signal.aborted ||
+                fileService.isAbortError(err)
+            ) {
+                return;
+            }
+            setDownloadError(
+                err instanceof Error ? err.message : 'Download failed. Link was not confirmed burned.'
+            );
+        } finally {
+            if (downloadAbortRef.current === controller) {
+                downloadAbortRef.current = null;
+            }
+            if (mountedRef.current) {
+                setDownloadBusy(false);
+            }
+        }
+    };
+
     const handleDownloadMain = () => {
-        if (!token || !share) return;
+        if (!token || !share || downloadBusy) return;
         const url = shareService.getPublicDownloadUrl(token);
         const filename =
             share.share_type === 'folder'
                 ? `${share.name || 'folder'}.zip`
-                : share.file?.original_name || share.name;
-        triggerDownload(url, filename);
-        if (share.burn_after_read) {
-            setBurned(true);
-        }
+                : share.file?.original_name || share.name || 'download';
+        const knownSize = share.file?.size ?? share.size ?? 0;
+        void performBurnAwareDownload(url, filename, knownSize);
     };
 
     const handleDownloadFolderFile = (file: PublicFileMeta) => {
-        if (!token || !share) return;
-        triggerDownload(shareService.getPublicDownloadUrl(token, file.id), file.original_name);
-        if (share.burn_after_read) {
-            setBurned(true);
-        }
+        if (!token || !share || downloadBusy) return;
+        const url = shareService.getPublicDownloadUrl(token, file.id);
+        void performBurnAwareDownload(url, file.original_name, file.size || 0);
     };
 
     const effectiveZkKey = (hashKey || manualKey).trim();
@@ -521,20 +626,30 @@ export default function DownloadPage() {
             return;
         }
 
+        zkAbortRef.current?.abort();
+        const controller = new AbortController();
+        zkAbortRef.current = controller;
+
         setZkError(null);
         setZkBusy(mode);
         setZkStage('Downloading ciphertext...');
 
         let ctBytes: Uint8Array | null = null;
-        let decryptedPlain: Uint8Array | null = null;
-        let plainCopy: Uint8Array<ArrayBuffer> | null = null;
+        let decryptedPlain: Uint8Array<ArrayBuffer> | null = null;
 
         try {
             const endpoint =
                 mode === 'preview' && share.allow_preview
                     ? `/public/share/${encodeURIComponent(token)}/preview`
                     : `/public/share/${encodeURIComponent(token)}/download`;
-            const resp = await api.get<ArrayBuffer>(endpoint, { responseType: 'arraybuffer' });
+            const resp = await api.get<ArrayBuffer>(endpoint, {
+                responseType: 'arraybuffer',
+                signal: controller.signal,
+            });
+
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
 
             if (resp.data.byteLength > MAX_ZK_BROWSER_DECRYPT_BYTES) {
                 throw new Error(
@@ -553,31 +668,42 @@ export default function DownloadPage() {
 
             setZkStage('Decrypting in browser via WebAssembly...');
             ctBytes = new Uint8Array(resp.data);
-            const decrypted = await wasmCrypto.decryptZKFile(ctBytes, effectiveZkKey, objectKey);
+            const decrypted = await wasmCrypto.decryptZKFile(ctBytes, effectiveZkKey, objectKey, {
+                transferInput: true,
+            });
             decryptedPlain = decrypted.plaintext;
+
+            if (!mountedRef.current || controller.signal.aborted) {
+                return;
+            }
 
             const filename = share.file?.original_name || share.name || 'decrypted-file';
             const rawMime = share.file?.mime_type || share.mime_type || 'application/octet-stream';
-            plainCopy = new Uint8Array(decrypted.plaintext);
-            const plainSize = plainCopy.byteLength;
+            const plainSize = decryptedPlain.byteLength;
 
-            const { kind, blobMime } = classifyDecryptedPreview(filename, rawMime, plainCopy);
+            const { kind, blobMime } = classifyDecryptedPreview(filename, rawMime, decryptedPlain);
 
             if (mode === 'download') {
-                const downloadBlob = new Blob([plainCopy], { type: 'application/octet-stream' });
-                const url = window.URL.createObjectURL(downloadBlob);
-                triggerDownload(url, filename);
-                setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+                const downloadBlob = new Blob([decryptedPlain], {
+                    type: 'application/octet-stream',
+                });
+                if (!mountedRef.current || controller.signal.aborted) {
+                    return;
+                }
+                triggerTempBlobDownload(downloadBlob, filename);
                 if (share.burn_after_read) {
                     setHashKey('');
                     setManualKey('');
                     setBurned(true);
                 }
             } else {
-                const previewBlob = new Blob([plainCopy], { type: blobMime });
+                const previewBlob = new Blob([decryptedPlain], { type: blobMime });
                 let text: string | undefined;
                 if (kind === 'text' && plainSize <= MAX_ZK_TEXT_PREVIEW_BYTES) {
-                    text = new TextDecoder('utf-8', { fatal: false }).decode(plainCopy);
+                    text = new TextDecoder('utf-8', { fatal: false }).decode(decryptedPlain);
+                }
+                if (!mountedRef.current || controller.signal.aborted) {
+                    return;
                 }
                 if (zkBlobUrlRef.current) {
                     window.URL.revokeObjectURL(zkBlobUrlRef.current);
@@ -585,6 +711,7 @@ export default function DownloadPage() {
                 const blobUrl = window.URL.createObjectURL(previewBlob);
                 zkBlobUrlRef.current = blobUrl;
                 setZkPreview({
+                    blob: previewBlob,
                     blobUrl,
                     kind,
                     text,
@@ -594,6 +721,9 @@ export default function DownloadPage() {
                 });
             }
         } catch (err: unknown) {
+            if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(err)) {
+                return;
+            }
             const msg =
                 (err as { response?: { data?: { error?: string } }; message?: string })?.response?.data
                     ?.error ||
@@ -601,11 +731,19 @@ export default function DownloadPage() {
                 'Decryption failed. Verify that the #key= fragment is intact and unmodified.';
             setZkError(msg);
         } finally {
-            ctBytes?.fill(0);
+            try {
+                ctBytes?.fill(0);
+            } catch {
+                // Buffer may be detached after Worker transfer
+            }
             decryptedPlain?.fill(0);
-            plainCopy?.fill(0);
-            setZkBusy(null);
-            setZkStage(null);
+            if (zkAbortRef.current === controller) {
+                zkAbortRef.current = null;
+            }
+            if (mountedRef.current) {
+                setZkBusy(null);
+                setZkStage(null);
+            }
         }
     };
 
@@ -696,6 +834,7 @@ export default function DownloadPage() {
                     onClick={toggleTheme}
                     title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
                     aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                    aria-pressed={theme === 'dark'}
                 >
                     {theme === 'dark' ? (
                         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -914,24 +1053,14 @@ export default function DownloadPage() {
                                         />
                                     )}
                                     {zkPreview.kind === 'pdf' && (
-                                        <div className={styles.zkPdfWrap}>
-                                            <div className={styles.zkPdfFallbackBar}>
-                                                <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download the file directly.</span>
-                                                <button
-                                                    type="button"
-                                                    className={styles.secondaryBtn}
-                                                    onClick={handleSaveZKPreview}
-                                                >
-                                                    Download PDF
-                                                </button>
-                                            </div>
-                                            <iframe
-                                                sandbox=""
-                                                src={zkPreview.blobUrl}
+                                        <Suspense fallback={<div className={styles.zkStageBar}>Loading PDF renderer...</div>}>
+                                            <PdfViewer
+                                                data={zkPreview.blob}
                                                 title={zkPreview.filename}
-                                                className={styles.zkPreviewPdf}
+                                                onDownload={handleSaveZKPreview}
+                                                compact
                                             />
-                                        </div>
+                                        </Suspense>
                                     )}
                                     {zkPreview.kind === 'text' && zkPreview.text !== undefined && (
                                         <pre className={styles.zkPreviewText}>{zkPreview.text}</pre>
@@ -958,6 +1087,11 @@ export default function DownloadPage() {
                 ) : share.share_type === 'folder' ? (
                     <div className={styles.wideCard}>
                         {burnWarningBanner}
+                        {downloadError && (
+                            <div className={styles.inlineError} role="alert">
+                                {downloadError}
+                            </div>
+                        )}
                         <div className={styles.wideHeader}>
                             <div className={styles.wideTitleGroup}>
                                 <div className={`${styles.smallIcon} ${styles.folderIcon}`}>
@@ -979,39 +1113,70 @@ export default function DownloadPage() {
                                 {folderHasImages && folderCanPreview && (
                                     <div className={styles.viewToggle} role="tablist" aria-label="Folder view mode">
                                         <button
+                                            ref={galleryTabRef}
+                                            id={`${folderTabsId}-tab-gallery`}
                                             type="button"
                                             role="tab"
                                             aria-selected={folderViewMode === 'gallery'}
+                                            aria-controls={`${folderTabsId}-panel`}
+                                            tabIndex={folderViewMode === 'gallery' ? 0 : -1}
                                             className={`${styles.viewToggleBtn} ${folderViewMode === 'gallery' ? styles.viewToggleActive : ''}`}
                                             onClick={() => setFolderViewMode('gallery')}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'End') {
+                                                    e.preventDefault();
+                                                    setFolderViewMode('list');
+                                                    listTabRef.current?.focus();
+                                                }
+                                            }}
                                         >
                                             Gallery
                                         </button>
                                         <button
+                                            ref={listTabRef}
+                                            id={`${folderTabsId}-tab-list`}
                                             type="button"
                                             role="tab"
                                             aria-selected={folderViewMode === 'list'}
+                                            aria-controls={`${folderTabsId}-panel`}
+                                            tabIndex={folderViewMode === 'list' ? 0 : -1}
                                             className={`${styles.viewToggleBtn} ${folderViewMode === 'list' ? styles.viewToggleActive : ''}`}
                                             onClick={() => setFolderViewMode('list')}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home') {
+                                                    e.preventDefault();
+                                                    setFolderViewMode('gallery');
+                                                    galleryTabRef.current?.focus();
+                                                }
+                                            }}
                                         >
                                             List
                                         </button>
                                     </div>
                                 )}
 
-                                <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain}>
+                                <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain} disabled={downloadBusy}>
                                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                         <polyline points="7 10 12 15 17 10" />
                                         <line x1="12" y1="15" x2="12" y2="3" />
                                     </svg>
-                                    <span>Download All (ZIP)</span>
+                                    <span>{downloadBusy ? 'Downloading...' : 'Download All (ZIP)'}</span>
                                 </button>
                             </div>
                         </div>
 
                         {senderNoteCallout}
 
+                        <div
+                            id={`${folderTabsId}-panel`}
+                            role={folderHasImages && folderCanPreview ? 'tabpanel' : undefined}
+                            aria-labelledby={
+                                folderHasImages && folderCanPreview
+                                    ? `${folderTabsId}-tab-${folderViewMode}`
+                                    : undefined
+                            }
+                        >
                         {folderFiles.length === 0 ? (
                             <div className={styles.emptyFolder}>This shared folder is empty.</div>
                         ) : folderViewMode === 'gallery' && folderHasImages && folderCanPreview && token ? (
@@ -1062,6 +1227,7 @@ export default function DownloadPage() {
                                                     type="button"
                                                     className={styles.secondaryBtn}
                                                     onClick={() => handleDownloadFolderFile(f)}
+                                                    disabled={downloadBusy}
                                                 >
                                                     Download
                                                 </button>
@@ -1071,6 +1237,7 @@ export default function DownloadPage() {
                                 })}
                             </div>
                         )}
+                        </div>
                     </div>
                 ) : canInlinePreview && share.file && token ? (
                     <div className={styles.wideCard}>
@@ -1091,7 +1258,7 @@ export default function DownloadPage() {
                                     </p>
                                 </div>
                             </div>
-                            <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain}>
+                            <button type="button" className={styles.primaryActionBtn} onClick={handleDownloadMain} disabled={downloadBusy}>
                                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                                     <polyline points="7 10 12 15 17 10" />
@@ -1116,6 +1283,12 @@ export default function DownloadPage() {
                     <div className={styles.card}>
                         {burnWarningBanner}
 
+                        {downloadError && (
+                            <div className={styles.inlineError} role="alert">
+                                {downloadError}
+                            </div>
+                        )}
+
                         <div className={styles.iconWrapper}>
                             <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"></path>
@@ -1134,13 +1307,19 @@ export default function DownloadPage() {
 
                         {senderNoteCallout}
 
-                        <button type="button" className={styles.downloadButton} onClick={handleDownloadMain}>
+                        <button type="button" className={styles.downloadButton} onClick={handleDownloadMain} disabled={downloadBusy}>
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                                 <polyline points="7 10 12 15 17 10"></polyline>
                                 <line x1="12" y1="15" x2="12" y2="3"></line>
                             </svg>
-                            <span>{share.burn_after_read ? 'Download & Burn Link' : 'Download'}</span>
+                            <span>
+                                {downloadBusy
+                                    ? 'Downloading...'
+                                    : share.burn_after_read
+                                      ? 'Download & Burn Link'
+                                      : 'Download'}
+                            </span>
                         </button>
                     </div>
                 )}

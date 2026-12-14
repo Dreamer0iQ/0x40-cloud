@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/backend"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -18,7 +18,7 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/cli"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -33,7 +33,7 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/management"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -48,7 +48,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/frontend/vite-project"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -63,7 +63,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -78,7 +78,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/backend"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -93,7 +93,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/frontend/vite-project"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -108,7 +108,22 @@ updates:
   - package-ecosystem: "docker"
     directory: "/management"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      all-updates:
+        patterns:
+          - "*"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(deps)"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:
@@ -123,7 +138,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       all-updates:

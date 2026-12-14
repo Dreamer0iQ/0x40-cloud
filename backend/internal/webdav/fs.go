@@ -67,6 +67,12 @@ type userFileSystem struct {
 	openedMu       sync.Mutex
 	lastOpenedFile *davFileInfo
 
+	prefetchMu     sync.Mutex
+	prefetchedPath string
+	prefetchedFile *models.File
+	prefetchedDir  bool
+	hasPrefetched  bool
+
 	writeErrMu   sync.Mutex
 	lastWriteErr error
 }
@@ -117,7 +123,34 @@ func (fs *userFileSystem) lastWriteError() error {
 	return fs.lastWriteErr
 }
 
+// prefetchPath performs a single lookup for rawPath and caches the result for the
+// current request so subsequent OpenFile/Stat calls do not repeat the DB query.
+func (fs *userFileSystem) prefetchPath(ctx context.Context, rawPath string) (*models.File, bool, error) {
+	clean, err := cleanDAVPath(rawPath)
+	if err != nil || clean == "/" {
+		return nil, true, err
+	}
+	file, isDir, err := fs.findByFullPath(ctx, clean)
+	if err == nil {
+		fs.prefetchMu.Lock()
+		fs.prefetchedPath = clean
+		fs.prefetchedFile = file
+		fs.prefetchedDir = isDir
+		fs.hasPrefetched = true
+		fs.prefetchMu.Unlock()
+	}
+	return file, isDir, err
+}
+
 func (fs *userFileSystem) findByFullPath(ctx context.Context, fullPath string) (*models.File, bool, error) {
+	fs.prefetchMu.Lock()
+	if fs.hasPrefetched && fs.prefetchedPath == fullPath {
+		file, isDir := fs.prefetchedFile, fs.prefetchedDir
+		fs.prefetchMu.Unlock()
+		return file, isDir, nil
+	}
+	fs.prefetchMu.Unlock()
+
 	if cb, ok := fs.files.(contextFindByFullPathBackend); ok && ctx != nil {
 		return cb.FindByFullPathContext(ctx, fs.userID, fullPath)
 	}
@@ -293,6 +326,10 @@ type atomicRenameBackend interface {
 	AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstParentDir, dstName string, overwriteID *uuid.UUID) error
 }
 
+type strictQuotaProvider interface {
+	GetUserStorageLimitWithError(userID uint) (int64, error)
+}
+
 func (fs *userFileSystem) isVersioningEnabled() bool {
 	if vs, ok := fs.files.(versioningStatusBackend); ok {
 		return vs.IsVersioningEnabled()
@@ -300,18 +337,33 @@ func (fs *userFileSystem) isVersioningEnabled() bool {
 	return false
 }
 
-// effectiveMaxUploadSize computes the effective byte cap for an incoming WebDAV PUT.
+// effectiveUploadLimits computes the independent per-file max upload size cap (413)
+// and remaining user storage quota cap (507) for an incoming WebDAV PUT.
 // When overwriting an existing file with versioning disabled (or an E2EE file that is
 // replaced rather than snapshotted), the overwritten file's billed size is added back
-// to remaining user quota so in-place overwrites near quota succeed cleanly (P1-6).
-func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context, overwrittenFile *models.File) (int64, bool) {
-	limit := fs.maxUploadSize()
-	hasLimit := limit > 0
+// to remaining user quota so in-place overwrites near quota succeed cleanly (P1-6, P2).
+func (fs *userFileSystem) effectiveUploadLimits(ctx context.Context, overwrittenFile *models.File) (maxFileSize int64, hasMaxFileSize bool, maxQuotaBytes int64, hasMaxQuota bool, err error) {
+	maxFileSize = fs.maxUploadSize()
+	hasMaxFileSize = maxFileSize > 0
 
 	if fs.quotaProvider != nil {
-		if userLimit := fs.quotaProvider.GetUserStorageLimit(fs.userID); userLimit > 0 {
+		var userLimit int64
+		if sp, ok := fs.quotaProvider.(strictQuotaProvider); ok {
+			userLimit, err = sp.GetUserStorageLimitWithError(fs.userID)
+			if err != nil {
+				return 0, false, 0, false, fmt.Errorf("webdav: failed to load user storage quota: %w", err)
+			}
+		} else {
+			userLimit = fs.quotaProvider.GetUserStorageLimit(fs.userID)
+		}
+
+		if userLimit > 0 {
 			if qs, ok := fs.files.(quotaStatsBackend); ok {
-				if stats, err := qs.GetStorageStats(ctx, fs.userID); err == nil && stats != nil {
+				stats, statsErr := qs.GetStorageStats(ctx, fs.userID)
+				if statsErr != nil {
+					return 0, false, 0, false, fmt.Errorf("webdav: failed to load storage stats: %w", statsErr)
+				}
+				if stats != nil {
 					used := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
 					if overwrittenFile != nil && (!fs.isVersioningEnabled() || overwrittenFile.IsE2EE || overwrittenFile.ObjectKey == "") {
 						reclaimed := overwrittenFile.Size
@@ -329,15 +381,13 @@ func (fs *userFileSystem) effectiveMaxUploadSize(ctx context.Context, overwritte
 					if remaining < 0 {
 						remaining = 0
 					}
-					if !hasLimit || remaining < limit {
-						limit = remaining
-						hasLimit = true
-					}
+					maxQuotaBytes = remaining
+					hasMaxQuota = true
 				}
 			}
 		}
 	}
-	return limit, hasLimit
+	return maxFileSize, hasMaxFileSize, maxQuotaBytes, hasMaxQuota, nil
 }
 
 func (fs *userFileSystem) Rename(ctx context.Context, oldName, newName string) error {
@@ -528,8 +578,11 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 			return nil, mapServiceErr(err)
 		}
 
-		maxSize, hasLimit := fs.effectiveMaxUploadSize(ctx, existingFile)
-		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, maxSize, hasLimit, fs.recordWriteErr)
+		maxFileSize, hasMaxFile, maxQuotaBytes, hasMaxQuota, limitErr := fs.effectiveUploadLimits(ctx, existingFile)
+		if limitErr != nil {
+			return nil, limitErr
+		}
+		return newDavWriteFile(ctx, fs.files, fs.userID, parentDir, baseName, fs.tempDir, maxFileSize, hasMaxFile, maxQuotaBytes, hasMaxQuota, fs.recordWriteErr)
 	}
 
 	// Read-only open (or O_RDWR without O_CREATE/O_TRUNC such as PROPPATCH probing DeadPropsHolder).

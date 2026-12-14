@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
@@ -146,36 +145,9 @@ func (s *FileService) UpdateTextContent(
 	mimeType := utils.DetectSafeMimeType(content[:sampleLen], existing.OriginalName, existing.MimeType)
 
 	newObjectKey := fmt.Sprintf("users/%d/%s.enc", userID, uuid.New().String())
-	putSize := adaptivePutSize(mimeType, existing.OriginalName, newSize)
-	keyRing := s.getKeyRing()
-
-	pr, pw := io.Pipe()
-	type encryptResult struct {
-		encSize    int64
-		sha256     string
-		compressed bool
-		err        error
-	}
-	resCh := make(chan encryptResult, 1)
-	go func() {
-		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, newObjectKey, mimeType, existing.OriginalName, newSize, bytes.NewReader(content), pw)
-		_ = pw.CloseWithError(encErr)
-		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
-	}()
-
-	putErr := s.storageBackend.Put(ctx, newObjectKey, pr, putSize)
-	_ = pr.Close()
-	encRes := <-resCh
-
-	if putErr != nil {
-		s.headerCache.Delete(newObjectKey)
-		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
-		return nil, fmt.Errorf("failed to store updated file content: %w", putErr)
-	}
-	if encRes.err != nil {
-		s.headerCache.Delete(newObjectKey)
-		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
-		return nil, fmt.Errorf("failed to encrypt updated file content: %w", encRes.err)
+	encRes, err := s.encryptAndPutAdaptive(ctx, newObjectKey, mimeType, existing.OriginalName, newSize, bytes.NewReader(content))
+	if err != nil {
+		return nil, err
 	}
 
 	repo := s.repoFor(ctx)

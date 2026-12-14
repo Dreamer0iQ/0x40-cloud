@@ -104,14 +104,12 @@ func main() {
 		if err := db.Model(&models.User{}).Count(&stats.UsersTotal).Error; err != nil {
 			return stats, err
 		}
-		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Count(&stats.FilesTotal).Error; err != nil {
+		filesTotal, storageUsed, err := fileRepo.GetGlobalFileStats()
+		if err != nil {
 			return stats, err
 		}
-		var used int64
-		if err := db.Model(&models.File{}).Where("COALESCE(mime_type, '') != ?", "inode/directory").Select("COALESCE(SUM(CASE WHEN encrypted_size > size THEN encrypted_size ELSE size END), 0)").Scan(&used).Error; err != nil {
-			return stats, err
-		}
-		stats.StorageUsedBytes = used
+		stats.FilesTotal = filesTotal
+		stats.StorageUsedBytes = storageUsed
 		return stats, nil
 	})
 
@@ -119,6 +117,16 @@ func main() {
 	auditService := services.NewAuditService(auditRepo)
 	auditService.SetChainKey(cfg.Storage.EncryptionKeyBytes)
 	auditService.SetErrorHook(metrics.IncAuditWriteError)
+	auditService.SetDB(db)
+	auditService.SetInitializedChecker(func() (bool, error) {
+		if completed, err := userRepo.IsSetupCompleted(); err != nil {
+			return false, err
+		} else if completed {
+			return true, nil
+		}
+		count, err := userRepo.Count()
+		return count > 0, err
+	})
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
 	authService.SetAuditRecorder(auditService)
@@ -139,6 +147,7 @@ func main() {
 		storageBackend,
 	)
 	cryptoService.SetAuditRecorder(auditService)
+	cryptoService.SetDB(db)
 	keyRing, rewrapped, err := cryptoService.BootstrapKeyRing(
 		ctx,
 		cfg.Storage.EncryptionKeyBytes,
@@ -185,14 +194,16 @@ func main() {
 	}
 	fileService.SetKeyRing(keyRing)
 	fileService.SetVersionRepository(fileVersionRepo)
+	if redisClient != nil {
+		fileService.SetRedisClient(redisClient)
+	}
 
 	uploadService, err := services.NewUploadService(redisClient, fileService, settingsService, cfg.Storage.TempUploadDir)
 	if err != nil {
 		log.Fatalf("Failed to initialize upload service: %v", err)
 	}
 
-	notificationService := services.NewNotificationService(settingsService)
-	defer notificationService.Close()
+	notificationService := services.NewNotificationServiceWithContext(ctx, settingsService)
 
 	activityService := services.NewActivityService(redisClient, fileRepo)
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
@@ -205,6 +216,11 @@ func main() {
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	dropBoxService.SetNotifier(notificationService)
 	dropBoxService.SetAuditRecorder(auditService)
+	dropBoxService.SetReceiptMasterKey(cfg.Storage.EncryptionKeyBytes)
+	if len(cfg.Storage.PreviousEncryptionKeyBytes) == 32 {
+		dropBoxService.SetPreviousReceiptMasterKey(cfg.Storage.PreviousEncryptionKeyBytes)
+	}
+	dropBoxService.AddFallbackReceiptKeys(cryptoService.FallbackDropBoxReceiptKeys())
 	if redisClient != nil {
 		dropBoxService.SetRedisClient(redisClient)
 	}
@@ -279,6 +295,7 @@ func main() {
 		cfg.Server.CookieSecure,
 		authService.TokenDuration(),
 	)
+	oidcHandler.SetAllowedOrigins(cfg.CORS.AllowedOrigins)
 	tokenHandler := handlers.NewTokenHandler(tokenService)
 	adminHandler := handlers.NewAdminHandler(adminService)
 	adminHandler.SetNotificationService(notificationService)
@@ -613,8 +630,17 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Forced server shutdown: %v", err)
 	}
+	if err := thumbnailService.Close(shutdownCtx); err != nil {
+		log.Printf("Warning: background thumbnail tasks did not finish before shutdown timeout: %v", err)
+	}
 	if err := fileService.WaitBackgroundTasks(shutdownCtx); err != nil {
 		log.Printf("Warning: background file tasks did not finish before shutdown timeout: %v", err)
+	}
+	if err := activityService.Close(shutdownCtx); err != nil {
+		log.Printf("Warning: background activity worker did not finish before shutdown timeout: %v", err)
+	}
+	if err := notificationService.CloseWithContext(shutdownCtx); err != nil {
+		log.Printf("Warning: notification worker did not finish before shutdown timeout: %v", err)
 	}
 	bgDone := make(chan struct{})
 	go func() {

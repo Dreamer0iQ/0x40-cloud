@@ -23,9 +23,10 @@ Closes #
 
 ## Testing & Verification Checklist (Matches `.github/workflows/ci.yml`)
 
-- [ ] **Backend (`backend/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, builds (`./cmd/server`, `-tags embedspa`, `./cmd/migrate`), and byte-for-byte `0x40-crypto.wasm` check (`cmp -s`)
+- [ ] **Backend (`backend/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, builds (`./cmd/server`, `-tags embedspa`, `./cmd/migrate`), and byte-for-byte `cmp -s` verification of both `0x40-crypto.wasm` and `wasm_exec.js`
 - [ ] **CLI (`cli/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, `go build .`
 - [ ] **Management TUI (`management/`)**: `go vet ./...`, `go test -race ./...`, `govulncheck@v1.11.0 ./...`, `go build ./...`
-- [ ] **Frontend (`frontend/vite-project/`)**: `npm audit --omit=dev --audit-level=high`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, `npm run build`
-- [ ] **Scripts & Compose**: `bash -n install.sh`, `sh -n backend/entrypoint.sh`, `sh -n backend/entrypoint-aio.sh`, and `docker compose config -q` across production, dev, and AIO Compose files
+- [ ] **Frontend (`frontend/vite-project/`)**: `npm audit --audit-level=moderate`, `npx eslint . --max-warnings 0`, `npm test`, `npx tsc -b`, `npm run build`
+- [ ] **Scripts & Compose**: `bash -n install.sh`, `sh -n backend/entrypoint.sh`, `sh -n backend/entrypoint-aio.sh`, `shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh`, and `docker compose config -q` across production, dev, and AIO Compose files
+- [ ] **CI Gates**: Verified PostgreSQL 16 + Redis 7 integration tests, hardened container smoke tests, and Trivy image CVE scan pass on the PR
 - [ ] Documentation / `.env.example` / `CHANGELOG.md` updated where applicable

@@ -15,6 +15,7 @@ function DialogHarness({
   onCloseSpy?: () => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [autoFocus, setAutoFocus] = useState(true);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const handleClose = () => {
@@ -28,6 +29,7 @@ function DialogHarness({
     onClose: handleClose,
     closeOnEscape,
     disabled,
+    autoFocus,
   });
 
   return (
@@ -37,7 +39,16 @@ function DialogHarness({
       </button>
       {open && (
         <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Sample dialog">
-          <button type="button">First Action</button>
+          <input type="file" style={{ display: 'none' }} data-testid="hidden-file-input" />
+          <div hidden>
+            <button type="button">Hidden Branch Button</button>
+          </div>
+          <button type="button" aria-hidden="true">
+            Aria Hidden Button
+          </button>
+          <button type="button" onClick={() => setAutoFocus((prev) => !prev)}>
+            First Action
+          </button>
           <button type="button" onClick={handleClose}>
             Last Action
           </button>
@@ -52,7 +63,7 @@ describe('useDialogA11y hook', () => {
     cleanup();
   });
 
-  it('moves focus into dialog, traps Tab / Shift+Tab, closes on Escape, and restores focus', async () => {
+  it('moves focus into dialog, skips hidden elements during Tab trap, closes on Escape, and restores focus', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
 
@@ -71,6 +82,7 @@ describe('useDialogA11y hook', () => {
     await user.tab();
     expect(last).toHaveFocus();
 
+    // Wraps directly back to First Action — never focuses hidden file input, [hidden], or aria-hidden button
     await user.tab();
     expect(first).toHaveFocus();
 
@@ -80,6 +92,37 @@ describe('useDialogA11y hook', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
 
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+    });
+  });
+
+  it('preserves focus inside modal and opener restoration target when autoFocus toggles mid-modal', async () => {
+    const user = userEvent.setup();
+
+    render(<DialogHarness />);
+
+    const trigger = screen.getByRole('button', { name: 'Trigger Dialog' });
+    await user.click(trigger);
+
+    const first = await screen.findByRole('button', { name: 'First Action' });
+    await waitFor(() => {
+      expect(first).toHaveFocus();
+    });
+
+    // Clicking First Action toggles autoFocus from true -> false (just like entering Edit mode in FilePreview)
+    await user.click(first);
+    expect(first).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+
+    // Toggling autoFocus back false -> true still must NOT yank focus away or overwrite previouslyFocused
+    await user.click(first);
+    expect(first).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+
+    // Closing the dialog must still restore focus to the original trigger button
+    fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       expect(trigger).toHaveFocus();

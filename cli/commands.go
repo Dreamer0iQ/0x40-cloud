@@ -693,7 +693,7 @@ func (a *App) cmdPut(args []string) error {
 	uploaded := res.File
 
 	if *shareFlag {
-		share, shareErr := client.CreateShare(uploaded.ID, shareReq)
+		share, shareErr := client.CreateShareContext(ctx, uploaded.ID, shareReq)
 		if shareErr != nil {
 			return fmt.Errorf("file uploaded (id=%s), but failed to create share link: %w", sanitizeTerminalString(uploaded.ID), shareErr)
 		}
@@ -799,6 +799,11 @@ func (a *App) cmdGet(args []string) error {
 		return errors.New("server returned X-0x40-E2EE: true without X-0x40-Object-Key header")
 	}
 
+	expectedSHA := strings.TrimSpace(item.SHA256)
+	if expectedSHA == "" {
+		expectedSHA = strings.TrimSpace(dl.SHA256)
+	}
+
 	bodyReader := &ctxReader{ctx: ctx, r: dl.Body}
 
 	if localDest == "-" {
@@ -810,16 +815,16 @@ func (a *App) cmdGet(args []string) error {
 		}
 		var dst io.Writer = a.Stdout
 		var hasher = sha256.New()
-		if !dl.IsE2EE && item.SHA256 != "" {
+		if !dl.IsE2EE && expectedSHA != "" {
 			dst = io.MultiWriter(a.Stdout, hasher)
 		}
 		if _, err := io.Copy(dst, bodyReader); err != nil {
 			return fmt.Errorf("failed to stream file to stdout: %w", err)
 		}
-		if !dl.IsE2EE && item.SHA256 != "" {
+		if !dl.IsE2EE && expectedSHA != "" {
 			actualSHA := hex.EncodeToString(hasher.Sum(nil))
-			if !strings.EqualFold(actualSHA, item.SHA256) {
-				return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", target, actualSHA, sanitizeTerminalString(item.SHA256))
+			if !strings.EqualFold(actualSHA, expectedSHA) {
+				return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", target, actualSHA, sanitizeTerminalString(expectedSHA))
 			}
 		}
 		if dl.IsE2EE {
@@ -974,9 +979,9 @@ func (a *App) cmdGet(args []string) error {
 		return fmt.Errorf("failed to write %s: %w", outPath, copyErr)
 	}
 	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if !dl.IsE2EE && item.SHA256 != "" && !strings.EqualFold(actualSHA, item.SHA256) {
+	if !dl.IsE2EE && expectedSHA != "" && !strings.EqualFold(actualSHA, expectedSHA) {
 		cleanupTemp()
-		return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", outPath, actualSHA, sanitizeTerminalString(item.SHA256))
+		return fmt.Errorf("SHA-256 verification failed for %s (got %s, expected %s)", outPath, actualSHA, sanitizeTerminalString(expectedSHA))
 	}
 	if err := tmpFile.Sync(); err != nil {
 		cleanupTemp()
@@ -1191,13 +1196,31 @@ func (a *App) cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	outFlag := fs.String("out", "", "Write full Recovery Kit (including private key) to file with 0600 permissions")
+	forceFlag := fs.Bool("force", false, "Overwrite an existing Recovery Kit file when used with --out")
 	jsonFlag := a.registerJSONFlag(fs)
 
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 keygen [--out <file>] [--json]", strings.Join(fs.Args(), " "))
+		return fmt.Errorf("unexpected arguments: %s\nusage: 0x40 keygen [--out <file>] [--force] [--json]", strings.Join(fs.Args(), " "))
+	}
+
+	outPath := strings.TrimSpace(*outFlag)
+	if outPath != "" {
+		if st, err := os.Lstat(outPath); err == nil {
+			if st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to overwrite symlink %s", outPath)
+			}
+			if st.IsDir() {
+				return fmt.Errorf("refusing to overwrite directory %s", outPath)
+			}
+			if !*forceFlag {
+				return fmt.Errorf("output file %s already exists; refusing to overwrite existing Recovery Kit (pass --force to overwrite)", outPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("failed to stat output file %s: %w", outPath, err)
+		}
 	}
 
 	pub, priv, err := GenerateHybridKeypair()
@@ -1211,7 +1234,6 @@ func (a *App) cmdKeygen(args []string) error {
 	fp := pub.Fingerprint()
 	generatedAt := a.now().UTC().Format(time.RFC3339)
 
-	outPath := strings.TrimSpace(*outFlag)
 	if outPath != "" {
 		kit := fmt.Sprintf(`=== 0x40 Cloud Post-Quantum Recovery Kit ===
 Algorithm:   X25519 + ML-KEM-768 (FIPS 203)
@@ -1225,7 +1247,7 @@ Private Key (KEEP SECRET & OFFLINE — NEVER upload to server):
 %s
 `, generatedAt, fp, pubStr, privStr)
 
-		if err := writeSecretFileAtomic(outPath, []byte(kit)); err != nil {
+		if err := writeSecretFileAtomic(outPath, []byte(kit), *forceFlag); err != nil {
 			return err
 		}
 
@@ -1263,12 +1285,57 @@ Private Key (KEEP SECRET & OFFLINE — NEVER upload to server):
 	return nil
 }
 
-func writeSecretFileAtomic(targetPath string, content []byte) error {
+func writeSecretFileAtomic(targetPath string, content []byte, force bool) error {
+	if st, err := os.Lstat(targetPath); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %s", targetPath)
+		}
+		if st.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %s", targetPath)
+		}
+		if !force {
+			return fmt.Errorf("output file %s already exists; refusing to overwrite existing Recovery Kit (pass --force to overwrite)", targetPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to stat key file %s: %w", targetPath, err)
+	}
+
 	dir := filepath.Dir(targetPath)
 	if dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("failed to create directory %s: %w", dir, err)
 		}
+	}
+
+	if !force {
+		f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("output file %s already exists; refusing to overwrite existing Recovery Kit (pass --force to overwrite)", targetPath)
+			}
+			return fmt.Errorf("failed to create key file %s: %w", targetPath, err)
+		}
+		cleanupExclusive := func() {
+			_ = f.Close()
+			_ = os.Remove(targetPath)
+		}
+		if err := f.Chmod(0o600); err != nil {
+			cleanupExclusive()
+			return fmt.Errorf("failed to set 0600 permissions on key file: %w", err)
+		}
+		if _, err := f.Write(content); err != nil {
+			cleanupExclusive()
+			return fmt.Errorf("failed to write key file: %w", err)
+		}
+		if err := f.Sync(); err != nil {
+			cleanupExclusive()
+			return fmt.Errorf("failed to sync key file: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(targetPath)
+			return fmt.Errorf("failed to close key file: %w", err)
+		}
+		return nil
 	}
 
 	tmp, err := os.CreateTemp(dir, ".0x40-key-*.tmp")
@@ -1307,6 +1374,18 @@ func writeSecretFileAtomic(targetPath string, content []byte) error {
 	return nil
 }
 
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c *ctxWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.w.Write(p)
+}
+
 func (a *App) cmdDecrypt(args []string) error {
 	fs := flag.NewFlagSet("decrypt", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -1343,6 +1422,17 @@ func (a *App) cmdDecrypt(args []string) error {
 		}
 	}
 
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("decryption interrupted: %w", err)
+	}
+
 	var src io.Reader
 	if inputPath == "-" {
 		src = a.Stdin
@@ -1354,9 +1444,13 @@ func (a *App) cmdDecrypt(args []string) error {
 		defer f.Close()
 		src = f
 	}
+	ctxSrc := &ctxReader{ctx: ctx, r: src}
 
 	if outputPath == "-" {
-		if _, err := DecryptV2Stream(nil, priv, objectKey, src, a.Stdout); err != nil {
+		if _, err := DecryptV2Stream(nil, priv, objectKey, ctxSrc, &ctxWriter{ctx: ctx, w: a.Stdout}); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("decryption interrupted: %w", ctx.Err())
+			}
 			return fmt.Errorf("decryption failed: %w", err)
 		}
 		return nil
@@ -1390,11 +1484,18 @@ func (a *App) cmdDecrypt(args []string) error {
 		return fmt.Errorf("failed to secure temp output file: %w", err)
 	}
 
-	cw := &countingWriter{w: tmpFile}
-	shaHex, decErr := DecryptV2Stream(nil, priv, objectKey, src, cw)
+	cw := &countingWriter{w: &ctxWriter{ctx: ctx, w: tmpFile}}
+	shaHex, decErr := DecryptV2Stream(nil, priv, objectKey, ctxSrc, cw)
 	if decErr != nil {
 		cleanup()
+		if ctx.Err() != nil {
+			return fmt.Errorf("decryption interrupted: %w", ctx.Err())
+		}
 		return fmt.Errorf("decryption failed: %w", decErr)
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return fmt.Errorf("decryption interrupted: %w", err)
 	}
 
 	if err := tmpFile.Sync(); err != nil {

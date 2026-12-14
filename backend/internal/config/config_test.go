@@ -95,6 +95,23 @@ func TestParseTrustedProxies(t *testing.T) {
 	if got := ParseTrustedProxies("127.0.0.1/32, 172.18.0.2/32"); !slices.Equal(got, []string{"127.0.0.1/32", "172.18.0.2/32"}) {
 		t.Fatalf("custom trusted proxies = %v", got)
 	}
+	// Catch-all wildcards must be stripped to stay 100% symmetric with utils.ParseTrustedProxyCIDRs.
+	if got := ParseTrustedProxies("0.0.0.0/0, ::/0, ::ffff:0:0/96"); got != nil {
+		t.Fatalf("expected nil when only catch-all wildcards provided, got %v", got)
+	}
+	if got := ParseTrustedProxies("0.0.0.0/0, 127.0.0.1/32, ::/0, 10.0.0.0/8, ::ffff:0.0.0.0/96"); !slices.Equal(got, []string{"127.0.0.1/32", "10.0.0.0/8"}) {
+		t.Fatalf("expected catch-all wildcards stripped while keeping valid CIDRs, got %v", got)
+	}
+	// Public PKCE OIDC clients (no ClientSecret) must be enabled once IssuerURL + ClientID are set.
+	if !(OIDCConfig{IssuerURL: "https://idp.example.com", ClientID: "pkce-public-client"}).Enabled() {
+		t.Fatalf("expected OIDCConfig.Enabled() == true for PKCE public client without ClientSecret")
+	}
+	if (OIDCConfig{IssuerURL: "https://idp.example.com"}).Enabled() {
+		t.Fatalf("expected OIDCConfig.Enabled() == false without ClientID")
+	}
+	if (OIDCConfig{ClientID: "pkce-public-client"}).Enabled() {
+		t.Fatalf("expected OIDCConfig.Enabled() == false without IssuerURL")
+	}
 }
 
 func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.7.0"
+DEFAULT_IMAGE_TAG="v2.8.0"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
@@ -28,6 +28,17 @@ print_warn() {
 }
 print_error() {
     printf '%b✖ %s%b\n' "${RED}" "$1" "${NC}"
+}
+
+run_privileged() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        print_error "Root privileges are required for '$*', but 'sudo' is not installed."
+        exit 1
+    fi
 }
 
 for arg in "$@"; do
@@ -191,6 +202,50 @@ is_valid_domain() {
         return 1
     fi
     [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
+}
+
+# Validate optional S3 endpoint URL (matches management/main.go validateS3Endpoint)
+is_valid_s3_endpoint() {
+    local raw="$1"
+    [ -z "$raw" ] && return 0
+    local upper="${raw^^}"
+    if [[ "$raw" == *"<"* || "$raw" == *">"* || "$upper" == *"ACCOUNT_ID"* ]]; then
+        return 1
+    fi
+    if [[ "$raw" =~ [[:space:]] ]] || [[ "$raw" == *"?"* ]] || [[ "$raw" == *"#"* ]]; then
+        return 1
+    fi
+    local rest=""
+    if [[ "$raw" =~ ^[Hh][Tt][Tt][Pp][Ss]?://(.+)$ ]]; then
+        rest="${BASH_REMATCH[1]}"
+    else
+        return 1
+    fi
+    local authority="${rest%%/*}"
+    if [ -z "$authority" ] || [[ "$authority" == *"@"* ]]; then
+        return 1
+    fi
+    # Reject empty host (e.g. https://:9000)
+    local host="${authority%:*}"
+    if [[ "$authority" == "["*"]"* ]]; then
+        host="${authority%%]*}"
+        host="${host#[}"
+    fi
+    [ -n "$host" ]
+}
+
+# Validate S3 bucket name (matches management/main.go validateS3Bucket)
+is_valid_s3_bucket() {
+    local raw="$1"
+    local len="${#raw}"
+    local upper="${raw^^}"
+    if (( len < 3 || len > 63 )); then
+        return 1
+    fi
+    if [[ "$raw" == *"<"* || "$raw" == *">"* || "$upper" == *"ACCOUNT_ID"* || "$raw" == *".."* ]]; then
+        return 1
+    fi
+    [[ "$raw" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
 }
 
 # Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults)
@@ -360,8 +415,8 @@ if ! command -v docker &> /dev/null; then
     print_success "Docker installed successfully."
 
     if command -v systemctl &> /dev/null; then
-        sudo systemctl start docker || true
-        sudo systemctl enable docker || true
+        run_privileged systemctl start docker || true
+        run_privileged systemctl enable docker || true
     fi
 else
     print_success "Docker is already installed."
@@ -371,7 +426,7 @@ fi
 DOCKER_CMD="docker"
 DOCKER_ARGS=(docker)
 if ! docker ps >/dev/null 2>&1; then
-    if sudo docker ps >/dev/null 2>&1; then
+    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && sudo docker ps >/dev/null 2>&1; then
         print_warn "Docker commands require sudo. Switching to 'sudo docker'..."
         DOCKER_CMD="sudo docker"
         DOCKER_ARGS=(sudo docker)
@@ -523,12 +578,24 @@ if [ ! -f ".env" ]; then
         echo "    Selectel:       https://s3.ru-1.storage.selcloud.ru            (region: ru-1)"
         echo ""
 
-        prompt_input S3_ENDPOINT "  S3 Endpoint URL [leave blank for AWS S3]: " ""
+        while true; do
+            prompt_input S3_ENDPOINT "  S3 Endpoint URL [leave blank for AWS S3]: " ""
+            if is_valid_s3_endpoint "$S3_ENDPOINT"; then
+                break
+            fi
+            print_error "Invalid S3 endpoint URL (must be empty for AWS S3 or a valid http(s):// URL without placeholders like <ACCOUNT_ID>, credentials, whitespace, or query strings)."
+            if [ ! -t 0 ] && [ ! -r /dev/tty ]; then
+                exit 1
+            fi
+        done
         prompt_input S3_REGION "  S3 Region [us-east-1]: " "us-east-1"
-        while [ -z "$S3_BUCKET" ]; do
+        while true; do
             prompt_input S3_BUCKET "  S3 Bucket name (required): " ""
-            if [ -z "$S3_BUCKET" ] && [ ! -t 0 ] && [ ! -r /dev/tty ]; then
-                print_error "S3_BUCKET cannot be empty in non-interactive mode."
+            if is_valid_s3_bucket "$S3_BUCKET"; then
+                break
+            fi
+            print_error "Invalid S3 bucket name (3-63 lowercase letters/digits/hyphens/dots, no placeholders or consecutive dots)."
+            if [ ! -t 0 ] && [ ! -r /dev/tty ]; then
                 exit 1
             fi
         done
@@ -608,7 +675,7 @@ if [ ! -f ".env" ]; then
     print_info "  REDIS_PASSWORD: [generated 32-char secret]"
 else
     print_info ".env file already exists. Enforcing chmod 600..."
-    chmod 600 .env 2>/dev/null || sudo chmod 600 .env
+    chmod 600 .env 2>/dev/null || run_privileged chmod 600 .env
 
     # Read DOMAIN for summary output
     EXISTING_DOMAIN="$(read_env_val .env DOMAIN)"
@@ -664,12 +731,12 @@ STORAGE_PGID="$(normalize_id "PGID" "${ENV_PGID:-$HOST_OP_GID}")"
 mkdir -p "$STORAGE_DIR"
 CURRENT_OWNER="$(stat -c '%u:%g' "$STORAGE_DIR" 2>/dev/null || echo '')"
 if [ "$CURRENT_OWNER" != "${STORAGE_PUID}:${STORAGE_PGID}" ]; then
-    sudo chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || true
+    run_privileged chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || chown -Rh "${STORAGE_PUID}:${STORAGE_PGID}" "$STORAGE_DIR" 2>/dev/null || true
 fi
 if [ "$(id -u)" = "$STORAGE_PUID" ]; then
-    chmod 700 "$STORAGE_DIR" 2>/dev/null || sudo chmod 700 "$STORAGE_DIR"
+    chmod 700 "$STORAGE_DIR" 2>/dev/null || run_privileged chmod 700 "$STORAGE_DIR"
 else
-    sudo chmod 700 "$STORAGE_DIR"
+    run_privileged chmod 700 "$STORAGE_DIR"
 fi
 print_success "Storage directory ready (owner ${STORAGE_PUID}:${STORAGE_PGID}, mode 700)."
 
@@ -732,12 +799,62 @@ if [ -L /usr/local/bin/0x40-cloud ]; then
     exit 1
 fi
 
-ESCAPED_WORKDIR_MOUNT="$(printf '%q' "${INSTALL_PATH}:/app/workdir")"
-sudo mkdir -p /usr/local/bin
-printf '#!/bin/bash\nexec %s run -it --rm \\\n    --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE \\\n    --security-opt=no-new-privileges \\\n    --read-only \\\n    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \\\n    -e HOST_UID="${SUDO_UID:-$(id -u)}" \\\n    -e HOST_GID="${SUDO_GID:-$(id -g)}" \\\n    -v /var/run/docker.sock:/var/run/docker.sock \\\n    -v %s \\\n    "%s"\n' \
-    "$DOCKER_CMD" "$ESCAPED_WORKDIR_MOUNT" "$FINAL_IMAGE" \
-    | sudo tee /usr/local/bin/0x40-cloud > /dev/null
-sudo chmod 0755 /usr/local/bin/0x40-cloud
+ESCAPED_INSTALL_PATH="$(printf '%q' "${INSTALL_PATH}")"
+ESCAPED_DEFAULT_TAG="$(printf '%q' "${INSTALL_IMAGE_TAG}")"
+run_privileged mkdir -p /usr/local/bin
+{
+    printf '#!/bin/bash\n'
+    printf 'set -euo pipefail\n'
+    printf 'INSTALL_PATH=%s\n' "$ESCAPED_INSTALL_PATH"
+    printf 'DEFAULT_TAG=%s\n' "$ESCAPED_DEFAULT_TAG"
+    printf 'DOCKER_CMD=(%s)\n' "$DOCKER_CMD"
+    cat <<'EOF'
+TAG="$DEFAULT_TAG"
+ENV_FILE="${INSTALL_PATH}/.env"
+if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+    RAW_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | head -n1 || true)"
+    if [ -n "$RAW_LINE" ]; then
+        RAW_TAG="${RAW_LINE#*=}"
+        RAW_TAG="${RAW_TAG//$'\r'/}"
+        RAW_TAG="${RAW_TAG%%[[:space:]]#*}"
+        RAW_TAG="${RAW_TAG#\'}"
+        RAW_TAG="${RAW_TAG%\'}"
+        RAW_TAG="${RAW_TAG#\"}"
+        RAW_TAG="${RAW_TAG%\"}"
+        if [[ "$RAW_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            TAG="$RAW_TAG"
+        fi
+    fi
+fi
+
+IMAGE="ghcr.io/dreamer0iq/0x40-cloud/management:${TAG}"
+if ! "${DOCKER_CMD[@]}" image inspect "$IMAGE" >/dev/null 2>&1; then
+    if "${DOCKER_CMD[@]}" image inspect "0x40-cloud-management:${TAG}" >/dev/null 2>&1; then
+        IMAGE="0x40-cloud-management:${TAG}"
+    fi
+fi
+
+TTY_FLAGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+    TTY_FLAGS=(-it)
+elif [ -t 0 ]; then
+    TTY_FLAGS=(-i)
+fi
+
+exec "${DOCKER_CMD[@]}" run ${TTY_FLAGS[@]+"${TTY_FLAGS[@]}"} --rm \
+    --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE \
+    --security-opt=no-new-privileges \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+    -e HOST_UID="${SUDO_UID:-$(id -u)}" \
+    -e HOST_GID="${SUDO_GID:-$(id -g)}" \
+    -e SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-}" \
+    -v /var/run/docker.sock:/var/run/docker.sock \
+    -v "${INSTALL_PATH}:/app/workdir" \
+    "$IMAGE" "$@"
+EOF
+} | run_privileged tee /usr/local/bin/0x40-cloud > /dev/null
+run_privileged chmod 0755 /usr/local/bin/0x40-cloud
 print_success "Command '0x40-cloud' installed!"
 
 # 7. Launch Management TUI (if interactive TTY is present)
@@ -753,6 +870,7 @@ if [ -t 0 ] || [ -r /dev/tty ]; then
         --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=16m"
         -e "HOST_UID=${HOST_OP_UID}"
         -e "HOST_GID=${HOST_OP_GID}"
+        -e "SKIP_IP_LOOKUP=${SKIP_IP_LOOKUP}"
         -v /var/run/docker.sock:/var/run/docker.sock
         -v "${INSTALL_PATH}:/app/workdir"
         "$FINAL_IMAGE"

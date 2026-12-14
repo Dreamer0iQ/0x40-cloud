@@ -13,6 +13,7 @@ import (
 	"io"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -29,17 +30,24 @@ import (
 const (
 	maxThumbnailDimension     = 480
 	thumbnailJPEGQuality      = 80
-	maxThumbnailSourceBytes   = 64 * 1024 * 1024  // 64 MiB source cap
-	maxThumbnailHeaderPeek    = 1 << 20           // 1 MiB header peek for large EXIF/ICC blocks
-	maxThumbnailPixels        = 64_000_000        // 64 MP decompression bomb cap
+	maxThumbnailSourceBytes   = 64 * 1024 * 1024 // 64 MiB source cap
+	maxThumbnailHeaderPeek    = 1 << 20          // 1 MiB header peek for large EXIF/ICC blocks
+	maxThumbnailPixels        = 64_000_000       // 64 MP decompression bomb cap
 	maxThumbnailSide          = 20_000
-	thumbnailRAMBudgetBytes   = 256 << 20         // 256 MiB total concurrent decoded image budget (SEC-14)
-	maxThumbnailDecodedBytes  = 192 << 20         // 192 MiB per-image decoded pixel buffer cap (SEC-14)
-	minThumbnailBudgetWeight  = 4 << 20           // 4 MiB floor weight per decode to bound tiny-image fan-out
-	approxBiLinearPixelCutoff = 16_000_000        // Switch >16 MP images from CatmullRom to ApproxBiLinear (SEC-14)
-	maxPrePeekConcurrency     = 8                 // Cap concurrent S3/disk FDs, decrypt pipes, and 1 MiB header peeks (P1-8)
+	thumbnailRAMBudgetBytes   = 256 << 20        // 256 MiB total concurrent decoded image budget (SEC-14)
+	maxThumbnailDecodedBytes  = 192 << 20        // 192 MiB per-image decoded pixel buffer cap (SEC-14)
+	minThumbnailBudgetWeight  = 4 << 20          // 4 MiB floor weight per decode to bound tiny-image fan-out
+	approxBiLinearPixelCutoff = 16_000_000       // Switch >16 MP images from CatmullRom to ApproxBiLinear (SEC-14)
+	maxPrePeekConcurrency     = 8                // Cap concurrent S3/disk FDs, decrypt pipes, and 1 MiB header peeks (P1-8)
 	sharedThumbWorkTimeout    = 60 * time.Second
 )
+
+var thumbHeaderBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxThumbnailHeaderPeek)
+		return &b
+	},
+}
 
 type ThumbnailService struct {
 	storageBackend storage.Backend
@@ -47,6 +55,12 @@ type ThumbnailService struct {
 	prePeekSem     chan struct{}
 	memSem         *semaphore.Weighted
 	sf             singleflight.Group
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	bgMu       sync.Mutex
+	closed     bool
+	bgWG       sync.WaitGroup
 }
 
 func NewThumbnailService(storageBackend storage.Backend, kek []byte) (*ThumbnailService, error) {
@@ -80,12 +94,70 @@ func NewThumbnailServiceWithKeyRing(storageBackend storage.Backend, keyRing *cry
 	}
 	clear(activeKey)
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
 	return &ThumbnailService{
 		storageBackend: storageBackend,
 		keyRing:        keyRing,
 		prePeekSem:     make(chan struct{}, maxPrePeekConcurrency),
 		memSem:         semaphore.NewWeighted(thumbnailRAMBudgetBytes),
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
 	}, nil
+}
+
+// WaitBackgroundTasks waits until all in-flight singleflight thumbnail generation goroutines
+// finish or ctx expires (P1-3).
+func (s *ThumbnailService) WaitBackgroundTasks(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close cancels the base shutdown context for all in-flight thumbnail generation goroutines,
+// rejects new background thumbnail generations, and waits until all active workers drain
+// cleanly before storageBackend.Close() (P1-3).
+func (s *ThumbnailService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.bgMu.Lock()
+	s.closed = true
+	cancel := s.baseCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return s.WaitBackgroundTasks(ctx)
+}
+
+func (s *ThumbnailService) isClosed() bool {
+	s.bgMu.Lock()
+	closed := s.closed
+	s.bgMu.Unlock()
+	return closed
+}
+
+func (s *ThumbnailService) parentWorkContext() context.Context {
+	if s.baseCtx != nil {
+		return s.baseCtx
+	}
+	return context.Background()
 }
 
 func (s *ThumbnailService) acquirePrePeek(ctx context.Context) error {
@@ -205,8 +277,19 @@ func (s *ThumbnailService) generateThumbnailWithBudget(ctx context.Context, user
 	}
 
 	// Peek header bytes to validate dimensions, color depth, and EXIF orientation before full decode.
-	headBuf := make([]byte, maxThumbnailHeaderPeek)
+	// Reuse pooled 1 MiB header buffers via sync.Pool to eliminate per-thumbnail GC churn (P1-3).
+	headBufPtr := thumbHeaderBufPool.Get().(*[]byte)
+	headBuf := (*headBufPtr)[:maxThumbnailHeaderPeek]
+	var headLen int
+	defer func() {
+		if headLen > 0 {
+			clear(headBuf[:headLen])
+		}
+		thumbHeaderBufPool.Put(headBufPtr)
+	}()
+
 	n, readErr := io.ReadFull(src, headBuf)
+	headLen = n
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 		return "", fmt.Errorf("thumbnail: failed to read image header: %w", readErr)
 	}
@@ -413,10 +496,23 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	if s.isClosed() {
+		return "", context.Canceled
+	}
 
+	parentCtx := s.parentWorkContext()
 	sfKey := fmt.Sprintf("%d:%s", file.UserID, file.ObjectKey)
 	ch := s.sf.DoChan(sfKey, func() (any, error) {
-		workCtx, cancel := context.WithTimeout(context.Background(), sharedThumbWorkTimeout)
+		s.bgMu.Lock()
+		if s.closed {
+			s.bgMu.Unlock()
+			return "", context.Canceled
+		}
+		s.bgWG.Add(1)
+		s.bgMu.Unlock()
+		defer s.bgWG.Done()
+
+		workCtx, cancel := context.WithTimeout(parentCtx, sharedThumbWorkTimeout)
 		defer cancel()
 
 		// P1-8: Bound concurrent storage GETs, decrypt pipes, and 1 MiB header peek buffers.
@@ -451,7 +547,11 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 			return "", genErr
 		}
 		if decErr != nil {
-			_ = s.storageBackend.Delete(context.Background(), thumbKey)
+			if parentCtx.Err() == nil {
+				delCtx, delCancel := context.WithTimeout(parentCtx, 5*time.Second)
+				_ = s.storageBackend.Delete(delCtx, thumbKey)
+				delCancel()
+			}
 			return "", fmt.Errorf("thumbnail: source stream decryption failed: %w", decErr)
 		}
 
@@ -467,6 +567,8 @@ func (s *ThumbnailService) GenerateForFile(ctx context.Context, file *models.Fil
 		return key, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-parentCtx.Done():
+		return "", parentCtx.Err()
 	}
 }
 

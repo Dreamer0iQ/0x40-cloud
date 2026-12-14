@@ -110,8 +110,10 @@ export const dropboxService = {
     },
 
     // Public endpoints
-    getPublicDropBox: async (token: string): Promise<PublicDropBoxInfo> => {
-        const response = await api.get<PublicDropBoxInfo>(`/public/drop/${encodeURIComponent(token)}`);
+    getPublicDropBox: async (token: string, signal?: AbortSignal): Promise<PublicDropBoxInfo> => {
+        const response = await api.get<PublicDropBoxInfo>(`/public/drop/${encodeURIComponent(token)}`, {
+            signal,
+        });
         return response.data;
     },
 
@@ -123,9 +125,14 @@ export const dropboxService = {
         return response.data;
     },
 
-    initPreEncryptedUpload: async (token: string): Promise<DropBoxPreEncryptedInitResponse> => {
+    initPreEncryptedUpload: async (
+        token: string,
+        signal?: AbortSignal
+    ): Promise<DropBoxPreEncryptedInitResponse> => {
         const response = await api.post<DropBoxPreEncryptedInitResponse>(
-            `/public/drop/${encodeURIComponent(token)}/init`
+            `/public/drop/${encodeURIComponent(token)}/init`,
+            undefined,
+            { signal }
         );
         return response.data;
     },

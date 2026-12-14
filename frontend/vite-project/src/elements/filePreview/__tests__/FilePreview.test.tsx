@@ -1,0 +1,275 @@
+import '@testing-library/jest-dom/vitest';
+import { useState } from 'react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import FilePreview from '../filePreview';
+import type { FileMetadata } from '../../../types/file';
+import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
+
+vi.mock('../../../contexts/useToast', () => ({
+  useToast: () => ({ addToast: vi.fn() }),
+}));
+
+vi.mock('../../../services/fileService', () => ({
+  fileService: {
+    getStreamUrl: (id: string) => `/api/files/${id}/stream`,
+    downloadFile: vi.fn(),
+    updateFileContent: vi.fn().mockResolvedValue({ size: 20 }),
+    formatFileSize: (bytes: number) => `${bytes} B`,
+  },
+}));
+
+const mockPdfDestroy = vi.fn().mockResolvedValue(undefined);
+const mockPdfRenderCancel = vi.fn();
+
+vi.mock('pdfjs-dist', () => ({
+  GlobalWorkerOptions: { workerSrc: '' },
+  getDocument: vi.fn(() => ({
+    promise: Promise.resolve({
+      numPages: 3,
+      getPage: vi.fn().mockResolvedValue({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 400 * scale,
+          height: 600 * scale,
+        }),
+        render: () => ({
+          promise: Promise.resolve(),
+          cancel: mockPdfRenderCancel,
+        }),
+      }),
+    }),
+    destroy: mockPdfDestroy,
+  })),
+}));
+
+vi.mock('docx-preview', () => ({
+  renderAsync: vi.fn(async (_blob: Blob, bodyEl: HTMLElement, styleEl: HTMLElement) => {
+    bodyEl.innerHTML =
+      '<p>Quarterly Summary <a href="https://example.com" target="_blank">Link</a><script>alert(1)</script></p>';
+    styleEl.innerHTML = '<style>.docx-wrapper p { color: #111; }</style>';
+  }),
+}));
+
+function makeFile(overrides: Partial<FileMetadata> = {}): FileMetadata {
+  return {
+    id: 'file-1',
+    filename: 'notes.txt',
+    original_name: 'notes.txt',
+    size: 32,
+    mime_type: 'text/plain',
+    sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    virtual_path: '/',
+    folder_name: '',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function buildMinimalZip(): ArrayBuffer {
+  const filename = new TextEncoder().encode('word/document.xml');
+  const localHeaderLen = 30 + filename.length;
+  const cdOffset = localHeaderLen;
+  const cdLen = 46 + filename.length;
+  const totalLen = localHeaderLen + cdLen + 22;
+
+  const buf = new ArrayBuffer(totalLen);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+
+  view.setUint32(0, 0x04034b50, true);
+  view.setUint16(26, filename.length, true);
+  bytes.set(filename, 30);
+
+  view.setUint32(cdOffset, 0x02014b50, true);
+  view.setUint32(cdOffset + 24, 128, true);
+  view.setUint16(cdOffset + 28, filename.length, true);
+  bytes.set(filename, cdOffset + 46);
+
+  const eocdOffset = cdOffset + cdLen;
+  view.setUint32(eocdOffset, 0x06054b50, true);
+  view.setUint16(eocdOffset + 10, 1, true);
+  view.setUint32(eocdOffset + 12, cdLen, true);
+  view.setUint32(eocdOffset + 16, cdOffset, true);
+
+  return buf;
+}
+
+function PreviewHarness({ files }: { files: FileMetadata[] }) {
+  const [active, setActive] = useState<FileMetadata | null>(null);
+  return (
+    <main>
+      <button type="button" onClick={() => setActive(files[0])}>
+        Open Preview
+      </button>
+      {active && (
+        <FilePreview
+          file={active}
+          files={files}
+          onNavigate={setActive}
+          onClose={() => setActive(null)}
+        />
+      )}
+    </main>
+  );
+}
+
+describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sandbox & axe', () => {
+  beforeEach(() => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      {} as unknown as CanvasRenderingContext2D
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('preserves focus inside editor when Edit mode toggles, keeps focus across prev/next navigation, and passes axe', async () => {
+    const user = userEvent.setup();
+    const file1 = makeFile({ id: 't1', original_name: 'first.txt' });
+    const file2 = makeFile({ id: 't2', original_name: 'second.txt' });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.includes('t2') ? 'Second file content' : 'First file content';
+      const bytes = new TextEncoder().encode(body);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+        arrayBuffer: async () => bytes.buffer,
+      } as Response;
+    });
+
+    const { container } = render(<PreviewHarness files={[file1, file2]} />);
+
+    const opener = screen.getByRole('button', { name: 'Open Preview' });
+    await user.click(opener);
+
+    expect(await screen.findByText('First file content')).toBeInTheDocument();
+
+    // Navigate Next -> focus must stay inside the dialog (not restored to opener)
+    const nextBtn = screen.getByRole('button', { name: 'Next file' });
+    await user.click(nextBtn);
+    expect(await screen.findByText('Second file content')).toBeInTheDocument();
+    expect(opener).not.toHaveFocus();
+
+    // Enter Edit mode -> textarea gets focus and toggling autoFocus must NOT steal focus back to opener
+    const editBtn = screen.getByRole('button', { name: 'Edit' });
+    await user.click(editBtn);
+
+    const editor = await screen.findByRole('textbox', { name: /Edit second\.txt/i });
+    await waitFor(() => {
+      expect(editor).toHaveFocus();
+    });
+    expect(opener).not.toHaveFocus();
+
+    await expectNoAxeViolations(container);
+
+    // Escape in Edit mode cancels editing without closing the dialog
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('textbox', { name: /Edit second\.txt/i })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('renders valid %PDF- files through lazy PdfViewer (zero sandboxed iframe) and rejects spoofed PDFs', async () => {
+    const pdfBytes = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n%%EOF');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(pdfBytes.byteLength) }),
+      arrayBuffer: async () => pdfBytes.buffer,
+    } as Response);
+
+    const pdfFile = makeFile({
+      id: 'pdf-1',
+      original_name: 'architecture.pdf',
+      mime_type: 'application/pdf',
+      size: pdfBytes.byteLength,
+    });
+
+    const { container, unmount } = render(
+      <main>
+        <FilePreview file={pdfFile} onClose={vi.fn()} />
+      </main>
+    );
+
+    const region = await screen.findByRole('region', { name: /PDF preview: architecture\.pdf/i });
+    expect(region).toBeInTheDocument();
+    expect(await screen.findByText('Page 1 / 3')).toBeInTheDocument();
+    expect(container.querySelector('iframe')).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await expectNoAxeViolations(container);
+    unmount();
+
+    // Spoofed PDF without %PDF- magic bytes must be blocked safely
+    const spoofBytes = new TextEncoder().encode('<html><script>alert(1)</script></html>');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(spoofBytes.byteLength) }),
+      arrayBuffer: async () => spoofBytes.buffer,
+    } as Response);
+
+    render(
+      <main>
+        <FilePreview
+          file={makeFile({
+            id: 'pdf-spoof',
+            original_name: 'spoof.pdf',
+            mime_type: 'application/pdf',
+            size: spoofBytes.byteLength,
+          })}
+          onClose={vi.fn()}
+        />
+      </main>
+    );
+
+    expect(
+      await screen.findByText(/File does not have a valid PDF signature \(%PDF-\)/i)
+    ).toBeInTheDocument();
+  });
+
+  it('renders DOCX previews inside an iframe with sandbox="allow-popups allow-popups-to-escape-sandbox" and sanitized srcDoc', async () => {
+    const zipBuf = buildMinimalZip();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(zipBuf.byteLength) }),
+      arrayBuffer: async () => zipBuf,
+    } as Response);
+
+    const docxFile = makeFile({
+      id: 'docx-1',
+      original_name: 'report.docx',
+      mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size: zipBuf.byteLength,
+    });
+
+    const { container } = render(
+      <main>
+        <FilePreview file={docxFile} onClose={vi.fn()} />
+      </main>
+    );
+
+    const iframe = await waitFor(() => {
+      const el = container.querySelector('iframe');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    expect(iframe).toHaveAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+    const srcDoc = iframe.getAttribute('srcdoc') || '';
+    expect(srcDoc).toContain('Quarterly Summary');
+    expect(srcDoc).toContain("default-src 'none'");
+    expect(srcDoc).not.toContain('<script>');
+
+    await expectNoAxeViolations(container);
+  });
+});

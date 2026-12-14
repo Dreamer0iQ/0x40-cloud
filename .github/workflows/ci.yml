@@ -63,6 +63,54 @@ jobs:
         working-directory: ./backend
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  postgres-redis-integration:
+    name: Backend Postgres 16 + Redis 7 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+        env:
+          POSTGRES_DB: 0x40_cloud_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d 0x40_cloud_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go 1.26.12
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.12"
+          check-latest: false
+          cache-dependency-path: backend/go.sum
+
+      - name: Run PostgreSQL 16 + Redis 7 repository integration tests
+        working-directory: ./backend
+        env:
+          TEST_POSTGRES_DSN: postgres://postgres:ci_postgres_password@127.0.0.1:5432/0x40_cloud_test?sslmode=disable
+          TEST_REDIS_ADDR: 127.0.0.1:6379
+        run: |
+          go test -v -count=1 -race ./internal/repositories -run TestPostgresIntegration
+
   cli-and-management:
     name: CLI & Management TUI (Go)
     runs-on: ubuntu-latest
@@ -154,3 +202,200 @@ jobs:
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.aio.yml config -q
+
+      - name: Validate Caddyfile & Nginx config
+        run: |
+          docker run --rm \
+            -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm \
+            -v "${PWD}/frontend/vite-project/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e \
+            nginx -t
+
+  containers:
+    name: Container Build, Hardened Smoke & Trivy (${{ matrix.component }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: aio
+            context: .
+            dockerfile: ./Dockerfile.aio
+          - component: backend
+            context: ./backend
+            dockerfile: ./backend/Dockerfile
+          - component: frontend
+            context: .
+            dockerfile: ./frontend/vite-project/Dockerfile
+          - component: management
+            context: ./management
+            dockerfile: ./management/Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build container image (${{ matrix.component }})
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: 0x40-cloud-ci/${{ matrix.component }}:ci
+          cache-from: type=gha,scope=ci-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.component }}
+
+      - name: Trivy CVE scan (${{ matrix.component }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: 0x40-cloud-ci/${{ matrix.component }}:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+
+      - name: Hardened smoke test (aio)
+        if: matrix.component == 'aio'
+        run: |
+          set -euo pipefail
+          data_dir="$(mktemp -d)"
+          chmod 700 "$data_dir"
+          cname="ci-aio-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            rm -rf "$data_dir"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name "$cname" \
+            --user "$(id -u):$(id -g)" \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            -p 127.0.0.1:18080:8080 \
+            -v "${data_dir}:/data" \
+            -e TZ=UTC \
+            0x40-cloud-ci/aio:ci
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: AIO container failed /health check" >&2
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:18080/health
+          echo ""
+          curl -fsS http://127.0.0.1:18080/readyz
+          echo ""
+
+          docker exec "$cname" sh -c '
+            set -e
+            tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/data/tmp"
+            test -d /data/tmp
+          '
+
+      - name: Hardened smoke test (management)
+        if: matrix.component == 'management'
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          ver_out="$(docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e HOST_UID=1000 \
+            -e HOST_GID=1000 \
+            0x40-cloud-ci/management:ci --version)"
+          echo "$ver_out"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management"
+
+          # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e HOST_UID=1000 \
+            -e HOST_GID=1000 \
+            -v "${workdir}:/app/workdir" \
+            0x40-cloud-ci/management:ci --test-env-write /app/workdir/.env
+
+          meta1="$(stat -c '%u:%g %a' "${workdir}/.env")"
+          echo "Pass 1 .env owner/mode: ${meta1}"
+          [ "$meta1" = "1000:1000 600" ]
+
+          # 2nd atomic write: replaces existing non-root 1000:1000-owned .env under --cap-drop=ALL
+          # + CHOWN + DAC_OVERRIDE (no CAP_FOWNER) verifying zero EPERM and preserved owner/mode.
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            -e HOST_UID=1000 \
+            -e HOST_GID=1000 \
+            -v "${workdir}:/app/workdir" \
+            0x40-cloud-ci/management:ci --test-env-write /app/workdir/.env
+
+          meta2="$(stat -c '%u:%g %a' "${workdir}/.env")"
+          echo "Pass 2 .env owner/mode: ${meta2}"
+          [ "$meta2" = "1000:1000 600" ]
+
+      - name: Hardened smoke test (frontend)
+        if: matrix.component == 'frontend'
+        run: |
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+            --tmpfs /var/cache/nginx:rw,noexec,nosuid,nodev,size=32m \
+            --tmpfs /var/run:rw,noexec,nosuid,nodev,size=4m \
+            0x40-cloud-ci/frontend:ci nginx -t
+
+      - name: Hardened smoke test (backend)
+        if: matrix.component == 'backend'
+        run: |
+          docker run --rm \
+            --entrypoint /bin/sh \
+            --user 1000:1000 \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            0x40-cloud-ci/backend:ci -c '
+              set -e
+              test -x /app/server
+              test -x /app/entrypoint.sh
+              test "$TMPDIR" = "/tmp/0x40-uploads"
+            '

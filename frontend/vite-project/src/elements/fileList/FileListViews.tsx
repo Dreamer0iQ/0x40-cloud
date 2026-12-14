@@ -459,7 +459,9 @@ export function FileListTableView({
             {renderSortArrow('size')}
           </button>
         </div>
-        <div className={styles.colActions} role="columnheader" aria-label="Actions" />
+        <div className={styles.colActions} role="columnheader">
+          <span className="srOnly">Actions</span>
+        </div>
       </div>
 
       {/* Folders */}
@@ -479,10 +481,12 @@ export function FileListTableView({
             role="row"
             tabIndex={0}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''} ${isDragOver ? styles.dragOverRow : ''}`}
+            onFocus={() => onFocusItem(folderKey)}
             onKeyDown={(e) => {
               if (isRenaming || e.target !== e.currentTarget) return;
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
+                e.stopPropagation();
                 onFocusItem(folderKey);
                 onFolderClick(folder);
               }
@@ -610,10 +614,12 @@ export function FileListTableView({
             tabIndex={0}
             className={`${styles.fileRow} ${isSelected ? styles.selectedRow : ''} ${isFocused ? styles.focusedRow : ''} ${isMenuOpen ? styles.menuOpenRow : ''}`}
             draggable={!isRenaming}
+            onFocus={() => onFocusItem(fileKey)}
             onKeyDown={(e) => {
               if (isRenaming || e.target !== e.currentTarget) return;
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
+                e.stopPropagation();
                 onFocusItem(fileKey);
                 onPreview(file);
               }
@@ -834,7 +840,11 @@ export function FileListGridView({
   onDropOnFolder,
 }: FileListViewSharedProps) {
   return (
-    <div className={`${styles.gridContainer} ${hasSelection ? styles.selectionActive : ''}`}>
+    <div
+      role="list"
+      aria-label="Files"
+      className={`${styles.gridContainer} ${hasSelection ? styles.selectionActive : ''}`}
+    >
       {/* Folder Cards */}
       {sortedFolders.map((folder) => {
         const folderKey = getItemKey(folder);
@@ -848,94 +858,48 @@ export function FileListGridView({
         return (
           <div
             key={folderKey}
-            data-item-key={folderKey}
-            tabIndex={0}
+            role="listitem"
             className={`${styles.gridCard} ${isSelected ? styles.gridCardSelected : ''} ${isFocused ? styles.gridCardFocused : ''} ${isMenuOpen ? styles.gridCardMenuOpen : ''} ${isDragOver ? styles.gridCardDragOver : ''}`}
-            onKeyDown={(e) => {
-              if (isRenaming || e.target !== e.currentTarget) return;
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onFocusItem(folderKey);
-                onFolderClick(folder);
-              }
-            }}
             onDragOver={(e) => onDragOverFolder(e, folderKey)}
             onDragLeave={(e) => onDragLeaveFolder(e, folderKey)}
             onDrop={(e) => onDropOnFolder(e, folder)}
             onContextMenu={(e) => onRowContextMenu(e, folder)}
-            onClick={(e) => {
-              if (isRenaming) return;
-              onFocusItem(folderKey);
-              if (e.shiftKey && selectable) {
-                onToggleSelect(folder.id, true);
-                return;
-              }
-              onFolderClick(folder);
-            }}
           >
-            <div className={styles.gridTop}>
-              <div className={`${styles.gridPreviewArea} ${styles.gridFolderArea}`}>
-                <svg width="44" height="44" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
-                  <path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.172a2 2 0 0 1 1.414.586l1.328 1.328A1 1 0 0 0 12.621 6.2H19a2.5 2.5 0 0 1 2.5 2.5v8.8A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11Z" />
-                </svg>
+            <button
+              type="button"
+              data-item-key={folderKey}
+              className={styles.gridCardTrigger}
+              aria-label={isRenaming ? `Open folder ${folder.original_name}` : undefined}
+              onFocus={() => onFocusItem(folderKey)}
+              onKeyDown={(e) => {
+                if (isRenaming || e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onFocusItem(folderKey);
+                  onFolderClick(folder);
+                }
+              }}
+              onClick={(e) => {
+                if (isRenaming) return;
+                onFocusItem(folderKey);
+                if (e.shiftKey && selectable) {
+                  onToggleSelect(folder.id, true);
+                  return;
+                }
+                onFolderClick(folder);
+              }}
+            >
+              <div className={styles.gridTop}>
+                <div className={`${styles.gridPreviewArea} ${styles.gridFolderArea}`}>
+                  <svg width="44" height="44" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                    <path d="M2.5 6.5A2.5 2.5 0 0 1 5 4h4.172a2 2 0 0 1 1.414.586l1.328 1.328A1 1 0 0 0 12.621 6.2H19a2.5 2.5 0 0 1 2.5 2.5v8.8A2.5 2.5 0 0 1 19 20H5a2.5 2.5 0 0 1-2.5-2.5v-11Z" />
+                  </svg>
+                </div>
               </div>
 
-              {selectable && (
-                <label
-                  className={`${styles.rowCheckbox} ${styles.gridCheckbox} ${isSelected ? styles.rowCheckboxVisible : ''}`}
-                  onMouseDown={(e) => onCheckboxMouseDown(e.shiftKey)}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    onChange={(e) => onCheckboxChange(folder, e)}
-                    aria-label={`Select folder ${folder.original_name}`}
-                  />
-                  <span className={styles.checkmark} />
-                </label>
-              )}
-
-              <div className={styles.gridOverlayActions}>
-                <button
-                  type="button"
-                  className={`${styles.gridIconBtn} ${folder.is_starred ? styles.gridStarred : ''}`}
-                  onClick={(e) => onToggleStarred(folder, e)}
-                  title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
-                  aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  className={styles.gridIconBtn}
-                  onClick={(e) => onMoreButtonClick(e, folder)}
-                  title="More actions"
-                  aria-label={`More actions for ${folder.original_name}`}
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuOpen}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                    <circle cx="5" cy="12" r="2" />
-                    <circle cx="12" cy="12" r="2" />
-                    <circle cx="19" cy="12" r="2" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            <div className={styles.gridFooter}>
-              {isRenaming ? (
-                <InlineRenameInput
-                  value={newFileName}
-                  onChange={onNewFileNameChange}
-                  onSubmit={() => onRenameSubmit(folder, true)}
-                  onCancel={onRenameCancel}
-                />
-              ) : (
-                <>
+              {!isRenaming && (
+                <div className={styles.gridFooter}>
                   <div className={styles.gridTitle} title={folder.original_name}>
                     {folder.original_name}
                   </div>
@@ -944,8 +908,64 @@ export function FileListGridView({
                     <span className={styles.metaDot}>·</span>
                     <span>{formatShortDate(folder.updated_at || folder.created_at)}</span>
                   </div>
-                </>
+                </div>
               )}
+            </button>
+
+            {isRenaming && (
+              <div className={styles.gridFooter}>
+                <InlineRenameInput
+                  value={newFileName}
+                  onChange={onNewFileNameChange}
+                  onSubmit={() => onRenameSubmit(folder, true)}
+                  onCancel={onRenameCancel}
+                />
+              </div>
+            )}
+
+            {selectable && (
+              <label
+                className={`${styles.rowCheckbox} ${styles.gridCheckbox} ${isSelected ? styles.rowCheckboxVisible : ''}`}
+                onMouseDown={(e) => onCheckboxMouseDown(e.shiftKey)}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  onChange={(e) => onCheckboxChange(folder, e)}
+                  aria-label={`Select folder ${folder.original_name}`}
+                />
+                <span className={styles.checkmark} />
+              </label>
+            )}
+
+            <div className={styles.gridOverlayActions}>
+              <button
+                type="button"
+                className={`${styles.gridIconBtn} ${folder.is_starred ? styles.gridStarred : ''}`}
+                onClick={(e) => onToggleStarred(folder, e)}
+                title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                className={styles.gridIconBtn}
+                onClick={(e) => onMoreButtonClick(e, folder)}
+                title="More actions"
+                aria-label={`More actions for ${folder.original_name}`}
+                aria-haspopup="menu"
+                aria-expanded={isMenuOpen}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <circle cx="5" cy="12" r="2" />
+                  <circle cx="12" cy="12" r="2" />
+                  <circle cx="19" cy="12" r="2" />
+                </svg>
+              </button>
             </div>
           </div>
         );
@@ -962,106 +982,43 @@ export function FileListGridView({
         return (
           <div
             key={file.id}
-            data-item-key={fileKey}
-            tabIndex={0}
+            role="listitem"
             className={`${styles.gridCard} ${isSelected ? styles.gridCardSelected : ''} ${isFocused ? styles.gridCardFocused : ''} ${isMenuOpen ? styles.gridCardMenuOpen : ''}`}
             draggable={!isRenaming}
-            onKeyDown={(e) => {
-              if (isRenaming || e.target !== e.currentTarget) return;
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onFocusItem(fileKey);
-                onPreview(file);
-              }
-            }}
             onDragStart={(e) => onDragStart(e, file)}
             onContextMenu={(e) => onRowContextMenu(e, file)}
-            onClick={(e) => {
-              if (isRenaming) return;
-              onFocusItem(fileKey);
-              if (e.shiftKey) {
-                onToggleSelect(file.id, true);
-                return;
-              }
-              onPreview(file);
-            }}
           >
-            <div className={styles.gridTop}>
-              <GridCardMedia file={file} />
-
-              <label
-                className={`${styles.rowCheckbox} ${styles.gridCheckbox} ${isSelected ? styles.rowCheckboxVisible : ''}`}
-                onMouseDown={(e) => onCheckboxMouseDown(e.shiftKey)}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <input
-                  type="checkbox"
-                  checked={isSelected}
-                  onChange={(e) => onCheckboxChange(file, e)}
-                  aria-label={`Select ${file.original_name}`}
-                />
-                <span className={styles.checkmark} />
-              </label>
-
-              <div className={styles.gridOverlayActions}>
-                {mode !== 'trash' && !file.is_e2ee && (
-                  <button
-                    type="button"
-                    className={styles.gridIconBtn}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenVersionHistory(file);
-                    }}
-                    title="Version history"
-                    aria-label={`Version history for ${file.original_name}`}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <circle cx="12" cy="12" r="9" />
-                      <polyline points="12 7 12 12 15 14" />
-                    </svg>
-                  </button>
-                )}
-                {mode !== 'trash' && (
-                  <button
-                    type="button"
-                    className={`${styles.gridIconBtn} ${file.is_starred ? styles.gridStarred : ''}`}
-                    onClick={(e) => onToggleStarred(file, e)}
-                    title={file.is_starred ? 'Remove from favorites' : 'Add to favorites'}
-                    aria-label={file.is_starred ? `Remove ${file.original_name} from favorites` : `Add ${file.original_name} to favorites`}
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill={file.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-                    </svg>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className={styles.gridIconBtn}
-                  onClick={(e) => onMoreButtonClick(e, file)}
-                  title="More actions"
-                  aria-label={`More actions for ${file.original_name}`}
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuOpen}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                    <circle cx="5" cy="12" r="2" />
-                    <circle cx="12" cy="12" r="2" />
-                    <circle cx="19" cy="12" r="2" />
-                  </svg>
-                </button>
+            <button
+              type="button"
+              data-item-key={fileKey}
+              className={styles.gridCardTrigger}
+              aria-label={isRenaming ? `Open ${file.original_name}` : undefined}
+              onFocus={() => onFocusItem(fileKey)}
+              onKeyDown={(e) => {
+                if (isRenaming || e.target !== e.currentTarget) return;
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onFocusItem(fileKey);
+                  onPreview(file);
+                }
+              }}
+              onClick={(e) => {
+                if (isRenaming) return;
+                onFocusItem(fileKey);
+                if (e.shiftKey) {
+                  onToggleSelect(file.id, true);
+                  return;
+                }
+                onPreview(file);
+              }}
+            >
+              <div className={styles.gridTop}>
+                <GridCardMedia file={file} />
               </div>
-            </div>
 
-            <div className={styles.gridFooter}>
-              {isRenaming ? (
-                <InlineRenameInput
-                  value={newFileName}
-                  onChange={onNewFileNameChange}
-                  onSubmit={() => onRenameSubmit(file, false)}
-                  onCancel={onRenameCancel}
-                />
-              ) : (
-                <>
+              {!isRenaming && (
+                <div className={styles.gridFooter}>
                   <div className={styles.gridTitle} title={file.original_name}>
                     {file.original_name}
                   </div>
@@ -1070,8 +1027,81 @@ export function FileListGridView({
                     <span className={styles.metaDot}>·</span>
                     <span>{formatShortDate(file.updated_at || file.created_at)}</span>
                   </div>
-                </>
+                </div>
               )}
+            </button>
+
+            {isRenaming && (
+              <div className={styles.gridFooter}>
+                <InlineRenameInput
+                  value={newFileName}
+                  onChange={onNewFileNameChange}
+                  onSubmit={() => onRenameSubmit(file, false)}
+                  onCancel={onRenameCancel}
+                />
+              </div>
+            )}
+
+            <label
+              className={`${styles.rowCheckbox} ${styles.gridCheckbox} ${isSelected ? styles.rowCheckboxVisible : ''}`}
+              onMouseDown={(e) => onCheckboxMouseDown(e.shiftKey)}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <input
+                type="checkbox"
+                checked={isSelected}
+                onChange={(e) => onCheckboxChange(file, e)}
+                aria-label={`Select ${file.original_name}`}
+              />
+              <span className={styles.checkmark} />
+            </label>
+
+            <div className={styles.gridOverlayActions}>
+              {mode !== 'trash' && !file.is_e2ee && (
+                <button
+                  type="button"
+                  className={styles.gridIconBtn}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenVersionHistory(file);
+                  }}
+                  title="Version history"
+                  aria-label={`Version history for ${file.original_name}`}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <polyline points="12 7 12 12 15 14" />
+                  </svg>
+                </button>
+              )}
+              {mode !== 'trash' && (
+                <button
+                  type="button"
+                  className={`${styles.gridIconBtn} ${file.is_starred ? styles.gridStarred : ''}`}
+                  onClick={(e) => onToggleStarred(file, e)}
+                  title={file.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                  aria-label={file.is_starred ? `Remove ${file.original_name} from favorites` : `Add ${file.original_name} to favorites`}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill={file.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                  </svg>
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.gridIconBtn}
+                onClick={(e) => onMoreButtonClick(e, file)}
+                title="More actions"
+                aria-label={`More actions for ${file.original_name}`}
+                aria-haspopup="menu"
+                aria-expanded={isMenuOpen}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <circle cx="5" cy="12" r="2" />
+                  <circle cx="12" cy="12" r="2" />
+                  <circle cx="19" cy="12" r="2" />
+                </svg>
+              </button>
             </div>
           </div>
         );

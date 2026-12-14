@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'button:not([disabled])',
@@ -8,6 +8,53 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
+
+function isElementFocusableVisible(el: HTMLElement, container: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.tabIndex < 0) {
+    return false;
+  }
+
+  let current: HTMLElement | null = el;
+  while (current && current !== container.parentElement) {
+    if (
+      current.hasAttribute('hidden') ||
+      current.hasAttribute('inert') ||
+      current.getAttribute('aria-hidden') === 'true'
+    ) {
+      return false;
+    }
+
+    if (current.style.display === 'none' || current.style.visibility === 'hidden') {
+      return false;
+    }
+
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computed = window.getComputedStyle(current);
+      if (computed.display === 'none' || computed.visibility === 'hidden') {
+        return false;
+      }
+    }
+
+    // Defensive check for CSS-module hidden file inputs when stylesheets are not loaded (e.g. jsdom).
+    if (current.tagName === 'INPUT' && (current as HTMLInputElement).type === 'file') {
+      for (const cls of Array.from(current.classList)) {
+        if (/hiddenInput/i.test(cls)) {
+          return false;
+        }
+      }
+    }
+
+    current = current.parentElement;
+  }
+
+  return true;
+}
+
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusableVisible(el, container)
+  );
+}
 
 export interface UseDialogA11yOptions {
   isOpen: boolean;
@@ -22,9 +69,9 @@ export interface UseDialogA11yOptions {
 
 /**
  * Provides accessible modal dialog keyboard management:
- * - Traps Tab / Shift+Tab focus within `containerRef`
+ * - Traps Tab / Shift+Tab focus within visible focusable elements inside `containerRef`
  * - Closes on Escape (unless `closeOnEscape` is false or `disabled` is true)
- * - Moves initial focus inside the dialog if not already inside
+ * - Moves initial focus inside the dialog if not already inside (without re-running when `autoFocus` toggles)
  * - Restores focus to the previously focused element on close / unmount
  */
 export function useDialogA11y({
@@ -35,6 +82,9 @@ export function useDialogA11y({
   disabled = false,
   autoFocus = true,
 }: UseDialogA11yOptions): void {
+  const autoFocusRef = useRef(autoFocus);
+  autoFocusRef.current = autoFocus;
+
   useEffect(() => {
     if (!isOpen) return;
 
@@ -42,13 +92,13 @@ export function useDialogA11y({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     let frameId: number | null = null;
-    if (autoFocus) {
+    if (autoFocusRef.current) {
       frameId = requestAnimationFrame(() => {
         const container = containerRef.current;
         if (!container) return;
         const active = document.activeElement;
         if (active && container.contains(active)) return;
-        const focusables = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+        const focusables = getFocusableElements(container);
         if (focusables.length > 0) {
           focusables[0].focus();
         } else if (container.tabIndex >= 0 || container.hasAttribute('tabindex')) {
@@ -65,7 +115,7 @@ export function useDialogA11y({
         previouslyFocused.focus();
       }
     };
-  }, [isOpen, containerRef, autoFocus]);
+  }, [isOpen, containerRef]);
 
   useEffect(() => {
     if (!isOpen || disabled) return;
@@ -83,7 +133,7 @@ export function useDialogA11y({
       const container = containerRef.current;
       if (!container) return;
 
-      const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      const focusables = getFocusableElements(container);
       if (focusables.length === 0) {
         e.preventDefault();
         return;

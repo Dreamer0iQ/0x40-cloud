@@ -1,15 +1,15 @@
 import { createHash, webcrypto } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { computePublicSri } from '../../../sriHelper';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FRONTEND_ROOT = path.resolve(TEST_DIR, '../../..');
 const WASM_EXEC_PATH = path.resolve(FRONTEND_ROOT, 'public/wasm_exec.js');
 const WASM_BINARY_PATH = path.resolve(FRONTEND_ROOT, 'public/0x40-crypto.wasm');
-const WASM_WORKER_PATH = path.resolve(FRONTEND_ROOT, 'public/wasm-worker.js');
+const LEGACY_PUBLIC_WORKER_PATH = path.resolve(FRONTEND_ROOT, 'public/wasm-worker.js');
 
 const REAL_WASM_EXEC_BYTES = fs.readFileSync(WASM_EXEC_PATH);
 const REAL_WASM_BINARY_BYTES = fs.readFileSync(WASM_BINARY_PATH);
@@ -23,7 +23,7 @@ interface WorkerPostCall {
   transfer?: Transferable[];
 }
 
-describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout termination)', () => {
+describe('wasmCrypto v2.8.0 (Bundled Worker SRI, Fail-Closed Build SRI, Non-Sticky Recovery & Timeout)', () => {
   const originalWorker = globalThis.Worker;
 
   beforeEach(() => {
@@ -51,12 +51,12 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     }
   });
 
-  it('exposes build-time __WASM_EXEC_SRI__ and __WASM_BINARY_SRI__ matching actual SHA-384 digests in public/', async () => {
+  it('exposes build-time SHA-384 SRI digests matching public/, removes legacy public/wasm-worker.js, and fails closed on missing build assets', async () => {
     const expectedExecSri = `sha384-${createHash('sha384').update(REAL_WASM_EXEC_BYTES).digest('base64')}`;
     const expectedBinarySri = `sha384-${createHash('sha384').update(REAL_WASM_BINARY_BYTES).digest('base64')}`;
 
     const { WASM_ASSET_VERSION, WASM_EXEC_SRI, WASM_BINARY_SRI } = await import('../wasmCrypto');
-    expect(WASM_ASSET_VERSION).toBe('2.7.0');
+    expect(WASM_ASSET_VERSION).toBe('2.8.0');
     expect(__WASM_EXEC_SRI__).toBe(expectedExecSri);
     expect(WASM_EXEC_SRI).toBe(expectedExecSri);
     expect(WASM_EXEC_SRI).toMatch(/^sha384-[A-Za-z0-9+/]{64}$/);
@@ -64,11 +64,22 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     expect(__WASM_BINARY_SRI__).toBe(expectedBinarySri);
     expect(WASM_BINARY_SRI).toBe(expectedBinarySri);
     expect(WASM_BINARY_SRI).toMatch(/^sha384-[A-Za-z0-9+/]{64}$/);
+
+    // Legacy unverified public worker script must be removed
+    expect(fs.existsSync(LEGACY_PUBLIC_WORKER_PATH)).toBe(false);
+
+    // Production builds (required: true) must throw on missing WASM assets instead of failing open
+    expect(() =>
+      computePublicSri('public/nonexistent-crypto.wasm', { required: true })
+    ).toThrow(/Missing required asset/);
+    expect(
+      computePublicSri('public/nonexistent-crypto.wasm', { required: false })
+    ).toBe('');
   });
 
   it('removes failed wasm_exec.js script tag on error, sets SRI on main-thread load, and instantiates verified WASM buffer', async () => {
     const { loadOx40Crypto, WASM_ASSET_VERSION, WASM_EXEC_SRI } = await import('../wasmCrypto');
-    expect(WASM_ASSET_VERSION).toBe('2.7.0');
+    expect(WASM_ASSET_VERSION).toBe('2.8.0');
 
     // First attempt: simulate transient network failure while loading wasm_exec.js
     const firstPromise = loadOx40Crypto();
@@ -216,8 +227,8 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('routes crypto operations through Web Worker RPC with transferable buffers and passes both SRI hashes on init', async () => {
-    const workerUrls: Array<string | URL> = [];
+  it('routes crypto operations through bundled module Web Worker RPC with optional zero-copy transferInput', async () => {
+    const workerInvocations: Array<{ url: string | URL; opts?: WorkerOptions }> = [];
     const postCalls: WorkerPostCall[] = [];
     const terminateSpy = vi.fn();
 
@@ -226,8 +237,8 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
       onerror: ((ev: ErrorEvent) => void) | null = null;
       onmessageerror: ((ev: MessageEvent) => void) | null = null;
 
-      constructor(url: string | URL) {
-        workerUrls.push(url);
+      constructor(url: string | URL, opts?: WorkerOptions) {
+        workerInvocations.push({ url, opts });
       }
 
       postMessage(
@@ -239,7 +250,7 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
           const { id, cmd, payload } = message;
           if (cmd === 'init') {
             this.onmessage?.({
-              data: { id, ok: true, result: { version: '2.7.0', suite: '0X40V2' } },
+              data: { id, ok: true, result: { version: '2.8.0', suite: '0X40V2' } },
             } as MessageEvent);
           } else if (cmd === 'pqKeygen') {
             this.onmessage?.({
@@ -300,21 +311,27 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
 
     globalThis.Worker = MockWorker as unknown as typeof Worker;
 
-    const { wasmCrypto, WASM_ASSET_VERSION, WASM_EXEC_SRI, WASM_BINARY_SRI } = await import(
-      '../wasmCrypto'
-    );
+    const { wasmCrypto, WASM_ASSET_VERSION, WASM_BINARY_SRI } = await import('../wasmCrypto');
 
     const keypair = await wasmCrypto.generatePQKeypair();
     expect(keypair.publicKey).toBe('pub-1');
     expect(keypair.fingerprint).toBe('fp-1');
 
+    // Default (transferInput omitted): copies input buffer so caller keeps original intact
     const inputPlain = new Uint8Array([1, 2, 3, 4]);
     const pqEnc = await wasmCrypto.encryptPQFile(inputPlain, 'pub-1', 'users/1/file.enc');
     expect(Array.from(pqEnc.ciphertext)).toEqual([1 ^ 0xaa, 2 ^ 0xaa, 3 ^ 0xaa, 4 ^ 0xaa]);
     expect(pqEnc.plaintextSha256).toBe('sha-pq');
     expect(Array.from(inputPlain)).toEqual([1, 2, 3, 4]);
 
-    const pqDec = await wasmCrypto.decryptPQFile(pqEnc.ciphertext, 'priv-1', 'users/1/file.enc');
+    // With transferInput: true on a standalone ArrayBuffer, passes caller buffer directly without copy
+    const ownedCiphertext = new Uint8Array(pqEnc.ciphertext);
+    const pqDec = await wasmCrypto.decryptPQFile(
+      ownedCiphertext,
+      'priv-1',
+      'users/1/file.enc',
+      { transferInput: true }
+    );
     expect(Array.from(pqDec.plaintext)).toEqual([1, 2, 3, 4]);
 
     const zkEnc = await wasmCrypto.encryptZKFile(inputPlain, 'users/1/zk.enc');
@@ -326,7 +343,10 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     ).rejects.toThrow('ciphertext authentication failed');
     expect(document.querySelector('script[data-ox40-wasm-exec="1"]')).toBeNull();
 
-    expect(workerUrls).toEqual([`/wasm-worker.js?v=${WASM_ASSET_VERSION}`]);
+    expect(workerInvocations).toHaveLength(1);
+    expect(String(workerInvocations[0].url)).toMatch(/workers\/wasm\.worker\.ts(\?|$)/);
+    expect(workerInvocations[0].opts).toEqual({ type: 'module' });
+
     expect(postCalls.map((c) => c.message.cmd)).toEqual([
       'init',
       'pqKeygen',
@@ -337,59 +357,65 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     ]);
     expect(postCalls[0].message.payload).toEqual({
       version: WASM_ASSET_VERSION,
-      sri: WASM_EXEC_SRI,
       wasmSri: WASM_BINARY_SRI,
     });
 
     const encCall = postCalls[2];
-    const transferredBuf = (encCall.message.payload?.plaintext as Uint8Array).buffer;
-    expect(encCall.transfer).toEqual([transferredBuf]);
-    expect(transferredBuf).not.toBe(inputPlain.buffer);
+    const copiedBuf = (encCall.message.payload?.plaintext as Uint8Array).buffer;
+    expect(encCall.transfer).toEqual([copiedBuf]);
+    expect(copiedBuf).not.toBe(inputPlain.buffer);
+
+    const decCall = postCalls[3];
+    const directTransferredBuf = (decCall.message.payload?.ciphertext as Uint8Array).buffer;
+    expect(decCall.transfer).toEqual([ownedCiphertext.buffer]);
+    expect(directTransferredBuf).toBe(ownedCiphertext.buffer);
     expect(terminateSpy).not.toHaveBeenCalled();
   });
 
-  it('terminates hung worker on RPC timeout and respawns cleanly on next call', async () => {
-    vi.useFakeTimers();
-    let createdCount = 0;
+  it('recovers worker on subsequent calls after a transient worker init failure (non-sticky)', async () => {
+    let workerAttempts = 0;
     const terminateSpy = vi.fn();
 
-    class HangingThenHealthyWorker {
+    class FlakyInitWorker {
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onerror: ((ev: ErrorEvent) => void) | null = null;
       onmessageerror: ((ev: MessageEvent) => void) | null = null;
-      private readonly instanceNum: number;
+      private readonly attempt: number;
 
       constructor() {
-        createdCount += 1;
-        this.instanceNum = createdCount;
+        workerAttempts += 1;
+        this.attempt = workerAttempts;
       }
 
       postMessage(message: { id: number; cmd: string }) {
-        if (message.cmd === 'init') {
-          queueMicrotask(() => {
+        queueMicrotask(() => {
+          if (message.cmd === 'init') {
+            if (this.attempt === 1) {
+              this.onmessage?.({
+                data: { id: message.id, ok: false, error: 'Failed to fetch /0x40-crypto.wasm (HTTP 503)' },
+              } as MessageEvent);
+              return;
+            }
             this.onmessage?.({
-              data: { id: message.id, ok: true, result: { version: '2.7.0', suite: '0X40V2' } },
+              data: { id: message.id, ok: true, result: { version: '2.8.0', suite: '0X40V2' } },
             } as MessageEvent);
-          });
-          return;
-        }
-        // First worker hangs forever on pqKeygen; second worker succeeds
-        if (this.instanceNum === 2 && message.cmd === 'pqKeygen') {
-          queueMicrotask(() => {
+            return;
+          }
+          if (message.cmd === 'pqKeygen') {
             this.onmessage?.({
               data: {
                 id: message.id,
                 ok: true,
                 result: {
-                  publicKey: 'recovered-pub',
-                  privateKey: 'recovered-priv',
-                  fingerprint: 'recovered-fp',
+                  publicKey: 'worker-recovered-pub',
+                  privateKey: 'worker-recovered-priv',
+                  fingerprint: 'worker-recovered-fp',
                   suite: 'X25519 + ML-KEM-768',
                 },
               },
             } as MessageEvent);
-          });
-        }
+          }
+        });
       }
 
       terminate() {
@@ -397,29 +423,40 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
       }
     }
 
-    globalThis.Worker = HangingThenHealthyWorker as unknown as typeof Worker;
+    globalThis.Worker = FlakyInitWorker as unknown as typeof Worker;
+
+    // Main-thread fallback during the first call also sees HTTP 503
+    window.Go = class MockGo {
+      importObject: WebAssembly.Imports = {};
+      async run() {}
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+    } as Response);
+
     const { wasmCrypto } = await import('../wasmCrypto');
 
-    const hungPromise = wasmCrypto.generatePQKeypair();
-    // Attach rejection assertion before advancing fake timers so no unhandled rejection warning occurs
-    const rejectionAssertion = expect(hungPromise).rejects.toThrow(
-      /WASM worker timed out during pqKeygen/
-    );
-
-    await vi.advanceTimersByTimeAsync(120001);
-    await rejectionAssertion;
+    // First call fails transiently (worker init failed with 503, main-thread fallback also 503)
+    await expect(wasmCrypto.generatePQKeypair()).rejects.toThrow(/HTTP 503/);
+    expect(workerAttempts).toBe(1);
     expect(terminateSpy).toHaveBeenCalledTimes(1);
 
-    // Subsequent call should spawn a fresh worker rather than staying wedged
-    const nextRes = await wasmCrypto.generatePQKeypair();
-    expect(nextRes.publicKey).toBe('recovered-pub');
-    expect(createdCount).toBe(2);
+    // Second call MUST try the worker again instead of staying permanently disabled!
+    const recovered = await wasmCrypto.generatePQKeypair();
+    expect(recovered.publicKey).toBe('worker-recovered-pub');
+    expect(workerAttempts).toBe(2);
   });
 
-  it('falls back cleanly to main-thread WASM with SRI script & binary integrity when Worker constructor throws', async () => {
-    globalThis.Worker = class BlockedWorker {
+  it('permanently disables worker and falls back to main thread on SecurityError (CSP block)', async () => {
+    let ctorCalls = 0;
+    globalThis.Worker = class CspBlockedWorker {
       constructor() {
-        throw new Error('Worker blocked by policy');
+        ctorCalls += 1;
+        const err = new Error('Blocked by Content Security Policy');
+        err.name = 'SecurityError';
+        throw err;
       }
     } as unknown as typeof Worker;
 
@@ -475,10 +512,83 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
 
     const res = await keypairPromise;
     expect(res.publicKey).toBe('fallback-pub');
-    expect(mockCrypto.generatePQKeypair).toHaveBeenCalledTimes(1);
+    expect(ctorCalls).toBe(1);
+
+    // Subsequent call must go straight to main-thread fallback without re-invoking blocked Worker
+    const res2 = await wasmCrypto.generatePQKeypair();
+    expect(res2.publicKey).toBe('fallback-pub');
+    expect(ctorCalls).toBe(1);
+    expect(mockCrypto.generatePQKeypair).toHaveBeenCalledTimes(2);
   });
 
-  it('does not bypass SRI_MISMATCH from worker by falling back to main thread (exec or wasm)', async () => {
+  it('terminates hung worker on RPC timeout and respawns cleanly on next call', async () => {
+    vi.useFakeTimers();
+    let createdCount = 0;
+    const terminateSpy = vi.fn();
+
+    class HangingThenHealthyWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: ((ev: ErrorEvent) => void) | null = null;
+      onmessageerror: ((ev: MessageEvent) => void) | null = null;
+      private readonly instanceNum: number;
+
+      constructor() {
+        createdCount += 1;
+        this.instanceNum = createdCount;
+      }
+
+      postMessage(message: { id: number; cmd: string }) {
+        if (message.cmd === 'init') {
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: { id: message.id, ok: true, result: { version: '2.8.0', suite: '0X40V2' } },
+            } as MessageEvent);
+          });
+          return;
+        }
+        // First worker hangs forever on pqKeygen; second worker succeeds
+        if (this.instanceNum === 2 && message.cmd === 'pqKeygen') {
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: {
+                id: message.id,
+                ok: true,
+                result: {
+                  publicKey: 'recovered-pub',
+                  privateKey: 'recovered-priv',
+                  fingerprint: 'recovered-fp',
+                  suite: 'X25519 + ML-KEM-768',
+                },
+              },
+            } as MessageEvent);
+          });
+        }
+      }
+
+      terminate() {
+        terminateSpy();
+      }
+    }
+
+    globalThis.Worker = HangingThenHealthyWorker as unknown as typeof Worker;
+    const { wasmCrypto } = await import('../wasmCrypto');
+
+    const hungPromise = wasmCrypto.generatePQKeypair();
+    const rejectionAssertion = expect(hungPromise).rejects.toThrow(
+      /WASM worker timed out during pqKeygen/
+    );
+
+    await vi.advanceTimersByTimeAsync(120001);
+    await rejectionAssertion;
+    expect(terminateSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent call should spawn a fresh worker rather than staying wedged
+    const nextRes = await wasmCrypto.generatePQKeypair();
+    expect(nextRes.publicKey).toBe('recovered-pub');
+    expect(createdCount).toBe(2);
+  });
+
+  it('does not bypass SRI_MISMATCH from worker by falling back to main thread', async () => {
     const terminateSpy = vi.fn();
     class TamperedWorker {
       onmessage: ((ev: MessageEvent) => void) | null = null;
@@ -491,7 +601,7 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
             data: {
               id: message.id,
               ok: false,
-              error: 'SRI integrity mismatch for /0x40-crypto.wasm?v=2.7.0',
+              error: 'SRI integrity mismatch for /0x40-crypto.wasm?v=2.8.0',
               code: 'SRI_MISMATCH',
             },
           } as MessageEvent);
@@ -511,151 +621,135 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     expect(document.querySelector('script[data-ox40-wasm-exec="1"]')).toBeNull();
   });
 
-  it('verifies public/wasm-worker.js enforces atomic SHA-384 SRI for wasm_exec.js and 0x40-crypto.wasm, fails closed on HTTPS without SubtleCrypto, and zeroizes inputs', async () => {
-    const workerSource = fs.readFileSync(WASM_WORKER_PATH, 'utf8');
-    const validExecSri = `sha384-${createHash('sha384').update(REAL_WASM_EXEC_BYTES).digest('base64')}`;
+  it('verifies bundled src/workers/wasm.worker.ts loads Go via virtual:wasm-exec (zero importScripts), enforces atomic SHA-384 SRI on 0x40-crypto.wasm, fails closed on HTTPS without SubtleCrypto, and zeroizes inputs', async () => {
     const validBinarySri = `sha384-${createHash('sha384').update(REAL_WASM_BINARY_BYTES).digest('base64')}`;
+    const { createWasmWorkerHandler } = await import('../../workers/wasm.worker');
+
+    // Importing the bundled worker module registers Go runtime on globalThis via virtual:wasm-exec
+    expect(typeof (globalThis as unknown as { Go?: unknown }).Go).toBe('function');
 
     const createWorkerHarness = (opts: {
-      execBytes: Buffer;
       wasmBytes: Buffer;
       crypto?: unknown;
       protocol?: string;
     }) => {
       const posted: Array<{ data: Record<string, unknown>; transfer?: Transferable[] }> = [];
-      const importedScripts: string[] = [];
       const wasmBuffer = toArrayBuffer(opts.wasmBytes);
 
-      const workerSelf: Record<string, unknown> = {
-        crypto: 'crypto' in opts ? opts.crypto : webcrypto,
-        location: { protocol: opts.protocol ?? 'https:' },
-        postMessage(data: Record<string, unknown>, transfer?: Transferable[]) {
-          posted.push({ data, transfer });
-        },
-        importScripts(url: string) {
-          importedScripts.push(url);
-          workerSelf.Go = class FakeGo {
-            importObject = {};
-            async run() {
-              workerSelf.Ox40Crypto = {
-                version: '2.7.0',
-                suite: '0X40V2',
-                generatePQKeypair: () => ({
-                  publicKey: 'w-pub',
-                  privateKey: 'w-priv',
-                  fingerprint: 'w-fp',
-                  suite: 'X25519 + ML-KEM-768',
-                }),
-                encryptPQFile: (plain: Uint8Array) => ({
-                  ciphertext: new Uint8Array(plain.map((b) => b ^ 0x33)),
-                  plaintextSha256: 'w-sha',
-                  encryptedSize: plain.byteLength,
-                }),
-                decryptPQFile: (ct: Uint8Array) => ({
-                  plaintext: new Uint8Array(ct.map((b) => b ^ 0x33)),
-                  sha256: 'w-sha',
-                }),
-                encryptZKFile: (plain: Uint8Array) => ({
-                  ciphertext: new Uint8Array(plain.map((b) => b ^ 0x77)),
-                  keyB64: 'w-zk-key',
-                  plaintextSha256: 'w-zk-sha',
-                  encryptedSize: plain.byteLength,
-                }),
-                decryptZKFile: (ct: Uint8Array) => ({
-                  plaintext: new Uint8Array(ct.map((b) => b ^ 0x77)),
-                  sha256: 'w-zk-sha',
-                }),
-              };
-            }
-          };
-        },
-      };
+      const fetchMock = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'application/wasm' }),
+        arrayBuffer: async () => wasmBuffer,
+      })) as unknown as typeof fetch;
 
-      const fetchMock = vi.fn(async (url: string) => {
-        if (url.startsWith('/wasm_exec.js')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: new Headers({ 'Content-Type': 'application/javascript' }),
-            arrayBuffer: async () => toArrayBuffer(opts.execBytes),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: new Headers({ 'Content-Type': 'application/wasm' }),
-          arrayBuffer: async () => wasmBuffer,
-        };
-      });
-
-      const instantiateMock = vi.fn(async (_buf: ArrayBuffer, _imports?: unknown) => {
+      const instantiateMock = vi.fn(async (_buf: ArrayBuffer, _imports?: WebAssembly.Imports) => {
         void _buf;
         void _imports;
-        return { instance: {} };
-      });
+        return { instance: {} as WebAssembly.Instance, module: {} as WebAssembly.Module };
+      }) as unknown as typeof WebAssembly.instantiate;
 
-      const sandbox = {
-        self: workerSelf,
-        fetch: fetchMock,
-        WebAssembly: {
-          instantiate: instantiateMock,
+      const scope = {
+        Go: class FakeGo {
+          importObject: WebAssembly.Imports = {};
+          async run() {
+            scope.Ox40Crypto = {
+              version: '2.8.0',
+              suite: '0X40V2',
+              generatePQKeypair: () => ({
+                publicKey: 'w-pub',
+                privateKey: 'w-priv',
+                fingerprint: 'w-fp',
+                suite: 'X25519 + ML-KEM-768',
+              }),
+              encryptPQFile: (plain: Uint8Array) => ({
+                ciphertext: new Uint8Array(plain.map((b) => b ^ 0x33)),
+                plaintextSha256: 'w-sha',
+                encryptedSize: plain.byteLength,
+              }),
+              decryptPQFile: (ct: Uint8Array) => ({
+                plaintext: new Uint8Array(ct.map((b) => b ^ 0x33)),
+                sha256: 'w-sha',
+              }),
+              encryptZKFile: (plain: Uint8Array) => ({
+                ciphertext: new Uint8Array(plain.map((b) => b ^ 0x77)),
+                keyB64: 'w-zk-key',
+                plaintextSha256: 'w-zk-sha',
+                encryptedSize: plain.byteLength,
+              }),
+              decryptZKFile: (ct: Uint8Array) => ({
+                plaintext: new Uint8Array(ct.map((b) => b ^ 0x77)),
+                sha256: 'w-zk-sha',
+              }),
+            };
+          }
         },
-        btoa: globalThis.btoa,
-        setTimeout,
-        clearTimeout,
-        Uint8Array,
-        ArrayBuffer,
-        Date,
-        Promise,
-        Error,
-        String,
-        encodeURIComponent,
+        Ox40Crypto: undefined as undefined | {
+          version: string;
+          suite: string;
+          generatePQKeypair: () => {
+            publicKey: string;
+            privateKey: string;
+            fingerprint: string;
+            suite: string;
+          };
+          encryptPQFile: (plain: Uint8Array) => {
+            ciphertext: Uint8Array;
+            plaintextSha256: string;
+            encryptedSize: number;
+          };
+          decryptPQFile: (ct: Uint8Array) => {
+            plaintext: Uint8Array;
+            sha256: string;
+          };
+          encryptZKFile: (plain: Uint8Array) => {
+            ciphertext: Uint8Array;
+            keyB64: string;
+            plaintextSha256: string;
+            encryptedSize: number;
+          };
+          decryptZKFile: (ct: Uint8Array) => {
+            plaintext: Uint8Array;
+            sha256: string;
+          };
+        },
+        crypto: ('crypto' in opts ? opts.crypto : webcrypto) as Crypto | undefined,
+        location: { protocol: opts.protocol ?? 'https:' },
+        fetch: fetchMock,
+        instantiateWasm: instantiateMock,
+        postMessage(data: unknown, transfer?: Transferable[]) {
+          posted.push({ data: data as Record<string, unknown>, transfer });
+        },
       };
 
-      vm.runInNewContext(workerSource, sandbox);
-      const dispatch = async (message: Record<string, unknown>) => {
-        const onmessage = workerSelf.onmessage as (ev: {
-          data: Record<string, unknown>;
-        }) => Promise<void>;
-        await onmessage({ data: message });
+      const handler = createWasmWorkerHandler(scope);
+      const dispatch = async (message: {
+        id: number;
+        cmd: string;
+        payload?: Record<string, unknown>;
+      }) => {
+        await handler({ data: message });
         return posted[posted.length - 1];
       };
 
-      return { dispatch, importedScripts, posted, fetchMock, instantiateMock, wasmBuffer };
+      return { dispatch, posted, fetchMock, instantiateMock, wasmBuffer };
     };
 
-    // 1. Tampered wasm_exec.js MUST be rejected before importScripts runs
-    const tamperedExec = createWorkerHarness({
-      execBytes: Buffer.from('/* tampered */'),
-      wasmBytes: REAL_WASM_BINARY_BYTES,
-    });
-    const badExecInit = await tamperedExec.dispatch({
-      id: 1,
-      cmd: 'init',
-      payload: { version: '2.7.0', sri: validExecSri, wasmSri: validBinarySri },
-    });
-    expect(badExecInit.data.ok).toBe(false);
-    expect(badExecInit.data.code).toBe('SRI_MISMATCH');
-    expect(tamperedExec.importedScripts).toEqual([]);
-    expect(tamperedExec.instantiateMock).not.toHaveBeenCalled();
-
-    // 2. Tampered 0x40-crypto.wasm MUST be rejected with SRI_MISMATCH before WebAssembly.instantiate
+    // 1. Tampered 0x40-crypto.wasm MUST be rejected with SRI_MISMATCH before WebAssembly.instantiate
     const tamperedWasm = createWorkerHarness({
-      execBytes: REAL_WASM_EXEC_BYTES,
       wasmBytes: Buffer.from([0, 97, 115, 109, 99, 99]),
     });
     const badWasmInit = await tamperedWasm.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.7.0', sri: validExecSri, wasmSri: validBinarySri },
+      payload: { version: '2.8.0', wasmSri: validBinarySri },
     });
     expect(badWasmInit.data.ok).toBe(false);
     expect(badWasmInit.data.code).toBe('SRI_MISMATCH');
     expect(tamperedWasm.instantiateMock).not.toHaveBeenCalled();
 
-    // 3. HTTPS with missing crypto.subtle MUST fail closed when expectedSri is provided
+    // 2. HTTPS with missing crypto.subtle MUST fail closed when expectedSri is provided
     const missingSubtleHttps = createWorkerHarness({
-      execBytes: REAL_WASM_EXEC_BYTES,
       wasmBytes: REAL_WASM_BINARY_BYTES,
       crypto: undefined,
       protocol: 'https:',
@@ -663,30 +757,31 @@ describe('wasmCrypto SEC-43 (Full SHA-384 SRI + Web Worker offloading + timeout 
     const httpsFail = await missingSubtleHttps.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.7.0', sri: validExecSri, wasmSri: validBinarySri },
+      payload: { version: '2.8.0', wasmSri: validBinarySri },
     });
     expect(httpsFail.data.ok).toBe(false);
     expect(httpsFail.data.code).toBe('SRI_MISMATCH');
-    expect(missingSubtleHttps.importedScripts).toEqual([]);
+    expect(missingSubtleHttps.instantiateMock).not.toHaveBeenCalled();
 
-    // 4. Authentic assets pass atomic SHA-384 SRI, instantiate the exact verified buffer, transfer results, and zeroize inputs
+    // 3. Authentic WASM passes atomic SHA-384 SRI, instantiates the exact verified buffer, transfers results, and zeroizes inputs
     const validHarness = createWorkerHarness({
-      execBytes: REAL_WASM_EXEC_BYTES,
       wasmBytes: REAL_WASM_BINARY_BYTES,
     });
     const okInit = await validHarness.dispatch({
       id: 1,
       cmd: 'init',
-      payload: { version: '2.7.0', sri: validExecSri, wasmSri: validBinarySri },
+      payload: { version: '2.8.0', wasmSri: validBinarySri },
     });
     expect(okInit.data.ok).toBe(true);
-    expect(validHarness.importedScripts).toEqual(['/wasm_exec.js?v=2.7.0']);
-    const wasmFetches = validHarness.fetchMock.mock.calls.filter(([u]) =>
-      String(u).startsWith('/0x40-crypto.wasm')
+    expect(validHarness.fetchMock).toHaveBeenCalledTimes(1);
+    expect(validHarness.fetchMock).toHaveBeenCalledWith(
+      '/0x40-crypto.wasm?v=2.8.0',
+      expect.objectContaining({ credentials: 'same-origin' })
     );
-    expect(wasmFetches).toHaveLength(1);
     expect(validHarness.instantiateMock).toHaveBeenCalledTimes(1);
-    expect(validHarness.instantiateMock.mock.calls[0][0]).toBe(validHarness.wasmBuffer);
+    expect((validHarness.instantiateMock as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe(
+      validHarness.wasmBuffer
+    );
 
     const workerInput = new Uint8Array([10, 20, 30, 40]);
     const encReply = await validHarness.dispatch({

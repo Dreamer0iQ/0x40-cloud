@@ -4,6 +4,7 @@ import styles from './trash.module.scss';
 import FileList from '../../elements/fileList/fileList';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import { emitStorageChanged } from '../../utils/storageEvents';
 
 export default function Trash() {
     const [emptying, setEmptying] = useState(false);
@@ -29,6 +30,7 @@ export default function Trash() {
         try {
             setEmptying(true);
             await fileService.emptyTrash();
+            emitStorageChanged();
             addToast('Trash emptied', 'success');
             setRefreshTrigger(prev => prev + 1);
         } catch (error) {
@@ -43,7 +45,7 @@ export default function Trash() {
         <div className={styles.storageWrapper}>
             <div className={styles.container}>
                 <div className={styles.headerRow}>
-                    <h2>Trash</h2>
+                    <h1>Trash</h1>
                     <button
                         type="button"
                         className={styles.emptyTrashBtn}

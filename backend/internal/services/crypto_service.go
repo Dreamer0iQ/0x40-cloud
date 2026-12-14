@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strings"
@@ -19,20 +20,22 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 const (
 	// ManifestObjectKey is the reserved storage key for the post-quantum sealed disaster-recovery manifest.
 	ManifestObjectKey = "_0x40/manifest.enc"
 
-	manifestFormatVersion = "0x40-manifest-v1"
-	manifestPrefix        = "_0x40/"
-	cryptoInstanceVersion = "2.7.0"
-	cryptoTLSPQCGroup     = "X25519MLKEM768 (TLS 1.3 via reverse proxy)"
-	cryptoAtRestCipher    = "AES-256-GCM (0X40V2)"
-	cryptoHybridKEMName   = "X25519 + ML-KEM-768"
-	statusFallbackTimeout = 10 * time.Second
-	legacyHMACPeppersAAD  = "0x40-legacy-hmac-peppers-v1"
+	manifestFormatVersion     = "0x40-manifest-v1"
+	manifestPrefix            = "_0x40/"
+	cryptoInstanceVersion     = "2.8.0"
+	cryptoTLSPQCGroup         = "TLS 1.3 X25519MLKEM768 (configured at reverse proxy)"
+	cryptoAtRestCipher        = "AES-256-GCM (0X40V2)"
+	cryptoHybridKEMName       = "X25519 + ML-KEM-768"
+	statusFallbackTimeout     = 10 * time.Second
+	legacyHMACPeppersAAD      = "0x40-legacy-hmac-peppers-v1"
+	kekRotationAdvisoryLockID = int64(40400003)
 )
 
 var (
@@ -203,13 +206,26 @@ type CryptoService struct {
 	nowFunc        func() time.Time
 	audit          AuditRecorder
 
+	syncManifestMu sync.Mutex
+
 	mu                     sync.Mutex
+	db                     *gorm.DB
 	keyRing                *appcrypto.KeyRing
 	wrapKey                []byte
 	fallbackPATPeppers     [][]byte
 	fallbackBackupPeppers  [][]byte
 	fallbackAuditChainKeys [][]byte
+	fallbackReceiptKeys    [][]byte
 	lastManifestSync       *time.Time
+}
+
+// SetDB attaches the underlying *gorm.DB so RotateActiveKEK executes inside a DB
+// transaction guarded by pg_advisory_xact_lock(40400003) on PostgreSQL to prevent
+// primary-key collisions across concurrent replicas.
+func (s *CryptoService) SetDB(db *gorm.DB) {
+	s.mu.Lock()
+	s.db = db
+	s.mu.Unlock()
 }
 
 // SetAuditRecorder attaches an optional AuditRecorder for cryptographic lifecycle events.
@@ -296,6 +312,14 @@ func (s *CryptoService) FallbackAuditChainKeys() [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return cloneKeySlice(s.fallbackAuditChainKeys)
+}
+
+// FallbackDropBoxReceiptKeys returns deep copies of all legacy Drop-Box receipt HMAC keys
+// ("dropbox-receipt-v2") preserved across ENCRYPTION_KEY rotations.
+func (s *CryptoService) FallbackDropBoxReceiptKeys() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneKeySlice(s.fallbackReceiptKeys)
 }
 
 func cloneKeySlice(keys [][]byte) [][]byte {
@@ -469,7 +493,7 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 		}
 	}
 
-	patFallbacks, backupFallbacks, auditChainFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
+	patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, err := s.syncLegacyHMACPeppers(wrapKey, masterKey, previousMasterKey, rewrapped)
 	if err != nil {
 		return nil, false, fmt.Errorf("crypto service: sync legacy HMAC peppers: %w", err)
 	}
@@ -482,37 +506,81 @@ func (s *CryptoService) BootstrapKeyRing(ctx context.Context, masterKey, previou
 	clearKeySlice(s.fallbackPATPeppers)
 	clearKeySlice(s.fallbackBackupPeppers)
 	clearKeySlice(s.fallbackAuditChainKeys)
+	clearKeySlice(s.fallbackReceiptKeys)
 	s.fallbackPATPeppers = patFallbacks
 	s.fallbackBackupPeppers = backupFallbacks
 	s.fallbackAuditChainKeys = auditChainFallbacks
+	s.fallbackReceiptKeys = receiptFallbacks
 	s.keyRing = kr
+
+	// Wire on-demand KeyRing reload so multi-replica deployments transparently load KEKs
+	// created by another replica on first read without restarting.
+	kr.SetReloadFunc(func(_ uint32) error {
+		return s.reloadKeyRingFromStore(kr)
+	})
 
 	return kr, rewrapped, nil
 }
 
-// RotateActiveKEK generates a new random 32-byte KEK with KEKID = max(existing) + 1 (at least 1),
-// wraps it under the current master wrap key, persists it atomically as active, and activates it
-// in the live KeyRing in O(1) without touching any existing files.
-func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if s.keyStore == nil {
-		return nil, errors.New("crypto service: encryption key store is nil")
+// reloadKeyRingFromStore reloads encryption_keys from the backing store, unwraps any
+// KEK versions missing from targetRing using the stored master wrap key, and updates
+// targetRing in-place (activating the latest active KEKID if rotated by another replica).
+func (s *CryptoService) reloadKeyRingFromStore(targetRing *appcrypto.KeyRing) error {
+	if s == nil || targetRing == nil || s.keyStore == nil {
+		return ErrKeyRingNotInitialized
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.keyRing == nil || len(s.wrapKey) != 32 {
-		return nil, ErrKeyRingNotInitialized
+	if len(s.wrapKey) != 32 {
+		s.mu.Unlock()
+		return ErrKeyRingNotInitialized
 	}
+	wrapKeyCopy := make([]byte, len(s.wrapKey))
+	copy(wrapKeyCopy, s.wrapKey)
+	s.mu.Unlock()
+	defer clear(wrapKeyCopy)
 
 	rows, err := s.keyStore.FindAll()
 	if err != nil {
-		return nil, fmt.Errorf("crypto service: list encryption keys: %w", err)
+		return fmt.Errorf("crypto service: reload encryption keys: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil
 	}
 
+	activeID := selectActiveKEKID(rows)
+	curActiveID, curActiveKey := targetRing.Active()
+	clear(curActiveKey)
+
+	existingSet := make(map[uint32]struct{})
+	for _, id := range targetRing.IDs() {
+		existingSet[id] = struct{}{}
+	}
+
+	for _, row := range rows {
+		_, exists := existingSet[row.KEKID]
+		needActivate := row.KEKID == activeID && curActiveID != activeID
+		if exists && !needActivate {
+			continue
+		}
+		rawKEK, err := appcrypto.UnwrapKEK(wrapKeyCopy, row.KEKID, row.WrappedKEK)
+		if err != nil {
+			return fmt.Errorf("crypto service: unwrap reloaded KEK %d: %w", row.KEKID, err)
+		}
+		addErr := targetRing.Add(row.KEKID, rawKEK, row.KEKID == activeID)
+		clear(rawKEK)
+		if addErr != nil {
+			return fmt.Errorf("crypto service: add reloaded KEK %d: %w", row.KEKID, addErr)
+		}
+		existingSet[row.KEKID] = struct{}{}
+		if row.KEKID == activeID {
+			curActiveID = activeID
+		}
+	}
+	return nil
+}
+
+func computeNextKEKID(rows []models.EncryptionKey, ringIDs []uint32) (uint32, error) {
 	var (
 		maxID  uint32
 		hasAny bool
@@ -523,7 +591,7 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 			hasAny = true
 		}
 	}
-	for _, id := range s.keyRing.IDs() {
+	for _, id := range ringIDs {
 		if !hasAny || id > maxID {
 			maxID = id
 			hasAny = true
@@ -533,12 +601,35 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 	var nextID uint32 = 1
 	if hasAny {
 		if maxID == math.MaxUint32 {
-			return nil, errors.New("crypto service: KEK ID space exhausted")
+			return 0, errors.New("crypto service: KEK ID space exhausted")
 		}
 		nextID = maxID + 1
 		if nextID < 1 {
 			nextID = 1
 		}
+	}
+	return nextID, nil
+}
+
+// RotateActiveKEK generates a new random 32-byte KEK with KEKID = max(existing) + 1 (at least 1),
+// wraps it under the current master wrap key, persists it atomically as active, and activates it
+// in the live KeyRing in O(1) without touching any existing files.
+// When a *gorm.DB is attached via SetDB, maxID calculation and insert execute inside a single
+// DB transaction guarded by pg_advisory_xact_lock(40400003) on PostgreSQL so concurrent replicas
+// cannot collide on the primary key.
+func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.keyStore == nil && s.db == nil {
+		return nil, errors.New("crypto service: encryption key store is nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.keyRing == nil || len(s.wrapKey) != 32 {
+		return nil, ErrKeyRingNotInitialized
 	}
 
 	rawKEK, err := appcrypto.GenerateRandomKEK()
@@ -547,20 +638,102 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 	}
 	defer clear(rawKEK)
 
-	wrapped, err := appcrypto.WrapKEK(s.wrapKey, nextID, rawKEK)
-	if err != nil {
-		return nil, fmt.Errorf("crypto service: wrap new KEK %d: %w", nextID, err)
+	var (
+		nextID     uint32
+		newRow     *models.EncryptionKey
+		remoteRows []models.EncryptionKey
+		now        = s.now().UTC()
+	)
+
+	if s.db != nil {
+		if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", kekRotationAdvisoryLockID).Error; err != nil {
+					return fmt.Errorf("crypto service: acquire KEK rotation advisory lock: %w", err)
+				}
+			}
+
+			var rows []models.EncryptionKey
+			if err := tx.Order("kek_id ASC").Find(&rows).Error; err != nil {
+				return fmt.Errorf("crypto service: list encryption keys: %w", err)
+			}
+
+			computedID, idErr := computeNextKEKID(rows, s.keyRing.IDs())
+			if idErr != nil {
+				return idErr
+			}
+			wrapped, wrapErr := appcrypto.WrapKEK(s.wrapKey, computedID, rawKEK)
+			if wrapErr != nil {
+				return fmt.Errorf("crypto service: wrap new KEK %d: %w", computedID, wrapErr)
+			}
+
+			if err := tx.Model(&models.EncryptionKey{}).
+				Where("is_active = ?", true).
+				Updates(map[string]any{
+					"is_active":  false,
+					"rotated_at": now,
+				}).Error; err != nil {
+				return fmt.Errorf("crypto service: deactivate active KEKs: %w", err)
+			}
+
+			candidate := &models.EncryptionKey{
+				KEKID:      computedID,
+				WrappedKEK: wrapped,
+				IsActive:   true,
+				CreatedAt:  now,
+			}
+			if err := tx.Create(candidate).Error; err != nil {
+				return fmt.Errorf("crypto service: persist rotated KEK %d: %w", computedID, err)
+			}
+
+			nextID = computedID
+			newRow = candidate
+			remoteRows = rows
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	} else {
+		rows, err := s.keyStore.FindAll()
+		if err != nil {
+			return nil, fmt.Errorf("crypto service: list encryption keys: %w", err)
+		}
+		computedID, err := computeNextKEKID(rows, s.keyRing.IDs())
+		if err != nil {
+			return nil, err
+		}
+		wrapped, err := appcrypto.WrapKEK(s.wrapKey, computedID, rawKEK)
+		if err != nil {
+			return nil, fmt.Errorf("crypto service: wrap new KEK %d: %w", computedID, err)
+		}
+
+		candidate := &models.EncryptionKey{
+			KEKID:      computedID,
+			WrappedKEK: wrapped,
+			IsActive:   true,
+			CreatedAt:  now,
+		}
+		if err := s.keyStore.RotateActivate(candidate); err != nil {
+			return nil, fmt.Errorf("crypto service: persist rotated KEK %d: %w", computedID, err)
+		}
+		nextID = computedID
+		newRow = candidate
+		remoteRows = rows
 	}
 
-	now := s.now().UTC()
-	newRow := &models.EncryptionKey{
-		KEKID:      nextID,
-		WrappedKEK: wrapped,
-		IsActive:   true,
-		CreatedAt:  now,
+	// Hydrate any intermediate KEKs created by other replicas before activating nextID locally.
+	existingSet := make(map[uint32]struct{})
+	for _, id := range s.keyRing.IDs() {
+		existingSet[id] = struct{}{}
 	}
-	if err := s.keyStore.RotateActivate(newRow); err != nil {
-		return nil, fmt.Errorf("crypto service: persist rotated KEK %d: %w", nextID, err)
+	for _, row := range remoteRows {
+		if _, exists := existingSet[row.KEKID]; exists {
+			continue
+		}
+		if otherRaw, unwrapErr := appcrypto.UnwrapKEK(s.wrapKey, row.KEKID, row.WrappedKEK); unwrapErr == nil {
+			_ = s.keyRing.Add(row.KEKID, otherRaw, false)
+			clear(otherRaw)
+		}
 	}
 
 	if err := s.keyRing.Add(nextID, rawKEK, true); err != nil {
@@ -677,6 +850,12 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	}
 	if s.dataStore == nil {
 		return nil, errors.New("crypto service: manifest data store is nil")
+	}
+
+	s.syncManifestMu.Lock()
+	defer s.syncManifestMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	setting, err := s.settingsStore.Get(models.SettingPQRecoveryPublicKey)
@@ -805,22 +984,34 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		Versions:        manifestVersions,
 	}
 
-	jsonBytes, err := json.Marshal(manifest)
-	if err != nil {
-		return nil, fmt.Errorf("crypto service: marshal rescue manifest: %w", err)
-	}
-	defer clear(jsonBytes)
+	// Stream JSON encoding directly into gzip via io.Pipe so we never retain an
+	// uncompressed plaintext JSON copy alongside the compressed payload in RAM.
+	pr, pw := io.Pipe()
+	encodeErrCh := make(chan error, 1)
+	go func() {
+		gzWriter := gzip.NewWriter(pw)
+		enc := json.NewEncoder(gzWriter)
+		enc.SetEscapeHTML(false)
+		encErr := enc.Encode(&manifest)
+		closeErr := gzWriter.Close()
+		if encErr == nil {
+			encErr = closeErr
+		}
+		_ = pw.CloseWithError(encErr)
+		encodeErrCh <- encErr
+	}()
 
 	var gzBuf bytes.Buffer
-	gzWriter := gzip.NewWriter(&gzBuf)
-	if _, err := gzWriter.Write(jsonBytes); err != nil {
-		_ = gzWriter.Close()
+	_, readErr := io.Copy(&gzBuf, pr)
+	_ = pr.Close()
+	encodeErr := <-encodeErrCh
+	if encodeErr != nil {
 		clear(gzBuf.Bytes())
-		return nil, fmt.Errorf("crypto service: compress rescue manifest: %w", err)
+		return nil, fmt.Errorf("crypto service: encode and compress rescue manifest: %w", encodeErr)
 	}
-	if err := gzWriter.Close(); err != nil {
+	if readErr != nil {
 		clear(gzBuf.Bytes())
-		return nil, fmt.Errorf("crypto service: finalize compressed manifest: %w", err)
+		return nil, fmt.Errorf("crypto service: read compressed rescue manifest: %w", readErr)
 	}
 	gzBytes := gzBuf.Bytes()
 	defer clear(gzBytes)
@@ -1134,49 +1325,57 @@ type legacyHMACPeppersPayload struct {
 	PATPeppers     []string `json:"pat_peppers,omitempty"`
 	BackupPeppers  []string `json:"backup_peppers,omitempty"`
 	AuditChainKeys []string `json:"audit_chain_keys,omitempty"`
+	ReceiptKeys    []string `json:"receipt_keys,omitempty"`
 }
 
 // syncLegacyHMACPeppers preserves previous ENCRYPTION_KEY HMAC peppers (for PATs, 2FA
-// backup codes, and the audit-chain-v1 HMAC key) across O(1) master key rotations by storing
+// backup codes, audit-chain-v1, and dropbox-receipt-v2) across O(1) master key rotations by storing
 // them encrypted under wrapKey in system_settings. This guarantees existing PATs, backup codes,
-// and historical audit chain entries continue verifying even after ENCRYPTION_KEY_PREVIOUS is
-// removed from .env.
+// Drop-Box receipts, and historical audit chain entries continue verifying even after
+// ENCRYPTION_KEY_PREVIOUS is removed from .env.
 func (s *CryptoService) syncLegacyHMACPeppers(
 	wrapKey, masterKey, previousMasterKey []byte,
 	rewrapped bool,
-) (patPeppers [][]byte, backupPeppers [][]byte, auditChainKeys [][]byte, err error) {
+) (patPeppers [][]byte, backupPeppers [][]byte, auditChainKeys [][]byte, receiptKeys [][]byte, err error) {
 	curPAT, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposePATPepper)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer clear(curPAT)
 
 	curBackup, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeBackupPepper)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer clear(curBackup)
 
 	curAuditChain, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeAuditChain)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer clear(curAuditChain)
+
+	curReceiptKey, err := appcrypto.DeriveSubkey(masterKey, dropBoxReceiptV2Purpose)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	defer clear(curReceiptKey)
 
 	hasDistinctPrev := len(previousMasterKey) == 32 && !bytes.Equal(previousMasterKey, masterKey)
 
 	var (
-		storedExists    bool
-		needRewrap      bool
-		initialPATLen   int
-		initialBakLen   int
-		initialAuditLen int
+		storedExists      bool
+		needRewrap        bool
+		initialPATLen     int
+		initialBakLen     int
+		initialAuditLen   int
+		initialReceiptLen int
 	)
 
 	if s.settingsStore != nil {
 		setting, getErr := s.settingsStore.Get(models.SettingLegacyHMACPeppers)
 		if getErr != nil {
-			return nil, nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
+			return nil, nil, nil, nil, fmt.Errorf("read legacy HMAC peppers setting: %w", getErr)
 		}
 		if setting != nil && strings.TrimSpace(setting.Value) != "" {
 			storedExists = true
@@ -1184,7 +1383,7 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			if rewrapped && hasDistinctPrev {
 				prevWrapKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, appcrypto.PurposeKEKWrap)
 				if deriveErr != nil {
-					return nil, nil, nil, fmt.Errorf("derive previous wrap key: %w", deriveErr)
+					return nil, nil, nil, nil, fmt.Errorf("derive previous wrap key: %w", deriveErr)
 				}
 				plain, err = appcrypto.DecryptBytes(prevWrapKey, legacyHMACPeppersAAD, setting.Value)
 				clear(prevWrapKey)
@@ -1209,14 +1408,14 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 				}
 			}
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("decrypt legacy HMAC peppers: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("decrypt legacy HMAC peppers: %w", err)
 			}
 
 			var decoded legacyHMACPeppersPayload
 			unmarshalErr := json.Unmarshal(plain, &decoded)
 			clear(plain)
 			if unmarshalErr != nil {
-				return nil, nil, nil, fmt.Errorf("decode legacy HMAC peppers: %w", unmarshalErr)
+				return nil, nil, nil, nil, fmt.Errorf("decode legacy HMAC peppers: %w", unmarshalErr)
 			}
 
 			for _, b64 := range decoded.PATPeppers {
@@ -1237,9 +1436,16 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 					clear(raw)
 				}
 			}
+			for _, b64 := range decoded.ReceiptKeys {
+				if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil && len(raw) == 32 {
+					receiptKeys = appendUniqueKey(receiptKeys, curReceiptKey, raw)
+					clear(raw)
+				}
+			}
 			initialPATLen = len(patPeppers)
 			initialBakLen = len(backupPeppers)
 			initialAuditLen = len(auditChainKeys)
+			initialReceiptLen = len(receiptKeys)
 		}
 	}
 
@@ -1249,7 +1455,8 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, deriveErr
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, deriveErr
 		}
 		patPeppers = appendUniqueKey(patPeppers, curPAT, prevPAT)
 		clear(prevPAT)
@@ -1259,7 +1466,8 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, deriveErr
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, deriveErr
 		}
 		backupPeppers = appendUniqueKey(backupPeppers, curBackup, prevBackup)
 		clear(prevBackup)
@@ -1269,24 +1477,38 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, deriveErr
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, deriveErr
 		}
 		auditChainKeys = appendUniqueKey(auditChainKeys, curAuditChain, prevAuditChain)
 		clear(prevAuditChain)
+
+		prevReceiptKey, deriveErr := appcrypto.DeriveSubkey(previousMasterKey, dropBoxReceiptV2Purpose)
+		if deriveErr != nil {
+			clearKeySlice(patPeppers)
+			clearKeySlice(backupPeppers)
+			clearKeySlice(auditChainKeys)
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, deriveErr
+		}
+		receiptKeys = appendUniqueKey(receiptKeys, curReceiptKey, prevReceiptKey)
+		clear(prevReceiptKey)
 	}
 
 	shouldPersist := s.settingsStore != nil &&
-		(len(patPeppers) > 0 || len(backupPeppers) > 0 || len(auditChainKeys) > 0) &&
+		(len(patPeppers) > 0 || len(backupPeppers) > 0 || len(auditChainKeys) > 0 || len(receiptKeys) > 0) &&
 		(rewrapped || needRewrap || !storedExists ||
 			len(patPeppers) != initialPATLen ||
 			len(backupPeppers) != initialBakLen ||
-			len(auditChainKeys) != initialAuditLen)
+			len(auditChainKeys) != initialAuditLen ||
+			len(receiptKeys) != initialReceiptLen)
 
 	if shouldPersist {
 		payload := legacyHMACPeppersPayload{
 			PATPeppers:     make([]string, 0, len(patPeppers)),
 			BackupPeppers:  make([]string, 0, len(backupPeppers)),
 			AuditChainKeys: make([]string, 0, len(auditChainKeys)),
+			ReceiptKeys:    make([]string, 0, len(receiptKeys)),
 		}
 		for _, p := range patPeppers {
 			payload.PATPeppers = append(payload.PATPeppers, base64.StdEncoding.EncodeToString(p))
@@ -1297,12 +1519,16 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 		for _, k := range auditChainKeys {
 			payload.AuditChainKeys = append(payload.AuditChainKeys, base64.StdEncoding.EncodeToString(k))
 		}
+		for _, k := range receiptKeys {
+			payload.ReceiptKeys = append(payload.ReceiptKeys, base64.StdEncoding.EncodeToString(k))
+		}
 		rawJSON, marshalErr := json.Marshal(payload)
 		if marshalErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, fmt.Errorf("marshal legacy HMAC peppers: %w", marshalErr)
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, fmt.Errorf("marshal legacy HMAC peppers: %w", marshalErr)
 		}
 		encrypted, encErr := appcrypto.EncryptBytes(wrapKey, legacyHMACPeppersAAD, rawJSON)
 		clear(rawJSON)
@@ -1310,15 +1536,17 @@ func (s *CryptoService) syncLegacyHMACPeppers(
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, fmt.Errorf("encrypt legacy HMAC peppers: %w", encErr)
 		}
 		if setErr := s.settingsStore.Set(models.SettingLegacyHMACPeppers, encrypted); setErr != nil {
 			clearKeySlice(patPeppers)
 			clearKeySlice(backupPeppers)
 			clearKeySlice(auditChainKeys)
-			return nil, nil, nil, fmt.Errorf("persist legacy HMAC peppers: %w", setErr)
+			clearKeySlice(receiptKeys)
+			return nil, nil, nil, nil, fmt.Errorf("persist legacy HMAC peppers: %w", setErr)
 		}
 	}
 
-	return patPeppers, backupPeppers, auditChainKeys, nil
+	return patPeppers, backupPeppers, auditChainKeys, receiptKeys, nil
 }

@@ -1,26 +1,24 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import styles from './StorageWidget.module.scss';
 import { fileService } from '../../services/fileService';
-import DuplicatesModal from '../duplicatesModal/DuplicatesModal';
+import { onStorageChanged } from '../../utils/storageEvents';
 import type { StorageStats } from '../../types/file';
+
+const DuplicatesModal = lazy(() => import('../duplicatesModal/DuplicatesModal'));
 
 interface StorageWidgetProps {
     refreshTrigger?: number;
     onStorageChanged?: () => void;
 }
 
-export default function StorageWidget({ refreshTrigger, onStorageChanged }: StorageWidgetProps) {
+export default function StorageWidget({ refreshTrigger, onStorageChanged: onStorageChangedProp }: StorageWidgetProps) {
     const [stats, setStats] = useState<StorageStats | null>(null);
     const [loading, setLoading] = useState(true);
     const [duplicatesOpen, setDuplicatesOpen] = useState(false);
     const navigate = useNavigate();
 
-    useEffect(() => {
-        loadStats();
-    }, [refreshTrigger]);
-
-    const loadStats = async () => {
+    const loadStats = useCallback(async () => {
         try {
             const data = await fileService.getStorageStats();
             setStats(data);
@@ -29,7 +27,17 @@ export default function StorageWidget({ refreshTrigger, onStorageChanged }: Stor
         } finally {
             setLoading(false);
         }
-    };
+    }, []);
+
+    useEffect(() => {
+        void loadStats();
+    }, [refreshTrigger, loadStats]);
+
+    useEffect(() => {
+        return onStorageChanged(() => {
+            void loadStats();
+        });
+    }, [loadStats]);
 
     const formatSize = (bytes: number) => fileService.formatFileSize(bytes);
 
@@ -150,14 +158,18 @@ export default function StorageWidget({ refreshTrigger, onStorageChanged }: Stor
                 </div>
             </div>
 
-            <DuplicatesModal
-                isOpen={duplicatesOpen}
-                onClose={() => setDuplicatesOpen(false)}
-                onCleaned={() => {
-                    void loadStats();
-                    onStorageChanged?.();
-                }}
-            />
+            {duplicatesOpen && (
+                <Suspense fallback={null}>
+                    <DuplicatesModal
+                        isOpen={true}
+                        onClose={() => setDuplicatesOpen(false)}
+                        onCleaned={() => {
+                            void loadStats();
+                            onStorageChangedProp?.();
+                        }}
+                    />
+                </Suspense>
+            )}
         </>
     );
 }

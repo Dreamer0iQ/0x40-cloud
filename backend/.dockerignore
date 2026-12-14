@@ -43,6 +43,7 @@ data/
 *.tmp.*
 
 # Documentation
+docs/
 *.md
 !README.md
 

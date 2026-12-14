@@ -457,8 +457,11 @@ func (a *App) runBisyncPass(
 	}
 
 	existingDirs, remoteFiles := buildRemoteSyncIndex(allRemote, remotePrefix, ignorer)
-	localFiles, localMap, err := walkLocalSyncFilesInRoot(localAbs, localRoot, ignorer, statCache)
+	localFiles, localMap, err := walkLocalSyncFilesInRoot(ctx, localAbs, localRoot, ignorer, statCache)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("bisync interrupted: %w", ctx.Err())
+		}
 		return nil, fmt.Errorf("failed to walk %s: %w", localDir, err)
 	}
 
@@ -500,7 +503,7 @@ func (a *App) runBisyncPass(
 	nextFiles := make(map[string]BisyncStateEntry, len(allPaths))
 	keepStatKeys := make(map[string]bool, len(allPaths))
 
-	uploadLocal := func(lf localSyncFile, existingRemotes []FileItem) error {
+	uploadLocal := func(lf localSyncFile, existingRemotes []FileItem, prevEntry BisyncStateEntry, inPrev bool) (bool, error) {
 		relDir, baseName := path.Split(lf.relPath)
 		targetVirtualDir := normalizeDirPath(remotePrefix + relDir)
 
@@ -514,27 +517,48 @@ func (a *App) runBisyncPass(
 			if !jsonOut {
 				fmt.Fprintf(a.Stdout, "%sUPLOAD  %s -> %s%s (%s)\n", prefixTag, sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
 			}
-			return nil
-		}
-
-		if err := ensureRemoteDir(targetVirtualDir); err != nil {
-			return err
+			return false, nil
 		}
 
 		relOS, err := safeLocalRelPath(lf.relPath)
 		if err != nil {
-			return fmt.Errorf("unsafe local path %q: %w", lf.relPath, err)
+			return false, fmt.Errorf("unsafe local path %q: %w", lf.relPath, err)
 		}
 		f, err := localRoot.Open(relOS)
 		if err != nil {
-			return fmt.Errorf("failed to open %s: %w", lf.absPath, err)
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(a.Stderr, "Warning: skipping upload of %s (local file disappeared concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
+				if inPrev {
+					nextFiles[lf.relPath] = prevEntry
+				}
+				summary.Skipped++
+				return true, nil
+			}
+			return false, fmt.Errorf("failed to open %s: %w", lf.absPath, err)
 		}
-		if st, stErr := f.Stat(); stErr != nil || !st.Mode().IsRegular() {
+		st, stErr := f.Stat()
+		if stErr != nil || !st.Mode().IsRegular() {
 			_ = f.Close()
 			if stErr != nil {
-				return fmt.Errorf("failed to stat %s: %w", lf.absPath, stErr)
+				return false, fmt.Errorf("failed to stat %s: %w", lf.absPath, stErr)
 			}
-			return fmt.Errorf("refusing to upload non-regular file %s", lf.relPath)
+			return false, fmt.Errorf("refusing to upload non-regular file %s", lf.relPath)
+		}
+		// Pre-upload TOCTOU check: verify (size, mtime) still match the snapshot hashed during walk.
+		if st.Size() != lf.size || st.ModTime().UnixNano() != lf.modTimeUnixNano {
+			_ = f.Close()
+			fmt.Fprintf(a.Stderr, "Warning: skipping upload of %s (local file modified concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
+			statCache.Delete(lf.relPath)
+			if inPrev {
+				nextFiles[lf.relPath] = prevEntry
+			}
+			summary.Skipped++
+			return true, nil
+		}
+
+		if err := ensureRemoteDir(targetVirtualDir); err != nil {
+			_ = f.Close()
+			return false, err
 		}
 
 		var pb *progressBar
@@ -554,7 +578,7 @@ func (a *App) runBisyncPass(
 			pb.Finish()
 		}
 		if upErr != nil {
-			return fmt.Errorf("failed to upload %s: %w", lf.relPath, upErr)
+			return false, fmt.Errorf("failed to upload %s: %w", lf.relPath, upErr)
 		}
 
 		for _, old := range existingRemotes {
@@ -565,19 +589,36 @@ func (a *App) runBisyncPass(
 			}
 		}
 
-		nextFiles[lf.relPath] = BisyncStateEntry{SHA256: lf.sha256, Size: lf.size}
-		keepStatKeys[lf.relPath] = true
+		savedSHA := lf.sha256
+		savedSize := lf.size
+		if res != nil && res.File != nil {
+			if s := strings.TrimSpace(res.File.SHA256); s != "" {
+				savedSHA = s
+			}
+			if res.File.Size > 0 || savedSize == 0 {
+				savedSize = res.File.Size
+			}
+		}
+		// Post-upload TOCTOU check: if the local file changed while streaming, invalidate statCache
+		// so the next bisync cycle re-hashes and uploads the newer local edits.
+		if afterSt, afterErr := localRoot.Lstat(relOS); afterErr != nil || !afterSt.Mode().IsRegular() || afterSt.Size() != lf.size || afterSt.ModTime().UnixNano() != lf.modTimeUnixNano {
+			statCache.Delete(lf.relPath)
+		} else {
+			keepStatKeys[lf.relPath] = true
+		}
+
+		nextFiles[lf.relPath] = BisyncStateEntry{SHA256: savedSHA, Size: savedSize}
 		summary.Uploaded++
 		summary.Actions = append(summary.Actions, bisyncActionRecord{
 			Action: "upload",
 			Path:   lf.relPath,
-			Size:   lf.size,
+			Size:   savedSize,
 			FileID: res.File.ID,
 		})
 		if !jsonOut {
-			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(lf.size))
+			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(savedSize))
 		}
-		return nil
+		return false, nil
 	}
 
 	downloadRemote := func(relPath string, rf FileItem, recordState bool, expectedLocal *localSyncFile, prevEntry BisyncStateEntry, inPrev bool) (string, bool, error) {
@@ -825,7 +866,7 @@ func (a *App) runBisyncPass(
 
 			// Local modified only (remote unchanged since prev).
 			if inPrev && equalSHA256(prevEntry.SHA256, rf.SHA256) {
-				if err := uploadLocal(lf, remotes); err != nil {
+				if _, err := uploadLocal(lf, remotes, prevEntry, inPrev); err != nil {
 					return nil, err
 				}
 				continue
@@ -847,7 +888,7 @@ func (a *App) runBisyncPass(
 				if !jsonOut {
 					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=local: keeping local)\n", prefixTag, sanitizeTerminalString(relPath))
 				}
-				if err := uploadLocal(lf, remotes); err != nil {
+				if _, err := uploadLocal(lf, remotes, prevEntry, inPrev); err != nil {
 					return nil, err
 				}
 			case "remote":
@@ -892,8 +933,12 @@ func (a *App) runBisyncPass(
 					continue
 				}
 				// Upload local copy as canonical relPath.
-				if err := uploadLocal(lf, remotes); err != nil {
+				skippedUpload, err := uploadLocal(lf, remotes, prevEntry, inPrev)
+				if err != nil {
 					return nil, err
+				}
+				if skippedUpload {
+					continue
 				}
 				summary.Actions = append(summary.Actions, bisyncActionRecord{
 					Action:       "conflict_keep_both",
@@ -915,7 +960,7 @@ func (a *App) runBisyncPass(
 				}
 			} else {
 				// New locally, or modified locally after remote deletion -> upload (no data loss).
-				if err := uploadLocal(lf, nil); err != nil {
+				if _, err := uploadLocal(lf, nil, prevEntry, inPrev); err != nil {
 					return nil, err
 				}
 			}

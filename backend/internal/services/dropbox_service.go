@@ -42,7 +42,12 @@ const (
 	maxDropBoxPreEncryptNonces = 50_000
 	dropBoxPQKeyCacheMaxSize   = 1024
 	dropBoxShellUnsafeRunes    = "<>:\"|?*$`;&()'!"
+	dropBoxReceiptV2Purpose    = "dropbox-receipt-v2"
 )
+
+// maxDropBoxPreEncryptNoncesLimit is a package variable so unit tests can exercise
+// in-memory nonce saturation fail-closed behavior without allocating 50,000 entries.
+var maxDropBoxPreEncryptNoncesLimit = maxDropBoxPreEncryptNonces
 
 var (
 	ErrDropBoxNotFound        = errors.New("drop-box not found")
@@ -52,6 +57,7 @@ var (
 	ErrDropBoxLocked          = errors.New("password required to access this drop-box")
 	ErrDropBoxInvalidPassword = errors.New("invalid drop-box password")
 	ErrDropBoxTooManyAttempts = errors.New("too many failed unlock attempts, please try again later")
+	ErrDropBoxBusy            = errors.New("drop-box upload service is temporarily busy, please retry shortly")
 )
 
 // DropBoxReceipt wraps models.DropBoxUploadReceipt with server-verified ciphertext
@@ -189,6 +195,10 @@ type DropBoxService struct {
 	auditRecorder   AuditRecorder
 	redis           *redis.Client
 
+	receiptKeyMu        sync.RWMutex
+	receiptKey          []byte
+	fallbackReceiptKeys [][]byte
+
 	preEncMu     sync.Mutex
 	preEncNonces map[string]time.Time
 }
@@ -214,6 +224,91 @@ func NewDropBoxService(
 		ephemeralSecret: ephemeral,
 		unlockAttempts:  newUnlockAttemptTracker(nil, "dropbox:unlock:fail:"),
 		preEncNonces:    make(map[string]time.Time),
+	}
+}
+
+func deriveDropBoxReceiptMasterKey(masterKey []byte) ([]byte, error) {
+	if len(masterKey) == 0 {
+		return nil, nil
+	}
+	if len(masterKey) == 32 {
+		return crypto.DeriveSubkey(masterKey, dropBoxReceiptV2Purpose)
+	}
+	return hkdf.Key(sha256.New, masterKey, []byte(dropBoxAccessHKDFSalt), dropBoxReceiptV2Purpose, 32)
+}
+
+// SetReceiptMasterKey derives the Drop-Box delivery receipt HMAC key via
+// crypto.DeriveSubkey(masterKey, "dropbox-receipt-v2") so rotating JWT_SECRET no longer
+// invalidates previously issued receipts. Pass nil/empty to revert to legacy jwtSecret fallback.
+func (s *DropBoxService) SetReceiptMasterKey(masterKey []byte) {
+	derived, err := deriveDropBoxReceiptMasterKey(masterKey)
+	if err != nil {
+		log.Printf("Warning: failed to derive drop-box receipt key from master key: %v", err)
+		return
+	}
+	s.receiptKeyMu.Lock()
+	if len(s.receiptKey) > 0 {
+		clear(s.receiptKey)
+	}
+	s.receiptKey = derived
+	s.receiptKeyMu.Unlock()
+}
+
+// SetPreviousReceiptMasterKey adds a fallback receipt verification key derived from a previous
+// ENCRYPTION_KEY so receipts issued prior to a master key rotation continue to verify.
+func (s *DropBoxService) SetPreviousReceiptMasterKey(prevMasterKey []byte) {
+	derived, err := deriveDropBoxReceiptMasterKey(prevMasterKey)
+	if err != nil || len(derived) == 0 {
+		return
+	}
+	s.AddFallbackReceiptKeys([][]byte{derived})
+	clear(derived)
+}
+
+// SetFallbackReceiptKeys replaces the list of pre-derived fallback receipt verification keys
+// (e.g., from CryptoService.FallbackDropBoxReceiptKeys).
+func (s *DropBoxService) SetFallbackReceiptKeys(keys [][]byte) {
+	s.receiptKeyMu.Lock()
+	defer s.receiptKeyMu.Unlock()
+	for _, old := range s.fallbackReceiptKeys {
+		clear(old)
+	}
+	s.fallbackReceiptKeys = nil
+	s.appendFallbackReceiptKeysLocked(keys)
+}
+
+// AddFallbackReceiptKeys appends pre-derived fallback receipt verification keys without
+// replacing existing fallback entries (deduplicated).
+func (s *DropBoxService) AddFallbackReceiptKeys(keys [][]byte) {
+	if len(keys) == 0 {
+		return
+	}
+	s.receiptKeyMu.Lock()
+	defer s.receiptKeyMu.Unlock()
+	s.appendFallbackReceiptKeysLocked(keys)
+}
+
+func (s *DropBoxService) appendFallbackReceiptKeysLocked(keys [][]byte) {
+	for _, k := range keys {
+		if len(k) == 0 {
+			continue
+		}
+		if len(s.receiptKey) > 0 && bytes.Equal(s.receiptKey, k) {
+			continue
+		}
+		dup := false
+		for _, existing := range s.fallbackReceiptKeys {
+			if bytes.Equal(existing, k) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		cp := make([]byte, len(k))
+		copy(cp, k)
+		s.fallbackReceiptKeys = append(s.fallbackReceiptKeys, cp)
 	}
 }
 
@@ -275,25 +370,20 @@ func (s *DropBoxService) registerPreEncryptNonce(ctx context.Context, nonceID st
 	if s.preEncNonces == nil {
 		s.preEncNonces = make(map[string]time.Time)
 	}
-	if len(s.preEncNonces) >= maxDropBoxPreEncryptNonces {
+	limit := maxDropBoxPreEncryptNoncesLimit
+	if limit <= 0 {
+		limit = maxDropBoxPreEncryptNonces
+	}
+	if len(s.preEncNonces) >= limit {
 		for k, exp := range s.preEncNonces {
 			if !now.Before(exp) {
 				delete(s.preEncNonces, k)
 			}
 		}
-		if len(s.preEncNonces) >= maxDropBoxPreEncryptNonces {
-			// Evict oldest entry to keep map strictly bounded.
-			var oldestKey string
-			var oldestExp time.Time
-			for k, exp := range s.preEncNonces {
-				if oldestKey == "" || exp.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = exp
-				}
-			}
-			if oldestKey != "" {
-				delete(s.preEncNonces, oldestKey)
-			}
+		// P2: Fail closed with ErrDropBoxBusy (503) rather than evicting unexpired
+		// legitimate senders' pre-encrypt nonces under saturation.
+		if len(s.preEncNonces) >= limit {
+			return ErrDropBoxBusy
 		}
 	}
 	s.preEncNonces[nonceID] = now.Add(dropBoxPreEncryptTokenTTL)
@@ -1119,8 +1209,8 @@ func (s *DropBoxService) UploadToDropBox(
 
 const dropBoxReceiptMACPrefix = "dropbox-receipt-v2:"
 
-func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) string {
-	payload := fmt.Sprintf(
+func dropBoxReceiptPayload(boxToken string, r *DropBoxReceipt) string {
+	return fmt.Sprintf(
 		"%s|%s|%s|%s|%d|%s|%s|%s|%s|%s|%t|%s",
 		r.ReceiptID,
 		boxToken,
@@ -1135,18 +1225,75 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) s
 		r.IsPQEncrypted,
 		r.PQFingerprint,
 	)
-	mac := hmac.New(sha256.New, s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo))
+}
+
+func computeDropBoxReceiptMAC(key []byte, payload string) string {
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(dropBoxReceiptMACPrefix + payload))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in constant time.
+func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) string {
+	payload := dropBoxReceiptPayload(boxToken, r)
+
+	s.receiptKeyMu.RLock()
+	var primary []byte
+	if len(s.receiptKey) > 0 {
+		primary = make([]byte, len(s.receiptKey))
+		copy(primary, s.receiptKey)
+	}
+	s.receiptKeyMu.RUnlock()
+
+	if len(primary) == 0 {
+		primary = s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+	}
+	defer clear(primary)
+	return computeDropBoxReceiptMAC(primary, payload)
+}
+
+// VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in
+// constant time against the primary receipt key (master-key-derived when SetReceiptMasterKey
+// is configured, or legacy jwtSecret subkey otherwise) plus any configured fallback keys.
 func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxReceipt) bool {
 	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
 		return false
 	}
-	expected := s.signUploadReceipt(boxToken, receipt)
-	return hmac.Equal([]byte(expected), []byte(receipt.ReceiptSignature))
+	payload := dropBoxReceiptPayload(boxToken, receipt)
+
+	s.receiptKeyMu.RLock()
+	candidates := make([][]byte, 0, 1+len(s.fallbackReceiptKeys))
+	if len(s.receiptKey) > 0 {
+		cp := make([]byte, len(s.receiptKey))
+		copy(cp, s.receiptKey)
+		candidates = append(candidates, cp)
+	}
+	for _, fb := range s.fallbackReceiptKeys {
+		if len(fb) == 0 {
+			continue
+		}
+		cp := make([]byte, len(fb))
+		copy(cp, fb)
+		candidates = append(candidates, cp)
+	}
+	s.receiptKeyMu.RUnlock()
+
+	if len(candidates) == 0 {
+		candidates = append(candidates, s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo))
+	}
+	defer func() {
+		for _, k := range candidates {
+			clear(k)
+		}
+	}()
+
+	got := []byte(receipt.ReceiptSignature)
+	for _, key := range candidates {
+		expected := computeDropBoxReceiptMAC(key, payload)
+		if hmac.Equal([]byte(expected), got) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *DropBoxService) buildUploadReceipt(

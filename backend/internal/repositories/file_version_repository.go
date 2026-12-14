@@ -55,6 +55,31 @@ func (r *FileVersionRepository) FindByFileID(fileID uuid.UUID) ([]models.FileVer
 	return versions, err
 }
 
+// FindByFileIDs batch-fetches FileVersion rows for multiple fileIDs in bounded chunks of 500
+// using a single WHERE file_id IN (?) query per batch, eliminating N+1 lookups (P1-4).
+func (r *FileVersionRepository) FindByFileIDs(fileIDs []uuid.UUID) (map[uuid.UUID][]models.FileVersion, error) {
+	result := make(map[uuid.UUID][]models.FileVersion)
+	if len(fileIDs) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(fileIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		var batch []models.FileVersion
+		if err := r.db.Where("file_id IN ?", fileIDs[start:end]).
+			Order("file_id ASC, version_number DESC").
+			Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, v := range batch {
+			result[v.FileID] = append(result[v.FileID], v)
+		}
+	}
+	return result, nil
+}
+
 func (r *FileVersionRepository) FindByID(id uuid.UUID) (*models.FileVersion, error) {
 	var version models.FileVersion
 	if err := r.db.Where("id = ?", id).First(&version).Error; err != nil {

@@ -219,8 +219,11 @@
       color: var(--text-muted);
     }
 
-    &:focus {
+    &:focus:not(:focus-visible) {
       outline: none;
+    }
+
+    &:focus {
       border-color: var(--text-primary);
     }
   }

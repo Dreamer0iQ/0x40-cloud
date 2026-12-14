@@ -4,7 +4,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
@@ -20,6 +22,10 @@ type OIDCHandler struct {
 	isRegistrationClosed func() bool
 	cookieSecureMode     string
 	tokenDuration        time.Duration
+
+	originsMu        sync.RWMutex
+	allowedOrigins   []string
+	allowedOriginSet map[string]string
 }
 
 func NewOIDCHandler(
@@ -39,6 +45,73 @@ func NewOIDCHandler(
 		cookieSecureMode:     cookieSecureMode,
 		tokenDuration:        tokenDuration,
 	}
+}
+
+// SetAllowedOrigins configures the allowlisted public origins (from ALLOWED_ORIGINS)
+// used to anchor fallback OIDC callback redirect URLs when OIDC_REDIRECT_URL is unset,
+// preventing untrusted Host header injection into redirect_uri.
+func (h *OIDCHandler) SetAllowedOrigins(origins []string) {
+	if h == nil {
+		return
+	}
+	parsedList := make([]string, 0, len(origins))
+	parsedSet := make(map[string]string, len(origins))
+	for _, raw := range origins {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "*" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		host := strings.TrimSpace(u.Host)
+		if (scheme != "http" && scheme != "https") || host == "" || u.User != nil {
+			continue
+		}
+		canonical := scheme + "://" + host
+		key := scheme + "://" + strings.ToLower(host)
+		if _, exists := parsedSet[key]; !exists {
+			parsedSet[key] = canonical
+			parsedList = append(parsedList, canonical)
+		}
+	}
+
+	h.originsMu.Lock()
+	h.allowedOrigins = parsedList
+	h.allowedOriginSet = parsedSet
+	h.originsMu.Unlock()
+}
+
+func (h *OIDCHandler) resolveFallbackRedirect(c *gin.Context) string {
+	h.originsMu.RLock()
+	allowed := h.allowedOrigins
+	allowedSet := h.allowedOriginSet
+	h.originsMu.RUnlock()
+
+	if len(allowed) == 0 {
+		return ""
+	}
+
+	if c != nil && c.Request != nil {
+		host := strings.TrimSpace(c.Request.Host)
+		if host != "" && !strings.ContainsAny(host, " \t\r\n/\\@") {
+			lowerHost := strings.ToLower(host)
+			scheme := requestScheme(c)
+			if canonical, ok := allowedSet[scheme+"://"+lowerHost]; ok {
+				return canonical + "/api/auth/oidc/callback"
+			}
+			if canonical, ok := allowedSet["https://"+lowerHost]; ok {
+				return canonical + "/api/auth/oidc/callback"
+			}
+			if canonical, ok := allowedSet["http://"+lowerHost]; ok {
+				return canonical + "/api/auth/oidc/callback"
+			}
+		}
+	}
+
+	return allowed[0] + "/api/auth/oidc/callback"
 }
 
 func (h *OIDCHandler) setSessionAuthCookie(c *gin.Context, token string) {
@@ -65,6 +138,8 @@ func (h *OIDCHandler) clearOIDCStateCookie(c *gin.Context) {
 
 func writeOIDCError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, services.ErrInvalidInput):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrOIDCDisabled),
 		errors.Is(err, services.ErrForwardAuthDisabled),
 		errors.Is(err, services.ErrForwardAuthUntrustedProxy),
@@ -121,10 +196,7 @@ func (h *OIDCHandler) BeginOIDCLogin(c *gin.Context) {
 		return
 	}
 
-	fallbackRedirect := ""
-	if host := strings.TrimSpace(c.Request.Host); host != "" {
-		fallbackRedirect = requestScheme(c) + "://" + host + "/api/auth/oidc/callback"
-	}
+	fallbackRedirect := h.resolveFallbackRedirect(c)
 
 	authURL, state, err := h.service.BeginOIDCLogin(c.Request.Context(), fallbackRedirect)
 	if err != nil {

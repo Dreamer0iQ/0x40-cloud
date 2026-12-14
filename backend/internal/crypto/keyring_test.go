@@ -6,7 +6,9 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestKeyRingBasicAndIsolation(t *testing.T) {
@@ -241,5 +243,86 @@ func TestWrapUnwrapKEK(t *testing.T) {
 	}
 	if _, err := UnwrapKEK(make([]byte, 16), 1, wrapped1); !errors.Is(err, ErrInvalidKey) {
 		t.Fatalf("expected ErrInvalidKey for short wrapKey in UnwrapKEK, got %v", err)
+	}
+}
+
+func TestKeyRingOnDemandReloadAndNegativeCooldown(t *testing.T) {
+	k0, err := GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK(0): %v", err)
+	}
+	k1, err := GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK(1): %v", err)
+	}
+
+	// Replica A has KEK 0 and KEK 1 (active=1); Replica B starts with only KEK 0.
+	ringA, err := NewKeyRing(0, k0)
+	if err != nil {
+		t.Fatalf("NewKeyRing(A): %v", err)
+	}
+	if err := ringA.Add(1, k1, true); err != nil {
+		t.Fatalf("ringA.Add(1): %v", err)
+	}
+
+	ringB, err := NewKeyRing(0, k0)
+	if err != nil {
+		t.Fatalf("NewKeyRing(B): %v", err)
+	}
+	ringB.reloadCooldown = 60 * time.Millisecond
+
+	var reloadCalls atomic.Int32
+	ringB.SetReloadFunc(func(kekID uint32) error {
+		reloadCalls.Add(1)
+		if kekID == 1 {
+			return ringB.Add(1, k1, true)
+		}
+		return nil
+	})
+
+	// Replica A encrypts a stream under KEK 1; Replica B transparently reloads KEK 1 on first decrypt!
+	plain := []byte("cross-replica rotated KEK payload")
+	var ct bytes.Buffer
+	if _, _, err := EncryptStreamWithKeyRing(ringA, "users/1/rotated.enc", int64(len(plain)), bytes.NewReader(plain), &ct); err != nil {
+		t.Fatalf("EncryptStreamWithKeyRing(A): %v", err)
+	}
+
+	var dec bytes.Buffer
+	if err := DecryptStreamWithKeyRing(ringB, "users/1/rotated.enc", bytes.NewReader(ct.Bytes()), &dec); err != nil {
+		t.Fatalf("DecryptStreamWithKeyRing(B) failed to reload KEK 1: %v", err)
+	}
+	if !bytes.Equal(dec.Bytes(), plain) {
+		t.Fatalf("decrypted payload mismatch after on-demand reload")
+	}
+	if got := reloadCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 reload call for KEK 1, got %d", got)
+	}
+
+	// Second read of KEK 1 hits local cache without invoking reload again.
+	if got1, ok := ringB.Key(1); !ok || !bytes.Equal(got1, k1) {
+		t.Fatalf("expected KEK 1 to be cached in ringB")
+	}
+	if got := reloadCalls.Load(); got != 1 {
+		t.Fatalf("expected cached KEK 1 read not to reload, got %d calls", got)
+	}
+
+	// Flood of bogus KEKIDs is throttled by the negative cooldown so DB is only queried once per window.
+	beforeBogus := reloadCalls.Load()
+	for id := uint32(9000); id < 9050; id++ {
+		if _, ok := ringB.Key(id); ok {
+			t.Fatalf("unexpected hit for bogus KEKID %d", id)
+		}
+	}
+	if got := reloadCalls.Load() - beforeBogus; got != 1 {
+		t.Fatalf("expected bogus KEKID flood to trigger at most 1 reload during cooldown, got %d", got)
+	}
+
+	// After cooldown expires, a subsequent miss triggers reload again.
+	time.Sleep(80 * time.Millisecond)
+	if _, ok := ringB.Key(9999); ok {
+		t.Fatalf("unexpected hit for bogus KEKID 9999")
+	}
+	if got := reloadCalls.Load() - beforeBogus; got != 2 {
+		t.Fatalf("expected 1 more reload after cooldown expiry, got %d", got)
 	}
 }

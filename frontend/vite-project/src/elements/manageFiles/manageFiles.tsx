@@ -1,8 +1,9 @@
-import { useRef, useState, forwardRef, useImperativeHandle } from 'react';
+import { useEffect, useRef, useState, forwardRef, useImperativeHandle } from 'react';
 import { useLocation } from 'react-router-dom';
 import styles from './manageFiles.module.scss';
 import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import FolderNameModal from '../folderNameModal/folderNameModal';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useToast } from '../../contexts/useToast';
@@ -159,6 +160,19 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     const fileInputRef = useRef<HTMLInputElement>(null);
     const folderInputRef = useRef<HTMLInputElement>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
+    const clearTimerRef = useRef<number | null>(null);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            if (clearTimerRef.current !== null) {
+                window.clearTimeout(clearTimerRef.current);
+                clearTimerRef.current = null;
+            }
+        };
+    }, []);
 
     const [isUploading, setIsUploading] = useState(false);
     const [uploadItems, setUploadItems] = useState<ActiveUploadItem[]>([]);
@@ -222,6 +236,11 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     ) => {
         if (queue.length === 0 && emptyDirs.length === 0) return;
 
+        if (clearTimerRef.current !== null) {
+            window.clearTimeout(clearTimerRef.current);
+            clearTimerRef.current = null;
+        }
+
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -235,6 +254,7 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     created++;
                 }
                 if (created > 0) {
+                    emitStorageChanged();
                     onFileUploaded?.();
                     addToast(
                         created === 1
@@ -247,7 +267,9 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 console.error('Folder creation error:', error);
                 addToast('Failed to create dropped folder', 'error');
             } finally {
-                setIsUploading(false);
+                if (mountedRef.current) {
+                    setIsUploading(false);
+                }
                 abortControllerRef.current = null;
             }
             return;
@@ -364,10 +386,13 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     'info'
                 );
                 if (uploadedCount > 0) {
+                    emitStorageChanged();
                     onFileUploaded?.();
                 }
-                setIsUploading(false);
-                setUploadItems([]);
+                if (mountedRef.current) {
+                    setIsUploading(false);
+                    setUploadItems([]);
+                }
             } else if (firstError) {
                 console.error('File upload error:', firstError);
                 const failedCount = queue.length - uploadedCount;
@@ -378,11 +403,15 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                         : 'Failed to upload file');
                 addToast(msg, 'error');
                 if (uploadedCount > 0) {
+                    emitStorageChanged();
                     onFileUploaded?.();
                 }
-                setIsUploading(false);
-                setUploadItems([]);
+                if (mountedRef.current) {
+                    setIsUploading(false);
+                    setUploadItems([]);
+                }
             } else {
+                emitStorageChanged();
                 onFileUploaded?.();
                 addToast(
                     queue.length === 1
@@ -391,7 +420,9 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     'success'
                 );
 
-                setTimeout(() => {
+                clearTimerRef.current = window.setTimeout(() => {
+                    clearTimerRef.current = null;
+                    if (!mountedRef.current) return;
                     setUploadItems([]);
                     setIsUploading(false);
                 }, 900);
@@ -469,18 +500,23 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
             try {
                 setIsUploading(true);
                 await fileService.createFolder(currentPath || '/', folderName);
+                emitStorageChanged();
                 onFileUploaded?.();
                 addToast(`Folder "${folderName}" created`, 'success');
             } catch (error) {
                 console.error('Folder creation error:', error);
                 addToast('Failed to create folder', 'error');
             } finally {
-                setIsUploading(false);
-                setIsCreatingNewFolder(false);
+                if (mountedRef.current) {
+                    setIsUploading(false);
+                    setIsCreatingNewFolder(false);
+                }
             }
         } else {
             await uploadQueue(buildQueuedUploads(pendingFiles, true, folderName, currentPath));
-            setPendingFiles([]);
+            if (mountedRef.current) {
+                setPendingFiles([]);
+            }
         }
     };
 
@@ -539,6 +575,8 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 ref={fileInputRef}
                 type="file"
                 multiple
+                tabIndex={-1}
+                aria-hidden="true"
                 style={{ display: 'none' }}
                 onChange={(e) => handleFileUpload(e.target.files, false)}
             />
@@ -546,6 +584,8 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 ref={folderInputRef}
                 type="file"
                 multiple
+                tabIndex={-1}
+                aria-hidden="true"
                 // @ts-expect-error webkitdirectory is supported by browsers
                 webkitdirectory="true"
                 style={{ display: 'none' }}

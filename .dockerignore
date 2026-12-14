@@ -26,7 +26,7 @@ backend/storage/**
 *.bak.*
 *.tmp.*
 
-# Dependencies, build outputs & local binaries
+# Dependencies, build outputs, test files & local binaries
 **/node_modules
 **/dist
 frontend/vite-project/coverage
@@ -35,9 +35,15 @@ backend/server
 backend/0x40-migrate
 backend/coverage.out
 cli/0x40
+*.exe
+**/*.exe
+*_test.go
+**/*_test.go
+testdata/
+**/testdata/
 
 # Documentation & media assets not needed for image builds
-docs/screenshots
+docs/
 
 # Logs, temporary files & editor/OS noise
 *.log

@@ -1,18 +1,28 @@
 import { Suspense } from 'react';
-import { Outlet } from 'react-router-dom';
+import { Outlet, useLocation } from 'react-router-dom';
 import ToolBar from '../elements/toolBar/toolbar';
 import SearchBar from '../elements/searchBar/searchbar';
 import FullPageLoader from '../elements/FullPageLoader/FullPageLoader';
+import ErrorBoundary from './ErrorBoundary';
 
 export default function AppLayout() {
+  const location = useLocation();
+
   return (
-    <ToolBar>
-      <SearchBar />
-      <main id="main-content" style={{ flex: 1, minHeight: 0, width: '100%' }}>
-        <Suspense fallback={<FullPageLoader />}>
-          <Outlet />
-        </Suspense>
-      </main>
-    </ToolBar>
+    <>
+      <a href="#main-content" className="skipLink">
+        Skip to main content
+      </a>
+      <ToolBar>
+        <SearchBar />
+        <main id="main-content" tabIndex={-1} style={{ flex: 1, minHeight: 0, width: '100%' }}>
+          <ErrorBoundary resetKey={location.pathname}>
+            <Suspense fallback={<FullPageLoader />}>
+              <Outlet />
+            </Suspense>
+          </ErrorBoundary>
+        </main>
+      </ToolBar>
+    </>
   );
 }

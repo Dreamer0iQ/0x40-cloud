@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -24,10 +25,31 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.7.0" .
-var Version = "2.7.0"
+// go build -ldflags "-X main.Version=2.8.0" .
+var Version = "2.8.0"
 
-const maxEnvFileBytes int64 = 1 << 20 // 1 MiB safety cap for .env reads
+const (
+	maxEnvFileBytes int64 = 1 << 20 // 1 MiB safety cap for .env reads
+
+	dockerStatusTimeout  = 30 * time.Second
+	composeActionTimeout = 2 * time.Minute
+	composePullTimeout   = 5 * time.Minute
+)
+
+var offlineMode bool
+
+func isTruthyEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIPLookupSkipped() bool {
+	return offlineMode || isTruthyEnv(os.Getenv("SKIP_IP_LOOKUP"))
+}
 
 type containerSpec struct {
 	label string
@@ -117,11 +139,42 @@ var envValues = map[string]string{}
 
 var rfc1123HostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
+func runEnvWriteSelfTest(envPath string) error {
+	if err := updateEnvFile(envPath, "OX40_SELF_TEST", "ok"); err != nil {
+		return err
+	}
+	info, err := os.Lstat(envPath)
+	if err != nil {
+		return fmt.Errorf("stat written env file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("expected regular file at %s", envPath)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		return fmt.Errorf("expected 0600 permissions on %s, got %04o", envPath, perm)
+	}
+	return nil
+}
+
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+	for i := 1; i < len(os.Args); i++ {
+		switch os.Args[i] {
 		case "--version", "-v", "version":
 			fmt.Printf("0x40-cloud-management %s\n", Version)
+			return
+		case "--offline":
+			offlineMode = true
+		case "--test-env-write":
+			if i+1 >= len(os.Args) || strings.TrimSpace(os.Args[i+1]) == "" {
+				fmt.Fprintln(os.Stderr, "Error: --test-env-write requires a target .env file path")
+				os.Exit(2)
+			}
+			target := os.Args[i+1]
+			if err := runEnvWriteSelfTest(target); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: env write self-test failed: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Printf("OK: atomic 0600 env write verified for %s\n", target)
 			return
 		}
 	}
@@ -439,10 +492,15 @@ func cleanComposeEnv() []string {
 }
 
 func containerStatus(containerName string) string {
-	cmd := exec.Command("docker", "ps", "-a", "--filter", fmt.Sprintf("name=^/%s$", containerName), "--format", "{{.Status}}")
+	ctx, cancel := context.WithTimeout(context.Background(), dockerStatusTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "ps", "-a", "--filter", fmt.Sprintf("name=^/%s$", containerName), "--format", "{{.Status}}")
 	cmd.Env = cleanComposeEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "UNKNOWN (docker timeout)"
+		}
 		return "UNKNOWN (docker error)"
 	}
 	status := strings.TrimSpace(string(out))
@@ -453,9 +511,14 @@ func containerStatus(containerName string) string {
 }
 
 func isCloudRunning() bool {
-	cmd := exec.Command("docker", "ps", "--filter", "name=^/0x40-backend$", "--format", "{{.Status}}")
+	ctx, cancel := context.WithTimeout(context.Background(), dockerStatusTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "ps", "--filter", "name=^/0x40-backend$", "--format", "{{.Status}}")
 	cmd.Env = cleanComposeEnv()
-	out, _ := cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false
+	}
 	return strings.TrimSpace(string(out)) != ""
 }
 
@@ -495,6 +558,9 @@ func detectPublicIPFrom(client *http.Client, endpoint string) string {
 }
 
 func detectPublicIP() string {
+	if isIPLookupSkipped() {
+		return "localhost"
+	}
 	return detectPublicIPFrom(nil, "https://api.ipify.org")
 }
 
@@ -919,12 +985,80 @@ func configureStorage() {
 	}
 }
 
+func formatOrigin(scheme, host, port, defaultPort string) string {
+	formatted := formatURLHost(host)
+	if port != "" && port != defaultPort {
+		return fmt.Sprintf("%s://%s:%s", scheme, formatted, port)
+	}
+	return fmt.Sprintf("%s://%s", scheme, formatted)
+}
+
+// mergeAllowedOrigins replaces only the previously managed domain/HTTP primary origin(s)
+// while preserving any additional custom or non-domain origins already present in ALLOWED_ORIGINS.
+func mergeAllowedOrigins(existing, prevDomain, prevHTTPPort, prevHTTPSPort, newDomain, newHTTPPort, newHTTPSPort, publicIP string) string {
+	dropSet := make(map[string]bool)
+	addDrop := func(origin string) {
+		if o := strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/")); o != "" {
+			dropSet[o] = true
+		}
+	}
+
+	if isHTTPSDomain(prevDomain) {
+		addDrop(formatOrigin("https", prevDomain, prevHTTPSPort, "443"))
+		addDrop(formatOrigin("https", prevDomain, "443", "443"))
+	} else {
+		addDrop(formatOrigin("http", "localhost", prevHTTPPort, "80"))
+		addDrop(formatOrigin("http", "127.0.0.1", prevHTTPPort, "80"))
+		addDrop("http://localhost")
+		addDrop("http://127.0.0.1")
+	}
+
+	var result []string
+	seen := make(map[string]bool)
+	appendUnique := func(origin string) {
+		o := strings.TrimRight(strings.TrimSpace(origin), "/")
+		if o == "" {
+			return
+		}
+		key := strings.ToLower(o)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		result = append(result, o)
+	}
+
+	if isHTTPSDomain(newDomain) {
+		appendUnique(formatOrigin("https", newDomain, newHTTPSPort, "443"))
+	} else {
+		appendUnique(formatOrigin("http", "localhost", newHTTPPort, "80"))
+		appendUnique(formatOrigin("http", "127.0.0.1", newHTTPPort, "80"))
+		if publicIP != "" && publicIP != "localhost" && publicIP != "127.0.0.1" {
+			appendUnique(formatOrigin("http", publicIP, newHTTPPort, "80"))
+		}
+	}
+
+	for _, part := range strings.Split(existing, ",") {
+		o := strings.TrimRight(strings.TrimSpace(part), "/")
+		if o == "" {
+			continue
+		}
+		if dropSet[strings.ToLower(o)] {
+			continue
+		}
+		appendUnique(o)
+	}
+
+	return strings.Join(result, ",")
+}
+
 func configureDomain() {
 	loadEnv()
 
 	currentDomain := getEnvOr("DOMAIN", ":80")
 	currentHTTPPort := getEnvOr("HTTP_PORT", "80")
 	currentHTTPSPort := getEnvOr("HTTPS_PORT", "443")
+	currentAllowedOrigins := getEnv("ALLOWED_ORIGINS")
 
 	domainInput := currentDomain
 	if domainInput == ":80" {
@@ -985,32 +1119,20 @@ func configureDomain() {
 	httpPort := strings.TrimSpace(httpPortInput)
 	httpsPort := strings.TrimSpace(httpsPortInput)
 
-	var allowedOrigins string
-	if isHTTPSDomain(finalDomain) {
-		host := formatURLHost(finalDomain)
-		if httpsPort != "443" {
-			allowedOrigins = fmt.Sprintf("https://%s:%s", host, httpsPort)
-		} else {
-			allowedOrigins = fmt.Sprintf("https://%s", host)
-		}
-	} else {
-		publicIP := detectPublicIP()
-		origins := []string{}
-		addOrigin := func(host string) {
-			formatted := formatURLHost(host)
-			if httpPort != "80" {
-				origins = append(origins, fmt.Sprintf("http://%s:%s", formatted, httpPort))
-			} else {
-				origins = append(origins, fmt.Sprintf("http://%s", formatted))
-			}
-		}
-		addOrigin("localhost")
-		addOrigin("127.0.0.1")
-		if publicIP != "localhost" && publicIP != "127.0.0.1" {
-			addOrigin(publicIP)
-		}
-		allowedOrigins = strings.Join(origins, ",")
+	publicIP := ""
+	if !isHTTPSDomain(finalDomain) {
+		publicIP = detectPublicIP()
 	}
+	allowedOrigins := mergeAllowedOrigins(
+		currentAllowedOrigins,
+		currentDomain,
+		currentHTTPPort,
+		currentHTTPSPort,
+		finalDomain,
+		httpPort,
+		httpsPort,
+		publicIP,
+	)
 
 	if err := updateEnvBatch(map[string]string{
 		"DOMAIN":          finalDomain,
@@ -1318,6 +1440,21 @@ func toggleCloud() {
 	dir := workdirPath()
 
 	if isCloudRunning() {
+		confirm := false
+		err := huh.NewForm(
+			huh.NewGroup(
+				huh.NewConfirm().
+					Title("Stop 0x40 Cloud services (docker compose down)?").
+					Description("Stops Caddy, Backend, Frontend, PostgreSQL, and Redis and disconnects active users.").
+					Affirmative("Yes, stop cloud").
+					Negative("Cancel").
+					Value(&confirm),
+			),
+		).WithTheme(huh.ThemeCatppuccin()).Run()
+		if err != nil || !confirm {
+			fmt.Println("Cancelled. Cloud services remain running.")
+			return
+		}
 		fmt.Println("Stopping 0x40 Cloud services...")
 		if err := runCompose(dir, "down"); err != nil {
 			fmt.Printf("❌ Error stopping cloud: %v\n", err)
@@ -1539,6 +1676,14 @@ func envLineKey(line string) (string, bool) {
 	return key, true
 }
 
+var (
+	chmodTempFileFn = func(tmp *os.File, mode os.FileMode) error {
+		return tmp.Chmod(mode)
+	}
+	preserveOwnerFn  = preserveOwnerOnTempFile
+	isCloudRunningFn = isCloudRunning
+)
+
 func writeFileAtomic0600(targetPath string, data []byte) error {
 	if info, err := os.Lstat(targetPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -1568,11 +1713,13 @@ func writeFileAtomic0600(targetPath string, data []byte) error {
 		}
 	}
 
-	preserveOwnerOnTempFile(tmp, targetPath)
-	if err := tmp.Chmod(0o600); err != nil {
+	// P0-1: Set 0600 mode BEFORE transferring inode ownership via CAP_CHOWN so uid=0
+	// without CAP_FOWNER does not receive EPERM from fchmod on a non-root-owned inode.
+	if err := chmodTempFileFn(tmp, 0o600); err != nil {
 		cleanup()
 		return err
 	}
+	preserveOwnerFn(tmp, targetPath)
 	if _, err := tmp.Write(data); err != nil {
 		cleanup()
 		return err
@@ -1595,28 +1742,42 @@ func writeFileAtomic0600(targetPath string, data []byte) error {
 	return nil
 }
 
+func composeTimeoutForArgs(args []string) time.Duration {
+	if len(args) > 0 && args[0] == "pull" {
+		return composePullTimeout
+	}
+	return composeActionTimeout
+}
+
 var runComposeFn = runCompose
 
 func runCompose(dir string, args ...string) error {
+	timeout := composeTimeoutForArgs(args)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	fullArgs := append([]string{"compose"}, args...)
-	cmd := exec.Command("docker", fullArgs...)
+	cmd := exec.CommandContext(ctx, "docker", fullArgs...)
 	cmd.Dir = dir
 	cmd.Env = cleanComposeEnv()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	err := cmd.Run()
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("docker compose %s timed out after %s: %w", strings.Join(args, " "), timeout, ctx.Err())
+	}
+	return err
 }
 
 func restartServices(services ...string) error {
 	dir := workdirPath()
-	if !isCloudRunning() {
+	if !isCloudRunningFn() {
 		fmt.Println("Cloud is currently stopped. Configuration saved and will apply on next start.")
 		return nil
 	}
 	args := append([]string{"up", "-d", "--force-recreate", "--no-deps"}, services...)
 	if err := runComposeFn(dir, args...); err != nil {
-		fmt.Printf("⚠️  Partial restart failed (%v), performing full restart...\n", err)
-		return restartContainer()
+		return fmt.Errorf("docker compose %s failed (no unrelated services were stopped): %w", strings.Join(args, " "), err)
 	}
 	return nil
 }
@@ -1625,14 +1786,7 @@ func restartContainer() error {
 	dir := workdirPath()
 	fmt.Println("Recreating containers with updated configuration...")
 	if err := runComposeFn(dir, "up", "-d", "--force-recreate", "--remove-orphans"); err != nil {
-		fmt.Printf("⚠️  Standard recreate failed (%v); performing clean down & up...\n", err)
-		if downErr := runComposeFn(dir, "down", "--remove-orphans"); downErr != nil {
-			fmt.Printf("⚠️  docker compose down failed: %v\n", downErr)
-		}
-		if upErr := runComposeFn(dir, "up", "-d"); upErr != nil {
-			fmt.Printf("❌ Failed to start containers with docker compose up -d: %v\n", upErr)
-			return fmt.Errorf("docker compose up -d failed: %w", upErr)
-		}
+		return fmt.Errorf("docker compose up -d --force-recreate failed: %w", err)
 	}
 	return nil
 }

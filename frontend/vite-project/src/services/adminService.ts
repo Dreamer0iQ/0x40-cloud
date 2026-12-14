@@ -84,11 +84,14 @@ export const adminService = {
         return response.data;
     },
 
-    getAuditLogs: async (params?: {
-        action?: string;
-        limit?: number;
-        offset?: number;
-    }): Promise<AuditLogListResponse> => {
+    getAuditLogs: async (
+        params?: {
+            action?: string;
+            limit?: number;
+            offset?: number;
+        },
+        signal?: AbortSignal
+    ): Promise<AuditLogListResponse> => {
         const query: Record<string, string | number> = {};
         if (params?.action) query.action = params.action;
         if (params?.limit !== undefined) query.limit = params.limit;
@@ -100,7 +103,7 @@ export const adminService = {
             total?: number;
             limit?: number;
             offset?: number;
-        }>('/admin/audit', { params: query });
+        }>('/admin/audit', { params: query, signal });
 
         const data = response.data || {};
         const entries = Array.isArray(data.entries)

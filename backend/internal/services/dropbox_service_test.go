@@ -1361,3 +1361,141 @@ func TestDropBoxService_ReceiptCiphertextSHA_PQKeyCache_BindingAndLockout(t *tes
 	}
 }
 
+func TestDropBox_NonceSaturationFailClosedAndMasterKeyReceipts(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. In-memory pre-encrypt nonce saturation MUST return ErrDropBoxBusy (503)
+	// and MUST NOT evict unexpired legitimate senders' nonces.
+	origLimit := maxDropBoxPreEncryptNoncesLimit
+	maxDropBoxPreEncryptNoncesLimit = 4
+	defer func() { maxDropBoxPreEncryptNoncesLimit = origLimit }()
+
+	priv, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	fileSvc, _, _, _, _, qp := newTestFileServiceWithVersioning(t, 0)
+	store := newMemDropBoxStore()
+	svc := NewDropBoxService(store, fileSvc, qp, "jwt-secret-v1")
+
+	box, err := svc.CreateDropBox(21, models.CreateDropBoxRequest{
+		Title:       "Busy PQ Drop",
+		FolderPath:  "/BusyPQ",
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+
+	var issuedTokens []*models.DropBoxPreEncryptInit
+	for i := 0; i < 4; i++ {
+		initResp, initErr := svc.InitPreEncryptedUpload(box.Token, true)
+		if initErr != nil {
+			t.Fatalf("InitPreEncryptedUpload(%d): %v", i, initErr)
+		}
+		issuedTokens = append(issuedTokens, initResp)
+	}
+
+	// 5th concurrent sender hits saturation -> ErrDropBoxBusy (never evict active nonces!).
+	if _, err := svc.InitPreEncryptedUpload(box.Token, true); !errors.Is(err, ErrDropBoxBusy) {
+		t.Fatalf("expected ErrDropBoxBusy at nonce saturation, got %v", err)
+	}
+
+	// First legitimate sender's nonce MUST still be intact and usable!
+	plain := []byte("legitimate sender payload preserved under saturation")
+	ct, plainSHA, err := crypto.EncryptPQBytes(pub.String(), issuedTokens[0].ObjectKey, plain)
+	if err != nil {
+		t.Fatalf("EncryptPQBytes: %v", err)
+	}
+	fh := makeMultipartFileHeader(t, "preserved.enc", ct)
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, issuedTokens[0].UploadToken, fh, "preserved.txt", "text/plain", plainSHA, "Sender1"); err != nil {
+		t.Fatalf("first sender's unexpired nonce was evicted under saturation: %v", err)
+	}
+
+	// Now that 1 slot was consumed, a new InitPreEncryptedUpload succeeds again.
+	if _, err := svc.InitPreEncryptedUpload(box.Token, true); err != nil {
+		t.Fatalf("expected InitPreEncryptedUpload to succeed after slot freed, got %v", err)
+	}
+
+	// 2. Master-key-derived Drop-Box receipt signing survives JWT_SECRET rotation
+	// AND ENCRYPTION_KEY rotation (both SetPreviousReceiptMasterKey & CryptoService fallback keys).
+	masterKey1 := makeTestMasterKey(0x91)
+	masterKey2 := makeTestMasterKey(0x92)
+
+	uploader := &mockDropBoxUploader{}
+	receiptStore := newMemDropBoxStore()
+	svcV1 := NewDropBoxService(receiptStore, uploader, nil, "jwt-secret-before-rotation")
+	svcV1.SetReceiptMasterKey(masterKey1)
+
+	rBox, err := svcV1.CreateDropBox(22, models.CreateDropBoxRequest{
+		Title:      "Receipt Durability Box",
+		FolderPath: "/Receipts",
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox(receipts): %v", err)
+	}
+	uploadFH := makeMultipartFileHeader(t, "contract.pdf", []byte("%PDF-1.7 durable receipt"))
+	receipt, err := svcV1.UploadToDropBox(ctx, rBox.Token, false, uploadFH, "Client")
+	if err != nil {
+		t.Fatalf("UploadToDropBox: %v", err)
+	}
+	if !svcV1.VerifyUploadReceipt(rBox.Token, receipt) {
+		t.Fatalf("receipt failed to verify on issuing service")
+	}
+
+	// Rotate JWT_SECRET completely while keeping masterKey1 -> receipt MUST still verify!
+	svcRotatedJWT := NewDropBoxService(receiptStore, uploader, nil, "completely-different-jwt-secret-after-rotation")
+	svcRotatedJWT.SetReceiptMasterKey(masterKey1)
+	if !svcRotatedJWT.VerifyUploadReceipt(rBox.Token, receipt) {
+		t.Fatalf("receipt was invalidated by JWT_SECRET rotation despite SetReceiptMasterKey!")
+	}
+
+	// A forged receipt signed with only the old jwtSecret MUST NOT verify when SetReceiptMasterKey is active.
+	legacyOnlySvc := NewDropBoxService(receiptStore, uploader, nil, "jwt-secret-before-rotation")
+	forged := *receipt
+	forged.ReceiptSignature = legacyOnlySvc.signUploadReceipt(rBox.Token, &forged)
+	if svcRotatedJWT.VerifyUploadReceipt(rBox.Token, &forged) {
+		t.Fatalf("expected master-key receipt verification to reject jwtSecret-signed forgery")
+	}
+
+	// Rotate ENCRYPTION_KEY from masterKey1 -> masterKey2 with SetPreviousReceiptMasterKey(masterKey1).
+	svcRotatedMaster := NewDropBoxService(receiptStore, uploader, nil, "jwt-secret-v3")
+	svcRotatedMaster.SetReceiptMasterKey(masterKey2)
+	if svcRotatedMaster.VerifyUploadReceipt(rBox.Token, receipt) {
+		t.Fatalf("expected old masterKey1 receipt to fail before previous key is wired")
+	}
+	svcRotatedMaster.SetPreviousReceiptMasterKey(masterKey1)
+	if !svcRotatedMaster.VerifyUploadReceipt(rBox.Token, receipt) {
+		t.Fatalf("expected old masterKey1 receipt to verify after SetPreviousReceiptMasterKey(masterKey1)")
+	}
+
+	// End-to-end with CryptoService O(1) master key rotation + persisted legacy receipt keys!
+	kStore := newMemEncryptionKeyStore()
+	sStore := newMemCryptoSettingsStore()
+	cryptoSvc := NewCryptoServiceWithStores(kStore, sStore, nil, nil)
+	if _, _, err := cryptoSvc.BootstrapKeyRing(ctx, masterKey1, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(masterKey1): %v", err)
+	}
+	if _, _, err := cryptoSvc.BootstrapKeyRing(ctx, masterKey2, masterKey1); err != nil {
+		t.Fatalf("BootstrapKeyRing(masterKey2, prev=masterKey1): %v", err)
+	}
+	// Restart without ENCRYPTION_KEY_PREVIOUS -> CryptoService still loads persisted fallback receipt keys!
+	cryptoSvcRestart := NewCryptoServiceWithStores(kStore, sStore, nil, nil)
+	if _, _, err := cryptoSvcRestart.BootstrapKeyRing(ctx, masterKey2, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(restart without prev): %v", err)
+	}
+	fallbackKeys := cryptoSvcRestart.FallbackDropBoxReceiptKeys()
+	if len(fallbackKeys) == 0 {
+		t.Fatalf("expected persisted FallbackDropBoxReceiptKeys after O(1) master key rotation")
+	}
+	svcFromCrypto := NewDropBoxService(receiptStore, uploader, nil, "jwt-secret-v4")
+	svcFromCrypto.SetReceiptMasterKey(masterKey2)
+	svcFromCrypto.SetFallbackReceiptKeys(fallbackKeys)
+	if !svcFromCrypto.VerifyUploadReceipt(rBox.Token, receipt) {
+		t.Fatalf("expected old receipt to verify via CryptoService.FallbackDropBoxReceiptKeys() after ENCRYPTION_KEY_PREVIOUS removal")
+	}
+}
+
+

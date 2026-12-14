@@ -12,10 +12,12 @@ import {
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './filePreview.module.scss';
 import type { Sheet, CellValue } from 'read-excel-file/browser';
 
 const MarkdownViewer = lazy(() => import('./MarkdownViewer'));
+const PdfViewer = lazy(() => import('./PdfViewer'));
 
 export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'> &
     Partial<Pick<FileMetadata, 'is_e2ee'>>;
@@ -131,7 +133,7 @@ export default function FilePreview({
     const { addToast } = useToast();
 
     const [heicUrl, setHeicUrl] = useState<string | null>(null);
-    const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+    const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
     const [textContent, setTextContent] = useState<string | null>(null);
     const [blobContent, setBlobContent] = useState<Blob | null>(null);
     const [docxSrcDoc, setDocxSrcDoc] = useState<string | null>(null);
@@ -151,6 +153,9 @@ export default function FilePreview({
 
     const modalRef = useRef<HTMLDivElement>(null);
     const editorRef = useRef<HTMLTextAreaElement>(null);
+    const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const isExitingRef = useRef(false);
     const fileSizeRef = useRef(file.size);
     fileSizeRef.current = file.size;
 
@@ -180,12 +185,25 @@ export default function FilePreview({
     }, [inline, customStreamUrl, file.is_e2ee, file.size, file.mime_type, file.original_name, displaySize, kind]);
 
     useEffect(() => {
+        return () => {
+            if (closeTimerRef.current !== null) {
+                clearTimeout(closeTimerRef.current);
+                closeTimerRef.current = null;
+            }
+            if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = null;
+            }
+        };
+    }, []);
+
+    useEffect(() => {
         let cancelled = false;
         let createdObjectUrl: string | null = null;
         const abortController = new AbortController();
 
         setHeicUrl(null);
-        setPdfBlobUrl(null);
+        setPdfBytes(null);
         setTextContent(null);
         setBlobContent(null);
         setDocxSrcDoc(null);
@@ -198,7 +216,7 @@ export default function FilePreview({
         setDisplaySize(null);
 
         // Streamed media types need zero upfront fetch.
-        // PDFs are fetched into a same-origin application/pdf Blob so /api/* keeps X-Frame-Options: DENY.
+        // PDFs are fetched as raw bytes and rendered safely to <canvas> via PDF.js.
         if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'none') {
             setLoading(false);
             return;
@@ -239,9 +257,7 @@ export default function FilePreview({
                     if (!hasPdfMagicBytes(bytes)) {
                         throw new Error('INVALID_PDF_SIGNATURE');
                     }
-                    const pdfBlob = new Blob([bytes], { type: 'application/pdf' });
-                    createdObjectUrl = URL.createObjectURL(pdfBlob);
-                    setPdfBlobUrl(createdObjectUrl);
+                    setPdfBytes(bytes);
                 } else if (kind === 'heic') {
                     const rawBlob = await resp.blob();
                     if (cancelled || abortController.signal.aborted) return;
@@ -433,9 +449,14 @@ export default function FilePreview({
     }, [kind, blobContent]);
 
     const handleClose = useCallback(() => {
-        if (!onClose) return;
+        if (!onClose || isExitingRef.current) return;
+        isExitingRef.current = true;
         setIsExiting(true);
-        setTimeout(() => {
+        if (closeTimerRef.current !== null) {
+            clearTimeout(closeTimerRef.current);
+        }
+        closeTimerRef.current = setTimeout(() => {
+            closeTimerRef.current = null;
             onClose();
         }, 180);
     }, [onClose]);
@@ -465,6 +486,7 @@ export default function FilePreview({
                 typeof updated?.size === 'number' ? updated.size : new Blob([draft]).size;
             setDisplaySize(nextSize);
             setIsEditing(false);
+            emitStorageChanged();
             addToast(`Saved "${file.original_name}" (new snapshot created)`, 'success');
             onFileUpdated?.();
         } catch (err: unknown) {
@@ -524,9 +546,6 @@ export default function FilePreview({
         };
 
         window.addEventListener('keydown', handleKeyDown);
-        if (!isEditing) {
-            modalRef.current?.focus();
-        }
 
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
@@ -572,7 +591,13 @@ export default function FilePreview({
         const ok = await copyTextToClipboard(valueToCopy);
         if (ok) {
             setCopied(true);
-            setTimeout(() => setCopied(false), 1800);
+            if (copyTimerRef.current !== null) {
+                clearTimeout(copyTimerRef.current);
+            }
+            copyTimerRef.current = setTimeout(() => {
+                copyTimerRef.current = null;
+                setCopied(false);
+            }, 1800);
         }
     };
 
@@ -715,7 +740,7 @@ export default function FilePreview({
         }
 
         if (kind === 'pdf') {
-            if (!pdfBlobUrl) {
+            if (!pdfBytes) {
                 return (
                     <div className={styles.genericPreview}>
                         <div className={styles.spinner} />
@@ -724,24 +749,21 @@ export default function FilePreview({
                 );
             }
             return (
-                <div className={`${styles.pdfWrap} ${inline ? styles.inlineDoc : ''}`}>
-                    <div className={styles.pdfFallbackBar}>
-                        <span>Sandboxed PDF preview (scripts disabled). If your browser blocks inline PDF viewing, download directly.</span>
-                        <button
-                            type="button"
-                            className={styles.pdfDownloadBtn}
-                            onClick={handleDownload}
-                        >
-                            Download PDF
-                        </button>
-                    </div>
-                    <iframe
-                        sandbox=""
-                        src={pdfBlobUrl}
+                <Suspense
+                    fallback={
+                        <div className={styles.genericPreview}>
+                            <div className={styles.spinner} />
+                            <div className={styles.loading}>Loading PDF renderer...</div>
+                        </div>
+                    }
+                >
+                    <PdfViewer
+                        data={pdfBytes}
                         title={file.original_name}
-                        className={`${styles.pdfPreview} ${inline ? styles.inlineDoc : ''}`}
+                        onDownload={handleDownload}
+                        compact={inline}
                     />
-                </div>
+                </Suspense>
             );
         }
 
@@ -864,7 +886,7 @@ export default function FilePreview({
             }
             return (
                 <iframe
-                    sandbox=""
+                    sandbox="allow-popups allow-popups-to-escape-sandbox"
                     srcDoc={docxSrcDoc}
                     title={file.original_name}
                     className={`${styles.documentPreviewFrame} ${inline ? styles.inlineDoc : ''}`}

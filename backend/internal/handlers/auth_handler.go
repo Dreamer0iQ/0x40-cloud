@@ -213,9 +213,12 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		switch {
 		case errors.Is(err, services.ErrTooMany2FAAttempts):
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+		case errors.Is(err, services.Err2FARequired):
+			c.JSON(http.StatusForbidden, gin.H{"error": "2FA code is required to change password", "requires_2fa": true})
+		case errors.Is(err, services.ErrInvalid2FACode):
+			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrInvalidPassword),
-			errors.Is(err, services.ErrPasswordTooLong),
-			errors.Is(err, services.ErrInvalid2FACode):
+			errors.Is(err, services.ErrPasswordTooLong):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrUserNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})

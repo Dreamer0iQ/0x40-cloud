@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
-import Login from './pages/login/login';
 import ProtectedRoute from './components/ProtectedRoute';
 import AppLayout from './components/AppLayout';
 import ErrorBoundary from './components/ErrorBoundary';
@@ -13,6 +12,7 @@ import { useAuth } from './contexts/useAuth';
 import { authService } from './services/authService';
 import { resolveSafePostLoginPath } from './utils/pathUtils';
 
+const Login = lazy(() => import('./pages/login/login'));
 const SetupPage = lazy(() => import('./pages/setup/SetupPage'));
 const Dashboard = lazy(() => import('./pages/dashboard/dashboard'));
 const Storage = lazy(() => import('./pages/storage/storage'));

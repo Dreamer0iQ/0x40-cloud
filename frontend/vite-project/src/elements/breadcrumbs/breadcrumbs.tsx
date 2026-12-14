@@ -1,5 +1,6 @@
 import { useNavigate } from 'react-router-dom';
 import { getPathParts } from '../../utils/pathUtils';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './breadcrumbs.module.scss';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
@@ -55,6 +56,7 @@ export default function Breadcrumbs({ currentPath, basePath = '/dashboard', onFi
             if (destination === draggedFile.virtual_path) return;
 
             await fileService.moveFile(draggedFile.id, destination);
+            emitStorageChanged();
             addToast(`Moved ${draggedFile.original_name} to ${targetName}`, 'success');
             onFileMove?.();
         } catch (err) {

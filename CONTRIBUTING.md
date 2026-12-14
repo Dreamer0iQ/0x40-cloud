@@ -134,8 +134,12 @@ go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-
 go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-server-aio" ./cmd/server
 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-migrate" ./cmd/migrate
 GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$OUT_DIR/0x40-crypto.wasm" ./cmd/wasm-crypto
-# Verify committed WASM binary matches exact Go 1.26.12 reproducible build:
+# Verify committed WASM binary and Go wasm_exec.js match exact Go 1.26.12 build:
 cmp -s "$OUT_DIR/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm
+GOROOT_DIR="$(go env GOROOT)"
+WASM_EXEC_SRC="$GOROOT_DIR/lib/wasm/wasm_exec.js"
+[ -f "$WASM_EXEC_SRC" ] || WASM_EXEC_SRC="$GOROOT_DIR/misc/wasm/wasm_exec.js"
+cmp -s "$WASM_EXEC_SRC" ../frontend/vite-project/public/wasm_exec.js
 ```
 
 ### CLI (`cli/`)
@@ -162,7 +166,7 @@ go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
 ```bash
 cd frontend/vite-project
 npm ci
-npm audit --omit=dev --audit-level=high
+npm audit --audit-level=moderate
 npx eslint . --max-warnings 0
 npm test
 npx tsc -b
@@ -174,6 +178,7 @@ npm run build
 bash -n install.sh
 sh -n backend/entrypoint.sh
 sh -n backend/entrypoint-aio.sh
+shellcheck -S warning install.sh backend/entrypoint.sh backend/entrypoint-aio.sh
 
 DB_PASSWORD=dev_db REDIS_PASSWORD=dev_redis \
 JWT_SECRET=dev_jwt_secret_at_least_32_characters_long \
@@ -185,6 +190,12 @@ sh -c '
 '
 ```
 
+### Additional Automated CI Gates (`.github/workflows/ci.yml`)
+In addition to the local commands above, GitHub Actions CI runs:
+- **PostgreSQL 16 + Redis 7 integration tests** validating database migrations, audit chain verification, and Redis-backed caching/rate limiting against real service containers.
+- **Hardened container smoke tests** verifying read-only root filesystems, dropped capabilities, non-root privilege drop, and `/health` + `/readyz` readiness probes.
+- **Trivy container image CVE scan** checking built container images for high/critical OS and binary vulnerabilities.
+
 ---
 
 ## Pull Request Checklist
@@ -193,7 +204,7 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint . --max-warnings 0`), type checks (`npx tsc -b`), `govulncheck`, and builds (including `-tags embedspa` and `cmd/wasm-crypto`) succeed locally.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint . --max-warnings 0`, `shellcheck -S warning`), type checks (`npx tsc -b`), audits (`govulncheck`, `npm audit --audit-level=moderate`), and builds (including `-tags embedspa`, `cmd/wasm-crypto`, and `cmp -s` for both `0x40-crypto.wasm` and `wasm_exec.js`) succeed locally.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
 - [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, or `CHANGELOG.md` as appropriate.

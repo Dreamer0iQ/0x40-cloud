@@ -1,4 +1,4 @@
-# 0x40 Cloud v2.7.0 — Single-Container All-in-One Quickstart
+# 0x40 Cloud v2.8.0 — Single-Container All-in-One Quickstart
 # Zero external database or Redis required (embedded SQLite WAL + in-memory cache + SPA + PQC WASM).
 #
 # Quickstart:
@@ -7,9 +7,10 @@
 
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.7.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:${IMAGE_TAG:-v2.8.0}
     container_name: 0x40-cloud
     restart: unless-stopped
+    stop_grace_period: 25s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -44,6 +45,7 @@ services:
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - STORAGE_PATH=/data/storage
       - TEMP_UPLOAD_DIR=/data/tmp
+      - TMPDIR=/data/tmp
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080}
       - GIN_TRUSTED_PROXIES=${GIN_TRUSTED_PROXIES:-127.0.0.1/8,::1/128}
@@ -57,40 +59,39 @@ services:
       - MAX_VERSIONS_PER_FILE=${MAX_VERSIONS_PER_FILE:-10}
 
       # Optional: Supply explicit secrets (otherwise auto-generated once into /data/.0x40-secrets.env)
-      # - JWT_SECRET=
-      # - ENCRYPTION_KEY=
-      # - ENCRYPTION_KEY_PREVIOUS=
+      - JWT_SECRET=${JWT_SECRET:-}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - ENCRYPTION_KEY_PREVIOUS=${ENCRYPTION_KEY_PREVIOUS:-}
 
-      # Optional: S3 / Cloudflare R2 / MinIO / Backblaze B2 object storage
-      # - STORAGE_BACKEND=s3
-      # - S3_ENDPOINT=https://s3.example.com
-      # - S3_REGION=us-east-1
-      # - S3_BUCKET=my-0x40-bucket
-      # - S3_ACCESS_KEY=your-access-key
-      # - S3_SECRET_KEY=your-secret-key
-      # - S3_USE_PATH_STYLE=true
-      # - S3_PREFIX=
+      # Optional: S3 / Cloudflare R2 / MinIO / Backblaze B2 object storage (set STORAGE_BACKEND=s3)
+      - S3_ENDPOINT=${S3_ENDPOINT:-}
+      - S3_REGION=${S3_REGION:-us-east-1}
+      - S3_BUCKET=${S3_BUCKET:-}
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:-}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:-}
+      - S3_USE_PATH_STYLE=${S3_USE_PATH_STYLE:-false}
+      - S3_PREFIX=${S3_PREFIX:-}
 
       # Optional: Prometheus /metrics bearer token (if unset, only loopback/RFC1918 allowed)
-      # - METRICS_TOKEN=
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
 
       # Optional: OIDC / SSO (Authelia, Authentik, Keycloak, Pocket ID, Zitadel, Google)
-      # - OIDC_ISSUER_URL=https://auth.example.com
-      # - OIDC_CLIENT_ID=0x40-cloud
-      # - OIDC_CLIENT_SECRET=your-oidc-secret
-      # - OIDC_REDIRECT_URL=https://cloud.example.com/api/auth/oidc/callback
-      # - OIDC_DISPLAY_NAME=SSO
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_REDIRECT_URL=${OIDC_REDIRECT_URL:-}
+      - OIDC_DISPLAY_NAME=${OIDC_DISPLAY_NAME:-SSO}
 
       # Optional: Fail-closed reverse-proxy ForwardAuth (narrow to the exact reverse-proxy IP /32)
-      # - TRUSTED_PROXY_AUTH_HEADER=Remote-User
-      # - TRUSTED_PROXY_EMAIL_HEADER=Remote-Email
-      # - TRUSTED_PROXY_CIDRS=127.0.0.1/32
-      # - TRUSTED_PROXY_AUTO_REGISTER=false
+      - TRUSTED_PROXY_AUTH_HEADER=${TRUSTED_PROXY_AUTH_HEADER:-}
+      - TRUSTED_PROXY_EMAIL_HEADER=${TRUSTED_PROXY_EMAIL_HEADER:-}
+      - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
+      - TRUSTED_PROXY_AUTO_REGISTER=${TRUSTED_PROXY_AUTO_REGISTER:-false}
 
       # Optional: WebAuthn / Passkeys RP override (auto-derived from request origin if empty)
-      # - WEBAUTHN_RP_DISPLAY_NAME=0x40 Cloud
-      # - WEBAUTHN_RP_ID=cloud.example.com
-      # - WEBAUTHN_RP_ORIGINS=https://cloud.example.com
+      - WEBAUTHN_RP_DISPLAY_NAME=${WEBAUTHN_RP_DISPLAY_NAME:-0x40 Cloud}
+      - WEBAUTHN_RP_ID=${WEBAUTHN_RP_ID:-}
+      - WEBAUTHN_RP_ORIGINS=${WEBAUTHN_RP_ORIGINS:-}
     volumes:
       - 0x40_data:/data
     healthcheck:

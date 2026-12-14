@@ -53,7 +53,8 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 			}
 		}
 
-		db, err = gorm.Open(sqlite.Open(sqlitePath), gormCfg)
+		sqliteDSN := buildSQLiteDSN(sqlitePath)
+		db, err = gorm.Open(sqlite.Open(sqliteDSN), gormCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
@@ -63,18 +64,6 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 			return nil, fmt.Errorf("failed to acquire sqlite sql.DB: %w", sqlErr)
 		}
 		sqlDB.SetMaxOpenConns(1)
-
-		pragmas := []string{
-			"PRAGMA journal_mode=WAL;",
-			"PRAGMA foreign_keys=ON;",
-			"PRAGMA busy_timeout=5000;",
-			"PRAGMA synchronous=NORMAL;",
-		}
-		for _, pragma := range pragmas {
-			if pErr := db.Exec(pragma).Error; pErr != nil {
-				return nil, fmt.Errorf("failed to apply sqlite pragma %q: %w", pragma, pErr)
-			}
-		}
 
 		log.Printf("✓ SQLite database connected successfully (%s, WAL mode)", sqlitePath)
 
@@ -106,6 +95,16 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	}
 
 	return db, nil
+}
+
+// buildSQLiteDSN attaches connection-level PRAGMAs directly in the glebarez/modernc SQLite DSN
+// so connection pool recycling never loses foreign_keys, busy_timeout, synchronous, or WAL mode.
+func buildSQLiteDSN(sqlitePath string) string {
+	const pragmaQuery = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=journal_mode(WAL)"
+	if strings.Contains(sqlitePath, "?") {
+		return sqlitePath + "&" + pragmaQuery
+	}
+	return sqlitePath + "?" + pragmaQuery
 }
 
 // quotePostgresDSNValue safely quotes a libpq keyword/value DSN parameter so values
@@ -164,7 +163,8 @@ func RunMigrations(db *gorm.DB) error {
 
 // ensureDatabaseIndexes idempotently creates partial and expression indexes that GORM tags
 // cannot represent portably (PostgreSQL COLLATE "C" prefix scans, O(1) active point lookups,
-// and media timeline cursor ordering).
+// media timeline cursor ordering, and partial thumbnail-key lookups) and prunes redundant
+// single-column indexes that are strictly covered by composite/expression indexes.
 func ensureDatabaseIndexes(db *gorm.DB) error {
 	if db == nil || db.Dialector == nil {
 		return nil
@@ -177,12 +177,28 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_c ON files (user_id, virtual_path COLLATE "C") WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
+			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 		}
 	case "sqlite":
 		stmts = []string{
 			`CREATE INDEX IF NOT EXISTS idx_files_user_vpath_name_active ON files (user_id, virtual_path, original_name) WHERE deleted_at IS NULL`,
 			`CREATE INDEX IF NOT EXISTS idx_files_user_media_timeline ON files (user_id, COALESCE(taken_at, created_at) DESC, id DESC) WHERE deleted_at IS NULL`,
+			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
+			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 		}
+	}
+
+	// Prune redundant single-column indexes whose queries are covered by composite/expression indexes.
+	redundantDrops := []string{
+		`DROP INDEX IF EXISTS idx_files_user_id`,
+		`DROP INDEX IF EXISTS idx_files_virtual_path`,
+		`DROP INDEX IF EXISTS idx_files_sha256`,
+		`DROP INDEX IF EXISTS idx_files_taken_at`,
+		`DROP INDEX IF EXISTS idx_file_versions_file_id`,
+	}
+	if len(stmts) > 0 {
+		stmts = append(stmts, redundantDrops...)
 	}
 
 	for _, stmt := range stmts {
