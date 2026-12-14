@@ -4,7 +4,6 @@ import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { adminService } from '../../services/adminService';
-import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import type {
@@ -17,11 +16,11 @@ import type {
     ManifestSyncResponse,
     PQKeypairGenerateResponse,
     SystemSettings,
-    User,
     UserRole,
 } from '../../types/auth';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import { useAuth } from '../../contexts/useAuth';
 import styles from './admin.module.scss';
 
 type AdminTab = 'overview' | 'crypto' | 'audit';
@@ -64,11 +63,11 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 
 export default function Admin() {
     const navigate = useNavigate();
+    const { user: currentUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
 
     const [activeTab, setActiveTab] = useState<AdminTab>('overview');
-    const [currentUser, setCurrentUser] = useState<User | null>(null);
     const [stats, setStats] = useState<AdminStats | null>(null);
     const [users, setUsers] = useState<AdminUserInfo[]>([]);
     const [settings, setSettings] = useState<SystemSettings | null>(null);
@@ -166,15 +165,14 @@ export default function Admin() {
     );
 
     useEffect(() => {
+        if (!currentUser) return;
+        if (currentUser.role !== 'admin') {
+            navigate('/dashboard', { replace: true });
+            return;
+        }
+
         const loadAll = async () => {
             try {
-                const me = await authService.getMe();
-                setCurrentUser(me);
-                if (me.role !== 'admin') {
-                    navigate('/dashboard', { replace: true });
-                    return;
-                }
-
                 const [statsData, usersData, settingsData] = await Promise.all([
                     adminService.getStats(),
                     adminService.getUsers(),
@@ -204,7 +202,7 @@ export default function Admin() {
         };
 
         void loadAll();
-    }, [navigate, addToast]);
+    }, [currentUser, navigate, addToast]);
 
     useEffect(() => {
         if (activeTab === 'crypto' && !cryptoStatus && !cryptoLoading && !cryptoError) {

@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useState, useRef, useMemo } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import styles from './filePreview.module.scss';
-import { renderAsync } from 'docx-preview';
-import readXlsxFile, { type Sheet, type CellValue } from 'read-excel-file/browser';
+import type { Sheet, CellValue } from 'read-excel-file/browser';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import heic2any from 'heic2any';
 
 export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'> &
     Partial<Pick<FileMetadata, 'is_e2ee'>>;
@@ -53,6 +51,29 @@ const EDITABLE_EXTS = new Set([...MARKDOWN_EXTS, ...TEXT_CODE_EXTS]);
 const MAX_CLIENT_PARSE_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for in-browser text/spreadsheet parsing
 const MAX_EDIT_BYTES = 5 * 1024 * 1024; // 5 MiB limit for inline text/code editing
 const MAX_PREVIEW_ROWS = 1000;
+const MAX_TABLE_LINES = 5000;
+const MAX_PLAIN_PREVIEW_CHARS = 512 * 1024; // 512 KB cap for plain <pre> fallback
+
+function sanitizeElementTree(root: HTMLElement): void {
+    const forbidden = root.querySelectorAll('script, iframe, object, embed, base, meta, link');
+    forbidden.forEach((node) => node.remove());
+
+    const all = root.querySelectorAll('*');
+    all.forEach((el) => {
+        for (const attr of Array.from(el.attributes)) {
+            const name = attr.name.toLowerCase();
+            const val = attr.value.trim().toLowerCase();
+            if (name.startsWith('on')) {
+                el.removeAttribute(attr.name);
+            } else if (
+                (name === 'href' || name === 'src' || name === 'xlink:href') &&
+                val.startsWith('javascript:')
+            ) {
+                el.removeAttribute(attr.name);
+            }
+        }
+    });
+}
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function getExtension(filename: string): string {
@@ -179,6 +200,7 @@ export default function FilePreview({
     const [heicUrl, setHeicUrl] = useState<string | null>(null);
     const [textContent, setTextContent] = useState<string | null>(null);
     const [blobContent, setBlobContent] = useState<Blob | null>(null);
+    const [docxSrcDoc, setDocxSrcDoc] = useState<string | null>(null);
     const [sheets, setSheets] = useState<SheetTableData[]>([]);
     const [activeSheetIdx, setActiveSheetIdx] = useState(0);
     const [mdMode, setMdMode] = useState<'rendered' | 'raw'>('rendered');
@@ -194,7 +216,6 @@ export default function FilePreview({
     const [displaySize, setDisplaySize] = useState<number | null>(null);
 
     const modalRef = useRef<HTMLDivElement>(null);
-    const docxContainerRef = useRef<HTMLDivElement>(null);
     const editorRef = useRef<HTMLTextAreaElement>(null);
     const fileSizeRef = useRef(file.size);
     fileSizeRef.current = file.size;
@@ -227,10 +248,12 @@ export default function FilePreview({
     useEffect(() => {
         let cancelled = false;
         let createdObjectUrl: string | null = null;
+        const abortController = new AbortController();
 
         setHeicUrl(null);
         setTextContent(null);
         setBlobContent(null);
+        setDocxSrcDoc(null);
         setSheets([]);
         setActiveSheetIdx(0);
         setError(null);
@@ -254,13 +277,20 @@ export default function FilePreview({
         const loadClientParsed = async () => {
             setLoading(true);
             try {
-                const resp = await fetch(streamUrl, { credentials: 'include' });
+                const resp = await fetch(streamUrl, {
+                    credentials: 'include',
+                    signal: abortController.signal,
+                });
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
                 }
 
                 if (kind === 'heic') {
-                    const rawBlob = await resp.blob();
+                    const [rawBlob, { default: heic2any }] = await Promise.all([
+                        resp.blob(),
+                        import('heic2any'),
+                    ]);
+                    if (cancelled || abortController.signal.aborted) return;
                     const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
                     const converted = await heic2any({
                         blob: heicBlob,
@@ -273,13 +303,13 @@ export default function FilePreview({
                     setHeicUrl(createdObjectUrl);
                 } else if (kind === 'docx') {
                     const blob = await resp.blob();
-                    if (cancelled) return;
+                    if (cancelled || abortController.signal.aborted) return;
                     setBlobContent(blob);
                 } else if (kind === 'spreadsheet') {
                     const ext = getExtension(file.original_name);
                     if (ext === 'csv' || ext === 'tsv') {
                         const text = await resp.text();
-                        if (cancelled) return;
+                        if (cancelled || abortController.signal.aborted) return;
                         const allRows = parseCsv(text, ext === 'tsv' ? '\t' : ',');
                         const truncated = allRows.length > MAX_PREVIEW_ROWS;
                         setSheets([
@@ -291,7 +321,11 @@ export default function FilePreview({
                             },
                         ]);
                     } else {
-                        const blob = await resp.blob();
+                        const [blob, { default: readXlsxFile }] = await Promise.all([
+                            resp.blob(),
+                            import('read-excel-file/browser'),
+                        ]);
+                        if (cancelled || abortController.signal.aborted) return;
                         const parsedSheets: Sheet[] = await readXlsxFile(blob);
                         if (cancelled) return;
                         const mapped: SheetTableData[] = parsedSheets.map((s) => {
@@ -309,11 +343,17 @@ export default function FilePreview({
                     }
                 } else if (kind === 'markdown' || kind === 'text') {
                     const text = await resp.text();
-                    if (cancelled) return;
+                    if (cancelled || abortController.signal.aborted) return;
                     setTextContent(text);
                 }
             } catch (err: unknown) {
-                if (cancelled) return;
+                if (
+                    cancelled ||
+                    abortController.signal.aborted ||
+                    (err instanceof DOMException && err.name === 'AbortError')
+                ) {
+                    return;
+                }
                 console.error('Failed to load preview:', err);
                 const message = err instanceof Error ? err.message : '';
                 if (kind === 'heic' && message.includes('ERR_LIBHEIF')) {
@@ -328,10 +368,11 @@ export default function FilePreview({
             }
         };
 
-        loadClientParsed();
+        void loadClientParsed();
 
         return () => {
             cancelled = true;
+            abortController.abort();
             if (createdObjectUrl) {
                 URL.revokeObjectURL(createdObjectUrl);
             }
@@ -339,16 +380,54 @@ export default function FilePreview({
     }, [file.id, file.original_name, kind, streamUrl]);
 
     useEffect(() => {
-        if (kind === 'docx' && blobContent && docxContainerRef.current) {
-            docxContainerRef.current.innerHTML = '';
-            renderAsync(blobContent, docxContainerRef.current, docxContainerRef.current, {
-                className: styles.docxWrapper,
-                inWrapper: false,
-            }).catch((err) => {
+        if (kind !== 'docx' || !blobContent) {
+            setDocxSrcDoc(null);
+            return;
+        }
+        let cancelled = false;
+        const renderDocx = async () => {
+            try {
+                const { renderAsync } = await import('docx-preview');
+                if (cancelled) return;
+                const inertDoc = document.implementation.createHTMLDocument('');
+                const bodyContainer = inertDoc.createElement('div');
+                const styleContainer = inertDoc.createElement('div');
+                await renderAsync(blobContent, bodyContainer, styleContainer, {
+                    className: 'docx-wrapper',
+                    inWrapper: false,
+                    useBase64URL: true,
+                    renderAltChunks: false,
+                });
+                if (cancelled) return;
+                sanitizeElementTree(bodyContainer);
+                sanitizeElementTree(styleContainer);
+                const srcDoc = [
+                    '<!doctype html>',
+                    '<html>',
+                    '<head>',
+                    '<meta charset="utf-8" />',
+                    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'; font-src data:;" />',
+                    '<style>html,body{margin:0;padding:24px;background:#ffffff;color:#111111;font-family:system-ui,-apple-system,sans-serif;}.docx-wrapper{margin:0 auto;}</style>',
+                    styleContainer.innerHTML,
+                    '</head>',
+                    '<body>',
+                    bodyContainer.innerHTML,
+                    '</body>',
+                    '</html>',
+                ].join('');
+                setDocxSrcDoc(srcDoc);
+            } catch (err) {
+                if (cancelled) return;
                 console.error('Failed to render DOCX:', err);
                 setError('Failed to render document');
-            });
-        }
+            }
+        };
+
+        void renderDocx();
+
+        return () => {
+            cancelled = true;
+        };
     }, [kind, blobContent]);
 
     const handleClose = useCallback(() => {
@@ -502,11 +581,59 @@ export default function FilePreview({
     };
 
     const extLabel = (getExtension(file.original_name) || 'FILE').toUpperCase();
-    const lines = useMemo(() => (textContent !== null ? textContent.split('\n') : []), [textContent]);
+    const textPreviewInfo = useMemo(() => {
+        if (textContent === null) {
+            return { lines: [] as string[], isLarge: false, plainText: '', totalLines: 0, truncated: false };
+        }
+        const splitLines = textContent.split('\n');
+        const totalLines = splitLines.length;
+        const exceedsLines = totalLines > MAX_TABLE_LINES;
+        const exceedsChars = textContent.length > MAX_PLAIN_PREVIEW_CHARS;
+        if (!exceedsLines && !exceedsChars) {
+            return { lines: splitLines, isLarge: false, plainText: '', totalLines, truncated: false };
+        }
+        let plainText = exceedsLines ? splitLines.slice(0, MAX_TABLE_LINES).join('\n') : textContent;
+        let truncated = exceedsLines;
+        if (plainText.length > MAX_PLAIN_PREVIEW_CHARS) {
+            plainText = plainText.slice(0, MAX_PLAIN_PREVIEW_CHARS);
+            truncated = true;
+        }
+        return { lines: [] as string[], isLarge: true, plainText, totalLines, truncated };
+    }, [textContent]);
     const draftLineCount = useMemo(() => (isEditing ? draft.split('\n').length : 0), [isEditing, draft]);
     const hasUnsavedChanges = isEditing && draft !== (textContent ?? '');
     const currentSheet = sheets[activeSheetIdx] || null;
     const effectiveSize = displaySize ?? file.size;
+
+    const renderTextPreview = () => {
+        if (textPreviewInfo.isLarge) {
+            return (
+                <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
+                    <pre className={styles.plainCodePre}>{textPreviewInfo.plainText}</pre>
+                    {textPreviewInfo.truncated && (
+                        <div className={styles.truncatedNote}>
+                            Showing plain text preview (first {Math.min(MAX_TABLE_LINES, textPreviewInfo.totalLines).toLocaleString()} of {textPreviewInfo.totalLines.toLocaleString()} lines). Download file for full content.
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        return (
+            <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
+                <table className={styles.codeTable}>
+                    <tbody>
+                        {textPreviewInfo.lines.map((line, i) => (
+                            <tr key={i}>
+                                <td className={styles.lineNum}>{i + 1}</td>
+                                <td className={styles.lineCode}>{line || '\u00A0'}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        );
+    };
 
     const renderBody = () => {
         if (loading) {
@@ -626,20 +753,7 @@ export default function FilePreview({
 
         if (kind === 'markdown' && textContent !== null) {
             if (mdMode === 'raw') {
-                return (
-                    <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
-                        <table className={styles.codeTable}>
-                            <tbody>
-                                {lines.map((line, i) => (
-                                    <tr key={i}>
-                                        <td className={styles.lineNum}>{i + 1}</td>
-                                        <td className={styles.lineCode}>{line || '\u00A0'}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                );
+                return renderTextPreview();
             }
 
             return (
@@ -650,20 +764,7 @@ export default function FilePreview({
         }
 
         if (kind === 'text' && textContent !== null) {
-            return (
-                <div className={`${styles.codePreview} ${inline ? styles.inlineDoc : ''}`}>
-                    <table className={styles.codeTable}>
-                        <tbody>
-                            {lines.map((line, i) => (
-                                <tr key={i}>
-                                    <td className={styles.lineNum}>{i + 1}</td>
-                                    <td className={styles.lineCode}>{line || '\u00A0'}</td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </div>
-            );
+            return renderTextPreview();
         }
 
         if (kind === 'spreadsheet' && currentSheet) {
@@ -726,7 +827,22 @@ export default function FilePreview({
         }
 
         if (kind === 'docx') {
-            return <div ref={docxContainerRef} className={`${styles.documentPreview} ${inline ? styles.inlineDoc : ''}`} />;
+            if (!docxSrcDoc) {
+                return (
+                    <div className={styles.genericPreview}>
+                        <div className={styles.spinner} />
+                        <div className={styles.loading}>Rendering document...</div>
+                    </div>
+                );
+            }
+            return (
+                <iframe
+                    sandbox=""
+                    srcDoc={docxSrcDoc}
+                    title={file.original_name}
+                    className={`${styles.documentPreviewFrame} ${inline ? styles.inlineDoc : ''}`}
+                />
+            );
         }
 
         return (

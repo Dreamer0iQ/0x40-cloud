@@ -58,6 +58,7 @@ type AdminService struct {
 	fileAdmin       FileAdminProvider
 	storageBackend  storage.Backend
 	redisClient     *redis.Client
+	audit           AuditRecorder
 }
 
 func NewAdminService(
@@ -76,6 +77,28 @@ func NewAdminService(
 		storageBackend:  storageBackend,
 		redisClient:     redisClient,
 	}
+}
+
+// SetAuditRecorder attaches an optional AuditRecorder for admin management events.
+func (s *AdminService) SetAuditRecorder(recorder AuditRecorder) {
+	s.audit = recorder
+}
+
+func (s *AdminService) recordAudit(ctx context.Context, actorID uint, action, target string, metadata map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	actor := auditActorFromContext(ctx)
+	if actorID == 0 {
+		actorID = actor.UserID
+	}
+	username := actor.Username
+	if username == "" && actorID > 0 && s.userRepo != nil {
+		if u, err := s.userRepo.FindByID(actorID); err == nil && u != nil {
+			username = u.Username
+		}
+	}
+	s.audit.Record(actorID, username, action, target, actor.IP, metadata)
 }
 
 func (s *AdminService) GetSystemStats(ctx context.Context) (*SystemStats, error) {
@@ -219,6 +242,14 @@ func (s *AdminService) UpdateUser(ctx context.Context, adminID, targetUserID uin
 	}
 	defaultLimit := s.settingsService.GetDefaultStorageLimit()
 	info := buildAdminUserInfo(user, usage, defaultLimit)
+
+	s.recordAudit(ctx, adminID, "admin.user.update", fmt.Sprintf("user:%d", user.ID), map[string]any{
+		"target_user_id":  user.ID,
+		"target_username": user.Username,
+		"role":            user.Role,
+		"is_active":       user.IsActive,
+		"storage_limit":   user.StorageLimit,
+	})
 	return &info, nil
 }
 
@@ -259,6 +290,11 @@ func (s *AdminService) DeleteUser(ctx context.Context, adminID, targetUserID uin
 		return fmt.Errorf("failed to delete user: %w", err)
 	}
 
+	s.recordAudit(ctx, adminID, "admin.user.delete", fmt.Sprintf("user:%d", targetUserID), map[string]any{
+		"target_user_id":  targetUserID,
+		"target_username": user.Username,
+		"target_email":    user.Email,
+	})
 	return nil
 }
 
@@ -267,7 +303,37 @@ func (s *AdminService) GetSettings() (*models.SystemSettingsDTO, error) {
 }
 
 func (s *AdminService) UpdateSettings(req *models.UpdateSystemSettingsRequest) (*models.SystemSettingsDTO, error) {
-	return s.settingsService.UpdateSettings(req)
+	return s.UpdateSettingsWithContext(context.Background(), req)
+}
+
+func (s *AdminService) UpdateSettingsWithContext(ctx context.Context, req *models.UpdateSystemSettingsRequest) (*models.SystemSettingsDTO, error) {
+	dto, err := s.settingsService.UpdateSettings(req)
+	if err != nil {
+		return nil, err
+	}
+	meta := map[string]any{}
+	if req != nil {
+		if req.DisableRegistration != nil {
+			meta["disable_registration"] = *req.DisableRegistration
+		}
+		if req.DefaultStorageLimit != nil {
+			meta["default_storage_limit"] = *req.DefaultStorageLimit
+		}
+		if req.MaxUploadSize != nil {
+			meta["max_upload_size"] = *req.MaxUploadSize
+		}
+		if req.TrashRetentionDays != nil {
+			meta["trash_retention_days"] = *req.TrashRetentionDays
+		}
+		if req.MaxVersionsPerFile != nil {
+			meta["max_versions_per_file"] = *req.MaxVersionsPerFile
+		}
+		if req.InstanceName != nil {
+			meta["instance_name"] = *req.InstanceName
+		}
+	}
+	s.recordAudit(ctx, 0, "admin.settings.update", "system_settings", meta)
+	return dto, nil
 }
 
 func (s *AdminService) GetPublicBranding() models.PublicBrandingDTO {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import styles from './recommendations.module.scss';
@@ -6,7 +6,7 @@ import FileContextMenu from '../fileContextMenu/fileContextMenu';
 import FilePreview, { isStreamableFile } from '../filePreview/filePreview';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import { useConfirm } from '../../contexts/confirmContext';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 
 interface RecommendationsProps {
     title?: string;
@@ -73,11 +73,7 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
     const confirm = useConfirm();
     const { addToast } = useToast();
 
-    useEffect(() => {
-        loadRecentFiles();
-    }, [refreshTrigger, limit, type]);
-
-    const loadRecentFiles = async () => {
+    const loadRecentFiles = useCallback(async () => {
         try {
             setLoading(true);
             let loadedFiles: FileMetadata[] = [];
@@ -94,7 +90,11 @@ export default function Recommendations({ title = "Recent files", refreshTrigger
         } finally {
             setLoading(false);
         }
-    };
+    }, [limit, type]);
+
+    useEffect(() => {
+        void loadRecentFiles();
+    }, [refreshTrigger, loadRecentFiles]);
 
     const getTimeAgo = (dateString: string): string => {
         const date = new Date(dateString);

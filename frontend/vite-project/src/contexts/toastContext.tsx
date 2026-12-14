@@ -1,40 +1,14 @@
-import { createContext, useContext, useState, type ReactNode, useCallback } from 'react';
+import { useState, type ReactNode, useCallback } from 'react';
 import ToastContainer from '../elements/toast/toast';
+import {
+    ToastContext,
+    type Toast,
+    type ToastAction,
+    type ToastOptions,
+    type ToastType,
+} from './useToast';
 
-export type ToastType = 'success' | 'error' | 'info' | 'warning';
-
-export interface ToastAction {
-    label: string;
-    onClick: () => void | Promise<void>;
-}
-
-export interface ToastOptions {
-    title?: string;
-    duration?: number;
-    action?: ToastAction;
-}
-
-export interface Toast {
-    id: string;
-    type: ToastType;
-    message: string;
-    title?: string;
-    duration?: number;
-    action?: ToastAction;
-}
-
-interface ToastContextType {
-    addToast: (
-        message: string,
-        type?: ToastType,
-        titleOrOptions?: string | ToastOptions,
-        duration?: number,
-        action?: ToastAction
-    ) => void;
-    removeToast: (id: string) => void;
-}
-
-const ToastContext = createContext<ToastContextType | undefined>(undefined);
+export type { Toast, ToastAction, ToastOptions, ToastType };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
     const [toasts, setToasts] = useState<Toast[]>([]);
@@ -93,12 +67,4 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <ToastContainer toasts={toasts} removeToast={removeToast} />
         </ToastContext.Provider>
     );
-}
-
-export function useToast() {
-    const context = useContext(ToastContext);
-    if (context === undefined) {
-        throw new Error('useToast must be used within a ToastProvider');
-    }
-    return context;
 }

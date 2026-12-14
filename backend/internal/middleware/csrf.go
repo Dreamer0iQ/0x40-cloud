@@ -26,7 +26,7 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 			return
 		}
 
-		if hasBearerAuth(c) || isWebDAVPath(c) {
+		if hasPATBearerAuth(c) || isWebDAVPath(c) {
 			c.Next()
 			return
 		}
@@ -55,12 +55,15 @@ func CSRFMiddleware(allowedOrigins []string) gin.HandlerFunc {
 	}
 }
 
-func hasBearerAuth(c *gin.Context) bool {
+const csrfPATBearerPrefix = "0x40_pat_"
+
+func hasPATBearerAuth(c *gin.Context) bool {
 	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
-	if len(authHeader) < 7 {
+	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
 		return false
 	}
-	return strings.EqualFold(authHeader[:7], "Bearer ") && strings.TrimSpace(authHeader[7:]) != ""
+	token := strings.TrimSpace(authHeader[7:])
+	return strings.HasPrefix(token, csrfPATBearerPrefix) && len(token) > len(csrfPATBearerPrefix)
 }
 
 func isWebDAVPath(c *gin.Context) bool {

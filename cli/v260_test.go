@@ -1186,6 +1186,35 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 		t.Errorf("virtual-hosted host = %q, want my-bucket.storage.yandexcloud.net", vhClient.host)
 	}
 
+	// Direct S3Client.ListObjectsV2 pagination check (>= 3 pages for 5 objects at pageSize=2).
+	directS3, err := NewS3Client(S3Config{
+		Bucket:       bucket,
+		Endpoint:     s3Srv.URL,
+		Region:       region,
+		AccessKey:    accessKey,
+		SecretKey:    secretKey,
+		Prefix:       prefix,
+		UsePathStyle: true,
+	}, s3Srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	directS3.Now = func() time.Time { return fixedNow }
+	listedObjs, err := directS3.ListObjectsV2(context.Background(), "")
+	if err != nil {
+		t.Fatalf("direct ListObjectsV2 failed: %v", err)
+	}
+	if len(listedObjs) != len(objects) {
+		t.Fatalf("ListObjectsV2 returned %d objects, want %d", len(listedObjs), len(objects))
+	}
+	s3Mu.Lock()
+	directPages := listPagesServed
+	listPagesServed = 0
+	s3Mu.Unlock()
+	if directPages < 3 {
+		t.Errorf("expected paginated ListObjectsV2 (>= 3 pages for 5 objects at pageSize=2), got %d", directPages)
+	}
+
 	// End-to-end `0x40 rescue --s3` using S3_* env var fallbacks + --versions + --out!
 	outDir := t.TempDir()
 	env := map[string]string{
@@ -1218,11 +1247,12 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 		t.Fatalf("unexpected rescue --s3 summary: %+v", sum)
 	}
 
+	// Verify rescue --s3 did NOT eagerly list the bucket (0 ListObjectsV2 calls).
 	s3Mu.Lock()
-	pages := listPagesServed
+	rescueListPages := listPagesServed
 	s3Mu.Unlock()
-	if pages < 3 {
-		t.Errorf("expected paginated ListObjectsV2 (>= 3 pages for 5 objects at pageSize=2), got %d", pages)
+	if rescueListPages != 0 {
+		t.Errorf("expected rescue --s3 to make 0 ListObjectsV2 calls (direct GetObject), got %d", rescueListPages)
 	}
 
 	checkFile := func(rel string, want []byte) {
@@ -1241,17 +1271,17 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 	checkFile("_versions/alice/Docs/contract.pdf.v1", v1Plain)
 }
 
-// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.6.0 ---
+// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.6.1 ---
 
 func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
-	if Version != "2.6.0" {
-		t.Fatalf("Version = %q, want 2.6.0", Version)
+	if Version != "2.6.1" {
+		t.Fatalf("Version = %q, want 2.6.1", Version)
 	}
 
 	const token = "0x40_pat_ergonomics"
 	mock := newMockServer(token)
 	ts := time.Date(2026, 12, 13, 19, 30, 0, 0, time.UTC)
-	file := mock.seedFile("cccccccc-1111-2222-3333-444444444444", "/docs/", "guide.md", []byte("# Guide v2.6.0"), ts)
+	file := mock.seedFile("cccccccc-1111-2222-3333-444444444444", "/docs/", "guide.md", []byte("# Guide v2.6.1"), ts)
 	ver := mock.seedVersion(file.ID, "dddddddd-1111-2222-3333-444444444444", 1, []byte("# Guide v1"), ts.Add(-time.Hour))
 
 	srv := httptest.NewServer(mock.handler())
@@ -1297,9 +1327,9 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		name     string
 		contains []string
 	}{
-		{"bash", []string{"_0x40_completions", "complete -F", "bisync", "completion", "--s3-path-style", "--copy", "--json", "keep-both"}},
-		{"zsh", []string{"#compdef 0x40", "compdef _0x40 0x40", "bisync", "completion", "--s3-bucket", "--copy", "--json"}},
-		{"fish", []string{"complete -c 0x40", "__fish_use_subcommand", "bisync", "completion", "s3-path-style", "copy", "json"}},
+		{"bash", []string{"_0x40_completions", "complete -F", "bisync", "--reset-state", "completion", "--s3-path-style", "--copy", "--json", "keep-both"}},
+		{"zsh", []string{"#compdef 0x40", "compdef _0x40 0x40", "bisync", "--reset-state", "completion", "--s3-bucket", "--copy", "--json"}},
+		{"fish", []string{"complete -c 0x40", "__fish_use_subcommand", "bisync", "reset-state", "completion", "s3-path-style", "copy", "json"}},
 	} {
 		stdout.Reset()
 		if err := app.Run([]string{"completion", sh.name}); err != nil {
@@ -1415,18 +1445,495 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		t.Fatalf("--json version: %v", err)
 	}
 	m = assertValidJSON("version", stdout.Bytes())
-	if m["version"] != "2.6.0" {
+	if m["version"] != "2.6.1" {
 		t.Errorf("version json = %v", m)
 	}
 
-	// Help text includes all new v2.6.0 features
+	// Help text includes all v2.6.1 features
 	stdout.Reset()
 	if err := app.Run([]string{"--help"}); err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, kw := range []string{"2.6.0", "--json", "bisync", "completion", "--copy", "--s3", "S3_BUCKET"} {
+	for _, kw := range []string{"2.6.1", "--json", "bisync", "--reset-state", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
 		if !strings.Contains(stdout.String(), kw) {
 			t.Errorf("help output missing %q", kw)
 		}
+	}
+}
+
+// --- 7. v2.6.1 Hardening Tests (bisync safety/E2EE/conflict/lock/TOCTOU, >5 MiB O(1) UploadStream, least-privilege S3 rescue) ---
+
+func TestBisyncRemoteDirMismatchSafetyAbortAndResetState(t *testing.T) {
+	const token = "0x40_pat_bisync_mismatch"
+	mock := newMockServer(token)
+	fixedNow := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	localDir := t.TempDir()
+	keepPath := filepath.Join(localDir, "important.txt")
+	if err := os.WriteFile(keepPath, []byte("precious-local-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, stdout, _ := newTestApp(srv.URL, token, nil, fixedNow)
+
+	// 1. Initial sync against /alpha binds .0x40-bisync-state.json to /alpha/.
+	if err := app.Run([]string{"bisync", localDir, "/alpha"}); err != nil {
+		t.Fatalf("initial bisync /alpha failed: %v", err)
+	}
+
+	// 2. Running bisync against a different remote directory (/beta) WITHOUT --reset-state MUST abort
+	//    and MUST NOT delete important.txt!
+	stdout.Reset()
+	err := app.Run([]string{"bisync", localDir, "/beta"})
+	if err == nil {
+		t.Fatal("expected bisync to abort on RemoteDir mismatch without --reset-state")
+	}
+	if !strings.Contains(err.Error(), "safety abort") || !strings.Contains(err.Error(), "--reset-state") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	gotLocal, readErr := os.ReadFile(keepPath)
+	if readErr != nil || string(gotLocal) != "precious-local-data" {
+		t.Fatalf("important.txt must survive RemoteDir mismatch abort: err=%v data=%q", readErr, gotLocal)
+	}
+
+	// 3. Passing --reset-state explicitly starts a fresh baseline on /beta without deleting local files.
+	stdout.Reset()
+	if err := app.Run([]string{"bisync", localDir, "/beta", "--reset-state", "--json"}); err != nil {
+		t.Fatalf("bisync /beta --reset-state failed: %v", err)
+	}
+	var sum bisyncSummary
+	if err := json.Unmarshal(stdout.Bytes(), &sum); err != nil {
+		t.Fatalf("unmarshal json: %v", err)
+	}
+	if sum.Uploaded != 1 || sum.DeletedLocal != 0 || sum.RemoteDir != "/beta/" {
+		t.Fatalf("unexpected summary after --reset-state: %+v", sum)
+	}
+	st, err := loadBisyncState(filepath.Join(localDir, BisyncStateFilename))
+	if err != nil || st.RemoteDir != "/beta/" {
+		t.Fatalf("expected state RemoteDir=/beta/, got %+v err=%v", st, err)
+	}
+}
+
+func TestBisyncSkipsE2EEFiles(t *testing.T) {
+	const token = "0x40_pat_bisync_e2ee"
+	mock := newMockServer(token)
+	fixedNow := time.Date(2026, 12, 14, 10, 15, 0, 0, time.UTC)
+
+	// Seed a remote E2EE file (raw ciphertext bytes whose SHA-256 will never match local plaintext)
+	// plus a regular file in the same directory.
+	mock.seedE2EEFile("eeeeeeee-1111-2222-3333-444444444444", "/vault/", "secret.0x40enc", "users/1/secret.enc", "fp-123", []byte("CIPHERTEXT-BYTES-NOT-PLAINTEXT"), 16, fixedNow)
+	mock.seedFile("ffffffff-1111-2222-3333-444444444444", "/vault/", "normal.txt", []byte("plain-normal"), fixedNow)
+
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	localDir := t.TempDir()
+	// Place a local file with the same name as the E2EE file (different plaintext SHA-256).
+	localSecretPath := filepath.Join(localDir, "secret.0x40enc")
+	if err := os.WriteFile(localSecretPath, []byte("local-plaintext"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, stdout, stderr := newTestApp(srv.URL, token, nil, fixedNow)
+
+	// Pass 1: normal.txt downloaded, secret.0x40enc skipped with warning (NOT overwritten!).
+	if err := app.Run([]string{"bisync", localDir, "/vault", "--json"}); err != nil {
+		t.Fatalf("bisync pass 1 failed: %v", err)
+	}
+	var sum1 bisyncSummary
+	if err := json.Unmarshal(stdout.Bytes(), &sum1); err != nil {
+		t.Fatalf("unmarshal pass 1: %v", err)
+	}
+	if sum1.Downloaded != 1 || sum1.Skipped != 1 || sum1.Conflicts != 0 {
+		t.Fatalf("pass 1 unexpected summary: %+v", sum1)
+	}
+	if !strings.Contains(stderr.String(), "skipping E2EE file secret.0x40enc") {
+		t.Errorf("expected E2EE skip warning in stderr, got: %q", stderr.String())
+	}
+	gotSecret, _ := os.ReadFile(localSecretPath)
+	if string(gotSecret) != "local-plaintext" {
+		t.Fatalf("local E2EE-named file must not be overwritten, got %q", gotSecret)
+	}
+
+	// Pass 2: zero re-downloads / zero infinite loops!
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"bisync", localDir, "/vault", "--json"}); err != nil {
+		t.Fatalf("bisync pass 2 failed: %v", err)
+	}
+	var sum2 bisyncSummary
+	if err := json.Unmarshal(stdout.Bytes(), &sum2); err != nil {
+		t.Fatalf("unmarshal pass 2: %v", err)
+	}
+	if sum2.Downloaded != 0 || sum2.Uploaded != 0 || sum2.Skipped != 2 {
+		t.Fatalf("pass 2 expected 0 downloads/uploads and 2 skipped, got %+v", sum2)
+	}
+}
+
+func TestMakeConflictRelPathErrorHandlingAndLockfile(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+
+	// 1. Collision suffixing works cleanly.
+	first, err := makeConflictRelPath(dir, "doc.txt", fixedNow)
+	if err != nil || first != "doc.conflict-20261214-110000.txt" {
+		t.Fatalf("first conflict path = (%q, %v)", first, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, first), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := makeConflictRelPath(dir, "doc.txt", fixedNow)
+	if err != nil || second != "doc.conflict-20261214-110000-2.txt" {
+		t.Fatalf("second conflict path = (%q, %v)", second, err)
+	}
+
+	// 2. Non-ErrNotExist error (ENOTDIR: parent component is a regular file) returns error immediately
+	//    instead of looping infinitely.
+	blocker := filepath.Join(dir, "notadir")
+	if err := os.WriteFile(blocker, []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeConflictRelPath(dir, "notadir/child.txt", fixedNow); err == nil {
+		t.Fatal("expected makeConflictRelPath to return error when stat fails with non-ErrNotExist")
+	}
+
+	// 3. Exclusive .0x40-bisync.lock blocks concurrent runs, is ignored by IgnoreMatcher,
+	//    and automatically cleans up stale lockfiles left by dead PIDs.
+	if !DefaultIgnoreMatcher().Match(BisyncLockFilename, false) {
+		t.Fatalf("expected %s to be ignored by DefaultIgnoreMatcher", BisyncLockFilename)
+	}
+	release, err := acquireBisyncLock(dir, fixedNow)
+	if err != nil {
+		t.Fatalf("acquireBisyncLock #1 failed: %v", err)
+	}
+	if _, err := acquireBisyncLock(dir, fixedNow); err == nil {
+		t.Fatal("expected second concurrent acquireBisyncLock to fail while lock is held")
+	}
+	release()
+
+	// Seed a stale lockfile with a dead PID and verify automatic stale cleanup.
+	const deadPID = 99999999
+	if !isProcessAlive(deadPID) {
+		stalePayload, _ := json.Marshal(bisyncLockRecord{PID: deadPID, CreatedAt: fixedNow.Add(-time.Hour)})
+		if err := os.WriteFile(filepath.Join(dir, BisyncLockFilename), stalePayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		release2, err := acquireBisyncLock(dir, fixedNow)
+		if err != nil {
+			t.Fatalf("expected stale dead-PID lockfile to be replaced, got: %v", err)
+		}
+		release2()
+	}
+
+	// 4. TOCTOU guard: downloadFileAtomicChecked aborts without overwriting destination
+	//    and removes temp files when beforeRename reports concurrent modification.
+	const token = "0x40_pat_toctou"
+	mock := newMockServer(token)
+	remoteFile := mock.seedFile("11110000-2222-3333-4444-555566667777", "/", "target.txt", []byte("remote-new"), fixedNow)
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL, token, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstPath := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(dstPath, []byte("concurrent-local-edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, dlErr := downloadFileAtomicChecked(client, remoteFile.ID, dstPath, func() error {
+		return errLocalModifiedConcurrently
+	})
+	if !errors.Is(dlErr, errLocalModifiedConcurrently) {
+		t.Fatalf("expected errLocalModifiedConcurrently, got %v", dlErr)
+	}
+	gotDst, _ := os.ReadFile(dstPath)
+	if string(gotDst) != "concurrent-local-edit" {
+		t.Fatalf("TOCTOU guard failed: destination was overwritten with %q", gotDst)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".0x40-dl-") {
+			t.Errorf("leftover temp file after TOCTOU abort: %s", e.Name())
+		}
+	}
+}
+
+func TestUploadStreamLargeOver5MiBO1TempSpoolAndDedup(t *testing.T) {
+	const token = "0x40_pat_large_stdin"
+	const payloadSize = 5*1024*1024 + 128*1024 // 5.125 MiB (> default 5 MiB ChunkThreshold)
+
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xff)
+	}
+	wantSHA := sha256Hex(payload)
+
+	var (
+		mu             sync.Mutex
+		initSHA        string
+		chunkCount     int
+		assembled      bytes.Buffer
+		storedBySHA    = make(map[string]*FileItem)
+		receivedChunks = make(map[int][]byte)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/init":
+			var req InitUploadRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			initSHA = req.SHA256
+			if existing, ok := storedBySHA[req.SHA256]; ok {
+				mu.Unlock()
+				writeJSON(w, http.StatusOK, UploadStatusResponse{
+					UploadedChunks: []int{},
+					Deduplicated:   true,
+					File:           existing,
+				})
+				return
+			}
+			total := int((req.Size + req.ChunkSize - 1) / req.ChunkSize)
+			mu.Unlock()
+			writeJSON(w, http.StatusCreated, UploadStatusResponse{
+				UploadID:       "stdin-sess-1",
+				ChunkSize:      req.ChunkSize,
+				TotalChunks:    total,
+				UploadedChunks: []int{},
+			})
+
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/files/uploads/stdin-sess-1/chunks/"):
+			idxStr := strings.TrimPrefix(r.URL.Path, "/api/files/uploads/stdin-sess-1/chunks/")
+			idx, _ := strconv.Atoi(idxStr)
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			chunkCount++
+			receivedChunks[idx] = data
+			mu.Unlock()
+			writeJSON(w, http.StatusOK, ChunkUploadResponse{ChunkIndex: idx, UploadedCount: idx + 1, TotalChunks: 2})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/stdin-sess-1/complete":
+			mu.Lock()
+			assembled.Reset()
+			for i := 0; i < len(receivedChunks); i++ {
+				assembled.Write(receivedChunks[i])
+			}
+			got := assembled.Bytes()
+			item := &FileItem{
+				ID:           "99990000-1111-2222-3333-444455556666",
+				OriginalName: "dump.sql",
+				VirtualPath:  "/backups/",
+				Size:         int64(len(got)),
+				SHA256:       sha256Hex(got),
+			}
+			storedBySHA[item.SHA256] = item
+			mu.Unlock()
+			writeJSON(w, http.StatusCreated, item)
+
+		default:
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		}
+	}))
+	defer srv.Close()
+
+	// Isolate TMPDIR to verify the 0600 spool temp file is deleted cleanly on exit.
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	client, err := NewClient(srv.URL, token, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := client.UploadStream("dump.sql", "/backups/", bytes.NewReader(payload), nil)
+	if err != nil {
+		t.Fatalf("UploadStream (>5 MiB) failed: %v", err)
+	}
+	if res.Size != payloadSize || res.Deduplicated {
+		t.Fatalf("unexpected UploadStream result: %+v", res)
+	}
+
+	mu.Lock()
+	gotSHA := initSHA
+	gotChunks := chunkCount
+	gotData := append([]byte(nil), assembled.Bytes()...)
+	mu.Unlock()
+
+	if gotSHA != wantSHA {
+		t.Fatalf("init SHA256 = %s, want %s", gotSHA, wantSHA)
+	}
+	if gotChunks != 2 {
+		t.Fatalf("expected 2 chunks (5 MiB + 128 KiB), got %d", gotChunks)
+	}
+	if !bytes.Equal(gotData, payload) {
+		t.Fatalf("reassembled >5 MiB stdin payload mismatch (got %d bytes, want %d)", len(gotData), len(payload))
+	}
+
+	// Verify zero leftover spool temp files.
+	tmpEntries, _ := os.ReadDir(tmpDir)
+	for _, e := range tmpEntries {
+		if strings.HasPrefix(e.Name(), "0x40-stdin-") {
+			t.Errorf("leftover stdin spool temp file found: %s", e.Name())
+		}
+	}
+
+	// Second upload of identical >5 MiB stream hits pre-upload SHA-256 dedup (0 extra chunk PUTs).
+	res2, err := client.UploadStream("dump-copy.sql", "/backups/", bytes.NewReader(payload), nil)
+	if err != nil {
+		t.Fatalf("second UploadStream (dedup) failed: %v", err)
+	}
+	if !res2.Deduplicated {
+		t.Fatalf("expected second UploadStream to deduplicate, got %+v", res2)
+	}
+	mu.Lock()
+	if chunkCount != 2 {
+		t.Fatalf("deduplicated stream sent extra chunks: total=%d", chunkCount)
+	}
+	mu.Unlock()
+}
+
+func TestRescueS3LeastPrivilegeGetObjectOnlyAWSFallbackAndRedirectError(t *testing.T) {
+	const (
+		bucket    = "least-priv-bucket"
+		region    = "us-west-2"
+		accessKey = "AKIALEASTPRIV"
+		secretKey = "least-priv-secret-key"
+	)
+
+	pub, priv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kek0 := make([]byte, 32)
+	_, _ = rand.Read(kek0)
+	fixedNow := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	plain := []byte("recovered without s3:ListBucket permission!")
+	var enc bytes.Buffer
+	_, sha, err := EncryptV2StreamForTest(kek0, 0, "users/1/file.enc", int64(len(plain)), bytes.NewReader(plain), &enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := &RescueManifest{
+		Format:          RescueManifestFormat,
+		GeneratedAt:     fixedNow,
+		InstanceVersion: "2.6.1",
+		StorageBackend:  "s3",
+		KEKs:            []RescueManifestKEK{{KEKID: 0, KeyB64: base64.StdEncoding.EncodeToString(kek0)}},
+		Users:           []RescueManifestUser{{ID: 1, Username: "bob"}},
+		Files: []RescueManifestFile{
+			{ID: "f1", UserID: 1, Username: "bob", VirtualPath: "/", OriginalName: "note.txt", ObjectKey: "users/1/file.enc", SHA256: sha, Size: int64(len(plain)), UpdatedAt: fixedNow},
+		},
+	}
+	manifestBlob, err := SealRescueManifest(pub, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	objects := map[string][]byte{
+		RescueManifestObjectKey: manifestBlob,
+		"users/1/file.enc":      enc.Bytes(),
+	}
+
+	var listCalls int
+	var mu sync.Mutex
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Explicitly forbid ListObjectsV2 to simulate least-privilege s3:GetObject-only IAM role.
+		if r.URL.Query().Get("list-type") == "2" {
+			mu.Lock()
+			listCalls++
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>s3:ListBucket not allowed</Message></Error>`))
+			return
+		}
+		if err := verifySigV4Header(r, accessKey, secretKey, region); err != nil {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, `<Error><Code>SignatureDoesNotMatch</Code><Message>%s</Message></Error>`, err.Error())
+			return
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/"+bucket+"/")
+		data, ok := objects[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+	defer s3Srv.Close()
+
+	// Use standard AWS_* env fallbacks (no S3_ACCESS_KEY/S3_SECRET_KEY/S3_REGION).
+	outDir := t.TempDir()
+	env := map[string]string{
+		"S3_BUCKET":             bucket,
+		"S3_ENDPOINT":           s3Srv.URL,
+		"S3_USE_PATH_STYLE":     "true",
+		"AWS_REGION":            region,
+		"AWS_ACCESS_KEY_ID":     accessKey,
+		"AWS_SECRET_ACCESS_KEY": secretKey,
+	}
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdin:  strings.NewReader(""),
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Getenv: func(k string) string { return env[k] },
+		Now:    func() time.Time { return fixedNow },
+	}
+	if err := app.Run([]string{"rescue", "--s3", "--key", priv.Encode(), "--out", outDir}); err != nil {
+		t.Fatalf("least-privilege rescue --s3 failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	mu.Lock()
+	gotListCalls := listCalls
+	mu.Unlock()
+	if gotListCalls != 0 {
+		t.Fatalf("expected 0 ListObjectsV2 calls, got %d", gotListCalls)
+	}
+	restored, err := os.ReadFile(filepath.Join(outDir, "bob", "note.txt"))
+	if err != nil || !bytes.Equal(restored, plain) {
+		t.Fatalf("restored file mismatch: err=%v got=%q", err, restored)
+	}
+
+	// Verify 301/307 redirect is NOT followed and surfaces a clear region/endpoint diagnostic.
+	redirectHit := 0
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHit++
+		w.Header().Set("Location", "https://least-priv-bucket.s3.eu-west-1.amazonaws.com/_0x40/manifest.enc")
+		w.Header().Set("x-amz-bucket-region", "eu-west-1")
+		w.WriteHeader(http.StatusMovedPermanently)
+		_, _ = w.Write([]byte(`<Error><Code>PermanentRedirect</Code><Message>The bucket must be addressed using the specified endpoint.</Message></Error>`))
+	}))
+	defer redirSrv.Close()
+
+	redirClient, err := NewS3Client(S3Config{
+		Bucket:       bucket,
+		Endpoint:     redirSrv.URL,
+		Region:       "us-east-1",
+		AccessKey:    accessKey,
+		SecretKey:    secretKey,
+		UsePathStyle: true,
+	}, redirSrv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, redirErr := redirClient.GetObject(context.Background(), RescueManifestObjectKey)
+	if redirErr == nil {
+		t.Fatal("expected 301 redirect to return error instead of following")
+	}
+	if redirectHit != 1 {
+		t.Errorf("expected exactly 1 request (no redirect follow), got %d", redirectHit)
+	}
+	if !strings.Contains(redirErr.Error(), "eu-west-1") || !strings.Contains(redirErr.Error(), "PermanentRedirect") {
+		t.Errorf("expected clear region/redirect error, got: %v", redirErr)
 	}
 }

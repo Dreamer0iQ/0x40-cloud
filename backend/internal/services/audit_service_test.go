@@ -141,3 +141,79 @@ func TestAuditService_DetectsDeletedRowAndConcurrentAppends(t *testing.T) {
 		t.Fatalf("expected broken chain at ID %d after deleting %d, got %+v", nextID, middleID, brokenRes)
 	}
 }
+
+func TestAuditService_DetectsIPAndActorUsernameTamperingAndChainKey(t *testing.T) {
+	t.Run("detects IPAddress tampering", func(t *testing.T) {
+		db := openAuditTestDB(t)
+		repo := repositories.NewAuditRepository(db)
+		svc := NewAuditService(repo)
+
+		if err := svc.RecordWithError(1, "admin", "auth.login", "session-1", "203.0.113.10", map[string]any{"method": "password"}); err != nil {
+			t.Fatalf("RecordWithError: %v", err)
+		}
+		all, _ := repo.ListAllOrdered()
+		if err := db.Model(&models.AuditLog{}).Where("id = ?", all[0].ID).Update("ip_address", "198.51.100.99").Error; err != nil {
+			t.Fatalf("tamper ip_address: %v", err)
+		}
+		res, err := svc.VerifyChain()
+		if err != nil {
+			t.Fatalf("VerifyChain: %v", err)
+		}
+		if res.Valid || res.FirstBrokenID != all[0].ID {
+			t.Fatalf("expected IPAddress tampering to fail VerifyChain at ID %d, got %+v", all[0].ID, res)
+		}
+	})
+
+	t.Run("detects ActorUsername tampering", func(t *testing.T) {
+		db := openAuditTestDB(t)
+		repo := repositories.NewAuditRepository(db)
+		svc := NewAuditService(repo)
+
+		if err := svc.RecordWithError(1, "admin", "admin.settings.update", "system_settings", "10.0.0.1", nil); err != nil {
+			t.Fatalf("RecordWithError: %v", err)
+		}
+		all, _ := repo.ListAllOrdered()
+		if err := db.Model(&models.AuditLog{}).Where("id = ?", all[0].ID).Update("actor_username", "innocent_user").Error; err != nil {
+			t.Fatalf("tamper actor_username: %v", err)
+		}
+		res, err := svc.VerifyChain()
+		if err != nil {
+			t.Fatalf("VerifyChain: %v", err)
+		}
+		if res.Valid || res.FirstBrokenID != all[0].ID {
+			t.Fatalf("expected ActorUsername tampering to fail VerifyChain at ID %d, got %+v", all[0].ID, res)
+		}
+	})
+
+	t.Run("canonical JSON prevents pipe-delimiter collisions and HKDF chain key authenticates chain", func(t *testing.T) {
+		db := openAuditTestDB(t)
+		repo := repositories.NewAuditRepository(db)
+		svc := NewAuditService(repo)
+		svc.SetChainKey([]byte("super-secret-master-key-material"))
+
+		if err := svc.RecordWithError(1, "admin", "file.upload", "a|b", "127.0.0.1", map[string]any{"k": "c"}); err != nil {
+			t.Fatalf("RecordWithError: %v", err)
+		}
+		res, err := svc.VerifyChain()
+		if err != nil || !res.Valid {
+			t.Fatalf("expected valid keyed chain, got %+v err=%v", res, err)
+		}
+
+		// Verifying with wrong chain key must fail.
+		wrongSvc := NewAuditService(repo)
+		wrongSvc.SetChainKey([]byte("different-secret"))
+		wrongRes, err := wrongSvc.VerifyChain()
+		if err != nil || wrongRes.Valid {
+			t.Fatalf("expected keyed chain verification to fail with wrong key, got %+v err=%v", wrongRes, err)
+		}
+
+		// Pipe-shifted fields must NOT collide under canonical JSON hashing.
+		all, _ := repo.ListAllOrdered()
+		ts := all[0].CreatedAt
+		h1 := ComputeAuditEntryHash(1, AuditGenesisHash, ts, 1, "u", "a|b", "c", "1.1.1.1", "{}")
+		h2 := ComputeAuditEntryHash(1, AuditGenesisHash, ts, 1, "u", "a", "b|c", "1.1.1.1", "{}")
+		if h1 == h2 {
+			t.Fatalf("expected canonical JSON hashes to differ for pipe-shifted fields")
+		}
+	})
+}

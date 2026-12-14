@@ -1,10 +1,12 @@
 package services
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -1246,4 +1248,122 @@ func TestSettingsServiceRetentionAndVersioningDefaults(t *testing.T) {
 	if _, err := hashOptionalPassword(strings.Repeat("a", crypto.MaxPasswordBytes+1)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for oversized share password, got %v", err)
 	}
+}
+
+func TestConcurrentCoWOverwritesPreserveUniqueObjectKeys(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, _ := newTestFileServiceWithVersioning(t, 20)
+
+	initial := []byte("initial-v0")
+	f0, err := svc.StoreFromReader(ctx, 1, "concurrent.txt", "/Sync/", "", int64(len(initial)), "text/plain", bytes.NewReader(initial))
+	if err != nil {
+		t.Fatalf("initial StoreFromReader: %v", err)
+	}
+
+	const writers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte(fmt.Sprintf("concurrent-payload-%d-%s", idx, strings.Repeat("x", idx+1)))
+			_, errs[idx] = svc.StoreFromReader(ctx, 1, "concurrent.txt", "/Sync/", "", int64(len(payload)), "text/plain", bytes.NewReader(payload))
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writer %d failed: %v", i, err)
+		}
+	}
+
+	active, versions, err := svc.ListFileVersions(f0.ID, 1)
+	if err != nil {
+		t.Fatalf("ListFileVersions: %v", err)
+	}
+	if len(versions) != writers {
+		t.Fatalf("expected %d versions, got %d", writers, len(versions))
+	}
+
+	seenKeys := map[string]bool{active.ObjectKey: true}
+	seenNums := map[int]bool{}
+	for _, v := range versions {
+		if seenKeys[v.ObjectKey] {
+			t.Fatalf("duplicate ObjectKey aliasing detected: %s", v.ObjectKey)
+		}
+		seenKeys[v.ObjectKey] = true
+		if seenNums[v.VersionNumber] {
+			t.Fatalf("duplicate VersionNumber detected: %d", v.VersionNumber)
+		}
+		seenNums[v.VersionNumber] = true
+	}
+}
+
+func TestZipSkipsE2EEAndUsesStoreForCompressedExtensions(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, _, _, _ := newTestFileServiceWithVersioning(t, 5)
+
+	_, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+
+	txtData := bytes.Repeat([]byte("compressible plain text "), 100)
+	jpgData := []byte("fake-jpeg-bytes-already-compressed")
+	pdfData := []byte("%PDF-1.7 already compressed")
+
+	fTxt, err := svc.StoreFromReader(ctx, 2, "readme.txt", "/Mix/", "", int64(len(txtData)), "text/plain", bytes.NewReader(txtData))
+	if err != nil {
+		t.Fatalf("store txt: %v", err)
+	}
+	fJpg, err := svc.StoreFromReader(ctx, 2, "photo.JPG", "/Mix/", "", int64(len(jpgData)), "image/jpeg", bytes.NewReader(jpgData))
+	if err != nil {
+		t.Fatalf("store jpg: %v", err)
+	}
+	fPdf, err := svc.StoreFromReader(ctx, 2, "report.pdf", "/Mix/", "", int64(len(pdfData)), "application/pdf", bytes.NewReader(pdfData))
+	if err != nil {
+		t.Fatalf("store pdf: %v", err)
+	}
+	fE2EE, err := svc.StorePQFromReader(ctx, 2, "secret.bin", "/Mix/", "", 16, "application/octet-stream", bytes.NewReader(bytes.Repeat([]byte("S"), 16)), pub)
+	if err != nil {
+		t.Fatalf("store e2ee: %v", err)
+	}
+
+	verifyZip := func(t *testing.T, zipBytes []byte) {
+		t.Helper()
+		zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if err != nil {
+			t.Fatalf("zip.NewReader: %v", err)
+		}
+		methods := make(map[string]uint16, len(zr.File))
+		for _, zf := range zr.File {
+			methods[zf.Name] = zf.Method
+		}
+		if _, found := methods["secret.bin"]; found {
+			t.Fatalf("expected IsE2EE file secret.bin to be skipped from ZIP, got entries %v", methods)
+		}
+		if methods["readme.txt"] != zip.Deflate {
+			t.Fatalf("expected readme.txt to use zip.Deflate, got %d", methods["readme.txt"])
+		}
+		if methods["photo.JPG"] != zip.Store {
+			t.Fatalf("expected photo.JPG to use zip.Store, got %d", methods["photo.JPG"])
+		}
+		if methods["report.pdf"] != zip.Store {
+			t.Fatalf("expected report.pdf to use zip.Store, got %d", methods["report.pdf"])
+		}
+	}
+
+	var folderZip bytes.Buffer
+	if err := svc.DownloadFolderAsZip(ctx, "/Mix/", 2, &folderZip); err != nil {
+		t.Fatalf("DownloadFolderAsZip: %v", err)
+	}
+	verifyZip(t, folderZip.Bytes())
+
+	var batchZip bytes.Buffer
+	if err := svc.DownloadBatchAsZip(ctx, 2, []uuid.UUID{fTxt.ID, fJpg.ID, fPdf.ID, fE2EE.ID}, &batchZip); err != nil {
+		t.Fatalf("DownloadBatchAsZip: %v", err)
+	}
+	verifyZip(t, batchZip.Bytes())
 }

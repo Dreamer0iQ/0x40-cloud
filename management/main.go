@@ -491,16 +491,15 @@ func configureStorage() {
 	}
 
 	finalSecret := strings.TrimSpace(secretKey)
-	if finalSecret == "" {
-		finalSecret = existingSecret
-	}
 
 	updateEnv("STORAGE_BACKEND", "s3")
 	updateEnv("S3_ENDPOINT", strings.TrimSpace(endpoint))
 	updateEnv("S3_REGION", strings.TrimSpace(region))
 	updateEnv("S3_BUCKET", strings.TrimSpace(bucket))
 	updateEnv("S3_ACCESS_KEY", strings.TrimSpace(accessKey))
-	updateEnv("S3_SECRET_KEY", finalSecret)
+	if finalSecret != "" {
+		updateEnv("S3_SECRET_KEY", finalSecret)
+	}
 	updateEnv("S3_USE_PATH_STYLE", strconv.FormatBool(usePathStyle))
 	updateEnv("S3_PREFIX", strings.Trim(strings.TrimSpace(prefix), "/"))
 
@@ -626,7 +625,7 @@ func generateSecrets() {
 	loadEnv()
 
 	currentJWT := os.Getenv("JWT_SECRET")
-	currentEnc := os.Getenv("ENCRYPTION_KEY")
+	currentEnc := strings.TrimSpace(os.Getenv("ENCRYPTION_KEY"))
 
 	fmt.Println("\n=== Secret Rotation ===")
 	if currentJWT != "" {
@@ -642,10 +641,11 @@ func generateSecrets() {
 		huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Which secrets do you want to rotate?").
-				Description("Choose carefully — rotating ENCRYPTION_KEY breaks decryption of existing files!").
+				Description("ENCRYPTION_KEY rotation preserves the old key in ENCRYPTION_KEY_PREVIOUS for zero-downtime O(1) KEK re-wrap.").
 				Options(
-					huh.NewOption("JWT Secret only (safe — logs out active sessions, keeps all files readable)", "jwt_only"),
-					huh.NewOption("ALL Secrets: JWT + ENCRYPTION_KEY (DANGER — makes ALL existing files unreadable!)", "all"),
+					huh.NewOption("JWT Secret only (logs out active sessions, keeps all files untouched)", "jwt_only"),
+					huh.NewOption("ENCRYPTION_KEY only (zero-downtime O(1) KEK re-wrap via ENCRYPTION_KEY_PREVIOUS)", "enc_only"),
+					huh.NewOption("ALL Secrets: JWT + ENCRYPTION_KEY (zero-downtime O(1) KEK re-wrap)", "all"),
 					huh.NewOption("Cancel", "cancel"),
 				).
 				Value(&mode),
@@ -689,20 +689,33 @@ func generateSecrets() {
 		return
 	}
 
-	// mode == "all"
-	fmt.Println("\n🚨 DANGER — READ CAREFULLY BEFORE CONTINUING:")
-	fmt.Println("   • Rotating ENCRYPTION_KEY replaces the Master KEK used to unwrap every file's DEK.")
-	fmt.Println("   • ALL previously uploaded files and TOTP secrets will become PERMANENTLY UNREADABLE!")
-	fmt.Println("   • Only do this on a fresh/empty installation or if you are wiping existing encrypted data.")
-	fmt.Println("   • This action CANNOT be undone!")
+	rotateJWT := mode == "all"
+	fmt.Println("\nℹ️  Zero-Downtime O(1) Master Key Rotation:")
+	if currentEnc != "" {
+		fmt.Println("   • Your existing ENCRYPTION_KEY will be preserved in ENCRYPTION_KEY_PREVIOUS.")
+		fmt.Println("   • On startup, the backend will re-wrap storage KEKs, TOTP secrets, PAT peppers, and backup codes in O(1) without re-uploading S3 objects.")
+		fmt.Println("   • After verifying healthy startup, back up .env and clear ENCRYPTION_KEY_PREVIOUS.")
+	} else {
+		fmt.Println("   • A fresh 256-bit ENCRYPTION_KEY (64 hex chars) will be generated.")
+	}
+	if rotateJWT {
+		fmt.Println("   • Rotating JWT_SECRET will also invalidate all active user sessions.")
+	}
 	fmt.Println()
+
+	confirmTitle := "Rotate ENCRYPTION_KEY now (preserving ENCRYPTION_KEY_PREVIOUS)?"
+	confirmYes := "Yes, rotate ENCRYPTION_KEY"
+	if rotateJWT {
+		confirmTitle = "Rotate BOTH JWT_SECRET and ENCRYPTION_KEY now (preserving ENCRYPTION_KEY_PREVIOUS)?"
+		confirmYes = "Yes, rotate ALL secrets"
+	}
 
 	confirm := false
 	_ = huh.NewForm(
 		huh.NewGroup(
 			huh.NewConfirm().
-				Title("Are you 100% sure you want to rotate BOTH JWT_SECRET and ENCRYPTION_KEY?").
-				Affirmative("Yes, rotate ALL secrets").
+				Title(confirmTitle).
+				Affirmative(confirmYes).
 				Negative("No, cancel").
 				Value(&confirm),
 		),
@@ -713,10 +726,13 @@ func generateSecrets() {
 		return
 	}
 
-	newJWT, err := generateJWTSecret()
-	if err != nil {
-		fmt.Printf("❌ Error generating JWT secret: %v\n", err)
-		return
+	var newJWT string
+	if rotateJWT {
+		newJWT, err = generateJWTSecret()
+		if err != nil {
+			fmt.Printf("❌ Error generating JWT secret: %v\n", err)
+			return
+		}
 	}
 	newEnc, err := generateEncryptionKey()
 	if err != nil {
@@ -724,16 +740,35 @@ func generateSecrets() {
 		return
 	}
 
-	updateEnv("JWT_SECRET", newJWT)
-	updateEnv("ENCRYPTION_KEY", newEnc)
+	envPath := envFilePath()
+	if rotateJWT {
+		if err := updateEnvFile(envPath, "JWT_SECRET", newJWT); err != nil {
+			fmt.Printf("❌ Failed to update JWT_SECRET in %s: %v\n", envPath, err)
+			return
+		}
+		_ = os.Setenv("JWT_SECRET", newJWT)
+	}
+	if err := rotateEncryptionKeyInEnv(envPath, currentEnc, newEnc); err != nil {
+		fmt.Printf("❌ Failed to rotate ENCRYPTION_KEY in %s: %v\n", envPath, err)
+		return
+	}
+	if currentEnc != "" {
+		_ = os.Setenv("ENCRYPTION_KEY_PREVIOUS", currentEnc)
+	}
+	_ = os.Setenv("ENCRYPTION_KEY", newEnc)
 
-	fmt.Println("\n✅ New secrets generated:")
-	fmt.Printf("   JWT_SECRET:     %s (48 random bytes, base64)\n", maskSecret(newJWT))
-	fmt.Printf("   ENCRYPTION_KEY: %s (64 hex chars, true 256-bit)\n", maskSecret(newEnc))
-	fmt.Println("💾 Secrets saved to .env (chmod 600)")
-	fmt.Println("🔄 Restarting services to apply changes...")
-	restartContainer()
-	fmt.Println("✓ Done! Back up your updated .env file securely.")
+	fmt.Println("\n✅ Secrets rotated:")
+	if rotateJWT {
+		fmt.Printf("   JWT_SECRET:              %s (48 random bytes, base64)\n", maskSecret(newJWT))
+	}
+	fmt.Printf("   ENCRYPTION_KEY:          %s (64 hex chars, true 256-bit)\n", maskSecret(newEnc))
+	if currentEnc != "" {
+		fmt.Printf("   ENCRYPTION_KEY_PREVIOUS: %s (preserved for O(1) KEK re-wrap)\n", maskSecret(currentEnc))
+	}
+	fmt.Println("💾 Secrets saved atomically to .env (chmod 600)")
+	fmt.Println("🔄 Restarting backend to apply O(1) KEK re-wrap...")
+	restartServices("backend")
+	fmt.Println("✓ Done! Verify healthy startup, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
 }
 
 func generateJWTSecret() (string, error) {
@@ -845,38 +880,104 @@ func toggleCloud() {
 	fmt.Printf("  Access URL: %s\n", accessURL(domain, httpPort, httpsPort))
 }
 
+func escapeComposeEnvValue(value string) string {
+	cleaned := strings.ReplaceAll(value, "\r", "")
+	cleaned = strings.ReplaceAll(cleaned, "\n", "")
+	return strings.ReplaceAll(cleaned, "$", "$$")
+}
+
 func updateEnv(key, value string) {
 	_ = os.Setenv(key, value)
-
 	envPath := envFilePath()
+	if err := updateEnvFile(envPath, key, value); err != nil {
+		fmt.Printf("❌ Failed to write %s: %v\n", envPath, err)
+	}
+}
+
+func rotateEncryptionKeyInEnv(envPath, currentEnc, newEnc string) error {
+	if trimmedOld := strings.TrimSpace(currentEnc); trimmedOld != "" {
+		if err := updateEnvFile(envPath, "ENCRYPTION_KEY_PREVIOUS", trimmedOld); err != nil {
+			return err
+		}
+	}
+	return updateEnvFile(envPath, "ENCRYPTION_KEY", strings.TrimSpace(newEnc))
+}
+
+// updateEnvFile atomically updates or appends key=value in envPath using a same-directory
+// temporary file (chmod 0600, Sync, Close, os.Rename) and escapes literal '$' as '$$' for
+// Docker Compose .env interpolation safety.
+func updateEnvFile(envPath, key, value string) error {
+	escaped := escapeComposeEnvValue(value)
+
+	var newLines []string
 	content, err := os.ReadFile(envPath)
 	if err != nil {
-		_ = os.WriteFile(envPath, []byte(fmt.Sprintf("%s=%s\n", key, value)), 0600)
-		return
-	}
-
-	rawLines := strings.Split(strings.TrimRight(string(content), "\r\n"), "\n")
-	found := false
-	newLines := make([]string, 0, len(rawLines)+1)
-
-	for _, line := range rawLines {
-		if strings.HasPrefix(line, key+"=") {
-			newLines = append(newLines, fmt.Sprintf("%s=%s", key, value))
-			found = true
-		} else {
-			newLines = append(newLines, line)
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		newLines = []string{fmt.Sprintf("%s=%s", key, escaped)}
+	} else {
+		trimmed := strings.TrimRight(string(content), "\r\n")
+		var rawLines []string
+		if trimmed != "" {
+			rawLines = strings.Split(trimmed, "\n")
+		}
+		found := false
+		newLines = make([]string, 0, len(rawLines)+1)
+		for _, line := range rawLines {
+			if strings.HasPrefix(line, key+"=") {
+				newLines = append(newLines, fmt.Sprintf("%s=%s", key, escaped))
+				found = true
+			} else {
+				newLines = append(newLines, line)
+			}
+		}
+		if !found {
+			newLines = append(newLines, fmt.Sprintf("%s=%s", key, escaped))
 		}
 	}
 
-	if !found {
-		newLines = append(newLines, fmt.Sprintf("%s=%s", key, value))
+	dir := filepath.Dir(envPath)
+	tmp, err := os.CreateTemp(dir, ".env.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		if tmp != nil {
+			_ = tmp.Close()
+			tmp = nil
+		}
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+			tmpPath = ""
+		}
 	}
 
-	if err := os.WriteFile(envPath, []byte(strings.Join(newLines, "\n")+"\n"), 0600); err != nil {
-		fmt.Printf("❌ Failed to write %s: %v\n", envPath, err)
-		return
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		cleanup()
+		return err
 	}
-	_ = os.Chmod(envPath, 0600)
+	if _, err := tmp.Write([]byte(strings.Join(newLines, "\n") + "\n")); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		tmp = nil
+		cleanup()
+		return err
+	}
+	tmp = nil
+	if err := os.Rename(tmpPath, envPath); err != nil {
+		cleanup()
+		return err
+	}
+	tmpPath = ""
+	return nil
 }
 
 func runCompose(dir string, args ...string) error {

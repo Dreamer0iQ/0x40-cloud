@@ -510,3 +510,122 @@ func TestPasskeyStrictRPIDAndDisabledMode(t *testing.T) {
 		t.Fatalf("expected ErrPasskeyVerifyFailed for origin mismatch, got %v", err)
 	}
 }
+
+func (a *virtualAuthenticator) makeAssertionJSONWithFlags(t *testing.T, rpID, origin, challengeB64 string, signCount uint32, flags byte, includeUserHandle bool) []byte {
+	t.Helper()
+	clientData, err := json.Marshal(map[string]any{
+		"type":      "webauthn.get",
+		"challenge": challengeB64,
+		"origin":    origin,
+	})
+	if err != nil {
+		t.Fatalf("marshal assertion clientData: %v", err)
+	}
+
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData bytes.Buffer
+	authData.Write(rpHash[:])
+	authData.WriteByte(flags)
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], signCount)
+	authData.Write(cnt[:])
+
+	clientDataHash := sha256.Sum256(clientData)
+	signedPayload := append(append([]byte(nil), authData.Bytes()...), clientDataHash[:]...)
+	digest := sha256.Sum256(signedPayload)
+	sig, err := ecdsa.SignASN1(rand.Reader, a.priv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1: %v", err)
+	}
+
+	respObj := map[string]any{
+		"authenticatorData": base64.RawURLEncoding.EncodeToString(authData.Bytes()),
+		"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+		"signature":         base64.RawURLEncoding.EncodeToString(sig),
+	}
+	if includeUserHandle && len(a.userHandle) > 0 {
+		respObj["userHandle"] = base64.RawURLEncoding.EncodeToString(a.userHandle)
+	}
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(a.credID)
+	payload, err := json.Marshal(map[string]any{
+		"id":       credIDB64,
+		"rawId":    credIDB64,
+		"type":     "public-key",
+		"response": respObj,
+	})
+	if err != nil {
+		t.Fatalf("marshal assertion response: %v", err)
+	}
+	return payload
+}
+
+func TestPasskeySecurityHardening(t *testing.T) {
+	ctx := context.Background()
+	alice := &models.User{ID: 7, Username: "alice", Email: "alice@example.com", IsActive: true}
+	deactivated := &models.User{ID: 8, Username: "banned", Email: "banned@example.com", IsActive: false}
+	userStore := newMemAuthUserStore(alice, deactivated)
+	pkStore := newMemPasskeyStore()
+	issuer := &mockSessionIssuer{}
+
+	const (
+		origin = "https://cloud.example.com"
+		rpID   = "cloud.example.com"
+	)
+
+	svc := NewPasskeyService(pkStore, userStore, issuer, nil, PasskeyConfig{
+		RPDisplayName:  "0x40 Cloud",
+		AllowedOrigins: []string{origin},
+	})
+
+	// 1. Dynamic RPID mode with AllowedOrigins MUST reject untrusted Origin/Host headers.
+	if _, _, err := svc.BeginRegistration(ctx, alice.ID, "https://attacker.evil", "attacker.evil", "https"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected ErrPasskeyVerifyFailed for untrusted dynamic origin, got %v", err)
+	}
+	if _, _, err := svc.BeginLogin(ctx, "", "https://attacker.evil", "attacker.evil", "https"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected ErrPasskeyVerifyFailed for untrusted dynamic login origin, got %v", err)
+	}
+
+	// Register a passkey for alice from allowed origin.
+	creation, regCeremony, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration(allowed): %v", err)
+	}
+	if creation.Response.AuthenticatorSelection.UserVerification != protocol.VerificationRequired {
+		t.Fatalf("expected VerificationRequired on registration, got %q", creation.Response.AuthenticatorSelection.UserVerification)
+	}
+	auth := newVirtualAuthenticator(t, creation.Response.User.ID)
+	attJSON := auth.makeAttestationJSON(t, rpID, origin, creation.Response.Challenge.String())
+	if _, err := svc.FinishRegistration(ctx, alice.ID, regCeremony, "YubiKey", attJSON, "10.0.0.1"); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+
+	// 2. FinishLogin MUST reject UV=0 assertions (UP=1, UV=0 -> flags=0x01).
+	assertionOpts, loginCeremony, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(alice): %v", err)
+	}
+	if assertionOpts.Response.UserVerification != protocol.VerificationRequired {
+		t.Fatalf("expected VerificationRequired on login, got %q", assertionOpts.Response.UserVerification)
+	}
+	uvZeroJSON := auth.makeAssertionJSONWithFlags(t, rpID, origin, assertionOpts.Response.Challenge.String(), 2, 0x01, false)
+	if _, _, err := svc.FinishLogin(ctx, loginCeremony, uvZeroJSON, "TestUA", "10.0.0.2"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("expected ErrPasskeyVerifyFailed for UV=0 assertion, got %v", err)
+	}
+
+	// 3. Anti-enumeration: BeginLogin with nonexistent or deactivated email returns synthetic
+	// 200 challenge (NOT 403/404) and FinishLogin always rejects the dummy ceremony.
+	for _, probeEmail := range []string{"nobody@example.com", deactivated.Email} {
+		dummyOpts, dummyCeremony, err := svc.BeginLogin(ctx, probeEmail, origin, rpID, "https")
+		if err != nil {
+			t.Fatalf("BeginLogin(%q) leaked status via error: %v", probeEmail, err)
+		}
+		if len(dummyOpts.Response.AllowedCredentials) != 1 || dummyCeremony == "" {
+			t.Fatalf("BeginLogin(%q) expected synthetic AllowedCredentials(1), got %+v", probeEmail, dummyOpts.Response.AllowedCredentials)
+		}
+		fakeAssert := auth.makeAssertionJSON(t, rpID, origin, dummyOpts.Response.Challenge.String(), 3, false)
+		if _, _, err := svc.FinishLogin(ctx, dummyCeremony, fakeAssert, "TestUA", "10.0.0.3"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+			t.Fatalf("FinishLogin(dummy %q) expected ErrPasskeyVerifyFailed, got %v", probeEmail, err)
+		}
+	}
+}

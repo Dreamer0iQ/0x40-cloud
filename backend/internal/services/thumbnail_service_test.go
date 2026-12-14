@@ -308,6 +308,45 @@ func TestThumbnailEXIFOrientation6AutoRotate(t *testing.T) {
 	}
 }
 
+func TestThumbnailFailClosedOnUnparseableConfigHeader(t *testing.T) {
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek, err := crypto.GenerateRandomKEK()
+	if err != nil {
+		t.Fatalf("GenerateRandomKEK: %v", err)
+	}
+	svc, err := NewThumbnailService(backend, kek)
+	if err != nil {
+		t.Fatalf("NewThumbnailService: %v", err)
+	}
+
+	// Build a valid JPEG whose SOF0 frame is pushed past the 1 MiB header peek budget using
+	// 18 x 60 KiB APP2 padding segments (~1.08 MiB). DecodeConfig on the first 1 MiB MUST fail
+	// closed instead of falling through blindly to full image.Decode.
+	srcImg := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	var baseJPG bytes.Buffer
+	if err := jpeg.Encode(&baseJPG, srcImg, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	raw := baseJPG.Bytes()
+
+	var padded bytes.Buffer
+	padded.Write(raw[:2]) // SOI
+	padPayload := bytes.Repeat([]byte{0x00}, 60*1024)
+	for range 18 {
+		padded.Write([]byte{0xFF, 0xE2}) // APP2
+		_ = binary.Write(&padded, binary.BigEndian, uint16(len(padPayload)+2))
+		padded.Write(padPayload)
+	}
+	padded.Write(raw[2:])
+
+	if _, err := svc.GenerateThumbnail(context.Background(), 1, uuid.New(), bytes.NewReader(padded.Bytes())); err == nil {
+		t.Fatalf("expected GenerateThumbnail to fail closed when image config is beyond 1 MiB header peek")
+	}
+}
+
 type slowCountingStorageBackend struct {
 	storage.Backend
 	getCalls atomic.Int32

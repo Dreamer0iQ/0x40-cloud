@@ -2,10 +2,9 @@ import styles from './toolbar.module.scss'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import Logo from '../Logo/Logo'
-import { useTheme } from '../../contexts/ThemeContext'
-import { authService, USER_UPDATED_EVENT } from '../../services/authService'
+import { useTheme } from '../../contexts/useTheme'
+import { useAuth } from '../../contexts/useAuth'
 import { fileService } from '../../services/fileService'
-import type { User } from '../../types/auth'
 import type { StorageStats } from '../../types/file'
 
 interface ToolBarProps {
@@ -16,25 +15,11 @@ export default function ToolBar({ children }: ToolBarProps) {
     const navigate = useNavigate();
     const location = useLocation();
     const { theme, toggleTheme } = useTheme();
-    const [user, setUser] = useState<User | null>(() => authService.getCachedUser());
+    const { user } = useAuth();
     const [storage, setStorage] = useState<StorageStats | null>(null);
 
     useEffect(() => {
-        const onUserUpdated = (e: Event) => {
-            const customEvent = e as CustomEvent<User | null>;
-            setUser(customEvent.detail ?? authService.getCachedUser());
-        };
-        window.addEventListener(USER_UPDATED_EVENT, onUserUpdated);
-
-        if (!authService.getCachedUser()) {
-            authService.getMe().then(setUser).catch(() => {});
-        }
-
         fileService.getStorageStats().then(setStorage).catch(() => {});
-
-        return () => {
-            window.removeEventListener(USER_UPDATED_EVENT, onUserUpdated);
-        };
     }, []);
 
     const isActive = (path: string) => {
@@ -67,46 +52,58 @@ export default function ToolBar({ children }: ToolBarProps) {
                 </div>
 
                 <div className={styles.scrollArea}>
-                    <nav className={styles.navList}>
+                    <nav className={styles.navList} aria-label="Main sections">
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/dashboard') ? styles.active : ''}`}
                             onClick={() => navigate('/dashboard')}
                             title="Home"
+                            aria-label="Home"
+                            aria-current={isActive('/dashboard') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5z" />
                             </svg>
                             <span>Home</span>
                         </button>
 
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/storage') ? styles.active : ''}`}
                             onClick={() => navigate('/storage')}
                             title="All files"
+                            aria-label="All files"
+                            aria-current={isActive('/storage') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
                             </svg>
                             <span>All files</span>
                         </button>
 
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/favourites') ? styles.active : ''}`}
                             onClick={() => navigate('/favourites')}
                             title="Starred"
+                            aria-label="Starred"
+                            aria-current={isActive('/favourites') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                             </svg>
                             <span>Starred</span>
                         </button>
 
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/images') ? styles.active : ''}`}
                             onClick={() => navigate('/images')}
                             title="Photos"
+                            aria-label="Photos"
+                            aria-current={isActive('/images') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
                                 <circle cx="8.5" cy="8.5" r="1.5" />
                                 <polyline points="21 15 16 10 5 21" />
@@ -115,11 +112,14 @@ export default function ToolBar({ children }: ToolBarProps) {
                         </button>
 
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/shared') ? styles.active : ''}`}
                             onClick={() => navigate('/shared')}
                             title="Shared & Drop-Box"
+                            aria-label="Shared"
+                            aria-current={isActive('/shared') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
                                 <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
                             </svg>
@@ -127,11 +127,14 @@ export default function ToolBar({ children }: ToolBarProps) {
                         </button>
 
                         <button
+                            type="button"
                             className={`${styles.navItem} ${isActive('/trash') ? styles.active : ''}`}
                             onClick={() => navigate('/trash')}
                             title="Deleted files"
+                            aria-label="Deleted files"
+                            aria-current={isActive('/trash') ? 'page' : undefined}
                         >
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <polyline points="3 6 5 6 21 6" />
                                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                             </svg>
@@ -144,11 +147,14 @@ export default function ToolBar({ children }: ToolBarProps) {
                         <div className={styles.navList}>
                             {isAdmin && (
                                 <button
+                                    type="button"
                                     className={`${styles.navItem} ${isActive('/admin') ? styles.active : ''}`}
                                     onClick={() => navigate('/admin')}
                                     title="Admin Console"
+                                    aria-label="Admin Console"
+                                    aria-current={isActive('/admin') ? 'page' : undefined}
                                 >
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                                     </svg>
                                     <span>Admin</span>
@@ -156,11 +162,14 @@ export default function ToolBar({ children }: ToolBarProps) {
                             )}
 
                             <button
+                                type="button"
                                 className={`${styles.navItem} ${isActive('/settings') ? styles.active : ''}`}
                                 onClick={() => navigate('/settings')}
                                 title="Settings"
+                                aria-label="Settings"
+                                aria-current={isActive('/settings') ? 'page' : undefined}
                             >
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <circle cx="12" cy="12" r="3" />
                                     <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
                                 </svg>
@@ -177,6 +186,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                             className={styles.storageMeter}
                             onClick={() => navigate('/dashboard')}
                             title="View storage breakdown"
+                            aria-label="View storage breakdown"
                         >
                             <div className={styles.meterHeader}>
                                 <span className={styles.meterCaption}>
@@ -201,6 +211,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                             className={styles.userBadge}
                             onClick={() => navigate('/settings')}
                             title="Account settings"
+                            aria-label="Account settings"
                         >
                             <span className={styles.avatar}>
                                 {(user?.username || 'U').slice(0, 1).toUpperCase()}
@@ -222,7 +233,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                                 title="Light theme"
                                 aria-label="Light theme"
                             >
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <circle cx="12" cy="12" r="4.5" />
                                     <line x1="12" y1="2" x2="12" y2="4" />
                                     <line x1="12" y1="20" x2="12" y2="22" />
@@ -243,7 +254,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                                 title="Dark theme"
                                 aria-label="Dark theme"
                             >
-                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
                                 </svg>
                             </button>

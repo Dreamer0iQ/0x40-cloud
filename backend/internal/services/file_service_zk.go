@@ -84,7 +84,11 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 		}
 	}
 
-	if err := s.CheckUploadQuota(userID, plaintextSize); err != nil {
+	billedSize := plaintextSize
+	if encryptedSize > billedSize {
+		billedSize = encryptedSize
+	}
+	if err := s.CheckUploadQuota(userID, billedSize); err != nil {
 		return nil, err
 	}
 
@@ -163,7 +167,11 @@ func (s *FileService) StoreRawCiphertext(
 		return fmt.Errorf("%w: invalid ciphertext stream", ErrInvalidInput)
 	}
 
-	if err := s.CheckUploadQuota(userID, plaintextSize); err != nil {
+	billedSize := plaintextSize
+	if encryptedSize > billedSize {
+		billedSize = encryptedSize
+	}
+	if err := s.CheckUploadQuota(userID, billedSize); err != nil {
 		return err
 	}
 

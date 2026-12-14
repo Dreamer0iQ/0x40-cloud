@@ -5,8 +5,8 @@ import type { SetupStatusResponse } from '../../types/auth';
 import Logo from '../../elements/Logo/Logo';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
-import { useTheme } from '../../contexts/ThemeContext';
-import { useToast } from '../../contexts/toastContext';
+import { useTheme } from '../../contexts/useTheme';
+import { useToast } from '../../contexts/useToast';
 import styles from './setup.module.scss';
 
 export default function SetupPage() {

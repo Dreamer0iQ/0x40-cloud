@@ -35,9 +35,17 @@ const (
 	keySize         = 32
 	nonceSize       = 12
 	wrappedDEKSize  = keySize + GCMTagSize // 48 bytes
+	minChunkSize    = 4 * 1024             // 4 KiB floor prevents 17x tiny-chunk ciphertext amplification
 	maxChunkSize    = 16 * 1024 * 1024     // 16 MiB safety cap against corrupted headers
 	headerAADPrefix = "0x40-v2-hdr:"
+
+	zstdDecompressRatio uint64 = 100
+	zstdDecompressCap   int64  = 4 << 30 // 4 GiB hard ceiling
+	zstdDecoderMaxWin   uint64 = 64 << 20
 )
+
+// zstdDecompressFloor is a package variable so unit tests can exercise the bomb cap quickly.
+var zstdDecompressFloor int64 = 128 << 20 // 128 MiB minimum allowance
 
 var (
 	streamMagic = [8]byte{'0', 'X', '4', '0', 'V', '2', 0x00, 0x00}
@@ -468,7 +476,7 @@ func parseHeaderFields(headerBytes []byte) (*StreamHeader, error) {
 	}
 
 	chunkSize := binary.BigEndian.Uint32(headerBytes[10:14])
-	if chunkSize == 0 || chunkSize > maxChunkSize {
+	if chunkSize < minChunkSize || chunkSize > maxChunkSize {
 		return nil, fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, chunkSize)
 	}
 
@@ -734,13 +742,31 @@ func DecryptChunksWithDEK(h *StreamHeader, dek []byte, objectKey string, src io.
 	if len(dek) != keySize {
 		return ErrInvalidKey
 	}
-	if h.ChunkSize == 0 || h.ChunkSize > maxChunkSize {
+	if h.ChunkSize < minChunkSize || h.ChunkSize > maxChunkSize {
 		return fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, h.ChunkSize)
 	}
 	if src == nil || dst == nil {
 		return errors.New("crypto: source or destination is nil")
 	}
 	return decryptChunks(h, dek, objectKey, src, dst)
+}
+
+func maxDecompressedBytes(compressedSize uint64) int64 {
+	floor := zstdDecompressFloor
+	if floor <= 0 {
+		floor = 128 << 20
+	}
+	if compressedSize >= uint64(zstdDecompressCap)/zstdDecompressRatio {
+		return zstdDecompressCap
+	}
+	limit := int64(compressedSize * zstdDecompressRatio)
+	if limit < floor {
+		return floor
+	}
+	if limit > zstdDecompressCap {
+		return zstdDecompressCap
+	}
+	return limit
 }
 
 func decryptChunks(h *StreamHeader, dek []byte, objectKey string, src io.Reader, dst io.Writer) error {
@@ -759,7 +785,10 @@ func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src 
 		decErrCh <- err
 	}()
 
-	zr, err := zstd.NewReader(pr, zstd.WithDecoderConcurrency(1))
+	zr, err := zstd.NewReader(pr,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(zstdDecoderMaxWin),
+	)
 	if err != nil {
 		_ = pr.CloseWithError(err)
 		<-decErrCh
@@ -767,7 +796,27 @@ func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src 
 	}
 	defer zr.Close()
 
-	_, copyErr := io.Copy(dst, zr)
+	maxDecomp := maxDecompressedBytes(h.PlaintextSize)
+	limited := io.LimitReader(zr, maxDecomp)
+	written, copyErr := io.Copy(dst, limited)
+	if copyErr == nil && written == maxDecomp {
+		var probe [1]byte
+		for {
+			n, probeErr := zr.Read(probe[:])
+			if n > 0 {
+				copyErr = fmt.Errorf("%w: decompressed stream exceeds safety limit of %d bytes", ErrSizeMismatch, maxDecomp)
+				break
+			}
+			if errors.Is(probeErr, io.EOF) {
+				break
+			}
+			if probeErr != nil {
+				copyErr = probeErr
+				break
+			}
+		}
+	}
+
 	if copyErr != nil {
 		_ = pr.CloseWithError(copyErr)
 	} else {
@@ -786,6 +835,9 @@ func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src 
 		}
 	}
 	if copyErr != nil {
+		if errors.Is(copyErr, ErrSizeMismatch) {
+			return copyErr
+		}
 		return fmt.Errorf("crypto: zstd decompress: %w", copyErr)
 	}
 	return nil
@@ -843,7 +895,7 @@ func decryptChunksRaw(h *StreamHeader, dek []byte, objectKey string, src io.Read
 // chunk bounds, and initial plaintext skip offset required to decrypt the inclusive plaintext
 // byte range [start, end].
 func CipherRangeForPlainRange(h *StreamHeader, start, end int64) (cipherOffset int64, cipherLength int64, startChunk uint64, endChunk uint64, skipFirst int64) {
-	if h == nil || h.ChunkSize == 0 || h.PlaintextSize == 0 || h.ExtHeaderLen > MaxExtHeaderSize || start < 0 || end < start || uint64(start) >= h.PlaintextSize {
+	if h == nil || h.Flags&FlagCompressed != 0 || h.ChunkSize < minChunkSize || h.ChunkSize > maxChunkSize || h.PlaintextSize == 0 || h.ExtHeaderLen > MaxExtHeaderSize || start < 0 || end < start || uint64(start) >= h.PlaintextSize {
 		return 0, 0, 0, 0, 0
 	}
 
@@ -880,10 +932,13 @@ func DecryptChunkRange(h *StreamHeader, dek []byte, objectKey string, startChunk
 	if h == nil {
 		return ErrInvalidHeader
 	}
+	if h.Flags&FlagCompressed != 0 {
+		return fmt.Errorf("%w: range decryption is not supported for compressed streams", ErrUnsupportedFormat)
+	}
 	if len(dek) != keySize {
 		return ErrInvalidKey
 	}
-	if h.ChunkSize == 0 || h.ChunkSize > maxChunkSize {
+	if h.ChunkSize < minChunkSize || h.ChunkSize > maxChunkSize {
 		return fmt.Errorf("%w: invalid chunk size %d", ErrInvalidHeader, h.ChunkSize)
 	}
 	if plainLen < 0 || skipFirst < 0 {

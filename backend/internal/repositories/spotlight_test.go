@@ -409,4 +409,145 @@ func TestFileRepository_SQLiteEndToEnd(t *testing.T) {
 	}
 }
 
+func TestFileRepository_HardeningFixes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.File{},
+		&models.FileVersion{},
+		&models.StarredFile{},
+		&models.StarredFolder{},
+		&models.SharedFile{},
+	); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	user := &models.User{
+		Username: "hardening_tester",
+		Email:    "hardening@example.com",
+		Password: "hashed-password",
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	fileRepo := NewFileRepository(db)
+	starRepo := NewStarredFileRepository(db)
+
+	// 1. ZK Share must be included in ListAllReferencedKeys and GetStorageStats.
+	zkKey := "users/1/zk/" + uuid.New().String() + ".enc"
+	zkShare := &models.SharedFile{
+		Token:       "zk-token-hardening",
+		UserID:      user.ID,
+		ShareType:   models.ShareTypeFile,
+		IsZK:        true,
+		ZKObjectKey: zkKey,
+		ZKFileName:  "secret.bin",
+		ZKSize:      123456,
+	}
+	if err := db.Create(zkShare).Error; err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+	refs, err := fileRepo.ListAllReferencedKeys()
+	if err != nil {
+		t.Fatalf("ListAllReferencedKeys: %v", err)
+	}
+	if _, ok := refs[zkKey]; !ok {
+		t.Fatalf("ListAllReferencedKeys missing ZK share key %q", zkKey)
+	}
+	stats, err := fileRepo.GetStorageStats(user.ID)
+	if err != nil {
+		t.Fatalf("GetStorageStats: %v", err)
+	}
+	if stats.TotalUsed != 123456 || stats.OtherSize != 123456 {
+		t.Fatalf("expected ZK share counted in TotalUsed & OtherSize (123456), got %+v", stats)
+	}
+
+	// 2. SQLite folder prefix queries MUST be case-sensitive (/Docs/ vs /docs/).
+	upperFile := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "upper.txt",
+		OriginalName: "upper.txt",
+		ObjectKey:    "users/1/upper.enc",
+		VirtualPath:  "/Docs/",
+		MimeType:     "text/plain",
+		Size:         100,
+	}
+	lowerFile := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "lower.txt",
+		OriginalName: "lower.txt",
+		ObjectKey:    "users/1/lower.enc",
+		VirtualPath:  "/docs/",
+		MimeType:     "text/plain",
+		Size:         200,
+	}
+	if err := fileRepo.Create(upperFile); err != nil {
+		t.Fatalf("create upperFile: %v", err)
+	}
+	if err := fileRepo.Create(lowerFile); err != nil {
+		t.Fatalf("create lowerFile: %v", err)
+	}
+
+	gotUpper, err := fileRepo.FindAllRecursively(user.ID, "/Docs/")
+	if err != nil {
+		t.Fatalf("FindAllRecursively(/Docs/): %v", err)
+	}
+	if len(gotUpper) != 1 || gotUpper[0].ID != upperFile.ID {
+		t.Fatalf("expected only /Docs/ file, got %d files: %+v", len(gotUpper), gotUpper)
+	}
+
+	if err := fileRepo.RenameFolderPaths(user.ID, "/Docs/", "/RenamedDocs/", "/", "Docs", "RenamedDocs"); err != nil {
+		t.Fatalf("RenameFolderPaths(/Docs/): %v", err)
+	}
+	reloadedLower, err := fileRepo.FindByID(lowerFile.ID)
+	if err != nil || reloadedLower.VirtualPath != "/docs/" {
+		t.Fatalf("lowercase /docs/ file was clobbered by /Docs/ rename: path=%q err=%v", reloadedLower.VirtualPath, err)
+	}
+
+	// 3. Chunked IN clauses handle > 500 UUIDs seamlessly.
+	ids := make([]uuid.UUID, 620)
+	for i := range ids {
+		id := uuid.New()
+		ids[i] = id
+		f := &models.File{
+			ID:           id,
+			UserID:       user.ID,
+			Filename:     id.String() + ".bin",
+			OriginalName: "batch.bin",
+			ObjectKey:    "users/1/" + id.String() + ".enc",
+			VirtualPath:  "/Batch/",
+			MimeType:     "application/octet-stream",
+			Size:         10,
+		}
+		if err := fileRepo.Create(f); err != nil {
+			t.Fatalf("create batch file %d: %v", i, err)
+		}
+		if i == 0 || i == 619 {
+			if err := starRepo.Create(&models.StarredFile{UserID: user.ID, FileID: id}); err != nil {
+				t.Fatalf("star file %d: %v", i, err)
+			}
+		}
+	}
+	foundBatch, err := fileRepo.FindByIDs(ids, user.ID)
+	if err != nil {
+		t.Fatalf("FindByIDs(620): %v", err)
+	}
+	if len(foundBatch) != len(ids) {
+		t.Fatalf("FindByIDs(620) returned %d rows, want %d", len(foundBatch), len(ids))
+	}
+	starredMap, err := starRepo.GetStarredMap(user.ID, ids)
+	if err != nil {
+		t.Fatalf("GetStarredMap(620): %v", err)
+	}
+	if !starredMap[ids[0]] || !starredMap[ids[619]] || len(starredMap) != 2 {
+		t.Fatalf("unexpected starredMap across chunks: %+v", starredMap)
+	}
+}
+
 func ptrInt64(v int64) *int64 { return &v }

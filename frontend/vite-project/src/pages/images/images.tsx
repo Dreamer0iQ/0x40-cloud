@@ -1,17 +1,17 @@
 import { useEffect, useState, useRef, useMemo, useCallback } from 'react';
-import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata, MediaTimelineFilter } from '../../types/file';
 import styles from './images.module.scss';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
 import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
-import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import DataPulseLoader from '../../elements/Logo/DataPulseLoader';
-import PhotoLightbox, { isVideoMedia } from '../../elements/photoLightbox/PhotoLightbox';
+import PhotoLightbox from '../../elements/photoLightbox/PhotoLightbox';
 import ShareModal from '../../elements/shareModal/ShareModal';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
+import { useAuth } from '../../contexts/useAuth';
 import { useClipboardUpload } from '../../hooks/useClipboardUpload';
+import { isVideoMedia } from '../../utils/mediaUtils';
 
 const PAGE_LIMIT = 60;
 
@@ -201,7 +201,7 @@ function PhotoTile({
 }
 
 export default function Images() {
-    const [loading, setLoading] = useState(true);
+    const { loading } = useAuth();
     const [mediaLoading, setMediaLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
     const [filter, setFilter] = useState<MediaTimelineFilter>('all');
@@ -225,21 +225,6 @@ export default function Images() {
 
     const { addToast } = useToast();
     const pasteShortcut = isMacPlatform() ? '⌘V' : 'Ctrl+V';
-
-    useEffect(() => {
-        const loadUser = async () => {
-            try {
-                await authService.getMe();
-            } catch (error) {
-                console.error('Failed to load user:', error);
-                await authService.logout();
-                window.location.href = '/login';
-            } finally {
-                setLoading(false);
-            }
-        };
-        void loadUser();
-    }, []);
 
     const loadInitialTimeline = useCallback(async () => {
         const epoch = ++requestEpochRef.current;
@@ -616,105 +601,99 @@ export default function Images() {
             <ToolBar>
                 <SearchBar />
                 <div className={styles.container}>
-                    {loading ? (
-                        <FullPageLoader />
+                    <div className={styles.galleryHeader}>
+                        <div className={styles.galleryTitleGroup}>
+                            <h1>Photos &amp; Videos</h1>
+                            {!mediaLoading && (
+                                <span className={styles.totalBadge}>
+                                    {displayCount} {itemNoun}
+                                </span>
+                            )}
+                        </div>
+
+                        <div className={styles.segmentedControl} role="tablist" aria-label="Media type filter">
+                            {FILTER_OPTIONS.map((opt) => (
+                                <button
+                                    key={opt.key}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={filter === opt.key}
+                                    className={`${styles.segmentBtn} ${filter === opt.key ? styles.segmentActive : ''}`}
+                                    onClick={() => {
+                                        if (filter !== opt.key) {
+                                            setLightboxIndex(null);
+                                            setFilter(opt.key);
+                                        }
+                                    }}
+                                >
+                                    {opt.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    {mediaLoading ? (
+                        <div className={styles.loaderWrap}>
+                            <DataPulseLoader width={56} height={56} />
+                        </div>
+                    ) : items.length === 0 ? (
+                        <div className={styles.emptyState}>
+                            <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+                                <circle cx="8.5" cy="8.5" r="1.5" />
+                                <polyline points="21 15 16 10 5 21" />
+                            </svg>
+                            <p>
+                                {filter === 'video'
+                                    ? 'No videos yet'
+                                    : filter === 'image'
+                                      ? 'No photos yet'
+                                      : 'No photos or videos yet'}
+                            </p>
+                            <span>
+                                Upload images or videos, drag &amp; drop here, or press {pasteShortcut} to paste a screenshot.
+                            </span>
+                        </div>
                     ) : (
                         <>
-                            <div className={styles.galleryHeader}>
-                                <div className={styles.galleryTitleGroup}>
-                                    <h1>Photos &amp; Videos</h1>
-                                    {!mediaLoading && (
-                                        <span className={styles.totalBadge}>
-                                            {displayCount} {itemNoun}
-                                        </span>
-                                    )}
-                                </div>
-
-                                <div className={styles.segmentedControl} role="tablist" aria-label="Media type filter">
-                                    {FILTER_OPTIONS.map((opt) => (
-                                        <button
-                                            key={opt.key}
-                                            type="button"
-                                            role="tab"
-                                            aria-selected={filter === opt.key}
-                                            className={`${styles.segmentBtn} ${filter === opt.key ? styles.segmentActive : ''}`}
-                                            onClick={() => {
-                                                if (filter !== opt.key) {
-                                                    setLightboxIndex(null);
-                                                    setFilter(opt.key);
-                                                }
-                                            }}
-                                        >
-                                            {opt.label}
-                                        </button>
-                                    ))}
-                                </div>
+                            <div className={styles.timeline}>
+                                {monthGroups.map((group) => (
+                                    <section key={group.key} className={styles.monthSection}>
+                                        <div className={styles.monthHeader}>
+                                            <h2>{group.label}</h2>
+                                            <span className={styles.monthCount}>{group.items.length}</span>
+                                        </div>
+                                        <div className={styles.photoGrid}>
+                                            {group.items.map(({ file, globalIndex }) => (
+                                                <PhotoTile
+                                                    key={file.id}
+                                                    file={file}
+                                                    selected={selectedIds.has(file.id)}
+                                                    selectionMode={selectedIds.size > 0}
+                                                    onOpen={() => setLightboxIndex(globalIndex)}
+                                                    onToggleSelect={() => handleToggleSelect(file.id)}
+                                                    onToggleStar={(e) => {
+                                                        e.stopPropagation();
+                                                        void handleToggleStar(file);
+                                                    }}
+                                                />
+                                            ))}
+                                        </div>
+                                    </section>
+                                ))}
                             </div>
 
-                            {mediaLoading ? (
-                                <div className={styles.loaderWrap}>
-                                    <DataPulseLoader width={56} height={56} />
+                            {hasMore && (
+                                <div ref={sentinelRef} className={styles.loadMoreWrap}>
+                                    <button
+                                        type="button"
+                                        className={styles.loadMoreBtn}
+                                        onClick={() => void loadMoreTimeline()}
+                                        disabled={loadingMore}
+                                    >
+                                        {loadingMore ? 'Loading more…' : 'Load more'}
+                                    </button>
                                 </div>
-                            ) : items.length === 0 ? (
-                                <div className={styles.emptyState}>
-                                    <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                                        <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                                        <circle cx="8.5" cy="8.5" r="1.5" />
-                                        <polyline points="21 15 16 10 5 21" />
-                                    </svg>
-                                    <p>
-                                        {filter === 'video'
-                                            ? 'No videos yet'
-                                            : filter === 'image'
-                                              ? 'No photos yet'
-                                              : 'No photos or videos yet'}
-                                    </p>
-                                    <span>
-                                        Upload images or videos, drag &amp; drop here, or press {pasteShortcut} to paste a screenshot.
-                                    </span>
-                                </div>
-                            ) : (
-                                <>
-                                    <div className={styles.timeline}>
-                                        {monthGroups.map((group) => (
-                                            <section key={group.key} className={styles.monthSection}>
-                                                <div className={styles.monthHeader}>
-                                                    <h2>{group.label}</h2>
-                                                    <span className={styles.monthCount}>{group.items.length}</span>
-                                                </div>
-                                                <div className={styles.photoGrid}>
-                                                    {group.items.map(({ file, globalIndex }) => (
-                                                        <PhotoTile
-                                                            key={file.id}
-                                                            file={file}
-                                                            selected={selectedIds.has(file.id)}
-                                                            selectionMode={selectedIds.size > 0}
-                                                            onOpen={() => setLightboxIndex(globalIndex)}
-                                                            onToggleSelect={() => handleToggleSelect(file.id)}
-                                                            onToggleStar={(e) => {
-                                                                e.stopPropagation();
-                                                                void handleToggleStar(file);
-                                                            }}
-                                                        />
-                                                    ))}
-                                                </div>
-                                            </section>
-                                        ))}
-                                    </div>
-
-                                    {hasMore && (
-                                        <div ref={sentinelRef} className={styles.loadMoreWrap}>
-                                            <button
-                                                type="button"
-                                                className={styles.loadMoreBtn}
-                                                onClick={() => void loadMoreTimeline()}
-                                                disabled={loadingMore}
-                                            >
-                                                {loadingMore ? 'Loading more…' : 'Load more'}
-                                            </button>
-                                        </div>
-                                    )}
-                                </>
                             )}
                         </>
                     )}

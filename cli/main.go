@@ -16,8 +16,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.6.0" .
-var Version = "2.6.0"
+// go build -ldflags "-X main.Version=2.6.1" .
+var Version = "2.6.1"
 
 // App encapsulates CLI dependencies for clean execution and race-free testing.
 type App struct {
@@ -232,7 +232,7 @@ dispatch:
 }
 
 func (a *App) printHelp() {
-	fmt.Fprintf(a.Stdout, `0x40 Cloud CLI (%s) — power-user client, two-way sync & offline PQ/S3 rescue tool for 0x40 Cloud
+	fmt.Fprintf(a.Stdout, `0x40 Cloud CLI (%s) — client, two-way sync & offline PQ/S3 rescue tool for 0x40 Cloud
 
 Usage:
   0x40 [--json] <command> [arguments] [flags]
@@ -253,8 +253,10 @@ Commands:
              Create a remote folder (supports nested paths like /a/b/c)
 
   put        <local-file | -> [remote-path] [flags]
-             Upload a local file or stdin stream ("-") with zero /tmp buffering,
-             pre-upload SHA-256 deduplication, and persistent chunked resume (> 5 MiB).
+             Upload a local file or stdin stream ("-") with pre-upload SHA-256
+             deduplication and persistent chunked resume (> 5 MiB).
+             Stdin streams <= 5 MiB stay in memory; streams > 5 MiB spool via a
+             0600 temp file to maintain O(1) RAM.
              Flags:
                --name <filename>   Override remote filename (useful with stdin)
                --share             Create a public share link and print its URL to stdout
@@ -277,8 +279,8 @@ Commands:
   sync       <local-dir> <remote-dir> [--delete] [--dry-run]
              One-way recursive sync local-dir -> remote-dir with .0x40ignore & local stat-cache
 
-  bisync     <local-dir> <remote-dir> [--watch] [--interval 5s] [--dry-run] [--conflict keep-both|local|remote]
-             Two-way SHA-256 sync with .0x40ignore, local stat-cache, conflict handling, and watch mode
+  bisync     <local-dir> <remote-dir> [--watch] [--interval 5s] [--dry-run] [--conflict keep-both|local|remote] [--reset-state]
+             Two-way SHA-256 sync with .0x40ignore, local stat-cache, conflict handling, lockfile, and watch mode
 
   versions   <remote-path-or-uuid>
              List historical CoW versions of a file
@@ -301,9 +303,9 @@ Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required)
                --s3                      Rescue directly from an S3-compatible bucket
                --s3-bucket <name>        S3 bucket (fallback: S3_BUCKET)
                --s3-endpoint <url>       Custom S3 endpoint (fallback: S3_ENDPOINT)
-               --s3-region <region>      S3 region (fallback: S3_REGION, default: us-east-1)
-               --s3-access-key <key>     S3 access key (fallback: S3_ACCESS_KEY)
-               --s3-secret-key <secret>  S3 secret key (fallback: S3_SECRET_KEY)
+               --s3-region <region>      S3 region (fallback: S3_REGION, AWS_REGION, default: us-east-1)
+               --s3-access-key <key>     S3 access key (fallback: S3_ACCESS_KEY, AWS_ACCESS_KEY_ID)
+               --s3-secret-key <secret>  S3 secret key (fallback: S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY)
                --s3-prefix <prefix>      S3 key prefix (fallback: S3_PREFIX)
                --s3-path-style           Use path-style addressing (fallback: S3_USE_PATH_STYLE)
 
@@ -314,7 +316,8 @@ Environment Variables (override config file):
   OX40_URL          Server base URL (e.g. https://cloud.example.com)
   OX40_TOKEN        Personal Access Token (0x40_pat_...)
   XDG_CONFIG_HOME   Config directory override (default: ~/.config)
-  S3_BUCKET, S3_ENDPOINT, S3_REGION, S3_ACCESS_KEY, S3_SECRET_KEY, S3_PREFIX, S3_USE_PATH_STYLE
+  S3_BUCKET, S3_ENDPOINT, S3_REGION (AWS_REGION), S3_ACCESS_KEY (AWS_ACCESS_KEY_ID),
+  S3_SECRET_KEY (AWS_SECRET_ACCESS_KEY), S3_PREFIX, S3_USE_PATH_STYLE
 
 Examples:
   0x40 login --url https://cloud.example.com --token 0x40_pat_...

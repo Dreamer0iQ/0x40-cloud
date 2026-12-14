@@ -18,11 +18,11 @@
 
   @media (max-width: 768px) {
     width: 100%;
-    height: 56px;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
     flex-direction: row;
     align-items: center;
     justify-content: space-around;
-    padding: 0 8px;
+    padding: 0 8px env(safe-area-inset-bottom, 0px);
     top: auto;
     bottom: 0;
     border-right: none;
@@ -362,6 +362,6 @@
     width: 100%;
     margin-left: 0;
     padding-top: var(--header-h);
-    padding-bottom: 64px;
+    padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
   }
 }

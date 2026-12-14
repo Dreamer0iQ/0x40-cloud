@@ -30,19 +30,18 @@ const ConfirmContext = createContext<ConfirmFn | undefined>(undefined);
 export function ConfirmProvider({ children }: { children: ReactNode }) {
   const [queue, setQueue] = useState<PendingConfirm[]>([]);
   const queueRef = useRef<PendingConfirm[]>([]);
+  const modalRef = useRef<HTMLDivElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const titleId = useId();
   const messageId = useId();
 
   useEffect(() => {
-    queueRef.current = queue;
-  }, [queue]);
-
-  useEffect(() => {
     return () => {
       // Resolve any pending dialogs on unmount to prevent dangling promises.
-      for (const item of queueRef.current) {
+      const pending = queueRef.current;
+      queueRef.current = [];
+      for (const item of pending) {
         item.resolve(false);
       }
     };
@@ -50,19 +49,24 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const confirm = useCallback<ConfirmFn>((options) => {
     return new Promise<boolean>((resolve) => {
-      setQueue((prev) => [...prev, { options, resolve }]);
+      const nextQueue = [...queueRef.current, { options, resolve }];
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
     });
   }, []);
 
   const current = queue[0] ?? null;
 
-  const resolveCurrent = useCallback((result: boolean) => {
-    setQueue((prev) => {
-      if (prev.length === 0) return prev;
-      const [active, ...rest] = prev;
-      active.resolve(result);
-      return rest;
-    });
+  const resolveItem = useCallback((target: PendingConfirm, result: boolean) => {
+    const idx = queueRef.current.indexOf(target);
+    if (idx === -1) return;
+    const nextQueue = [
+      ...queueRef.current.slice(0, idx),
+      ...queueRef.current.slice(idx + 1),
+    ];
+    queueRef.current = nextQueue;
+    setQueue(nextQueue);
+    target.resolve(result);
   }, []);
 
   useEffect(() => {
@@ -71,23 +75,58 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
-    // Focus the primary action (or cancel first if user prefers explicit tab, while Enter confirms).
+    // For destructive actions, focus Cancel so accidental Enter never triggers deletion.
     const frame = requestAnimationFrame(() => {
-      confirmBtnRef.current?.focus();
+      if (current.options.danger) {
+        cancelBtnRef.current?.focus();
+      } else {
+        confirmBtnRef.current?.focus();
+      }
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        resolveCurrent(false);
-      } else if (e.key === 'Enter') {
+        resolveItem(current, false);
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        const modalEl = modalRef.current;
+        if (!modalEl) return;
+        const focusables = Array.from(
+          modalEl.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!activeEl || activeEl === first || !modalEl.contains(activeEl)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!activeEl || activeEl === last || !modalEl.contains(activeEl)) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
+      // Disable global Enter-to-confirm on dangerous actions; only native button activation applies.
+      if (e.key === 'Enter' && !current.options.danger) {
         e.preventDefault();
         e.stopPropagation();
         if (document.activeElement === cancelBtnRef.current) {
-          resolveCurrent(false);
+          resolveItem(current, false);
         } else {
-          resolveCurrent(true);
+          resolveItem(current, true);
         }
       }
     };
@@ -98,7 +137,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('keydown', onKeyDown, true);
       previouslyFocused?.focus?.();
     };
-  }, [current, resolveCurrent]);
+  }, [current, resolveItem]);
 
   const confirmLabel =
     current?.options.confirmLabel ?? (current?.options.danger ? 'Delete' : 'Confirm');
@@ -110,10 +149,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {current && (
         <div
           className={styles.overlay}
-          onClick={() => resolveCurrent(false)}
+          onClick={() => resolveItem(current, false)}
           role="presentation"
         >
           <div
+            ref={modalRef}
             className={styles.modal}
             role="alertdialog"
             aria-modal="true"
@@ -137,7 +177,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                 ref={cancelBtnRef}
                 type="button"
                 className={styles.cancelBtn}
-                onClick={() => resolveCurrent(false)}
+                onClick={() => resolveItem(current, false)}
               >
                 {cancelLabel}
               </button>
@@ -145,7 +185,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                 ref={confirmBtnRef}
                 type="button"
                 className={`${styles.confirmBtn} ${current.options.danger ? styles.danger : ''}`}
-                onClick={() => resolveCurrent(true)}
+                onClick={() => resolveItem(current, true)}
               >
                 {confirmLabel}
               </button>

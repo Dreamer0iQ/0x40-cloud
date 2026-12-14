@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"log"
 	"mime/multipart"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -388,6 +390,12 @@ func (s *ShareService) CreateZKShare(
 		return nil, fmt.Errorf("%w: invalid 0X40V2 header: %v", ErrInvalidInput, err)
 	}
 	hdr := inspected.Header
+	if hdr.Flags&crypto.FlagCompressed != 0 {
+		return nil, fmt.Errorf("%w: FlagCompressed is not permitted on client-encrypted ZK uploads", ErrInvalidInput)
+	}
+	if hdr.ChunkSize != crypto.DefaultChunkSize {
+		return nil, fmt.Errorf("%w: ZK upload chunk size must be %d bytes", ErrInvalidInput, crypto.DefaultChunkSize)
+	}
 	headerPlaintextSize := int64(hdr.PlaintextSize)
 	if plaintextSize > 0 && plaintextSize != headerPlaintextSize {
 		return nil, fmt.Errorf("%w: plaintext_size %d does not match 0X40V2 header (%d)", ErrInvalidInput, plaintextSize, headerPlaintextSize)
@@ -449,15 +457,10 @@ func resolveZKObjectKey(userID uint, requested string) (string, error) {
 		return userPrefix + uuid.New().String() + ".enc", nil
 	}
 
-	var idPart string
-	switch {
-	case strings.HasPrefix(trimmed, userPrefix) && strings.HasSuffix(trimmed, ".enc"):
-		idPart = strings.TrimSuffix(strings.TrimPrefix(trimmed, userPrefix), ".enc")
-	case strings.HasPrefix(trimmed, "zk/") && strings.HasSuffix(trimmed, ".enc"):
-		idPart = strings.TrimSuffix(strings.TrimPrefix(trimmed, "zk/"), ".enc")
-	default:
-		return "", fmt.Errorf("%w: object_key must be under %s<uuid>.enc or zk/<uuid>.enc", ErrInvalidInput, userPrefix)
+	if !strings.HasPrefix(trimmed, userPrefix) || !strings.HasSuffix(trimmed, ".enc") {
+		return "", fmt.Errorf("%w: object_key must be under %s<uuid>.enc", ErrInvalidInput, userPrefix)
 	}
+	idPart := strings.TrimSuffix(strings.TrimPrefix(trimmed, userPrefix), ".enc")
 
 	if idPart == "" || strings.ContainsAny(idPart, "/\\.") {
 		return "", fmt.Errorf("%w: invalid object_key UUID segment", ErrInvalidInput)
@@ -468,19 +471,48 @@ func resolveZKObjectKey(userID uint, requested string) (string, error) {
 	return trimmed, nil
 }
 
-// SignShareAccess computes an HMAC-SHA256 cookie value proving the caller unlocked token.
-func (s *ShareService) SignShareAccess(token string) string {
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
-	mac.Write([]byte("share-access:" + token))
-	return hex.EncodeToString(mac.Sum(nil))
+const (
+	shareAccessCookieTTL = 24 * time.Hour
+	shareAccessHKDFSalt  = "0x40-cloud-v2-hkdf-salt"
+	shareAccessHKDFInfo  = "share-access-v1"
+)
+
+func (s *ShareService) shareAccessSubkey() []byte {
+	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(shareAccessHKDFSalt), shareAccessHKDFInfo, 32)
+	if err != nil {
+		sum := sha256.Sum256([]byte(shareAccessHKDFInfo + ":" + s.jwtSecret))
+		return sum[:]
+	}
+	return key
 }
 
-// VerifyShareAccess verifies an HMAC-SHA256 share unlock cookie in constant time.
+func (s *ShareService) signShareAccessAt(token string, expUnix int64) string {
+	mac := hmac.New(sha256.New, s.shareAccessSubkey())
+	mac.Write([]byte(fmt.Sprintf("%s|%d", token, expUnix)))
+	return fmt.Sprintf("%d.%s", expUnix, hex.EncodeToString(mac.Sum(nil)))
+}
+
+// SignShareAccess computes a domain-separated, time-bounded (24h) HMAC-SHA256 cookie value
+// proving the caller unlocked token.
+func (s *ShareService) SignShareAccess(token string) string {
+	return s.signShareAccessAt(token, time.Now().UTC().Add(shareAccessCookieTTL).Unix())
+}
+
+// VerifyShareAccess verifies a domain-separated, time-bounded HMAC-SHA256 share unlock cookie
+// in constant time.
 func (s *ShareService) VerifyShareAccess(token, cookieVal string) bool {
 	if token == "" || cookieVal == "" {
 		return false
 	}
-	expected := s.SignShareAccess(token)
+	expStr, sigHex, ok := strings.Cut(cookieVal, ".")
+	if !ok || expStr == "" || sigHex == "" || strings.Contains(sigHex, ".") {
+		return false
+	}
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().UTC().Unix() > expUnix {
+		return false
+	}
+	expected := s.signShareAccessAt(token, expUnix)
 	return hmac.Equal([]byte(expected), []byte(cookieVal))
 }
 

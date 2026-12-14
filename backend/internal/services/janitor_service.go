@@ -371,7 +371,16 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 			continue
 		}
 		name := entry.Name()
-		if name == "webdav" || strings.HasPrefix(name, ".") {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if name == "webdav" {
+			davCount, davBytes, davErr := s.sweepStaleWebDAVFiles(ctx, filepath.Join(s.tempUploadDir, name), now)
+			sweptCount += davCount
+			sweptBytes += davBytes
+			if davErr != nil {
+				return sweptCount, sweptBytes, davErr
+			}
 			continue
 		}
 
@@ -392,6 +401,55 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 		sweptBytes += totalBytes
 	}
 
+	return sweptCount, sweptBytes, nil
+}
+
+// sweepStaleWebDAVFiles removes stale `dav-upload-*` temporary staging files older than 24h
+// inside the webdav staging directory while preserving the webdav directory itself.
+func (s *JanitorService) sweepStaleWebDAVFiles(ctx context.Context, webdavDir string, now time.Time) (int, int64, error) {
+	entries, err := os.ReadDir(webdavDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		log.Printf("Warning: janitor could not scan webdav upload dir %q: %v", webdavDir, err)
+		return 0, 0, nil
+	}
+
+	var (
+		sweptCount int
+		sweptBytes int64
+	)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return sweptCount, sweptBytes, err
+		}
+		if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
+			continue
+		}
+		if !strings.HasPrefix(entry.Name(), "dav-upload-") {
+			continue
+		}
+		filePath := filepath.Join(webdavDir, entry.Name())
+		fi, statErr := os.Lstat(filePath)
+		if statErr != nil || fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if now.Sub(fi.ModTime().UTC()) < defaultStaleUploadAge {
+			continue
+		}
+		size := fi.Size()
+		if err := os.Remove(filePath); err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("Warning: janitor failed to remove stale webdav upload file %q: %v", filePath, err)
+			}
+			continue
+		}
+		sweptCount++
+		if size > 0 {
+			sweptBytes += size
+		}
+	}
 	return sweptCount, sweptBytes, nil
 }
 

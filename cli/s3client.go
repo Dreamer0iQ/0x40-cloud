@@ -160,13 +160,19 @@ func NewS3Client(cfg S3Config, httpClient *http.Client) (*S3Client, error) {
 	if httpClient == nil {
 		httpClient = DefaultHTTPClient()
 	}
+	// Shallow-copy httpClient so we never mutate a caller-supplied client, and disable
+	// automatic redirects which break AWS SigV4 signatures on 301/307 bucket-region redirects.
+	s3HTTPClient := *httpClient
+	s3HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 
 	return &S3Client{
 		cfg:            cfg,
 		scheme:         scheme,
 		host:           canonicalizeHost(scheme, host),
 		basePath:       basePath,
-		httpClient:     httpClient,
+		httpClient:     &s3HTTPClient,
 		RetryBaseDelay: 250 * time.Millisecond,
 		UserAgent:      "0x40-cli/" + Version,
 	}, nil
@@ -576,6 +582,29 @@ func parseS3Error(resp *http.Response, now time.Time) *S3Error {
 		if s3Err.Message == "" && s3Err.Code == "" {
 			s3Err.Message = strings.TrimSpace(string(raw))
 		}
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		bucketRegion := strings.TrimSpace(resp.Header.Get("x-amz-bucket-region"))
+		var hints []string
+		if bucketRegion != "" {
+			hints = append(hints, fmt.Sprintf("bucket region is %q (pass --s3-region %s)", bucketRegion, bucketRegion))
+		}
+		if loc != "" {
+			hints = append(hints, fmt.Sprintf("redirect Location: %s", loc))
+		}
+		if len(hints) == 0 {
+			hints = append(hints, "check --s3-region, --s3-endpoint, and --s3-path-style")
+		}
+		if s3Err.Code == "" {
+			s3Err.Code = "PermanentRedirect"
+		}
+		if s3Err.Message != "" {
+			s3Err.Message = fmt.Sprintf("%s (%s)", s3Err.Message, strings.Join(hints, "; "))
+		} else {
+			s3Err.Message = fmt.Sprintf("S3 endpoint redirected request (%s)", strings.Join(hints, "; "))
+		}
+		return s3Err
 	}
 	if s3Err.Message == "" && s3Err.Code == "" {
 		s3Err.Message = http.StatusText(resp.StatusCode)

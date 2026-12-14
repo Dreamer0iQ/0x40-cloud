@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -12,7 +11,7 @@ import (
 )
 
 func InitRedis(cfg *Config) (*redis.Client, error) {
-	if cfg == nil || strings.TrimSpace(cfg.Redis.Host) == "" || strings.EqualFold(strings.TrimSpace(os.Getenv("CACHE_DRIVER")), "memory") {
+	if cfg == nil || strings.TrimSpace(cfg.Redis.Host) == "" || strings.EqualFold(strings.TrimSpace(cfg.Redis.CacheDriver), "memory") {
 		log.Println("✓ Cache: in-memory mode (Redis disabled)")
 		return nil, nil
 	}

@@ -93,7 +93,7 @@ chmod 700 ./backend/storage
 docker compose up -d
 ```
 
-`docker-compose.yml` uses `IMAGE_TAG=latest` by default. Set `IMAGE_TAG=v2.6.0` in `.env` to pin a release, or `IMAGE_TAG=edge` for `main`.
+`docker-compose.yml` uses `IMAGE_TAG=latest` by default. Set `IMAGE_TAG=v2.6.1` in `.env` to pin a release, or `IMAGE_TAG=edge` for `main`.
 
 ### Local development
 
@@ -133,7 +133,7 @@ Full threat model, binary header layout, and vulnerability reporting instruction
 | Client-side E2EE | `X25519 + ML-KEM-768` (Go stdlib `crypto/mlkem`) compiled to `0x40-crypto.wasm` for Drop-Box uploads, `.0x40enc` decryption, and `#key=` shares |
 | Passwords & tokens | Argon2id (`m=65536, t=3, p=1`), transparent bcrypt upgrade on login, `HMAC-SHA256` hashed PATs and 2FA backup codes |
 | Offline recovery | Encrypted catalog and KEKs sealed in `_0x40/manifest.enc`; recoverable via `0x40 rescue` without a running server or database |
-| Audit log | Append-only `audit_logs` table with SHA-256 hash chaining (`GET /api/admin/audit/verify`) |
+| Audit log | Append-only `audit_logs` table with canonical JSON `HMAC-SHA256` hash chaining (`GET /api/admin/audit/verify`) |
 
 ---
 
@@ -153,7 +153,7 @@ Prebuilt binaries for Linux, macOS, and Windows are attached to [GitHub Releases
 # Save server URL and PAT (mode 0600)
 0x40 login --url https://cloud.example.com --token 0x40_pat_...
 
-# Stream stdin directly into encrypted storage and copy a 1h burn-after-read link
+# Upload stdin into encrypted storage and copy a 1h burn-after-read link
 pg_dump mydb | 0x40 put - /backups/mydb.sql --share --ttl 1h --burn --copy
 
 # Two-way sync with .0x40ignore, local stat-cache, and watch mode
@@ -200,7 +200,7 @@ Repository layout:
 ## Operations
 
 - **Probes**: `GET /health` (liveness) and `GET /readyz` (checks database, storage backend, and Redis/cache).
-- **Metrics**: `GET /metrics` exposes Prometheus text metrics (restricted to loopback/RFC1918 by default, or authenticated via `METRICS_TOKEN`).
+- **Metrics**: `GET /metrics` exposes `ox40_*` Prometheus text metrics (restricted to loopback/RFC1918 by default, or authenticated via `METRICS_TOKEN`).
 - **Host TUI**: `0x40-cloud` manages stack status, storage presets, domain/HTTPS, registration lock, quotas, and secret rotation on the host.
 
 ---

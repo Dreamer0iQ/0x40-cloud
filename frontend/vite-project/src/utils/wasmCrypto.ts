@@ -58,6 +58,10 @@ declare global {
   }
 }
 
+export const WASM_ASSET_VERSION = '2.6.1';
+const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
+const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
+
 let loadPromise: Promise<RawOx40Crypto> | null = null;
 
 function ensureWasmExecScript(): Promise<void> {
@@ -71,19 +75,36 @@ function ensureWasmExecScript(): Promise<void> {
         resolve();
         return;
       }
-      existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Failed to load wasm_exec.js')), {
-        once: true,
-      });
-      return;
+      if (existing.dataset.ox40WasmState === 'error') {
+        existing.remove();
+      } else {
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener(
+          'error',
+          () => {
+            existing.remove();
+            reject(new Error('Failed to load wasm_exec.js'));
+          },
+          { once: true }
+        );
+        return;
+      }
     }
 
     const script = document.createElement('script');
-    script.src = '/wasm_exec.js';
+    script.src = WASM_EXEC_URL;
     script.async = true;
     script.dataset.ox40WasmExec = '1';
-    script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Failed to load /wasm_exec.js'));
+    script.dataset.ox40WasmState = 'loading';
+    script.onload = () => {
+      script.dataset.ox40WasmState = 'loaded';
+      resolve();
+    };
+    script.onerror = () => {
+      script.dataset.ox40WasmState = 'error';
+      script.remove();
+      reject(new Error(`Failed to load ${WASM_EXEC_URL}`));
+    };
     document.head.appendChild(script);
   });
 }
@@ -110,9 +131,9 @@ export function loadOx40Crypto(): Promise<RawOx40Crypto> {
     }
 
     const go = new window.Go();
-    const resp = await fetch('/0x40-crypto.wasm', { credentials: 'same-origin' });
+    const resp = await fetch(WASM_BINARY_URL, { credentials: 'same-origin' });
     if (!resp.ok) {
-      throw new Error(`Failed to fetch /0x40-crypto.wasm (HTTP ${resp.status})`);
+      throw new Error(`Failed to fetch ${WASM_BINARY_URL} (HTTP ${resp.status})`);
     }
 
     let instance: WebAssembly.Instance;

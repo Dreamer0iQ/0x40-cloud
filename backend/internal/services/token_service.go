@@ -79,9 +79,28 @@ type TokenService struct {
 	userRepo  TokenUserStore
 	patPepper []byte
 	nowFunc   func() time.Time
+	audit     AuditRecorder
 
 	pepperMu        sync.RWMutex
 	fallbackPeppers [][]byte
+}
+
+// SetAuditRecorder attaches an optional AuditRecorder for API token lifecycle events.
+func (s *TokenService) SetAuditRecorder(recorder AuditRecorder) {
+	s.audit = recorder
+}
+
+func (s *TokenService) recordAudit(actorID uint, action, target string, metadata map[string]any) {
+	if s.audit == nil {
+		return
+	}
+	username := ""
+	if s.userRepo != nil {
+		if u, err := s.userRepo.FindByID(actorID); err == nil && u != nil {
+			username = u.Username
+		}
+	}
+	s.audit.Record(actorID, username, action, target, "", metadata)
 }
 
 func NewTokenService(
@@ -279,6 +298,12 @@ func (s *TokenService) CreateToken(userID uint, req models.CreateAPITokenRequest
 		return nil, "", fmt.Errorf("failed to create token: %w", err)
 	}
 
+	s.recordAudit(userID, "token.create", record.ID.String(), map[string]any{
+		"name":         record.Name,
+		"token_prefix": record.TokenPrefix,
+		"scopes":       scopes,
+	})
+
 	resp := record.ToResponse()
 	return &resp, rawToken, nil
 }
@@ -316,7 +341,15 @@ func (s *TokenService) RevokeToken(userID uint, tokenID uuid.UUID) error {
 		return ErrAPITokenNotFound
 	}
 
-	return s.tokenRepo.Revoke(tokenID)
+	if err := s.tokenRepo.Revoke(tokenID); err != nil {
+		return err
+	}
+
+	s.recordAudit(userID, "token.revoke", tokenID.String(), map[string]any{
+		"name":         token.Name,
+		"token_prefix": token.TokenPrefix,
+	})
+	return nil
 }
 
 func (s *TokenService) validateTokenInternal(ctx context.Context, rawToken string) (*models.APIToken, *TokenClaims, time.Time, error) {

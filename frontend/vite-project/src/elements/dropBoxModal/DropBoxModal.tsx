@@ -4,7 +4,7 @@ import { dropboxService } from '../../services/dropboxService';
 import type { DropBox } from '../../services/dropboxService';
 import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import styles from './dropBoxModal.module.scss';
 
 interface DropBoxModalProps {

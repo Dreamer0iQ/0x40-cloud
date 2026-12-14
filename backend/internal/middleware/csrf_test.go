@@ -59,16 +59,31 @@ func TestCSRFMiddleware(t *testing.T) {
 		}
 	})
 
-	t.Run("Bearer auth passes on mutating requests", func(t *testing.T) {
+	t.Run("PAT Bearer auth (0x40_pat_) passes on mutating requests", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
-		req.Header.Set("Authorization", "Bearer my-jwt-token")
+		req.Header.Set("Authorization", "Bearer 0x40_pat_testtoken123456")
 		req.Header.Set("Sec-Fetch-Site", "cross-site")
 		req.Header.Set("Origin", "https://evil.example")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for Bearer POST, got %d", rec.Code)
+			t.Fatalf("expected 200 for PAT Bearer POST, got %d", rec.Code)
+		}
+	})
+
+	t.Run("non-PAT Bearer auth does NOT bypass CSRF protection", func(t *testing.T) {
+		for _, authVal := range []string{"Bearer my-jwt-token", "Bearer dummy", "Bearer 0x40_pat_"} {
+			req := httptest.NewRequest(http.MethodPost, "http://api.local/api/test", nil)
+			req.Header.Set("Authorization", authVal)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Origin", "https://evil.example")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("auth=%q: expected 403 for non-PAT Bearer cross-site POST, got %d", authVal, rec.Code)
+			}
 		}
 	})
 

@@ -475,6 +475,11 @@
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
     max-width: calc(100vw - 24px);
     overflow-x: auto;
+
+    @media (max-width: 768px) {
+        bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+        z-index: 1050;
+    }
 }
 
 .batchCount {

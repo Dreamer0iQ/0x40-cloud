@@ -119,6 +119,7 @@ type mockOIDCProvider struct {
 	overrideAud     string
 	overrideExpPast bool
 	overrideBadKey  bool
+	userinfoPayload map[string]any
 }
 
 type mockOIDCAuthCode struct {
@@ -284,6 +285,18 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 			"id_token":     signed,
 			"expires_in":   300,
 		})
+	})
+
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		payload := p.userinfoPayload
+		p.mu.Unlock()
+		if payload == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 
 	p.server = httptest.NewServer(mux)
@@ -585,5 +598,92 @@ func TestForwardAuthTrustedAndUntrustedIPRejection(t *testing.T) {
 	// Missing identity header returns ErrForwardAuthMissingUser.
 	if _, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:1234", http.Header{}, "UA", "127.0.0.1"); !errors.Is(err, ErrForwardAuthMissingUser) {
 		t.Fatalf("expected ErrForwardAuthMissingUser, got %v", err)
+	}
+
+	// Duplicate identity headers MUST fail closed with ErrForwardAuthUntrustedProxy.
+	dupHeaders := http.Header{}
+	dupHeaders.Add("Remote-User", "spoofed-admin")
+	dupHeaders.Add("Remote-User", "jdoe")
+	if _, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:1234", dupHeaders, "UA", "127.0.0.1"); !errors.Is(err, ErrForwardAuthUntrustedProxy) {
+		t.Fatalf("expected ErrForwardAuthUntrustedProxy on duplicate identity header, got %v", err)
+	}
+}
+
+func TestOIDCSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. OIDC must NEVER auto-link by email to a local account that has 2FA (TOTP) enabled.
+	idp := newMockOIDCProvider(t)
+
+	userStore := newMemOIDCUserStore(&models.User{
+		ID:          10,
+		Username:    "local2fa",
+		Email:       "protected@example.com",
+		Role:        models.RoleAdmin,
+		IsActive:    true,
+		TOTPEnabled: true,
+	})
+	issuer := &mockSessionIssuer{}
+	svc := NewOIDCService(
+		userStore,
+		issuer,
+		nil,
+		"oidc-hardening-test-secret",
+		OIDCConfig{
+			DisplayName:  "MockIdP",
+			IssuerURL:    idp.server.URL,
+			ClientID:     "client-123",
+			ClientSecret: "secret-456",
+			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister: true,
+			HTTPClient:   idp.server.Client(),
+		},
+		ForwardAuthConfig{},
+	)
+
+	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin: %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-2fa-bypass", "sub-attacker", "protected@example.com", true, "local2fa")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state, "code-2fa-bypass", "UA", "1.2.3.4"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict when auto-linking local 2FA user, got %v", err)
+	}
+
+	// 2. parseJWKPublicKey must reject weak <2048-bit RSA keys.
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey(1024): %v", err)
+	}
+	weakJWK := jwkKey{
+		Kty: "RSA",
+		Kid: "weak-rsa",
+		N:   base64.RawURLEncoding.EncodeToString(weakKey.N.Bytes()),
+		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weakKey.E)).Bytes()),
+	}
+	if _, err := parseJWKPublicKey(weakJWK); err == nil {
+		t.Fatalf("expected parseJWKPublicKey to reject 1024-bit RSA key")
+	}
+
+	// 3. UserInfo fallback MUST ignore responses with empty sub (never adopt spoofed email).
+	idp.mu.Lock()
+	idp.userinfoPayload = map[string]any{
+		"sub":            "",
+		"email":          "spoofed@example.com",
+		"email_verified": true,
+	}
+	idp.mu.Unlock()
+
+	authURL2, state2, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(#2): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL2, "code-empty-ui-sub", "sub-real-user", "", false, "realuser")
+	resp, _, err := svc.CompleteOIDCCallback(ctx, state2, "code-empty-ui-sub", "UA", "1.2.3.4")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(empty ui sub): %v", err)
+	}
+	if resp.User.Email == "spoofed@example.com" {
+		t.Fatalf("UserInfo response with empty sub must be ignored, got email %q", resp.User.Email)
 	}
 }

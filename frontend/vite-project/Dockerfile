@@ -1,28 +1,50 @@
-# Build stage (runs natively on host arch to produce arch-independent static assets)
+# Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js) from source
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS wasm-builder
+
+WORKDIR /src/backend
+
+RUN apk add --no-cache ca-certificates
+
+COPY backend/go.mod backend/go.sum ./
+RUN go mod download
+
+COPY backend/ ./
+
+RUN mkdir -p /out \
+    && GOOS=js GOARCH=wasm go build -trimpath -ldflags="-w -s" -o /out/0x40-crypto.wasm ./cmd/wasm-crypto \
+    && if [ -f "$(go env GOROOT)/lib/wasm/wasm_exec.js" ]; then \
+           cp "$(go env GOROOT)/lib/wasm/wasm_exec.js" /out/wasm_exec.js; \
+       else \
+           cp "$(go env GOROOT)/misc/wasm/wasm_exec.js" /out/wasm_exec.js; \
+       fi
+
+# Stage 2: Build Vite React SPA with source-built WASM artifacts (arch-independent static assets)
 FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 
 WORKDIR /app
 
 # Copy package files
-COPY package*.json ./
+COPY frontend/vite-project/package*.json ./
 
 # Install dependencies
 RUN npm ci
 
-# Copy source code
-COPY . .
+# Copy frontend source and inject source-built WASM crypto bundle
+COPY frontend/vite-project/ ./
+COPY --from=wasm-builder /out/0x40-crypto.wasm ./public/0x40-crypto.wasm
+COPY --from=wasm-builder /out/wasm_exec.js ./public/wasm_exec.js
 
 # Build the app
 RUN npm run build
 
-# Production stage (non-root)
+# Stage 3: Production stage (non-root)
 FROM nginxinc/nginx-unprivileged:1.27-alpine
 
 # Copy built files
 COPY --from=builder /app/dist /usr/share/nginx/html
 
 # Copy custom nginx config
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY frontend/vite-project/nginx.conf /etc/nginx/conf.d/default.conf
 
 # Expose non-privileged port
 EXPOSE 8080

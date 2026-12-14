@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import ToolBar from '../../elements/toolBar/toolbar';
 import SearchBar from '../../elements/searchBar/searchbar';
@@ -6,7 +6,6 @@ import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
 import type {
-    User,
     SessionInfo,
     Setup2FAResponse,
     TokenScope,
@@ -15,8 +14,9 @@ import type {
     PasskeyInfo,
 } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import { useAuth } from '../../contexts/useAuth';
 import styles from './settings.module.scss';
 
 type SettingsTab = 'profile' | '2fa' | 'sessions' | 'api';
@@ -95,8 +95,7 @@ function formatRelativeTime(dateStr: string): string {
 
 export default function Settings() {
     const [activeTab, setActiveTab] = useState<SettingsTab>('profile');
-    const [user, setUser] = useState<User | null>(null);
-    const [loading, setLoading] = useState(true);
+    const { user, loading, refreshUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
 
@@ -144,19 +143,7 @@ export default function Settings() {
     const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
     const [quickStartTab, setQuickStartTab] = useState<QuickStartTab>('macos');
 
-    const loadProfile = async () => {
-        try {
-            const me = await authService.getMe();
-            setUser(me);
-        } catch (err) {
-            console.error('Failed to load profile:', err);
-            addToast('Failed to load account settings', 'error');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const loadPasskeys = async () => {
+    const loadPasskeys = useCallback(async () => {
         try {
             setPasskeysLoading(true);
             const list = await authService.listPasskeys();
@@ -166,9 +153,9 @@ export default function Settings() {
         } finally {
             setPasskeysLoading(false);
         }
-    };
+    }, []);
 
-    const loadSessions = async () => {
+    const loadSessions = useCallback(async () => {
         try {
             setSessionsLoading(true);
             const list = await authService.getSessions();
@@ -179,9 +166,9 @@ export default function Settings() {
         } finally {
             setSessionsLoading(false);
         }
-    };
+    }, [addToast]);
 
-    const loadTokens = async () => {
+    const loadTokens = useCallback(async () => {
         try {
             setTokensLoading(true);
             const list = await authService.listTokens();
@@ -192,21 +179,17 @@ export default function Settings() {
         } finally {
             setTokensLoading(false);
         }
-    };
-
-    useEffect(() => {
-        loadProfile();
-    }, []);
+    }, [addToast]);
 
     useEffect(() => {
         if (activeTab === '2fa') {
-            loadPasskeys();
+            void loadPasskeys();
         } else if (activeTab === 'sessions') {
-            loadSessions();
+            void loadSessions();
         } else if (activeTab === 'api') {
-            loadTokens();
+            void loadTokens();
         }
-    }, [activeTab]);
+    }, [activeTab, loadPasskeys, loadSessions, loadTokens]);
 
     const copyText = async (text: string, label: string) => {
         try {
@@ -234,8 +217,8 @@ export default function Settings() {
             addToast('New passwords do not match', 'error');
             return;
         }
-        if (newPassword.length < 6) {
-            addToast('New password must be at least 6 characters', 'error');
+        if (newPassword.length < 8) {
+            addToast('New password must be at least 8 characters', 'error');
             return;
         }
 
@@ -282,8 +265,7 @@ export default function Settings() {
             setBackupCodes(res.backup_codes || []);
             setSetupData(null);
             setVerifyCode('');
-            const updated = await authService.getMe();
-            setUser(updated);
+            await refreshUser();
             addToast('Two-factor authentication enabled', 'success');
         } catch (err: unknown) {
             const msg =
@@ -304,8 +286,7 @@ export default function Settings() {
             setDisablePassword('');
             setDisableCode('');
             setBackupCodes(null);
-            const updated = await authService.getMe();
-            setUser(updated);
+            await refreshUser();
             addToast('Two-factor authentication disabled', 'success');
         } catch (err: unknown) {
             const msg =
@@ -601,7 +582,8 @@ export default function Settings() {
                                                     type="password"
                                                     value={newPassword}
                                                     onChange={(e) => setNewPassword(e.target.value)}
-                                                    placeholder="••••••••"
+                                                    placeholder="Minimum 8 characters"
+                                                    minLength={8}
                                                     required
                                                 />
                                             </div>
@@ -613,6 +595,7 @@ export default function Settings() {
                                                     value={confirmPassword}
                                                     onChange={(e) => setConfirmPassword(e.target.value)}
                                                     placeholder="••••••••"
+                                                    minLength={8}
                                                     required
                                                 />
                                             </div>

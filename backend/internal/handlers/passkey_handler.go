@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -144,8 +145,12 @@ func (h *PasskeyHandler) FinishRegistration(c *gin.Context) {
 		return
 	}
 
-	credentialBytes, ceremonyID, name := unpackPasskeyFinishBody(c, rawBody, passkeyRegCookieName)
+	credentialBytes, ceremonyID, name, mismatch := unpackPasskeyFinishBody(c, rawBody, passkeyRegCookieName)
 	h.clearCeremonyCookie(c, passkeyRegCookieName)
+	if mismatch {
+		writePasskeyError(c, services.ErrPasskeyCeremonyInvalid)
+		return
+	}
 
 	info, err := h.service.FinishRegistration(
 		c.Request.Context(),
@@ -244,8 +249,12 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 		return
 	}
 
-	assertionBytes, ceremonyID, _ := unpackPasskeyFinishBody(c, rawBody, passkeyLoginCookieName)
+	assertionBytes, ceremonyID, _, mismatch := unpackPasskeyFinishBody(c, rawBody, passkeyLoginCookieName)
 	h.clearCeremonyCookie(c, passkeyLoginCookieName)
+	if mismatch {
+		writePasskeyError(c, services.ErrPasskeyCeremonyInvalid)
+		return
+	}
 
 	authResp, token, err := h.service.FinishLogin(
 		c.Request.Context(),
@@ -268,8 +277,9 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 // unpackPasskeyFinishBody accepts either a wrapped envelope
 // (`{"ceremony_id":"...","name":"...","credential":{...}}`) or a raw WebAuthn
 // PublicKeyCredential JSON object with ceremony_id / name supplied via top-level
-// fields, query params, headers, or the HttpOnly ceremony cookie.
-func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) (credJSON []byte, ceremonyID string, name string) {
+// fields, query params, headers, or the HttpOnly ceremony cookie. When the HttpOnly
+// ceremony cookie is present, any explicitly supplied ceremony_id must match it.
+func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) (credJSON []byte, ceremonyID string, name string, cookieMismatch bool) {
 	credJSON = rawBody
 
 	var envelope struct {
@@ -291,9 +301,14 @@ func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) 
 	if ceremonyID == "" {
 		ceremonyID = strings.TrimSpace(c.Query("ceremony_id"))
 	}
-	if ceremonyID == "" {
-		if cookieVal, err := c.Cookie(cookieName); err == nil {
-			ceremonyID = strings.TrimSpace(cookieVal)
+	if cookieVal, err := c.Cookie(cookieName); err == nil {
+		cookieVal = strings.TrimSpace(cookieVal)
+		if cookieVal != "" {
+			if ceremonyID == "" {
+				ceremonyID = cookieVal
+			} else if subtle.ConstantTimeCompare([]byte(ceremonyID), []byte(cookieVal)) != 1 {
+				return nil, "", "", true
+			}
 		}
 	}
 
@@ -303,5 +318,5 @@ func unpackPasskeyFinishBody(c *gin.Context, rawBody []byte, cookieName string) 
 	if name == "" {
 		name = strings.TrimSpace(c.Query("name"))
 	}
-	return credJSON, ceremonyID, name
+	return credJSON, ceremonyID, name, false
 }

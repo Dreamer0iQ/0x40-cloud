@@ -129,7 +129,7 @@ func (h *AdminHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
-	settings, err := h.adminService.UpdateSettings(&req)
+	settings, err := h.adminService.UpdateSettingsWithContext(c.Request.Context(), &req)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

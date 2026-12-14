@@ -56,7 +56,18 @@ func (r *SharedFileRepository) DeleteByFileIDs(fileIDs []uuid.UUID) error {
 	if len(fileIDs) == 0 {
 		return nil
 	}
-	return r.db.Where("file_id IN ?", fileIDs).Delete(&models.SharedFile{}).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(fileIDs); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(fileIDs) {
+				end = len(fileIDs)
+			}
+			if err := tx.Where("file_id IN ?", fileIDs[start:end]).Delete(&models.SharedFile{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // TryIncrementDownloads atomically increments the download counter only if the share

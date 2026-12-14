@@ -660,6 +660,17 @@
     text-align: center;
 }
 
+.plainCodePre {
+    margin: 0;
+    padding: 16px 20px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    white-space: pre;
+    overflow-x: auto;
+}
+
 .documentPreview {
     width: 80vw;
     height: 80vh;
@@ -668,6 +679,14 @@
     background-color: #ffffff;
     color: #111111;
     text-align: left;
+}
+
+.documentPreviewFrame {
+    width: 80vw;
+    height: 80vh;
+    border: none;
+    background-color: #ffffff;
+    display: block;
 }
 
 .docxWrapper {

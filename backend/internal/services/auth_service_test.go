@@ -388,7 +388,20 @@ func TestAuthService_InMemory2FAAndIssueSessionForUser(t *testing.T) {
 		t.Fatalf("5th bad code: expected ErrTooMany2FAAttempts, got %v", err)
 	}
 
-	// Fresh challenge completes cleanly using a backup code and cannot be reused.
+	// Fresh challenge MUST ALSO be blocked by the per-user 2FA lockout (5 failures / 15m across challenges).
+	loginRespBlocked, err := authSvc.Login(ctx, &models.LoginRequest{
+		Email:    "carol@example.com",
+		Password: "ValidPass!999",
+	}, "TestAgent/1.0", "127.0.0.1")
+	if err != nil || !loginRespBlocked.Requires2FA {
+		t.Fatalf("Login (blocked check): resp=%+v err=%v", loginRespBlocked, err)
+	}
+	if _, err := authSvc.CompleteLogin2FA(ctx, loginRespBlocked.ChallengeToken, backupCodes[0], "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("expected fresh challenge to be blocked by per-user 2FA lockout, got %v", err)
+	}
+
+	// After per-user lockout window clears, a fresh challenge completes cleanly using a backup code and cannot be reused.
+	authSvc.clear2FAAttempts(ctx, twoFAUserScope(user.ID))
 	loginResp2, err := authSvc.Login(ctx, &models.LoginRequest{
 		Email:    "carol@example.com",
 		Password: "ValidPass!999",
@@ -402,5 +415,187 @@ func TestAuthService_InMemory2FAAndIssueSessionForUser(t *testing.T) {
 	}
 	if _, err := authSvc.CompleteLogin2FA(ctx, loginResp2.ChallengeToken, backupCodes[1], "TestAgent/1.0", "127.0.0.1"); !errors.Is(err, ErrInvalid2FAChallenge) {
 		t.Fatalf("reusing consumed challenge: expected ErrInvalid2FAChallenge, got %v", err)
+	}
+}
+
+func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T) {
+	ctx := context.Background()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open(sqlite): %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	tokenRepo := repositories.NewAPITokenRepository(db)
+
+	masterKey1 := makeTestMasterKey(0x51)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     "audit-and-2fa-lockout-test-secret-key-32bytes+",
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: masterKey1,
+		},
+	}
+
+	audit := &mockAuditRecorder{}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+	authSvc.SetAuditRecorder(audit)
+
+	tokenSvc, err := NewTokenService(tokenRepo, userRepo, masterKey1)
+	if err != nil {
+		t.Fatalf("NewTokenService: %v", err)
+	}
+	tokenSvc.SetAuditRecorder(audit)
+
+	pwHash, err := appcrypto.HashPassword("StartPass!123")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	user := &models.User{
+		Username: "dana",
+		Email:    "dana@example.com",
+		Password: pwHash,
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("userRepo.Create: %v", err)
+	}
+
+	// 1. Failed password login emits auth.login.failed; successful login emits auth.login.
+	if _, err := authSvc.Login(ctx, &models.LoginRequest{Email: user.Email, Password: "WrongPassword!"}, "UA", "10.0.0.1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+	}
+	if !audit.hasAction("auth.login.failed") {
+		t.Fatalf("expected auth.login.failed audit event")
+	}
+
+	loginOK, err := authSvc.Login(ctx, &models.LoginRequest{Email: user.Email, Password: "StartPass!123"}, "UA", "10.0.0.1")
+	if err != nil || loginOK.Token == "" {
+		t.Fatalf("Login success: resp=%+v err=%v", loginOK, err)
+	}
+	if !audit.hasAction("auth.login") {
+		t.Fatalf("expected auth.login audit event")
+	}
+
+	// 2. VerifyAndEnable2FA rate-limits after 5 invalid codes!
+	secret, _, err := authSvc.Setup2FA(user.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := authSvc.VerifyAndEnable2FA(user.ID, "000000"); !errors.Is(err, ErrInvalid2FACode) {
+			t.Fatalf("VerifyAndEnable2FA bad #%d: expected ErrInvalid2FACode, got %v", i+1, err)
+		}
+	}
+	if _, err := authSvc.VerifyAndEnable2FA(user.ID, "000000"); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("VerifyAndEnable2FA bad #5: expected ErrTooMany2FAAttempts, got %v", err)
+	}
+	validCode, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	if _, err := authSvc.VerifyAndEnable2FA(user.ID, validCode); !errors.Is(err, ErrTooMany2FAAttempts) {
+		t.Fatalf("expected VerifyAndEnable2FA to stay locked even for valid code, got %v", err)
+	}
+
+	// Clear lockout and enable 2FA -> emits auth.2fa.enable.
+	authSvc.clear2FAAttempts(ctx, twoFAEnableScope(user.ID))
+	authSvc.clear2FAAttempts(ctx, twoFAUserScope(user.ID))
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, validCode)
+	if err != nil || len(backupCodes) == 0 {
+		t.Fatalf("VerifyAndEnable2FA after clear: err=%v", err)
+	}
+	if !audit.hasAction("auth.2fa.enable") {
+		t.Fatalf("expected auth.2fa.enable audit event")
+	}
+
+	// 3. Per-user lockout across 5 DISTINCT challenge tokens (1 failed attempt per fresh challenge).
+	for i := 0; i < 5; i++ {
+		chResp, err := authSvc.Login(ctx, &models.LoginRequest{Email: user.Email, Password: "StartPass!123"}, "UA", "10.0.0.2")
+		if err != nil || !chResp.Requires2FA {
+			t.Fatalf("Login challenge %d: resp=%+v err=%v", i+1, chResp, err)
+		}
+		_, err = authSvc.CompleteLogin2FA(ctx, chResp.ChallengeToken, "999999", "UA", "10.0.0.2")
+		if i < 4 {
+			if !errors.Is(err, ErrInvalid2FACode) {
+				t.Fatalf("distinct challenge #%d: expected ErrInvalid2FACode, got %v", i+1, err)
+			}
+		} else if !errors.Is(err, ErrTooMany2FAAttempts) {
+			t.Fatalf("5th distinct challenge: expected ErrTooMany2FAAttempts, got %v", err)
+		}
+	}
+
+	// 4. ChangePassword emits auth.password.change; Disable2FA emits auth.2fa.disable.
+	claims, err := authSvc.ValidateSessionToken(ctx, loginOK.Token)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken: %v", err)
+	}
+	if err := authSvc.ChangePassword(ctx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword:     "StartPass!123",
+		NewPassword:         "RotatedPass!789",
+		RevokeOtherSessions: false,
+	}); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
+	if !audit.hasAction("auth.password.change") {
+		t.Fatalf("expected auth.password.change audit event")
+	}
+
+	if err := authSvc.Disable2FA(user.ID, "RotatedPass!789", backupCodes[0]); err != nil {
+		t.Fatalf("Disable2FA: %v", err)
+	}
+	if !audit.hasAction("auth.2fa.disable") {
+		t.Fatalf("expected auth.2fa.disable audit event")
+	}
+
+	// 5. TokenService emits token.create & token.revoke.
+	createdTok, _, err := tokenSvc.CreateToken(user.ID, models.CreateAPITokenRequest{
+		Name:   "ci-bot",
+		Scopes: []string{models.ScopeFilesRead},
+	})
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := tokenSvc.RevokeToken(user.ID, createdTok.ID); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if !audit.hasAction("token.create") || !audit.hasAction("token.revoke") {
+		t.Fatalf("expected token.create and token.revoke audit events")
+	}
+
+	// 6. CryptoService emits admin.kek.rotate on KEK rotation.
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	keyStore := newMemEncryptionKeyStore()
+	settingsStore := newMemCryptoSettingsStore()
+	dataStore := newMemManifestDataStore()
+	cryptoSvc := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
+	cryptoSvc.SetAuditRecorder(audit)
+	if _, _, err := cryptoSvc.BootstrapKeyRing(ctx, masterKey1, nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(v1): %v", err)
+	}
+	if _, err := cryptoSvc.RotateActiveKEK(WithAuditActor(ctx, AuditActor{
+		UserID:   user.ID,
+		Username: user.Username,
+		IP:       "10.0.0.1",
+	})); err != nil {
+		t.Fatalf("RotateActiveKEK: %v", err)
+	}
+	if !audit.hasAction("admin.kek.rotate") {
+		t.Fatalf("expected admin.kek.rotate audit event")
 	}
 }

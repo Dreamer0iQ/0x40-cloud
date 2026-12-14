@@ -1,55 +1,31 @@
-import { useEffect, useState } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { Navigate } from 'react-router-dom';
-import { authService } from '../services/authService';
-import DataPulseLoader from '../elements/Logo/DataPulseLoader';
+import { useAuth } from '../contexts/useAuth';
+import FullPageLoader from '../elements/FullPageLoader/FullPageLoader';
 
 interface ProtectedRouteProps {
-    children: React.ReactNode;
+    children: ReactNode;
     requireAdmin?: boolean;
 }
 
 export default function ProtectedRoute({ children, requireAdmin = false }: ProtectedRouteProps) {
-    const [isChecking, setIsChecking] = useState(true);
-    const [isAuthenticated, setIsAuthenticated] = useState(false);
-    const [isAdmin, setIsAdmin] = useState(false);
+    const { user, loading, initialized, refreshUser } = useAuth();
 
     useEffect(() => {
-        const checkAuth = async () => {
-            try {
-                const user = await authService.getMe();
-                setIsAuthenticated(true);
-                setIsAdmin(user.role === 'admin');
-            } catch {
-                authService.clearCachedUser();
-                setIsAuthenticated(false);
-                setIsAdmin(false);
-            } finally {
-                setIsChecking(false);
-            }
-        };
+        if (!initialized && !loading && !user) {
+            void refreshUser();
+        }
+    }, [initialized, loading, user, refreshUser]);
 
-        checkAuth();
-    }, []);
-
-    if (isChecking) {
-        return (
-            <div style={{
-                display: 'flex',
-                justifyContent: 'center',
-                alignItems: 'center',
-                height: '100vh',
-                background: 'var(--bg-primary)'
-            }}>
-                <DataPulseLoader width={80} height={80} />
-            </div>
-        );
+    if (loading || (!initialized && !user)) {
+        return <FullPageLoader />;
     }
 
-    if (!isAuthenticated) {
+    if (!user) {
         return <Navigate to="/login" replace />;
     }
 
-    if (requireAdmin && !isAdmin) {
+    if (requireAdmin && user.role !== 'admin') {
         return <Navigate to="/dashboard" replace />;
     }
 

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import PQDecryptModal from '../pqDecryptModal/PQDecryptModal';
 import styles from './fileInspector.module.scss';
 
