@@ -1,5 +1,5 @@
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js) from source
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS wasm-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS wasm-builder
 
 WORKDIR /src/backend
 
