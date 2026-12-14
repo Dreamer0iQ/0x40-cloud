@@ -28,6 +28,9 @@ const (
 	MaxUploadChunks                          = 100_000
 	MaxConcurrentUploadSessionsPerUser       = 16
 	MaxMemUploadStoreEntries                 = 50_000
+	defaultUploadLockTTL                     = 10 * time.Minute
+	defaultUploadInitLockTTL                 = 15 * time.Second
+	defaultUploadInitLockWait                = 3 * time.Second
 )
 
 var (
@@ -74,12 +77,21 @@ type ChunkUploadResponse struct {
 	TotalChunks   int `json:"total_chunks"`
 }
 
-var uploadLockReleaseScript = redis.NewScript(`
+var (
+	uploadLockReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("DEL", KEYS[1])
 end
 return 0
 `)
+
+	uploadLockRenewScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`)
+)
 
 type memUploadSession struct {
 	userID    uint
@@ -251,6 +263,18 @@ func (m *memUploadStore) releaseLockWithToken(uploadID, token string) bool {
 	return true
 }
 
+func (m *memUploadStore) renewLockWithToken(uploadID, token string, ttl time.Duration) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.locks[uploadID]
+	if !ok || lk.token != token || !time.Now().Before(lk.expiresAt) {
+		return false
+	}
+	lk.expiresAt = time.Now().Add(ttl)
+	m.locks[uploadID] = lk
+	return true
+}
+
 func (m *memUploadStore) deleteSession(uploadID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -263,6 +287,7 @@ type UploadService struct {
 	fileService   *FileService
 	quotaProvider QuotaProvider
 	tempUploadDir string
+	lockTTL       time.Duration
 
 	userInitMu    sync.Mutex
 	userInitLocks map[uint]*fileLockEntry
@@ -295,15 +320,37 @@ func NewUploadService(
 		fileService:   fileService,
 		quotaProvider: quotaProvider,
 		tempUploadDir: tempUploadDir,
+		lockTTL:       defaultUploadLockTTL,
 	}, nil
 }
 
-func uploadSessionKey(uploadID string) string      { return "upload:session:" + uploadID }
-func uploadChunksKey(uploadID string) string       { return "upload:chunks:" + uploadID }
-func uploadLockKey(uploadID string) string         { return "upload:lock:" + uploadID }
-func uploadUserSessionsKey(userID uint) string     { return fmt.Sprintf("upload:user_sessions:%d", userID) }
+// SetCompletionLockTTL overrides the completion lock lease duration (used for tuning or testing).
+func (s *UploadService) SetCompletionLockTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.userInitMu.Lock()
+	s.lockTTL = ttl
+	s.userInitMu.Unlock()
+}
 
-func (s *UploadService) lockUserInit(userID uint) func() {
+func (s *UploadService) completionLockTTL() time.Duration {
+	s.userInitMu.Lock()
+	ttl := s.lockTTL
+	s.userInitMu.Unlock()
+	if ttl > 0 {
+		return ttl
+	}
+	return defaultUploadLockTTL
+}
+
+func uploadSessionKey(uploadID string) string  { return "upload:session:" + uploadID }
+func uploadChunksKey(uploadID string) string   { return "upload:chunks:" + uploadID }
+func uploadLockKey(uploadID string) string     { return "upload:lock:" + uploadID }
+func uploadUserSessionsKey(userID uint) string { return fmt.Sprintf("upload:user_sessions:%d", userID) }
+func uploadInitLockKey(userID uint) string     { return fmt.Sprintf("upload:init_lock:%d", userID) }
+
+func (s *UploadService) lockUserInit(ctx context.Context, userID uint) func() {
 	s.userInitMu.Lock()
 	if s.userInitLocks == nil {
 		s.userInitLocks = make(map[uint]*fileLockEntry)
@@ -317,7 +364,44 @@ func (s *UploadService) lockUserInit(userID uint) func() {
 	s.userInitMu.Unlock()
 
 	entry.mu.Lock()
+
+	var (
+		lockKey     string
+		lockToken   string
+		redisLocked bool
+	)
+	if s.redis != nil {
+		lockKey = uploadInitLockKey(userID)
+		lockToken = uuid.NewString()
+		deadline := time.Now().Add(defaultUploadInitLockWait)
+		for {
+			if ctx != nil && ctx.Err() != nil {
+				break
+			}
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			acquired, err := s.redis.SetNX(rCtx, lockKey, lockToken, defaultUploadInitLockTTL).Result()
+			rCancel()
+			if err != nil {
+				log.Printf("Warning: distributed upload init lock unavailable for user %d, falling back to local lock: %v", userID, err)
+				break
+			}
+			if acquired {
+				redisLocked = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
 	return func() {
+		if redisLocked && s.redis != nil {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = uploadLockReleaseScript.Run(rCtx, s.redis, []string{lockKey}, lockToken).Result()
+			rCancel()
+		}
 		entry.mu.Unlock()
 		s.userInitMu.Lock()
 		entry.refs--
@@ -454,7 +538,7 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	// performing potentially multi-GB server-side SHA-256 CoW deduplication so other
 	// concurrent InitUpload requests for the same user are never blocked.
 	if req.SHA256 != "" && req.Size > 0 {
-		unlockInit := s.lockUserInit(userID)
+		unlockInit := s.lockUserInit(ctx, userID)
 		_, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
 		if err != nil {
 			unlockInit()
@@ -493,7 +577,7 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 		}
 	}
 
-	unlockUser := s.lockUserInit(userID)
+	unlockUser := s.lockUserInit(ctx, userID)
 	defer unlockUser()
 
 	activeSessions, pendingBytes, err := s.getUserPendingUploads(ctx, userID)
@@ -552,17 +636,18 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 		return nil, fmt.Errorf("failed to serialize upload session: %w", err)
 	}
 
+	billedPendingBytes := estimatedBilledEncryptedSize(req.Size)
 	if s.redis != nil {
 		pipe := s.redis.Pipeline()
 		pipe.Set(ctx, uploadSessionKey(uploadID), payload, UploadSessionTTL)
-		pipe.HSet(ctx, uploadUserSessionsKey(userID), uploadID, strconv.FormatInt(req.Size, 10))
+		pipe.HSet(ctx, uploadUserSessionsKey(userID), uploadID, strconv.FormatInt(billedPendingBytes, 10))
 		pipe.Expire(ctx, uploadUserSessionsKey(userID), UploadSessionTTL)
 		if _, err := pipe.Exec(ctx); err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, fmt.Errorf("failed to persist upload session: %w", err)
 		}
 	} else {
-		if err := s.memStore.setSession(uploadID, userID, req.Size, payload, UploadSessionTTL); err != nil {
+		if err := s.memStore.setSession(uploadID, userID, billedPendingBytes, payload, UploadSessionTTL); err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, err
 		}
@@ -721,24 +806,66 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 	}
 
 	lockToken := uuid.NewString()
+	lockTTL := s.completionLockTTL()
+	lockKey := uploadLockKey(uploadID)
 	if s.redis != nil {
-		lockKey := uploadLockKey(uploadID)
-		locked, err := s.redis.SetNX(ctx, lockKey, lockToken, 10*time.Minute).Result()
+		locked, err := s.redis.SetNX(ctx, lockKey, lockToken, lockTTL).Result()
 		if err != nil {
 			return nil, fmt.Errorf("failed to acquire upload lock: %w", err)
 		}
 		if !locked {
 			return nil, ErrUploadInProgress
 		}
-		defer func() {
-			_, _ = uploadLockReleaseScript.Run(context.Background(), s.redis, []string{lockKey}, lockToken).Result()
-		}()
 	} else {
-		if !s.memStore.acquireLockWithToken(uploadID, lockToken, 10*time.Minute) {
+		if !s.memStore.acquireLockWithToken(uploadID, lockToken, lockTTL) {
 			return nil, ErrUploadInProgress
 		}
-		defer s.memStore.releaseLockWithToken(uploadID, lockToken)
 	}
+
+	// P1-1: Renew the completion lock every lockTTL/3 with a fencing-token check so
+	// multi-GB encryption + S3 uploads exceeding 10 minutes never lose mutual exclusion.
+	hbCtx, hbCancel := context.WithCancel(context.Background())
+	hbDone := make(chan struct{})
+	hbInterval := lockTTL / 3
+	if hbInterval < 10*time.Millisecond {
+		hbInterval = 10 * time.Millisecond
+	}
+	ttlMs := lockTTL.Milliseconds()
+	if ttlMs < 1 {
+		ttlMs = 1
+	}
+	go func() {
+		defer close(hbDone)
+		ticker := time.NewTicker(hbInterval)
+		defer ticker.Stop()
+		ttlMsArg := strconv.FormatInt(ttlMs, 10)
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				if s.redis != nil {
+					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
+					_, renewErr := uploadLockRenewScript.Run(rCtx, s.redis, []string{lockKey}, lockToken, ttlMsArg).Result()
+					rCancel()
+					if renewErr != nil && hbCtx.Err() == nil {
+						log.Printf("Warning: failed to renew upload completion lock for %s: %v", uploadID, renewErr)
+					}
+				} else if s.memStore != nil {
+					s.memStore.renewLockWithToken(uploadID, lockToken, lockTTL)
+				}
+			}
+		}
+	}()
+	defer func() {
+		hbCancel()
+		<-hbDone
+		if s.redis != nil {
+			_, _ = uploadLockReleaseScript.Run(context.Background(), s.redis, []string{lockKey}, lockToken).Result()
+		} else if s.memStore != nil {
+			s.memStore.releaseLockWithToken(uploadID, lockToken)
+		}
+	}()
 
 	dir := s.sessionDir(uploadID)
 	var totalBytes int64

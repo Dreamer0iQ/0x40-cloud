@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import { shareService } from '../../services/shareService';
@@ -16,6 +16,7 @@ import { useConfirm } from '../../contexts/confirmContext';
 const DropBoxModal = lazy(() => import('../../elements/dropBoxModal/DropBoxModal'));
 
 type SharedTab = 'shares' | 'dropboxes';
+const SHARED_TABS: readonly SharedTab[] = ['shares', 'dropboxes'];
 
 interface QrTarget {
     title: string;
@@ -35,6 +36,11 @@ export default function SharedFiles() {
     const [dropBoxModalOpen, setDropBoxModalOpen] = useState(false);
     const qrModalRef = useRef<HTMLDivElement>(null);
     const qrTitleId = useId();
+    const tabsId = useId();
+    const tabRefs = useRef<Record<SharedTab, HTMLButtonElement | null>>({
+        shares: null,
+        dropboxes: null,
+    });
     const { addToast } = useToast();
     const confirm = useConfirm();
 
@@ -81,6 +87,26 @@ export default function SharedFiles() {
             setSearchParams({ tab: 'dropboxes' }, { replace: true });
         } else {
             setSearchParams({}, { replace: true });
+        }
+    };
+
+    const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: SharedTab) => {
+        const idx = SHARED_TABS.indexOf(current);
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % SHARED_TABS.length;
+        } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + SHARED_TABS.length) % SHARED_TABS.length;
+        } else if (e.key === 'Home') {
+            nextIdx = 0;
+        } else if (e.key === 'End') {
+            nextIdx = SHARED_TABS.length - 1;
+        }
+        if (nextIdx >= 0) {
+            e.preventDefault();
+            const nextTab = SHARED_TABS[nextIdx];
+            handleSwitchTab(nextTab);
+            tabRefs.current[nextTab]?.focus();
         }
     };
 
@@ -189,21 +215,35 @@ export default function SharedFiles() {
 
                         <div className={styles.tabSwitcher} role="tablist" aria-label="Shared sections">
                             <button
+                                ref={(el) => {
+                                    tabRefs.current.shares = el;
+                                }}
+                                id={`${tabsId}-tab-shares`}
                                 type="button"
                                 role="tab"
                                 aria-selected={activeTab === 'shares'}
+                                aria-controls={`${tabsId}-panel-shares`}
+                                tabIndex={activeTab === 'shares' ? 0 : -1}
                                 className={`${styles.tabBtn} ${activeTab === 'shares' ? styles.tabActive : ''}`}
                                 onClick={() => handleSwitchTab('shares')}
+                                onKeyDown={(e) => handleTabKeyDown(e, 'shares')}
                             >
                                 <span>Shared Links</span>
                                 <span className={styles.tabCount}>{shares.length}</span>
                             </button>
                             <button
+                                ref={(el) => {
+                                    tabRefs.current.dropboxes = el;
+                                }}
+                                id={`${tabsId}-tab-dropboxes`}
                                 type="button"
                                 role="tab"
                                 aria-selected={activeTab === 'dropboxes'}
+                                aria-controls={`${tabsId}-panel-dropboxes`}
+                                tabIndex={activeTab === 'dropboxes' ? 0 : -1}
                                 className={`${styles.tabBtn} ${activeTab === 'dropboxes' ? styles.tabActive : ''}`}
                                 onClick={() => handleSwitchTab('dropboxes')}
+                                onKeyDown={(e) => handleTabKeyDown(e, 'dropboxes')}
                             >
                                 <span>Drop-Boxes</span>
                                 <span className={styles.tabCount}>{dropBoxes.length}</span>
@@ -211,6 +251,11 @@ export default function SharedFiles() {
                         </div>
                     </div>
 
+                    <div
+                        id={`${tabsId}-panel-${activeTab}`}
+                        role="tabpanel"
+                        aria-labelledby={`${tabsId}-tab-${activeTab}`}
+                    >
                     {loading ? (
                         <FullPageLoader />
                     ) : activeTab === 'shares' ? (
@@ -439,6 +484,7 @@ export default function SharedFiles() {
                             })}
                         </div>
                     )}
+                    </div>
                 </div>
 
             {dropBoxModalOpen && (

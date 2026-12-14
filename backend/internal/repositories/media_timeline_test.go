@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
@@ -309,7 +311,7 @@ func TestFileRepository_FindMediaTimelinePage_QueryCount(t *testing.T) {
 		t.Fatalf("P1-7: multi-page p1 executed %d SQL queries, want 2", q)
 	}
 
-	// Page 2 with cursor: 1 LIMIT+1 query + 1 COUNT(*) = 2 queries total (never 4 / 2x COUNT)!
+	// Page 2 with cursor: strictly 1 LIMIT+1 query (skips redundant COUNT(*) on paginated pages)!
 	last := p1[len(p1)-1]
 	lastT := last.CreatedAt.UTC()
 	lastID := last.ID
@@ -318,11 +320,11 @@ func TestFileRepository_FindMediaTimelinePage_QueryCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindMediaTimelinePage(p2): %v", err)
 	}
-	if len(p2) != 2 || total2 != 5 || !hasMore2 {
-		t.Fatalf("p2 got len=%d total=%d hasMore=%v, want 2/5/true", len(p2), total2, hasMore2)
+	if len(p2) != 2 || total2 != 0 || !hasMore2 {
+		t.Fatalf("p2 got len=%d total=%d hasMore=%v, want 2/0/true", len(p2), total2, hasMore2)
 	}
-	if q := queryCount.Load(); q != 2 {
-		t.Fatalf("P1-7: multi-page p2 executed %d SQL queries, want 2", q)
+	if q := queryCount.Load(); q != 1 {
+		t.Fatalf("v2.8: paginated p2 executed %d SQL queries, want 1 (no COUNT(*))", q)
 	}
 }
 
@@ -410,7 +412,7 @@ func TestFileRepository_DeleteTrashedPermanentlyLastAdminAndEmptyTrashWithKeys(t
 	if err := db.Create(&models.StarredFile{UserID: admin1.ID, FileID: activeF.ID}).Error; err != nil {
 		t.Fatalf("create star: %v", err)
 	}
-	deleted, err := repo.DeleteTrashedPermanently(ctx, activeF.ID)
+	deleted, err := repo.DeleteTrashedPermanently(ctx, activeF.ID, time.Now().UTC())
 	if err != nil || deleted {
 		t.Fatalf("P0-1: DeleteTrashedPermanently on active file = (%v, %v), want (false, nil)", deleted, err)
 	}
@@ -494,5 +496,241 @@ func TestFileRepository_DeleteTrashedPermanentlyLastAdminAndEmptyTrashWithKeys(t
 	}
 	if len(deletedKeys) != 1 || deletedKeys[0] != "users/1/keep.enc" {
 		t.Fatalf("expected deletedKeys=[users/1/keep.enc], got %v", deletedKeys)
+	}
+}
+
+func TestFileRepository_UpdateThumbnailGuardAndBilledStatsConsistency(t *testing.T) {
+	db := openTestRepoDB(t)
+	repo := NewFileRepository(db)
+	ctx := context.Background()
+
+	u := &models.User{Username: "billed_u", Email: "billed@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(u).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// 1. P1-2: UpdateThumbnailIfObjectKeyMatches succeeds when object_key matches and rejects stale key.
+	f := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "photo.jpg", OriginalName: "photo.jpg",
+		ObjectKey: "users/1/v2.enc", VirtualPath: "/", MimeType: "image/jpeg", Size: 1000, EncryptedSize: 1200,
+	}
+	if err := db.Create(f).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	matched, err := repo.UpdateThumbnailIfObjectKeyMatches(f.ID, "users/1/v1.enc", "thumbs/1/stale.jpg.enc")
+	if err != nil || matched {
+		t.Fatalf("stale UpdateThumbnailIfObjectKeyMatches = (%v, %v), want (false, nil)", matched, err)
+	}
+	reloaded, _ := repo.FindByID(f.ID)
+	if reloaded.HasThumbnail || reloaded.ThumbnailKey != "" {
+		t.Fatalf("stale update must not mutate thumbnail_key, got %+v", reloaded)
+	}
+
+	matched, err = repo.UpdateThumbnailIfObjectKeyMatches(f.ID, "users/1/v2.enc", "thumbs/1/v2.jpg.enc")
+	if err != nil || !matched {
+		t.Fatalf("matching UpdateThumbnailIfObjectKeyMatches = (%v, %v), want (true, nil)", matched, err)
+	}
+	reloaded, _ = repo.FindByID(f.ID)
+	if !reloaded.HasThumbnail || reloaded.ThumbnailKey != "thumbs/1/v2.jpg.enc" {
+		t.Fatalf("matching update failed to set thumbnail_key, got %+v", reloaded)
+	}
+
+	// 2. P1-6: Active + trashed + file_versions + active ZK shares MUST all align across
+	// GetStorageStats, GetGlobalFileStats, GetAllUsersStorageUsage, and GetTotalBilledStorageBytes.
+	trashed := &models.File{
+		ID: uuid.New(), UserID: u.ID, Filename: "old.bin", OriginalName: "old.bin",
+		ObjectKey: "users/1/old.enc", VirtualPath: "/", MimeType: "application/octet-stream",
+		Size: 500, EncryptedSize: 644,
+		DeletedAt: gorm.DeletedAt{Time: time.Now().UTC().Add(-time.Hour), Valid: true},
+	}
+	if err := db.Create(trashed).Error; err != nil {
+		t.Fatalf("create trashed: %v", err)
+	}
+	ver := &models.FileVersion{
+		ID: uuid.New(), FileID: f.ID, UserID: u.ID, VersionNumber: 1,
+		ObjectKey: "users/1/v1.enc", ThumbnailKey: "thumbs/1/v1.jpg.enc", Size: 800, EncryptedSize: 944,
+	}
+	if err := db.Create(ver).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+	future := time.Now().UTC().Add(time.Hour)
+	zkShare := &models.SharedFile{
+		Token: "tok-active-zk", UserID: u.ID, ShareType: models.ShareTypeFile,
+		IsZK: true, ZKObjectKey: "users/1/zk/active.enc", ZKSize: 333, ExpiresAt: &future,
+	}
+	if err := db.Create(zkShare).Error; err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Hour)
+	expiredZK := &models.SharedFile{
+		Token: "tok-expired-zk", UserID: u.ID, ShareType: models.ShareTypeFile,
+		IsZK: true, ZKObjectKey: "users/1/zk/expired.enc", ZKSize: 999, ExpiresAt: &past,
+	}
+	if err := db.Create(expiredZK).Error; err != nil {
+		t.Fatalf("create expired zk share: %v", err)
+	}
+
+	// Non-ZK share pointing to an existing file must not be double-counted as ZK storage.
+	regularShare := &models.SharedFile{
+		Token: "tok-regular-file", UserID: u.ID, ShareType: models.ShareTypeFile,
+		FileID: &f.ID, IsZK: false, ZKSize: 0,
+	}
+	if err := db.Create(regularShare).Error; err != nil {
+		t.Fatalf("create regular share: %v", err)
+	}
+
+	// All existing ZK share rows (including un-purged expired shares whose ciphertext blobs
+	// still occupy storage until Janitor purges them) MUST be billed consistently across
+	// GetStorageStats, GetGlobalFileStats, GetAllUsersStorageUsage, and GetTotalBilledStorageBytes.
+	wantTotalBilled := int64(1200 + 644 + 944 + 333 + 999)
+	stats, err := repo.GetStorageStats(u.ID)
+	if err != nil {
+		t.Fatalf("GetStorageStats: %v", err)
+	}
+	userStatsSum := stats.TotalUsed + stats.TrashSize + stats.VersionsSize
+	if userStatsSum != wantTotalBilled {
+		t.Fatalf("GetStorageStats billed sum = %d (used=%d trash=%d ver=%d), want %d",
+			userStatsSum, stats.TotalUsed, stats.TrashSize, stats.VersionsSize, wantTotalBilled)
+	}
+	globalCount, globalUsed, err := repo.GetGlobalFileStats()
+	if err != nil || globalCount != 1 || globalUsed != wantTotalBilled {
+		t.Fatalf("GetGlobalFileStats = (%d, %d, %v), want (1, %d, nil)", globalCount, globalUsed, err, wantTotalBilled)
+	}
+	totalBilled, err := repo.GetTotalBilledStorageBytesContext(ctx)
+	if err != nil || totalBilled != wantTotalBilled {
+		t.Fatalf("GetTotalBilledStorageBytesContext = (%d, %v), want (%d, nil)", totalBilled, err, wantTotalBilled)
+	}
+	perUser, err := repo.GetAllUsersStorageUsage()
+	if err != nil || len(perUser) != 1 || perUser[0].FileCount != 1 || perUser[0].UsedBytes != wantTotalBilled {
+		t.Fatalf("GetAllUsersStorageUsage = (%+v, %v), want 1 file / %d bytes", perUser, err, wantTotalBilled)
+	}
+
+	// 3. P1-4: FindExistingReferencedKeys checks files, file_versions, and shared_files in chunks.
+	found, err := repo.FindExistingReferencedKeys(ctx, []string{
+		f.ObjectKey,
+		"thumbs/1/v2.jpg.enc",
+		trashed.ObjectKey,
+		ver.ObjectKey,
+		ver.ThumbnailKey,
+		zkShare.ZKObjectKey,
+		expiredZK.ZKObjectKey,
+		"users/1/not-in-db.enc",
+		"thumbs/1/not-in-db.jpg.enc",
+	})
+	if err != nil {
+		t.Fatalf("FindExistingReferencedKeys: %v", err)
+	}
+	for _, mustExist := range []string{f.ObjectKey, "thumbs/1/v2.jpg.enc", trashed.ObjectKey, ver.ObjectKey, ver.ThumbnailKey, zkShare.ZKObjectKey, expiredZK.ZKObjectKey} {
+		if _, ok := found[mustExist]; !ok {
+			t.Fatalf("FindExistingReferencedKeys missing %q", mustExist)
+		}
+	}
+	if _, ok := found["users/1/not-in-db.enc"]; ok {
+		t.Fatalf("FindExistingReferencedKeys falsely matched unreferenced key")
+	}
+
+	// 4. P1-4: DeleteTrashedPermanentlyWithVersions enforces deleted_at < cutoff!
+	reTrashedCutoff := time.Now().UTC().Add(-2 * time.Hour)
+	deleted, _, err := repo.DeleteTrashedPermanentlyWithVersions(ctx, trashed.ID, reTrashedCutoff)
+	if err != nil || deleted {
+		t.Fatalf("DeleteTrashedPermanentlyWithVersions must reject file trashed after cutoff, got (%v, %v)", deleted, err)
+	}
+	// Now pass cutoff AFTER deleted_at -> deletes atomically.
+	deleted, _, err = repo.DeleteTrashedPermanentlyWithVersions(ctx, trashed.ID, time.Now().UTC())
+	if err != nil || !deleted {
+		t.Fatalf("DeleteTrashedPermanentlyWithVersions past cutoff = (%v, %v), want (true, nil)", deleted, err)
+	}
+}
+
+func TestInitDatabase_SQLiteDSNPragmasAndIndexPruning(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pragmas.db")
+	db, err := config.InitDatabase(&config.Config{
+		Server: config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase(sqlite): %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	// Force connection recycling by setting MaxIdleConns(0) and opening fresh connections.
+	sqlDB.SetMaxIdleConns(0)
+	sqlDB.SetMaxOpenConns(2)
+
+	for i := 0; i < 3; i++ {
+		conn, err := sqlDB.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("sqlDB.Conn(%d): %v", i, err)
+		}
+		var fk, busy, syncMode int
+		var journal string
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA foreign_keys").Scan(&fk); err != nil {
+			conn.Close()
+			t.Fatalf("PRAGMA foreign_keys: %v", err)
+		}
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&busy); err != nil {
+			conn.Close()
+			t.Fatalf("PRAGMA busy_timeout: %v", err)
+		}
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA synchronous").Scan(&syncMode); err != nil {
+			conn.Close()
+			t.Fatalf("PRAGMA synchronous: %v", err)
+		}
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA journal_mode").Scan(&journal); err != nil {
+			conn.Close()
+			t.Fatalf("PRAGMA journal_mode: %v", err)
+		}
+		conn.Close()
+
+		if fk != 1 {
+			t.Fatalf("conn %d: PRAGMA foreign_keys = %d, want 1", i, fk)
+		}
+		if busy != 5000 {
+			t.Fatalf("conn %d: PRAGMA busy_timeout = %d, want 5000", i, busy)
+		}
+		if syncMode != 1 { // NORMAL = 1
+			t.Fatalf("conn %d: PRAGMA synchronous = %d, want 1 (NORMAL)", i, syncMode)
+		}
+		if journal != "wal" {
+			t.Fatalf("conn %d: PRAGMA journal_mode = %q, want wal", i, journal)
+		}
+	}
+
+	// Verify redundant single-column indexes were pruned and partial thumbnail indexes exist.
+	var indexNames []string
+	if err := db.Raw(`SELECT name FROM sqlite_master WHERE type = 'index'`).Scan(&indexNames).Error; err != nil {
+		t.Fatalf("list sqlite indexes: %v", err)
+	}
+	idxSet := make(map[string]bool, len(indexNames))
+	for _, name := range indexNames {
+		idxSet[name] = true
+	}
+	for _, pruned := range []string{
+		"idx_files_user_id",
+		"idx_files_virtual_path",
+		"idx_files_sha256",
+		"idx_files_taken_at",
+		"idx_file_versions_file_id",
+	} {
+		if idxSet[pruned] {
+			t.Fatalf("redundant single-column index %q was not pruned", pruned)
+		}
+	}
+	for _, required := range []string{
+		"idx_files_thumbnail_key_nonempty",
+		"idx_file_versions_thumbnail_key_nonempty",
+		"idx_files_user_deleted_path",
+		"idx_files_user_sha256",
+	} {
+		if !idxSet[required] {
+			t.Fatalf("expected index %q to exist in sqlite_master", required)
+		}
 	}
 }

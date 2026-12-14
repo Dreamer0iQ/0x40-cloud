@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"gorm.io/gorm"
 )
 
 // AuditGenesisHash is the fixed 64-hex-zero PrevHash anchor for the very first audit entry.
@@ -71,16 +73,41 @@ type AuditService struct {
 	repo *repositories.AuditRepository
 	mu   sync.Mutex // serializes local writes only (never held by VerifyChain)
 
-	keyMu             sync.RWMutex
-	chainKey          []byte
-	fallbackChainKeys [][]byte // historical audit-chain-v1 keys in oldest -> newest order
-	errorHook         func()
+	keyMu              sync.RWMutex
+	db                 *gorm.DB
+	chainKey           []byte
+	fallbackChainKeys  [][]byte // historical audit-chain-v1 keys in oldest -> newest order
+	errorHook          func()
+	initializedChecker func() (bool, error)
 }
 
 var _ AuditRecorder = (*AuditService)(nil)
 
 func NewAuditService(repo *repositories.AuditRepository) *AuditService {
 	return &AuditService{repo: repo}
+}
+
+// SetDB attaches the underlying *gorm.DB so VerifyChain executes inside a snapshot-isolated
+// read transaction (REPEATABLE READ READ ONLY on Postgres; read transaction on SQLite).
+func (s *AuditService) SetDB(db *gorm.DB) {
+	if s == nil {
+		return
+	}
+	s.keyMu.Lock()
+	s.db = db
+	s.keyMu.Unlock()
+}
+
+// SetInitializedChecker registers an optional callback returning whether the instance has
+// already been initialized (e.g., setup completed or users exist). When initialized == true
+// and audit_logs is empty, VerifyChain reports Valid=false to detect log truncation/tampering.
+func (s *AuditService) SetInitializedChecker(fn func() (bool, error)) {
+	if s == nil {
+		return
+	}
+	s.keyMu.Lock()
+	s.initializedChecker = fn
+	s.keyMu.Unlock()
 }
 
 // SetErrorHook registers an optional telemetry callback (e.g. metrics.IncAuditWriteError)
@@ -347,13 +374,36 @@ func (s *AuditService) List(limit, offset int, action string, actorID *uint) ([]
 	return s.repo.List(limit, offset, action, actorID)
 }
 
-const auditEmptyChainWarning = "audit log is empty; no entries were verified"
+const (
+	auditEmptyChainWarning          = "audit log is empty; no entries were verified"
+	auditEmptyInitializedTamperText = "audit log is empty on an initialized instance (possible tampering or truncation)"
+)
+
+func (s *AuditService) snapshotVerifyDeps() (*gorm.DB, func() (bool, error)) {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	return s.db, s.initializedChecker
+}
 
 // VerifyChain streams every audit log row in ascending ID order in 1000-row batches without
 // holding the write mutex, verifying chain linkage (PrevHash == previous EntryHash),
 // each recomputed EntryHash, and monotonic key-epoch progression across rotated keys (SEC-27).
+// When a *gorm.DB is attached via SetDB, verification runs inside a read-only REPEATABLE READ
+// transaction on PostgreSQL (and a consistent read transaction on SQLite) so concurrent writes
+// or prunes cannot produce torn snapshots.
 func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
-	if s == nil || s.repo == nil {
+	if s == nil {
+		return &AuditVerifyResult{
+			Valid:          true,
+			Empty:          true,
+			EmptyWarning:   auditEmptyChainWarning,
+			VerifiedCount:  0,
+			CheckedEntries: 0,
+		}, nil
+	}
+
+	db, initChecker := s.snapshotVerifyDeps()
+	if s.repo == nil && db == nil {
 		return &AuditVerifyResult{
 			Valid:          true,
 			Empty:          true,
@@ -367,6 +417,61 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 	defer clear(activeKey)
 	defer clearKeySlice(fallbackKeys)
 
+	var (
+		res *AuditVerifyResult
+		err error
+	)
+
+	if db != nil {
+		runVerifyInTx := func(tx *gorm.DB) error {
+			var txErr error
+			res, txErr = s.verifyChainBatches(activeKey, fallbackKeys, func(afterID uint64, limit int) ([]models.AuditLog, error) {
+				var entries []models.AuditLog
+				if qErr := tx.Where("id > ?", afterID).Order("id ASC").Limit(limit).Find(&entries).Error; qErr != nil {
+					return nil, qErr
+				}
+				return entries, nil
+			})
+			return txErr
+		}
+
+		if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+			err = db.Transaction(runVerifyInTx, &sql.TxOptions{
+				Isolation: sql.LevelRepeatableRead,
+				ReadOnly:  true,
+			})
+		} else {
+			err = db.Transaction(runVerifyInTx)
+		}
+	} else {
+		res, err = s.verifyChainBatches(activeKey, fallbackKeys, s.repo.ListAfterID)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if res != nil && res.Valid && res.CheckedEntries == 0 && initChecker != nil {
+		initialized, checkErr := initChecker()
+		if checkErr != nil {
+			return nil, fmt.Errorf("failed to check instance initialization status: %w", checkErr)
+		}
+		if initialized {
+			res.Valid = false
+			res.Empty = true
+			res.EmptyWarning = auditEmptyInitializedTamperText
+			res.Reason = auditEmptyInitializedTamperText
+			res.Error = auditEmptyInitializedTamperText
+		}
+	}
+
+	return res, nil
+}
+
+func (s *AuditService) verifyChainBatches(
+	activeKey []byte,
+	fallbackKeys [][]byte,
+	listAfter func(afterID uint64, limit int) ([]models.AuditLog, error),
+) (*AuditVerifyResult, error) {
 	var epochs [][]byte
 	if len(activeKey) > 0 {
 		epochs = make([][]byte, 0, len(fallbackKeys)+1)
@@ -389,7 +494,7 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 	)
 
 	for {
-		batch, err := s.repo.ListAfterID(lastID, batchSize)
+		batch, err := listAfter(lastID, batchSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list audit logs for verification: %w", err)
 		}

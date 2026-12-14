@@ -6,21 +6,31 @@ export interface PQKeypairResult {
 }
 
 export interface PQEncryptResult {
-  ciphertext: Uint8Array;
+  ciphertext: Uint8Array<ArrayBuffer>;
   plaintextSha256: string;
   encryptedSize: number;
 }
 
 export interface PQDecryptResult {
-  plaintext: Uint8Array;
+  plaintext: Uint8Array<ArrayBuffer>;
   sha256: string;
 }
 
 export interface ZKEncryptResult {
-  ciphertext: Uint8Array;
+  ciphertext: Uint8Array<ArrayBuffer>;
   keyB64: string;
   plaintextSha256: string;
   encryptedSize: number;
+}
+
+export interface WasmTransferOptions {
+  /**
+   * When true and the caller's Uint8Array owns its entire underlying ArrayBuffer
+   * (byteOffset === 0 && byteLength === buffer.byteLength), transfer it directly
+   * to the worker without making an extra full-buffer copy.
+   * Note: transferring detaches the caller's buffer.
+   */
+  transferInput?: boolean;
 }
 
 interface RawOx40Crypto {
@@ -76,7 +86,7 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.7.0';
+export const WASM_ASSET_VERSION = '2.8.0';
 export const WASM_EXEC_SRI: string =
   typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
 export const WASM_BINARY_SRI: string =
@@ -84,7 +94,6 @@ export const WASM_BINARY_SRI: string =
 
 const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
 const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
-const WASM_WORKER_URL = `/wasm-worker.js?v=${WASM_ASSET_VERSION}`;
 const WORKER_INIT_TIMEOUT_MS = 15000;
 const WORKER_CALL_TIMEOUT_MS = 120000;
 
@@ -98,6 +107,14 @@ const pendingRpc = new Map<number, PendingRpc>();
 function isSriMismatchError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   return (err as CodedError).code === 'SRI_MISMATCH';
+}
+
+function isWorkerSecurityError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: string }).name || '';
+  if (name === 'SecurityError') return true;
+  const message = (err as { message?: string }).message || '';
+  return /SecurityError|Content Security Policy|CSP/i.test(message);
 }
 
 function makeSriError(message: string): CodedError {
@@ -160,21 +177,44 @@ function zeroizeBytes(view: Uint8Array): void {
   }
 }
 
-function copyForTransfer(bytes: Uint8Array): Uint8Array {
+function prepareBufferForTransfer(
+  bytes: Uint8Array,
+  transferInput = false
+): Uint8Array<ArrayBuffer> {
+  if (
+    transferInput &&
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy;
 }
 
-function ensureUint8Array(value: unknown): Uint8Array {
+function ensureUint8Array(value: unknown): Uint8Array<ArrayBuffer> {
   if (value instanceof Uint8Array) {
-    return value;
+    if (
+      value.buffer instanceof ArrayBuffer &&
+      value.byteOffset === 0 &&
+      value.byteLength === value.buffer.byteLength
+    ) {
+      return value as Uint8Array<ArrayBuffer>;
+    }
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(value);
+    return copy;
   }
   if (value instanceof ArrayBuffer) {
     return new Uint8Array(value);
   }
   if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
   }
   throw new Error('Invalid binary response from WASM crypto worker');
 }
@@ -243,6 +283,7 @@ function sendWorkerRpc<T>(
 
 function ensureWorker(): Promise<Worker> {
   if (workerDisabled || typeof Worker === 'undefined') {
+    workerDisabled = true;
     return Promise.reject(new Error('Web Worker unavailable'));
   }
   if (workerInitPromise) {
@@ -252,9 +293,13 @@ function ensureWorker(): Promise<Worker> {
   workerInitPromise = (async () => {
     let worker: Worker;
     try {
-      worker = new Worker(WASM_WORKER_URL);
+      worker = new Worker(new URL('../workers/wasm.worker.ts', import.meta.url), {
+        type: 'module',
+      });
     } catch (err) {
-      workerDisabled = true;
+      if (isWorkerSecurityError(err)) {
+        workerDisabled = true;
+      }
       throw err instanceof Error ? err : new Error(String(err));
     }
 
@@ -295,7 +340,7 @@ function ensureWorker(): Promise<Worker> {
     await sendWorkerRpc(
       worker,
       'init',
-      { version: WASM_ASSET_VERSION, sri: WASM_EXEC_SRI, wasmSri: WASM_BINARY_SRI },
+      { version: WASM_ASSET_VERSION, wasmSri: WASM_BINARY_SRI },
       [],
       WORKER_INIT_TIMEOUT_MS
     );
@@ -303,7 +348,7 @@ function ensureWorker(): Promise<Worker> {
     return worker;
   })().catch((err) => {
     teardownWorker(err instanceof Error ? err : new Error(String(err)));
-    if (!isSriMismatchError(err)) {
+    if (isWorkerSecurityError(err)) {
       workerDisabled = true;
     }
     throw err;
@@ -454,17 +499,18 @@ export const wasmCrypto = {
   async encryptPQFile(
     plaintext: Uint8Array,
     pqPublicKey: string,
-    objectKey: string
+    objectKey: string,
+    options?: WasmTransferOptions
   ): Promise<PQEncryptResult> {
     return runWithWorkerFallback(
       async (worker) => {
-        const transferCopy = copyForTransfer(plaintext);
+        const transferBuf = prepareBufferForTransfer(plaintext, options?.transferInput);
         try {
           const res = await sendWorkerRpc<PQEncryptResult>(
             worker,
             'pqEncrypt',
-            { plaintext: transferCopy, pqPublicKey, objectKey },
-            [transferCopy.buffer]
+            { plaintext: transferBuf, pqPublicKey, objectKey },
+            [transferBuf.buffer]
           );
           return {
             ciphertext: ensureUint8Array(res.ciphertext),
@@ -472,14 +518,18 @@ export const wasmCrypto = {
             encryptedSize: res.encryptedSize,
           };
         } catch (err) {
-          zeroizeBytes(transferCopy);
+          zeroizeBytes(transferBuf);
           throw err;
         }
       },
       (mod) => {
         const res = mod.encryptPQFile(plaintext, pqPublicKey, objectKey);
         if (res.error) throw new Error(res.error);
-        return res;
+        return {
+          ciphertext: ensureUint8Array(res.ciphertext),
+          plaintextSha256: res.plaintextSha256,
+          encryptedSize: res.encryptedSize,
+        };
       }
     );
   },
@@ -487,45 +537,53 @@ export const wasmCrypto = {
   async decryptPQFile(
     ciphertext: Uint8Array,
     pqPrivateKey: string,
-    objectKey: string
+    objectKey: string,
+    options?: WasmTransferOptions
   ): Promise<PQDecryptResult> {
     return runWithWorkerFallback(
       async (worker) => {
-        const transferCopy = copyForTransfer(ciphertext);
+        const transferBuf = prepareBufferForTransfer(ciphertext, options?.transferInput);
         try {
           const res = await sendWorkerRpc<PQDecryptResult>(
             worker,
             'pqDecrypt',
-            { ciphertext: transferCopy, pqPrivateKey, objectKey },
-            [transferCopy.buffer]
+            { ciphertext: transferBuf, pqPrivateKey, objectKey },
+            [transferBuf.buffer]
           );
           return {
             plaintext: ensureUint8Array(res.plaintext),
             sha256: res.sha256,
           };
         } catch (err) {
-          zeroizeBytes(transferCopy);
+          zeroizeBytes(transferBuf);
           throw err;
         }
       },
       (mod) => {
         const res = mod.decryptPQFile(ciphertext, pqPrivateKey, objectKey);
         if (res.error) throw new Error(res.error);
-        return res;
+        return {
+          plaintext: ensureUint8Array(res.plaintext),
+          sha256: res.sha256,
+        };
       }
     );
   },
 
-  async encryptZKFile(plaintext: Uint8Array, objectKey: string): Promise<ZKEncryptResult> {
+  async encryptZKFile(
+    plaintext: Uint8Array,
+    objectKey: string,
+    options?: WasmTransferOptions
+  ): Promise<ZKEncryptResult> {
     return runWithWorkerFallback(
       async (worker) => {
-        const transferCopy = copyForTransfer(plaintext);
+        const transferBuf = prepareBufferForTransfer(plaintext, options?.transferInput);
         try {
           const res = await sendWorkerRpc<ZKEncryptResult>(
             worker,
             'zkEncrypt',
-            { plaintext: transferCopy, objectKey },
-            [transferCopy.buffer]
+            { plaintext: transferBuf, objectKey },
+            [transferBuf.buffer]
           );
           return {
             ciphertext: ensureUint8Array(res.ciphertext),
@@ -534,14 +592,19 @@ export const wasmCrypto = {
             encryptedSize: res.encryptedSize,
           };
         } catch (err) {
-          zeroizeBytes(transferCopy);
+          zeroizeBytes(transferBuf);
           throw err;
         }
       },
       (mod) => {
         const res = mod.encryptZKFile(plaintext, objectKey);
         if (res.error) throw new Error(res.error);
-        return res;
+        return {
+          ciphertext: ensureUint8Array(res.ciphertext),
+          keyB64: res.keyB64,
+          plaintextSha256: res.plaintextSha256,
+          encryptedSize: res.encryptedSize,
+        };
       }
     );
   },
@@ -549,31 +612,35 @@ export const wasmCrypto = {
   async decryptZKFile(
     ciphertext: Uint8Array,
     keyB64: string,
-    objectKey: string
+    objectKey: string,
+    options?: WasmTransferOptions
   ): Promise<PQDecryptResult> {
     return runWithWorkerFallback(
       async (worker) => {
-        const transferCopy = copyForTransfer(ciphertext);
+        const transferBuf = prepareBufferForTransfer(ciphertext, options?.transferInput);
         try {
           const res = await sendWorkerRpc<PQDecryptResult>(
             worker,
             'zkDecrypt',
-            { ciphertext: transferCopy, keyB64, objectKey },
-            [transferCopy.buffer]
+            { ciphertext: transferBuf, keyB64, objectKey },
+            [transferBuf.buffer]
           );
           return {
             plaintext: ensureUint8Array(res.plaintext),
             sha256: res.sha256,
           };
         } catch (err) {
-          zeroizeBytes(transferCopy);
+          zeroizeBytes(transferBuf);
           throw err;
         }
       },
       (mod) => {
         const res = mod.decryptZKFile(ciphertext, keyB64, objectKey);
         if (res.error) throw new Error(res.error);
-        return res;
+        return {
+          plaintext: ensureUint8Array(res.plaintext),
+          sha256: res.sha256,
+        };
       }
     );
   },

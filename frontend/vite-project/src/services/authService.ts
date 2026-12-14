@@ -195,12 +195,15 @@ export const authService = {
     changePassword: async (
         current_password: string,
         new_password: string,
-        revoke_other_sessions?: boolean
+        revoke_other_sessions?: boolean,
+        totp_code?: string
     ): Promise<{ message: string }> => {
+        const trimmedCode = totp_code?.trim();
         const response = await api.post<{ message: string }>('/auth/change-password', {
             current_password,
             new_password,
             revoke_other_sessions,
+            ...(trimmedCode ? { totp_code: trimmedCode } : {}),
         });
         return response.data;
     },

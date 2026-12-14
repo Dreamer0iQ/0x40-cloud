@@ -653,13 +653,13 @@
 }
 
 .gridCard {
+  position: relative;
   display: flex;
   flex-direction: column;
   background-color: var(--bg-secondary);
   border: 1px solid var(--border-primary);
   border-radius: 8px;
   overflow: hidden;
-  cursor: pointer;
   min-width: 0;
   transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 
@@ -713,6 +713,26 @@
   &.gridCardDragOver {
     border-color: var(--accent-primary);
     box-shadow: 0 0 0 2px rgba(0, 97, 255, 0.3);
+  }
+}
+
+.gridCardTrigger {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: -2px;
   }
 }
 
@@ -907,7 +927,10 @@
     border-radius: 6px;
     color: var(--text-primary);
     font-size: 13px;
-    outline: none;
+
+    &:focus:not(:focus-visible) {
+      outline: none;
+    }
 
     &:focus {
       border-color: var(--accent-primary);
@@ -995,7 +1018,6 @@
   &:hover,
   &:focus-visible {
     background-color: var(--bg-hover);
-    outline: none;
   }
 
   &.menuDanger {

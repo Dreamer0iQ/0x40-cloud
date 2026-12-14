@@ -4,6 +4,7 @@ import type { FileMetadata, FileVersion, FileVersionsResponse } from '../../type
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './versionHistoryModal.module.scss';
 
 interface VersionHistoryModalProps {
@@ -104,6 +105,7 @@ export default function VersionHistoryModal({
         try {
             setBusyVersionId(version.id);
             await fileService.restoreVersion(file.id, version.id);
+            emitStorageChanged();
             addToast(`Restored "${file.original_name}" to v${version.version_number}`, 'success');
             onRestored?.();
             await loadVersions(file.id);
@@ -131,6 +133,7 @@ export default function VersionHistoryModal({
         try {
             setBusyVersionId(version.id);
             await fileService.deleteVersion(file.id, version.id);
+            emitStorageChanged();
             setData((prev) =>
                 prev ? { ...prev, versions: prev.versions.filter((v) => v.id !== version.id) } : prev
             );

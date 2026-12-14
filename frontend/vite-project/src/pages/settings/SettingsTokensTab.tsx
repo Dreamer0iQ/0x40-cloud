@@ -177,7 +177,7 @@ export default function SettingsTokensTab({
             <section className={styles.card}>
                 <div className={styles.cardHeader}>
                     <div>
-                        <h3 className={styles.cardTitle}>WebDAV &amp; CLI Connection</h3>
+                        <h2 className={styles.cardTitle}>WebDAV &amp; CLI Connection</h2>
                         <p className={styles.cardDesc}>
                             Mount your 0x40 Cloud drive natively via WebDAV or automate uploads with rclone and the 0x40 CLI.
                         </p>
@@ -228,7 +228,7 @@ export default function SettingsTokensTab({
 
                 <div className={styles.quickStartSection}>
                     <div className={styles.quickStartHeader}>
-                        <h4 className={styles.subTitle}>Quick Start</h4>
+                        <h3 className={styles.subTitle}>Quick Start</h3>
                         <div className={styles.segmentedControl} role="tablist" aria-label="Quick start client">
                             <button
                                 type="button"
@@ -373,7 +373,7 @@ export default function SettingsTokensTab({
                 <div className={styles.cardHeader}>
                     <div>
                         <div className={styles.titleInline}>
-                            <h3 className={styles.cardTitle}>Personal Access Tokens</h3>
+                            <h2 className={styles.cardTitle}>Personal Access Tokens</h2>
                             <code className={styles.monoTag}>0x40_pat_*</code>
                         </div>
                         <p className={styles.cardDesc}>
@@ -506,7 +506,7 @@ export default function SettingsTokensTab({
                 </div>
 
                 <div className={styles.listSubheader}>
-                    <h4 className={styles.subTitle}>Active Tokens</h4>
+                    <h3 className={styles.subTitle}>Active Tokens</h3>
                     <span className={styles.countTag}>{tokens.length}</span>
                 </div>
 

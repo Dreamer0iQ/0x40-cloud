@@ -23,11 +23,13 @@ This creates `recovery-kit.txt` with mode `0600` containing:
 - `0x40_pqpub_...` (public encapsulation key — safe to upload to your server)
 - `0x40_pqsec_...` (private decapsulation key — **keep strictly offline** in a password manager, encrypted USB drive, or printed backup)
 
+`--out` refuses to overwrite an existing recovery kit file unless `--force` is explicitly passed, protecting against accidentally clobbering an active keypair.
+
 ### Step 2: Register the Public Key & Sync `_0x40/manifest.enc`
 
 1. Sign in to 0x40 Cloud as an administrator and open **Admin → Crypto & Maintenance**.
 2. Paste your `0x40_pqpub_...` public key and save (`PUT /api/admin/crypto/pq-recovery/public-key`).
-3. Click **Sync Recovery Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
+3. Click **Sync Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
 
 ### Step 3: Verify Offline Recovery (Dry Check, Zero Plaintext Written)
 
@@ -51,7 +53,7 @@ Notes:
 - Standard `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION` environment variables are also recognized automatically.
 - For **local disk dumps**, replace `--s3 ...` with `--source ./backend/storage`.
 
-`--verify-only` decrypts `_0x40/manifest.enc`, decrypts and verifies every file's GCM tags and full-file SHA-256 in memory/stream, and exits non-zero if any object is missing or tampered with.
+`--verify-only` decrypts `_0x40/manifest.enc`, decrypts and verifies every object's AEAD GCM tags and full-file SHA-256 in a constant-memory stream, and **exits non-zero** if any object is missing or fails AEAD/integrity verification (safe for automated backup checks).
 
 ### Step 4: Full Offline Restore to Disk
 
@@ -81,31 +83,26 @@ Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypai
 
 0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds while preserving historical `pat-pepper`, `backup-pepper`, and `audit-chain-v1` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
 
-> **Never rotate a second time while `ENCRYPTION_KEY_PREVIOUS` is still set.** Complete Step 5 (cleanup) before performing another rotation.
+> **Never rotate a second time while `ENCRYPTION_KEY_PREVIOUS` is still set.** Complete cleanup (clearing `ENCRYPTION_KEY_PREVIOUS` and restarting) before performing another rotation.
 
-### Step-by-Step Rotation Procedure
+### Multi-Container (`docker-compose.yml` + `.env`)
 
 1. **Back up secrets and database first** (see [docs/backup-and-restore.md](backup-and-restore.md)).
 2. **Generate a new 256-bit Master Key**:
    ```bash
    openssl rand -hex 32
    ```
-3. **Update `.env`** (or your AIO environment variables):
+3. **Update `.env`**:
    - Copy the current `ENCRYPTION_KEY` value into `ENCRYPTION_KEY_PREVIOUS`.
    - Paste the newly generated key into `ENCRYPTION_KEY`.
    ```env
    ENCRYPTION_KEY=<new-64-hex-key>
    ENCRYPTION_KEY_PREVIOUS=<old-64-hex-key>
    ```
-4. **Restart the backend and verify re-wrap**:
+4. **Restart `backend` and verify re-wrap**:
    ```bash
-   # Multi-container:
    docker compose up -d backend
    docker compose logs --tail=50 backend
-
-   # Or AIO:
-   docker compose -f docker-compose.aio.yml up -d
-   docker compose -f docker-compose.aio.yml logs --tail=50 0x40-cloud
    ```
    Verify `/readyz` returns `200 OK`, download an existing file, and check **Admin → Audit Log** (`GET /api/admin/audit/verify`) returns `"valid": true`.
 5. **Remove `ENCRYPTION_KEY_PREVIOUS` and restart once more**:
@@ -115,7 +112,35 @@ Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypai
    ```
    *(If you use the `0x40-cloud` host TUI on multi-container stacks, its key-rotation flow automates updating `.env` with a `0600` `.env.bak` backup and guards against double-rotation while `ENCRYPTION_KEY_PREVIOUS` is set.)*
 
-> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate Active KEK** in **Admin → Crypto & Maintenance**, then click **Sync Recovery Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
+### Single-Container All-in-One (`docker-compose.aio.yml`)
+
+`docker-compose.aio.yml` forwards `${ENCRYPTION_KEY:-}` and `${ENCRYPTION_KEY_PREVIOUS:-}` from your host `.env` (or environment) directly into the `0x40-cloud` container.
+
+1. **Back up secrets and SQLite DB first** (see [docs/backup-and-restore.md](backup-and-restore.md)). If your AIO instance used auto-generated secrets, retrieve the current `ENCRYPTION_KEY` from your vault backup or from `/data/.0x40-secrets.env`.
+2. **Generate a new 256-bit Master Key**:
+   ```bash
+   openssl rand -hex 32
+   ```
+3. **Set both keys in `.env` alongside `docker-compose.aio.yml`**:
+   ```env
+   ENCRYPTION_KEY=<new-64-hex-key>
+   ENCRYPTION_KEY_PREVIOUS=<old-64-hex-key>
+   ```
+4. **Recreate the AIO container and verify re-wrap**:
+   ```bash
+   docker compose -f docker-compose.aio.yml up -d
+   docker compose -f docker-compose.aio.yml logs --tail=50 0x40-cloud
+   ```
+   Verify `/readyz` returns `200 OK`, download an existing file, and confirm **Admin → Audit Log** (`GET /api/admin/audit/verify`) returns `"valid": true`.
+5. **Clear `ENCRYPTION_KEY_PREVIOUS` and persist the new `ENCRYPTION_KEY` safely**:
+   > **Important (`entrypoint-aio.sh` secret-file behavior):** `entrypoint-aio.sh` intentionally **never overwrites `/data/.0x40-secrets.env`** when `ENCRYPTION_KEY` is supplied via environment variables.
+   - **Recommended (`.env`-managed AIO):** Clear only `ENCRYPTION_KEY_PREVIOUS=` in `.env`, **keep the new `ENCRYPTION_KEY=<new-64-hex-key>` in `.env`**, and recreate:
+     ```bash
+     docker compose -f docker-compose.aio.yml up -d
+     ```
+   - **Switching back to `/data/.0x40-secrets.env`:** If you want to unset `ENCRYPTION_KEY` from `.env`, you **must** first update `ENCRYPTION_KEY='<new-64-hex-key>'` inside `/data/.0x40-secrets.env` (keeping mode `0600` and owner `PUID:PGID`, preserving `JWT_SECRET`), and only then remove `ENCRYPTION_KEY` and `ENCRYPTION_KEY_PREVIOUS` from `.env` and recreate the container. Unsetting `ENCRYPTION_KEY` from `.env` while `/data/.0x40-secrets.env` still holds the old key will cause startup to fail unwrapping the newly re-wrapped KEKs.
+
+> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate File KEK** in **Admin → Crypto & Maintenance**, then click **Sync Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
 
 ---
 
@@ -154,7 +179,7 @@ Safety guarantees built into `0x40-migrate`:
    ```bash
    docker compose up -d backend
    ```
-   Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Recovery Manifest** in Admin → Crypto & Maintenance so `_0x40/manifest.enc` is up to date on S3.
+   Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Manifest** in Admin → Crypto & Maintenance so `_0x40/manifest.enc` is up to date on S3.
 6. **Optional: Delete verified local source ciphertext** once you have confirmed everything works on S3:
    ```bash
    docker compose exec --user 1000:1000 backend \

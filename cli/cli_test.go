@@ -1550,11 +1550,15 @@ func TestRescueEndToEnd(t *testing.T) {
 	}
 	writeManifest(manifest)
 
-	// 1. Offline `--verify-only --versions` (no server URL/token, no --out).
+	// 1. Offline `--verify-only --versions` (no server URL/token, no --out):
+	// P1-3: 1 manifest object is missing, so --verify-only MUST fail closed with a non-zero error
+	// while still printing the verification summary and missing-object warning.
 	stdout.Reset()
 	stderr.Reset()
-	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--verify-only", "--versions"}); err != nil {
-		t.Fatalf("rescue --verify-only failed: %v\nstderr:\n%s", err, stderr.String())
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--verify-only", "--versions"}); err == nil {
+		t.Fatalf("expected rescue --verify-only to fail closed on missing object, got nil\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	} else if !strings.Contains(err.Error(), "missing") && !strings.Contains(err.Error(), "skipped") {
+		t.Errorf("unexpected --verify-only error message: %v", err)
 	}
 	verifyOut := stdout.String()
 	for _, want := range []string{"2026-12-13T10:30:00Z", "verify-only", "Restored:              0", "Verified:              5", "Skipped:               1", "Failed:                0"} {
@@ -1564,6 +1568,13 @@ func TestRescueEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "skipping missing object") {
 		t.Errorf("expected warning for missing object in stderr, got:\n%s", stderr.String())
+	}
+
+	// Verify --verify-only succeeds cleanly when filtered to a user with zero missing objects (bob).
+	stdout.Reset()
+	stderr.Reset()
+	if err := app.Run([]string{"rescue", "--source", sourceDir, "--key", kitPath, "--verify-only", "--user", "bob"}); err != nil {
+		t.Fatalf("rescue --verify-only --user bob failed unexpectedly: %v\nstderr:\n%s", err, stderr.String())
 	}
 
 	// 2. Full offline restore `--out <dir> --versions`.

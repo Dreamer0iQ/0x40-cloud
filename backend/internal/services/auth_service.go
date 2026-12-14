@@ -57,6 +57,7 @@ return current
 	ErrPasswordTooLong      = errors.New("password must be at most 1024 bytes")
 	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
 	ErrInvalid2FACode       = errors.New("invalid 2FA code")
+	Err2FARequired          = errors.New("2FA code is required to change password")
 	ErrTooMany2FAAttempts   = errors.New("too many failed 2FA attempts")
 	Err2FAAlreadyEnabled    = errors.New("2FA is already enabled")
 	Err2FANotEnabled        = errors.New("2FA is not enabled")
@@ -1211,7 +1212,7 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uint, currentSe
 }
 
 // ChangePasswordWithOptions updates the user's password after verifying their current
-// password (and optional 2FA code if supplied when TOTP is enabled), revoking other
+// password (and mandatory 2FA TOTP/backup code whenever TOTP is enabled), revoking other
 // sessions by default and revoking Personal Access Tokens when enabled (defaults to
 // matching revoke_other_sessions, overridable via opts.RevokeAPITokens).
 func (s *AuthService) ChangePasswordWithOptions(
@@ -1244,10 +1245,11 @@ func (s *AuthService) ChangePasswordWithOptions(
 		return ErrInvalidPassword
 	}
 
-	// If the caller supplied a TOTP/backup code on a 2FA-enabled account, verify it
-	// with standard lockout enforcement while staying compatible with clients that
-	// only submit current_password + new_password + revoke_other_sessions.
-	if user.TOTPEnabled && strings.TrimSpace(opts.TOTPCode) != "" {
+	// Enforce mandatory 2FA step-up whenever TOTP is enabled on the account.
+	if user.TOTPEnabled {
+		if strings.TrimSpace(opts.TOTPCode) == "" {
+			return Err2FARequired
+		}
 		userScope := twoFAUserScope(user.ID)
 		if err := s.Check2FAAttempt(ctx, userScope); err != nil {
 			return err

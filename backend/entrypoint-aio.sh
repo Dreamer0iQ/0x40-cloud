@@ -108,7 +108,8 @@ if [ "$(id -u)" = "0" ]; then
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
 
-	export PUID PGID
+	TMPDIR="$UPLOAD_DIR"
+	export PUID PGID TMPDIR
 	_0X40_DROPPED=1 exec su-exec "${PUID}:${PGID}" "$0" "$@"
 fi
 
@@ -268,7 +269,9 @@ if [ "$generated_jwt" -eq 1 ] || [ "$generated_enc" -eq 1 ]; then
 	echo "✓ Generated persistent secrets in ${SECRETS_FILE} (chmod 600) — back up /data to preserve encrypted file access"
 fi
 
-export JWT_SECRET ENCRYPTION_KEY
+# Direct Go os.TempDir() / multipart temp files to persistent upload dir instead of 64 MiB /tmp tmpfs.
+TMPDIR="$UPLOAD_DIR"
+export JWT_SECRET ENCRYPTION_KEY TMPDIR
 
 safe_chmod_dir 700 "$DATA_DIR"
 safe_chmod_dir 700 "$STORAGE_DIR"

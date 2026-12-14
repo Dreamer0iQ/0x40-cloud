@@ -3,20 +3,30 @@ package handlers
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
+
+const defaultStorageHealthCacheTTL = 5 * time.Second
 
 type HealthHandler struct {
 	db             *gorm.DB
 	redisClient    *redis.Client
 	storageBackend storage.Backend
 	cfg            *config.Config
+
+	storageHealthTTL       time.Duration
+	storageHealthMu        sync.Mutex
+	storageHealthCheckedAt time.Time
+	storageHealthErr       error
+	storageHealthSF        singleflight.Group
 }
 
 func NewHealthHandler(
@@ -26,10 +36,52 @@ func NewHealthHandler(
 	cfg *config.Config,
 ) *HealthHandler {
 	return &HealthHandler{
-		db:             db,
-		redisClient:    redisClient,
-		storageBackend: storageBackend,
-		cfg:            cfg,
+		db:               db,
+		redisClient:      redisClient,
+		storageBackend:   storageBackend,
+		cfg:              cfg,
+		storageHealthTTL: defaultStorageHealthCacheTTL,
+	}
+}
+
+func (h *HealthHandler) storageHealthCacheTTL() time.Duration {
+	if h.storageHealthTTL > 0 {
+		return h.storageHealthTTL
+	}
+	return defaultStorageHealthCacheTTL
+}
+
+// checkStorageHealth caches storageBackend.HealthCheck results for 5 seconds (with
+// singleflight deduplication) so high-frequency kubelet /readyz probes do not hammer
+// local disk .health-* writes or S3 HeadBucket APIs.
+func (h *HealthHandler) checkStorageHealth(ctx context.Context) error {
+	ttl := h.storageHealthCacheTTL()
+
+	h.storageHealthMu.Lock()
+	if !h.storageHealthCheckedAt.IsZero() && time.Since(h.storageHealthCheckedAt) < ttl {
+		err := h.storageHealthErr
+		h.storageHealthMu.Unlock()
+		return err
+	}
+	h.storageHealthMu.Unlock()
+
+	ch := h.storageHealthSF.DoChan("storage_health", func() (any, error) {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		err := h.storageBackend.HealthCheck(probeCtx)
+
+		h.storageHealthMu.Lock()
+		h.storageHealthCheckedAt = time.Now()
+		h.storageHealthErr = err
+		h.storageHealthMu.Unlock()
+		return nil, err
+	})
+
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -60,10 +112,10 @@ func (h *HealthHandler) Readyz(c *gin.Context) {
 		ready = false
 	}
 
-	// 2. Storage backend check
+	// 2. Storage backend check (cached 5s to avoid hammering disk/S3 probes)
 	if h.storageBackend == nil {
 		ready = false
-	} else if err := h.storageBackend.HealthCheck(ctx); err != nil {
+	} else if err := h.checkStorageHealth(ctx); err != nil {
 		ready = false
 	}
 

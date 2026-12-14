@@ -38,6 +38,7 @@ var (
 	ErrShareInvalidPassword = errors.New("invalid share password")
 	ErrShareTooManyAttempts = errors.New("too many failed unlock attempts, please try again later")
 	ErrSharePreviewDisabled = errors.New("preview is disabled for this share")
+	ErrShareBurnInProgress  = errors.New("burn-after-read download is already in progress")
 )
 
 // PublicShareTarget describes the resolved target for a public share download or preview request.
@@ -46,6 +47,7 @@ type PublicShareTarget struct {
 	File            *models.File
 	IsZip           bool
 	IsZK            bool
+	BurnAfterRead   bool
 	ZKObjectKey     string
 	ZKCiphertextLen int64
 	FolderName      string
@@ -118,6 +120,10 @@ type ShareService struct {
 	notifier         Notifier
 	auditRecorder    AuditRecorder
 
+	burnLeaseMu   sync.Mutex
+	burnInFlight  map[string]struct{}
+	redisClient   *redis.Client
+
 	zkKeyLocksMu sync.Mutex
 	zkKeyLocks   map[string]*fileLockEntry
 }
@@ -158,11 +164,16 @@ func newShareServiceWithStores(
 		jwtSecret:      jwtSecret,
 		accessHMACKey:  deriveOrGenerateAccessKey(jwtSecret, shareAccessHKDFSalt, shareAccessHKDFInfo),
 		unlockAttempts: newUnlockAttemptTracker(nil, "share:unlock:fail:"),
+		burnInFlight:   make(map[string]struct{}),
 	}
 }
 
-// SetRedisClient attaches an optional Redis client for distributed per-token unlock lockout.
+// SetRedisClient attaches an optional Redis client for distributed per-token unlock lockout
+// and burn-after-read in-flight download coordination.
 func (s *ShareService) SetRedisClient(client *redis.Client) {
+	s.burnLeaseMu.Lock()
+	s.redisClient = client
+	s.burnLeaseMu.Unlock()
 	if s.unlockAttempts == nil {
 		s.unlockAttempts = newUnlockAttemptTracker(client, "share:unlock:fail:")
 		return
@@ -967,6 +978,7 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 		return &PublicShareTarget{
 			Share:           share,
 			IsZK:            true,
+			BurnAfterRead:   share.BurnAfterRead,
 			ZKObjectKey:     share.ZKObjectKey,
 			ZKCiphertextLen: ctLen,
 		}, nil
@@ -980,9 +992,10 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 			return nil, fmt.Errorf("%w: offline PQ-encrypted files cannot be shared via web links", ErrInvalidInput)
 		}
 		return &PublicShareTarget{
-			Share: share,
-			File:  share.File,
-			IsZip: false,
+			Share:         share,
+			File:          share.File,
+			IsZip:         false,
+			BurnAfterRead: share.BurnAfterRead,
 		}, nil
 	}
 
@@ -1006,9 +1019,10 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 			return nil, fmt.Errorf("%w: offline PQ-encrypted files cannot be shared via web links", ErrInvalidInput)
 		}
 		return &PublicShareTarget{
-			Share: share,
-			File:  file,
-			IsZip: false,
+			Share:         share,
+			File:          file,
+			IsZip:         false,
+			BurnAfterRead: share.BurnAfterRead,
 		}, nil
 	}
 
@@ -1021,9 +1035,85 @@ func (s *ShareService) ResolvePublicShareTarget(token string, fileID *uuid.UUID,
 		folderName = path.Base(strings.TrimSuffix(folderPrefix, "/"))
 	}
 	return &PublicShareTarget{
-		Share:      share,
-		IsZip:      true,
-		FolderName: folderName,
+		Share:         share,
+		IsZip:         true,
+		BurnAfterRead: share.BurnAfterRead,
+		FolderName:    folderName,
+	}, nil
+}
+
+const (
+	burnDownloadLeasePrefix = "share:burn:inflight:"
+	burnDownloadLeaseTTL    = 15 * time.Minute
+)
+
+var burnDownloadLeaseReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// AcquireBurnDownloadLease serializes concurrent downloads of a Burn-After-Read share so
+// two callers cannot stream the same one-time payload simultaneously while allowing clean
+// retries if a single caller's connection drops mid-stream (P0).
+func (s *ShareService) AcquireBurnDownloadLease(ctx context.Context, token string) (func(), error) {
+	if token == "" {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.burnLeaseMu.Lock()
+	if s.burnInFlight == nil {
+		s.burnInFlight = make(map[string]struct{})
+	}
+	if _, busy := s.burnInFlight[token]; busy {
+		s.burnLeaseMu.Unlock()
+		return nil, ErrShareBurnInProgress
+	}
+	s.burnInFlight[token] = struct{}{}
+	rdb := s.redisClient
+	s.burnLeaseMu.Unlock()
+
+	var (
+		redisKey string
+		leaseVal string
+	)
+	if rdb != nil {
+		raw := make([]byte, 16)
+		if _, err := rand.Read(raw); err == nil {
+			leaseVal = hex.EncodeToString(raw)
+		} else {
+			leaseVal = fmt.Sprintf("%d", time.Now().UnixNano())
+		}
+		redisKey = burnDownloadLeasePrefix + token
+		acquired, err := rdb.SetNX(ctx, redisKey, leaseVal, burnDownloadLeaseTTL).Result()
+		if err == nil && !acquired {
+			s.burnLeaseMu.Lock()
+			delete(s.burnInFlight, token)
+			s.burnLeaseMu.Unlock()
+			return nil, ErrShareBurnInProgress
+		}
+		if err != nil {
+			// Fall back to local in-process lease if Redis is transiently unreachable.
+			redisKey = ""
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.burnLeaseMu.Lock()
+			delete(s.burnInFlight, token)
+			s.burnLeaseMu.Unlock()
+			if rdb != nil && redisKey != "" {
+				relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = burnDownloadLeaseReleaseScript.Run(relCtx, rdb, []string{redisKey}, leaseVal).Err()
+			}
+		})
 	}, nil
 }
 
@@ -1118,6 +1208,9 @@ func (s *ShareService) PreparePublicShareStream(
 	}
 	if s.fileService == nil {
 		return nil, ErrFileNotFound
+	}
+	if target.BurnAfterRead || (target.Share != nil && target.Share.BurnAfterRead) {
+		byteRange = nil
 	}
 
 	if target.IsZK {
@@ -1283,8 +1376,8 @@ func (s *ShareService) StreamTarget(ctx context.Context, target *PublicShareTarg
 }
 
 // StreamPublicShare enforces share rules, pre-opens storage BEFORE consuming a download slot
-// or arming burn-after-read destruction (P0-2), and streams either a single file (with Range
-// support), a raw ZK ciphertext blob, or a recursive folder ZIP to dst.
+// or arming burn-after-read destruction (P0), ignores byte ranges on burn-after-read shares,
+// and only consumes/burns a burn-after-read share AFTER StreamTo(dst) completes with nil error.
 func (s *ShareService) StreamPublicShare(
 	ctx context.Context,
 	token string,
@@ -1299,24 +1392,45 @@ func (s *ShareService) StreamPublicShare(
 		return err
 	}
 
+	isBurn := target.BurnAfterRead || (target.Share != nil && target.Share.BurnAfterRead)
+	if isBurn {
+		byteRange = nil
+	}
+
+	if isDownload && isBurn {
+		releaseBurn, leaseErr := s.AcquireBurnDownloadLease(ctx, token)
+		if leaseErr != nil {
+			return leaseErr
+		}
+		defer releaseBurn()
+
+		target, err = s.ResolvePublicShareTarget(token, fileID, unlocked, isDownload)
+		if err != nil {
+			return err
+		}
+	}
+
 	prepared, err := s.PreparePublicShareStream(ctx, target, byteRange)
 	if err != nil {
 		return err
 	}
 	defer prepared.Close()
 
-	if isDownload {
+	if isDownload && !isBurn {
 		if err := s.ConsumeDownloadSlot(token); err != nil {
 			return err
 		}
-		if target.Share != nil && target.Share.BurnAfterRead {
-			defer func() {
-				_ = s.BurnIfRequired(token)
-			}()
-		}
 	}
 
-	return prepared.StreamTo(dst)
+	if err := prepared.StreamTo(dst); err != nil {
+		return err
+	}
+
+	if isDownload && isBurn {
+		_ = s.ConsumeDownloadSlot(token)
+		return s.BurnIfRequired(token)
+	}
+	return nil
 }
 
 func (s *ShareService) ListUserShares(userID uint) ([]models.SharedFile, error) {

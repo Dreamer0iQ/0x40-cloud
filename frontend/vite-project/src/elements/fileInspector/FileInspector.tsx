@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/useToast';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { posixShellQuote } from '../../utils/shellQuote';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import styles from './fileInspector.module.scss';
@@ -147,8 +148,33 @@ export function FileInspector({
   const [versionCount, setVersionCount] = useState<number | null>(null);
   const [versionsLoading, setVersionsLoading] = useState(false);
   const [localDecryptOpen, setLocalDecryptOpen] = useState(false);
+  const [isMobileModal, setIsMobileModal] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(max-width: 900px)').matches;
+  });
   const copyTimerRef = useRef<number | null>(null);
+  const drawerRef = useRef<HTMLElement>(null);
   const { addToast } = useToast();
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(max-width: 900px)');
+    const handleChange = (e: MediaQueryListEvent) => setIsMobileModal(e.matches);
+    setIsMobileModal(mq.matches);
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  useDialogA11y({
+    isOpen: Boolean(file) && isMobileModal,
+    containerRef: drawerRef,
+    onClose,
+    disabled: hasActiveModal || localDecryptOpen,
+  });
 
   const fileId = file?.id ?? null;
   const isFolder = file?.mime_type === 'inode/directory';
@@ -207,7 +233,7 @@ export function FileInspector({
   }, [fileId, isFolder, isE2ee]);
 
   useEffect(() => {
-    if (!file || hasActiveModal || localDecryptOpen) return;
+    if (!file || hasActiveModal || localDecryptOpen || isMobileModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -215,7 +241,7 @@ export function FileInspector({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [file, hasActiveModal, localDecryptOpen, onClose]);
+  }, [file, hasActiveModal, localDecryptOpen, isMobileModal, onClose]);
 
   if (!file) return null;
 
@@ -267,7 +293,13 @@ export function FileInspector({
   return (
     <>
       <div className={styles.mobileBackdrop} onClick={onClose} aria-hidden="true" />
-      <aside className={styles.drawer} aria-label="File details">
+      <aside
+        ref={drawerRef}
+        className={styles.drawer}
+        role={isMobileModal ? 'dialog' : undefined}
+        aria-modal={isMobileModal ? 'true' : undefined}
+        aria-label="File details"
+      >
         <div className={styles.header}>
           <div className={styles.headerTitleWrap}>
             <h2 className={styles.filename} title={file.original_name}>

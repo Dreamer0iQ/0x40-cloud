@@ -201,6 +201,7 @@ type DownloadStream struct {
 	IsE2EE        bool
 	ObjectKey     string
 	PQFingerprint string
+	SHA256        string
 }
 
 // IsDir reports whether the item represents a folder.
@@ -1490,8 +1491,11 @@ func (c *Client) UploadFileChunkedWithOptionsContext(ctx context.Context, filena
 		}
 		shaHex := strings.TrimSpace(opts.SHA256)
 		if shaHex == "" && file != nil {
-			shaHex, err = computeFileSHA256WithCache(file, absLocalPath, size, modTimeNS, statCachePath)
+			shaHex, err = computeFileSHA256WithCache(ctx, file, absLocalPath, size, modTimeNS, statCachePath)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				return nil, fmt.Errorf("failed to compute SHA-256 for %s: %w", cleanName, err)
 			}
 		}
@@ -1643,7 +1647,14 @@ func (c *Client) UploadFileChunkedWithOptionsContext(ctx context.Context, filena
 	}, nil
 }
 
-func computeFileSHA256WithCache(file *os.File, absPath string, size, modTimeNS int64, cachePath string) (string, error) {
+func computeFileSHA256WithCache(ctx context.Context, file *os.File, absPath string, size, modTimeNS int64, cachePath string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	var sc *StatCache
 	if cachePath != "" && absPath != "" {
 		if loaded, err := LoadStatCache(cachePath); err == nil {
@@ -1657,9 +1668,13 @@ func computeFileSHA256WithCache(file *os.File, absPath string, size, modTimeNS i
 	h := sha256.New()
 	if size > 0 {
 		sr := io.NewSectionReader(file, 0, size)
-		if _, err := io.Copy(h, sr); err != nil {
+		buf := make([]byte, 32*1024)
+		if _, err := io.CopyBuffer(h, &ctxReader{ctx: ctx, r: sr}, buf); err != nil {
 			return "", err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if sc != nil && absPath != "" {
@@ -1840,6 +1855,7 @@ func (c *Client) OpenDownloadStreamContext(ctx context.Context, fileID string) (
 				IsE2EE:        strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-0x40-E2EE")), "true"),
 				ObjectKey:     strings.TrimSpace(resp.Header.Get("X-0x40-Object-Key")),
 				PQFingerprint: strings.TrimSpace(resp.Header.Get("X-0x40-PQ-Fingerprint")),
+				SHA256:        strings.TrimSpace(resp.Header.Get("X-0x40-SHA256")),
 			}, nil
 		}
 
@@ -1927,12 +1943,17 @@ func (c *Client) DeleteFolder(remotePath string) error {
 
 // CreateShare calls POST /api/files/:id/share.
 func (c *Client) CreateShare(fileID string, req CreateShareRequest) (*SharedFile, error) {
+	return c.CreateShareContext(context.Background(), fileID, req)
+}
+
+// CreateShareContext calls POST /api/files/:id/share honoring ctx cancellation.
+func (c *Client) CreateShareContext(ctx context.Context, fileID string, req CreateShareRequest) (*SharedFile, error) {
 	if err := validateAPIPathID("file_id", fileID); err != nil {
 		return nil, err
 	}
 	sharePath := fmt.Sprintf("/api/files/%s/share", url.PathEscape(fileID))
 	var share SharedFile
-	if err := c.doJSON(http.MethodPost, sharePath, req, &share); err != nil {
+	if err := c.doJSONContext(ctx, http.MethodPost, sharePath, req, &share); err != nil {
 		return nil, err
 	}
 	return &share, nil
@@ -1949,12 +1970,17 @@ func (c *Client) CreateFolderShare(req CreateFolderShareRequest) (*SharedFile, e
 
 // ListFileVersions calls GET /api/files/:id/versions and returns historical CoW versions.
 func (c *Client) ListFileVersions(fileID string) (*FileVersionsResponse, error) {
+	return c.ListFileVersionsContext(context.Background(), fileID)
+}
+
+// ListFileVersionsContext calls GET /api/files/:id/versions honoring ctx cancellation.
+func (c *Client) ListFileVersionsContext(ctx context.Context, fileID string) (*FileVersionsResponse, error) {
 	if err := validateAPIPathID("file_id", fileID); err != nil {
 		return nil, err
 	}
 	verPath := fmt.Sprintf("/api/files/%s/versions", url.PathEscape(fileID))
 	var resp FileVersionsResponse
-	if err := c.doJSON(http.MethodGet, verPath, nil, &resp); err != nil {
+	if err := c.doJSONContext(ctx, http.MethodGet, verPath, nil, &resp); err != nil {
 		return nil, err
 	}
 	if resp.Versions == nil {
@@ -1981,6 +2007,7 @@ func (c *Client) RestoreFileVersion(fileID, versionID string) (*FileItem, error)
 
 // ResolveRemoteTarget accepts either a UUID or a human virtual path like "/backups/db.sql".
 // For paths, it lists the parent directory via ListByPath and locates the matching entry.
+// For UUIDs, it fetches current file metadata (including SHA256) via ListFileVersionsContext.
 func (c *Client) ResolveRemoteTarget(remotePathOrUUID string) (*FileItem, error) {
 	return c.ResolveRemoteTargetContext(context.Background(), remotePathOrUUID)
 }
@@ -1993,7 +2020,19 @@ func (c *Client) ResolveRemoteTargetContext(ctx context.Context, remotePathOrUUI
 	}
 
 	if isUUID(raw) {
-		return &FileItem{ID: strings.ToLower(raw)}, nil
+		id := strings.ToLower(raw)
+		vers, err := c.ListFileVersionsContext(ctx, id)
+		if err == nil && vers != nil && vers.Current != nil {
+			item := *vers.Current
+			if item.ID == "" {
+				item.ID = id
+			}
+			return &item, nil
+		}
+		if err != nil && ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return &FileItem{ID: id}, nil
 	}
 
 	preferDir := strings.HasSuffix(raw, "/")

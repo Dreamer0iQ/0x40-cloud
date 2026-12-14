@@ -69,10 +69,13 @@
   min-width: 0;
   background: transparent;
   border: none;
-  outline: none;
   color: var(--text-primary);
   font-size: 13px;
   line-height: 1.4;
+
+  &:focus:not(:focus-visible) {
+    outline: none;
+  }
 
   &::placeholder {
     color: var(--text-tertiary);

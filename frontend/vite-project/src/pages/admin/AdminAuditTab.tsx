@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { adminService } from '../../services/adminService';
+import { fileService } from '../../services/fileService';
 import type { AuditLogEntry, AuditVerifyResponse } from '../../types/auth';
 import { useToast } from '../../contexts/useToast';
 import { extractErrorMessage } from './adminUtils';
@@ -42,23 +43,46 @@ export default function AdminAuditTab({ onCopy }: AdminAuditTabProps) {
     const [verifyingChain, setVerifyingChain] = useState(false);
     const [auditVerify, setAuditVerify] = useState<AuditVerifyResponse | null>(null);
 
+    const auditEpochRef = useRef(0);
+    const auditAbortRef = useRef<AbortController | null>(null);
+
     const loadAuditLogs = useCallback(
         async (offset = auditOffset, action = auditActionFilter) => {
+            auditAbortRef.current?.abort();
+            const controller = new AbortController();
+            auditAbortRef.current = controller;
+            const epoch = ++auditEpochRef.current;
+
             try {
                 setAuditLoading(true);
                 setAuditError(null);
-                const res = await adminService.getAuditLogs({
-                    action: action || undefined,
-                    limit: AUDIT_PAGE_SIZE,
-                    offset,
-                });
+                const res = await adminService.getAuditLogs(
+                    {
+                        action: action || undefined,
+                        limit: AUDIT_PAGE_SIZE,
+                        offset,
+                    },
+                    controller.signal
+                );
+                if (auditEpochRef.current !== epoch || controller.signal.aborted) {
+                    return;
+                }
                 setAuditEntries(res.entries);
                 setAuditTotal(res.total);
             } catch (err: unknown) {
+                if (
+                    auditEpochRef.current !== epoch ||
+                    controller.signal.aborted ||
+                    fileService.isAbortError(err)
+                ) {
+                    return;
+                }
                 console.error('Failed to load audit logs:', err);
                 setAuditError(extractErrorMessage(err, 'Failed to load audit log'));
             } finally {
-                setAuditLoading(false);
+                if (auditEpochRef.current === epoch && !controller.signal.aborted) {
+                    setAuditLoading(false);
+                }
             }
         },
         [auditOffset, auditActionFilter]
@@ -67,6 +91,14 @@ export default function AdminAuditTab({ onCopy }: AdminAuditTabProps) {
     useEffect(() => {
         void loadAuditLogs(auditOffset, auditActionFilter);
     }, [auditOffset, auditActionFilter, loadAuditLogs]);
+
+    useEffect(() => {
+        return () => {
+            auditEpochRef.current += 1;
+            auditAbortRef.current?.abort();
+            auditAbortRef.current = null;
+        };
+    }, []);
 
     const handleVerifyAuditChain = async () => {
         try {
@@ -108,7 +140,7 @@ export default function AdminAuditTab({ onCopy }: AdminAuditTabProps) {
                             <span className={styles.countTag}>{auditTotal}</span>
                         </div>
                         <p>
-                            Append-only SHA-256 hash-chained log of authentication, file, and administrative events.
+                            Append-only HMAC-SHA256 hash-chained log of authentication, file, and administrative events.
                         </p>
                     </div>
 

@@ -7,9 +7,13 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 )
 
-const kekWrapAADPrefix = "0x40-kek-v1:"
+const (
+	kekWrapAADPrefix      = "0x40-kek-v1:"
+	defaultReloadCooldown = 2 * time.Second
+)
 
 // KeyRing manages multiple versioned 32-byte KEKs indexed by KEKID together with
 // an active KEKID for O(1) key rotation without re-encrypting existing streams.
@@ -17,6 +21,11 @@ type KeyRing struct {
 	mu       sync.RWMutex
 	activeID uint32
 	keys     map[uint32][]byte
+
+	reloadMu         sync.Mutex
+	reloadFn         func(kekID uint32) error
+	reloadCooldown   time.Duration
+	lastMissReloadAt time.Time
 }
 
 // NewKeyRing creates a new KeyRing initialized with activeID and a deep copy of activeKey.
@@ -31,7 +40,25 @@ func NewKeyRing(activeID uint32, activeKey []byte) (*KeyRing, error) {
 		keys: map[uint32][]byte{
 			activeID: copied,
 		},
+		reloadCooldown: defaultReloadCooldown,
 	}, nil
+}
+
+// SetReloadFunc registers an optional on-demand reload callback invoked when Key(kekID)
+// misses the local map (for example, after another replica rotates the active KEK).
+// Miss reloads are serialized with a mutex and throttled with a short negative cooldown
+// (default 2s) so bogus or corrupted KEKIDs cannot hammer the database.
+func (kr *KeyRing) SetReloadFunc(fn func(kekID uint32) error) {
+	if kr == nil {
+		return
+	}
+	kr.reloadMu.Lock()
+	kr.reloadFn = fn
+	kr.lastMissReloadAt = time.Time{}
+	if kr.reloadCooldown <= 0 {
+		kr.reloadCooldown = defaultReloadCooldown
+	}
+	kr.reloadMu.Unlock()
 }
 
 // Active returns the currently active KEKID and a fresh copy of its 32-byte key.
@@ -51,11 +78,7 @@ func (kr *KeyRing) Active() (kekID uint32, key []byte) {
 	return kr.activeID, out
 }
 
-// Key returns a fresh copy of the 32-byte KEK for kekID, if present.
-func (kr *KeyRing) Key(kekID uint32) ([]byte, bool) {
-	if kr == nil {
-		return nil, false
-	}
+func (kr *KeyRing) lookupKey(kekID uint32) ([]byte, bool) {
 	kr.mu.RLock()
 	defer kr.mu.RUnlock()
 
@@ -66,6 +89,46 @@ func (kr *KeyRing) Key(kekID uint32) ([]byte, bool) {
 	out := make([]byte, len(k))
 	copy(out, k)
 	return out, true
+}
+
+// Key returns a fresh copy of the 32-byte KEK for kekID, if present.
+// When kekID is missing locally and a reload function is registered via SetReloadFunc,
+// Key attempts a serialized, cooldown-throttled reload before returning false.
+func (kr *KeyRing) Key(kekID uint32) ([]byte, bool) {
+	if kr == nil {
+		return nil, false
+	}
+	if out, ok := kr.lookupKey(kekID); ok {
+		return out, true
+	}
+
+	kr.reloadMu.Lock()
+	defer kr.reloadMu.Unlock()
+
+	// Double-check after acquiring reloadMu in case another goroutine just loaded kekID.
+	if out, ok := kr.lookupKey(kekID); ok {
+		return out, true
+	}
+	if kr.reloadFn == nil {
+		return nil, false
+	}
+
+	cooldown := kr.reloadCooldown
+	if cooldown <= 0 {
+		cooldown = defaultReloadCooldown
+	}
+	if !kr.lastMissReloadAt.IsZero() && time.Since(kr.lastMissReloadAt) < cooldown {
+		return nil, false
+	}
+
+	_ = kr.reloadFn(kekID)
+
+	if out, ok := kr.lookupKey(kekID); ok {
+		kr.lastMissReloadAt = time.Time{}
+		return out, true
+	}
+	kr.lastMissReloadAt = time.Now()
+	return nil, false
 }
 
 // Add inserts or updates a 32-byte KEK version in the ring. When setActive is true,

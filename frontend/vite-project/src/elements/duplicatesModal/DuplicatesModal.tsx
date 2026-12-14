@@ -3,6 +3,7 @@ import { fileService } from '../../services/fileService';
 import type { DuplicateGroup, FileMetadata } from '../../types/file';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './duplicatesModal.module.scss';
 
 export interface DuplicatesModalProps {
@@ -109,6 +110,7 @@ export function DuplicatesModal({ isOpen, onClose, onCleaned }: DuplicatesModalP
     try {
       setBusyHash(group.sha256);
       await fileService.batchAction('delete', extraIds);
+      emitStorageChanged();
       const reclaimed = extraIds.length * getGroupFileSize(group);
       setGroups((prev) => prev.filter((g) => g.sha256 !== group.sha256));
       addToast(
@@ -142,6 +144,7 @@ export function DuplicatesModal({ isOpen, onClose, onCleaned }: DuplicatesModalP
     try {
       setCleaningAll(true);
       await fileService.batchAction('delete', extraIds);
+      emitStorageChanged();
       const reclaimed = totalReclaimableBytes;
       setGroups([]);
       addToast(

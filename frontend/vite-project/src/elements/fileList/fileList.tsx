@@ -16,6 +16,7 @@ import styles from './fileList.module.scss';
 import { getMaxPreviewBytes, isStreamableFile } from '../../utils/previewSafety';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import { emitStorageChanged } from '../../utils/storageEvents';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import {
   buildFolderPath as buildFolderPathForCurrent,
@@ -91,6 +92,8 @@ export default function FileList({
   const lastSelectedIdRef = useRef<string | null>(null);
   const lastMouseShiftRef = useRef(false);
   const lastConsumedPreviewRef = useRef<string | null>(null);
+  const loadEpochRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
   const navigate = useNavigate();
   const { addToast } = useToast();
@@ -118,6 +121,11 @@ export default function FileList({
   };
 
   const loadFiles = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const epoch = ++loadEpochRef.current;
+
     try {
       setLoading(true);
       setError(null);
@@ -125,12 +133,16 @@ export default function FileList({
       let pathFiles: FileMetadata[] = [];
 
       if (mode === 'favourites') {
-        pathFiles = await fileService.getStarredFiles();
+        pathFiles = await fileService.getStarredFiles(controller.signal);
       } else if (mode === 'trash') {
-        pathFiles = await fileService.getDeletedFiles();
+        pathFiles = await fileService.getDeletedFiles(controller.signal);
       } else {
         const sanitizedPath = normalizePath(currentPath);
-        pathFiles = await fileService.getFilesByPath(sanitizedPath);
+        pathFiles = await fileService.getFilesByPath(sanitizedPath, controller.signal);
+      }
+
+      if (loadEpochRef.current !== epoch || controller.signal.aborted) {
+        return;
       }
 
       const { folders: uniqueFolders, files: filesOnly } = partitionEntries(pathFiles, currentPath);
@@ -145,16 +157,33 @@ export default function FileList({
         return refreshed ?? prev;
       });
     } catch (err) {
+      if (
+        loadEpochRef.current !== epoch ||
+        controller.signal.aborted ||
+        fileService.isAbortError(err)
+      ) {
+        return;
+      }
       console.error('Failed to load files:', err);
       setError('Failed to load files');
     } finally {
-      setLoading(false);
+      if (loadEpochRef.current === epoch && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [mode, currentPath]);
 
   useEffect(() => {
     void loadFiles();
   }, [refreshTrigger, loadFiles]);
+
+  useEffect(() => {
+    return () => {
+      loadEpochRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, []);
 
   // Reset consumed preview tracker whenever query param clears
   useEffect(() => {
@@ -284,6 +313,7 @@ export default function FileList({
       try {
         setBatchLoading(true);
         await fileService.batchAction(action, ids);
+        emitStorageChanged();
         await loadFiles();
 
         if (action === 'delete') {
@@ -294,6 +324,7 @@ export default function FileList({
               onClick: async () => {
                 try {
                   await fileService.batchAction('restore', ids);
+                  emitStorageChanged();
                   addToast(`Restored ${ids.length} item${ids.length > 1 ? 's' : ''}`, 'success');
                   await loadFiles();
                 } catch (restoreErr) {
@@ -383,15 +414,18 @@ export default function FileList({
       try {
         if (isTrash) {
           await fileService.deleteFilePermanently(item.id);
+          emitStorageChanged();
           addToast(`Permanently deleted "${item.original_name}"`, 'success');
           await loadFiles();
         } else if (isFolder) {
           await fileService.deleteFolder(buildFolderPath(item));
+          emitStorageChanged();
           addToast(`Deleted folder "${item.original_name}"`, 'success');
           await loadFiles();
         } else {
           // Soft-delete executes immediately with an Undo toast action
           await fileService.deleteFile(item.id);
+          emitStorageChanged();
           await loadFiles();
           addToast(`Moved "${item.original_name}" to trash`, 'info', {
             duration: 7000,
@@ -400,6 +434,7 @@ export default function FileList({
               onClick: async () => {
                 try {
                   await fileService.restoreFile(item.id);
+                  emitStorageChanged();
                   addToast(`Restored "${item.original_name}"`, 'success');
                   await loadFiles();
                 } catch (restoreErr) {
@@ -422,6 +457,7 @@ export default function FileList({
     async (file: FileMetadata) => {
       try {
         await fileService.restoreFile(file.id);
+        emitStorageChanged();
         addToast(`Restored "${file.original_name}"`, 'success');
         await loadFiles();
       } catch (err) {
@@ -587,9 +623,11 @@ export default function FileList({
 
     if (opMode === 'move') {
       await fileService.batchAction('move', ids, targetPath);
+      emitStorageChanged();
       addToast(`Moved ${label} to ${targetPath}`, 'success');
     } else {
       await fileService.copyFiles(ids, targetPath);
+      emitStorageChanged();
       addToast(`Copied ${label} to ${targetPath}`, 'success');
     }
 
@@ -634,6 +672,7 @@ export default function FileList({
 
       const targetPath = buildFolderPath(targetFolder);
       await fileService.moveFile(draggedFile.id, targetPath);
+      emitStorageChanged();
       addToast(`Moved "${draggedFile.original_name}" to "${targetFolder.original_name}"`, 'success');
       await loadFiles();
     } catch (err) {

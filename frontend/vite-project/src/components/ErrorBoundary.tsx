@@ -3,8 +3,12 @@ import styles from './errorBoundary.module.scss';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
+  /** Resets error state when this key changes (e.g. route pathname). */
+  resetKey?: string | number;
   /** Override dev detail display (defaults to import.meta.env.DEV). */
   isDev?: boolean;
+  /** Override public route detection (defaults to matching /share/ or /drop/). */
+  isPublicRoute?: boolean;
   /** Override reload behavior (for testing). */
   onReload?: () => void;
 }
@@ -23,6 +27,11 @@ function isDynamicImportOrChunkError(error: Error | null | undefined): boolean {
   );
 }
 
+function detectPublicRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  return /^\/(share|drop)(\/|$)/.test(window.location.pathname);
+}
+
 export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = {
     hasError: false,
@@ -37,6 +46,17 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
       errorMessage: error?.message || 'Unexpected rendering error',
       isChunkError: isDynamicImportOrChunkError(error),
     };
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({
+        hasError: false,
+        errorMessage: '',
+        isChunkError: false,
+        resetAttempted: false,
+      });
+    }
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
@@ -70,6 +90,7 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
 
   render() {
     const showDevDetails = this.props.isDev ?? import.meta.env.DEV;
+    const isPublic = this.props.isPublicRoute ?? detectPublicRoute();
 
     if (this.state.hasError) {
       return (
@@ -93,9 +114,11 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
               <button type="button" className={styles.secondaryBtn} onClick={this.triggerReload}>
                 Reload page
               </button>
-              <button type="button" className={styles.secondaryBtn} onClick={this.handleGoHome}>
-                Dashboard
-              </button>
+              {!isPublic && (
+                <button type="button" className={styles.secondaryBtn} onClick={this.handleGoHome}>
+                  Dashboard
+                </button>
+              )}
             </div>
           </div>
         </div>

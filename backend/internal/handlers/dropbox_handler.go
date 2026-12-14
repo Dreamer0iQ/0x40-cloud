@@ -32,6 +32,10 @@ func dropBoxAccessCookieName(token string) string {
 	return "dropbox_access_" + token
 }
 
+func dropBoxAccessCookiePath(token string) string {
+	return "/api/public/drop/" + token
+}
+
 func (h *DropBoxHandler) isDropBoxUnlocked(c *gin.Context, token string) bool {
 	cookieVal, err := c.Cookie(dropBoxAccessCookieName(token))
 	if err != nil || cookieVal == "" {
@@ -58,6 +62,8 @@ func writeDropBoxError(c *gin.Context, err error) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrDropBoxTooManyAttempts):
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrDropBoxBusy):
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
 	case errors.Is(err, context.DeadlineExceeded):
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request timed out, please retry"})
 	case errors.Is(err, context.Canceled):
@@ -193,7 +199,7 @@ func (h *DropBoxHandler) UnlockDropBox(c *gin.Context) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     dropBoxAccessCookieName(token),
 		Value:    signedVal,
-		Path:     "/",
+		Path:     dropBoxAccessCookiePath(token),
 		MaxAge:   86400,
 		HttpOnly: true,
 		Secure:   secure,

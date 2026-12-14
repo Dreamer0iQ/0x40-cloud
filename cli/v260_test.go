@@ -1271,11 +1271,11 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 	checkFile("_versions/alice/Docs/contract.pdf.v1", v1Plain)
 }
 
-// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.7.0 ---
+// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.8.0 ---
 
 func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
-	if Version != "2.7.0" {
-		t.Fatalf("Version = %q, want 2.7.0", Version)
+	if Version != "2.8.0" {
+		t.Fatalf("Version = %q, want 2.8.0", Version)
 	}
 
 	const token = "0x40_pat_ergonomics"
@@ -1327,9 +1327,9 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		name     string
 		contains []string
 	}{
-		{"bash", []string{"_0x40_completions", "complete -F", "bisync", "--reset-state", "completion", "--s3-path-style", "--copy", "--json", "keep-both"}},
-		{"zsh", []string{"#compdef 0x40", "compdef _0x40 0x40", "bisync", "--reset-state", "completion", "--s3-bucket", "--copy", "--json"}},
-		{"fish", []string{"complete -c 0x40", "__fish_use_subcommand", "bisync", "reset-state", "completion", "s3-path-style", "copy", "json"}},
+		{"bash", []string{"_0x40_completions", "complete -F", "bisync", "--reset-state", "completion", "--s3-path-style", "--copy", "--json", "--force", "keep-both"}},
+		{"zsh", []string{"#compdef 0x40", "compdef _0x40 0x40", "bisync", "--reset-state", "completion", "--s3-bucket", "--copy", "--json", "--force"}},
+		{"fish", []string{"complete -c 0x40", "__fish_use_subcommand", "bisync", "reset-state", "completion", "s3-path-style", "copy", "json", "force"}},
 	} {
 		stdout.Reset()
 		if err := app.Run([]string{"completion", sh.name}); err != nil {
@@ -1445,16 +1445,16 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		t.Fatalf("--json version: %v", err)
 	}
 	m = assertValidJSON("version", stdout.Bytes())
-	if m["version"] != "2.7.0" {
+	if m["version"] != "2.8.0" {
 		t.Errorf("version json = %v", m)
 	}
 
-	// Help text includes all v2.7.0 features
+	// Help text includes all v2.8.0 features
 	stdout.Reset()
 	if err := app.Run([]string{"--help"}); err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, kw := range []string{"2.7.0", "--json", "bisync", "--reset-state", "--password-stdin", "--token-stdin", "--key-stdin", "OX40_PQ_KEY", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
+	for _, kw := range []string{"2.8.0", "--json", "--force", "bisync", "--reset-state", "--password-stdin", "--token-stdin", "--key-stdin", "OX40_PQ_KEY", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
 		if !strings.Contains(stdout.String(), kw) {
 			t.Errorf("help output missing %q", kw)
 		}

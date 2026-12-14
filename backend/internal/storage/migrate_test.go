@@ -3,10 +3,13 @@ package storage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -401,3 +404,87 @@ func TestMigrateDryRunSkipsDownloadsWhenDestSizeMatches(t *testing.T) {
 		t.Fatalf("P2: expected 0 Get calls during DryRun when dest size matches, got src=%d dst=%d", srcSpy.count(), dstSpy.count())
 	}
 }
+
+type checksumBatchSpyBackend struct {
+	Backend
+	getCalls         atomic.Int32
+	statSHA256Calls  atomic.Int32
+	deleteBatchCalls atomic.Int32
+}
+
+var (
+	_ ChecksumProvider = (*checksumBatchSpyBackend)(nil)
+	_ BatchDeleter     = (*checksumBatchSpyBackend)(nil)
+)
+
+func (c *checksumBatchSpyBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	c.getCalls.Add(1)
+	return c.Backend.Get(ctx, key)
+}
+
+func (c *checksumBatchSpyBackend) StatSHA256(ctx context.Context, key string) (int64, string, bool, error) {
+	c.statSHA256Calls.Add(1)
+	rc, sz, err := c.Backend.Get(ctx, key)
+	if err != nil {
+		return 0, "", false, err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, rc)
+	if err != nil {
+		return 0, "", false, err
+	}
+	return max(sz, n), hex.EncodeToString(h.Sum(nil)), true, nil
+}
+
+func (c *checksumBatchSpyBackend) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	c.deleteBatchCalls.Add(1)
+	return DeleteBatch(ctx, c.Backend, keys)
+}
+
+func TestMigrate_ChecksumProviderAvoids2xEgressAndUsesDeleteBatch(t *testing.T) {
+	ctx := context.Background()
+	srcLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	defer srcLocal.Close()
+	dstLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+	defer dstLocal.Close()
+
+	mustPut(t, srcLocal, "users/1/new.enc", bytes.Repeat([]byte("N"), 4096))
+	mustPut(t, srcLocal, "users/1/existing.enc", bytes.Repeat([]byte("E"), 4096))
+	mustPut(t, dstLocal, "users/1/existing.enc", bytes.Repeat([]byte("E"), 4096))
+
+	srcSpy := &checksumBatchSpyBackend{Backend: srcLocal}
+	dstSpy := &checksumBatchSpyBackend{Backend: dstLocal}
+
+	rep, err := Migrate(ctx, srcSpy, dstSpy, MigrateOptions{
+		Concurrency:  2,
+		DeleteSource: true,
+	})
+	if err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if rep.Scanned != 2 || rep.Copied != 1 || rep.Skipped != 1 || rep.Deleted != 2 || rep.Failed != 0 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	if len(rep.VerifiedSourceKeys) != 2 {
+		t.Fatalf("expected 2 VerifiedSourceKeys, got %v", rep.VerifiedSourceKeys)
+	}
+	// Destination must NEVER be downloaded (0 Get calls) when ChecksumProvider succeeds!
+	if dstSpy.getCalls.Load() != 0 {
+		t.Fatalf("expected 0 dst Get calls when ChecksumProvider is implemented, got %d", dstSpy.getCalls.Load())
+	}
+	if dstSpy.statSHA256Calls.Load() != 2 {
+		t.Fatalf("expected 2 dst StatSHA256 calls (1 copied + 1 skipped), got %d", dstSpy.statSHA256Calls.Load())
+	}
+	// Source Pass 2 must use BatchDeleter.DeleteBatch.
+	if srcSpy.deleteBatchCalls.Load() != 1 {
+		t.Fatalf("expected 1 src DeleteBatch call in Pass 2, got %d", srcSpy.deleteBatchCalls.Load())
+	}
+}
+

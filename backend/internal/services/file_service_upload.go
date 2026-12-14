@@ -121,11 +121,89 @@ func applyEXIFToFile(file *models.File, meta *exif.Metadata) {
 	}
 }
 
+const smallCompressibleBufferLimit int64 = 2 * 1024 * 1024 // <= 2 MiB buffered for single-shot S3 PutObject
+
 func adaptivePutSize(mimeType, filename string, plaintextSize int64) int64 {
 	if crypto.ShouldCompressMIME(mimeType, filename) && plaintextSize >= 1024 && plaintextSize <= 32*1024*1024 {
 		return -1
 	}
 	return crypto.EncryptedSize(plaintextSize, crypto.DefaultChunkSize)
+}
+
+type adaptiveEncryptResult struct {
+	encSize    int64
+	sha256     string
+	compressed bool
+}
+
+// encryptAndPutAdaptive encrypts plainReader using the active KeyRing and writes ciphertext
+// to storageBackend. Small compressible files (<= 2 MiB) are encrypted into a bounded
+// in-memory buffer so storage backends receive an exact size + seekable reader and hit
+// S3's single-shot PutObject fast path instead of multipart upload.
+func (s *FileService) encryptAndPutAdaptive(
+	ctx context.Context,
+	objectKey string,
+	mimeType string,
+	filename string,
+	plaintextSize int64,
+	plainReader io.Reader,
+) (adaptiveEncryptResult, error) {
+	putSize := adaptivePutSize(mimeType, filename, plaintextSize)
+	keyRing := s.getKeyRing()
+
+	if putSize < 0 && plaintextSize >= 0 && plaintextSize <= smallCompressibleBufferLimit {
+		var encBuf bytes.Buffer
+		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(
+			keyRing, objectKey, mimeType, filename, plaintextSize, plainReader, &encBuf,
+		)
+		if encErr != nil {
+			return adaptiveEncryptResult{}, fmt.Errorf("failed to encrypt file: %w", encErr)
+		}
+		if err := s.storageBackend.Put(ctx, objectKey, bytes.NewReader(encBuf.Bytes()), int64(encBuf.Len())); err != nil {
+			s.headerCache.Delete(objectKey)
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			return adaptiveEncryptResult{}, fmt.Errorf("failed to store encrypted file: %w", err)
+		}
+		return adaptiveEncryptResult{
+			encSize:    encSize,
+			sha256:     shaHex,
+			compressed: compressed,
+		}, nil
+	}
+
+	pr, pw := io.Pipe()
+	type pipeResult struct {
+		encSize    int64
+		sha256     string
+		compressed bool
+		err        error
+	}
+	resCh := make(chan pipeResult, 1)
+	go func() {
+		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, objectKey, mimeType, filename, plaintextSize, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- pipeResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, putSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return adaptiveEncryptResult{}, fmt.Errorf("failed to store encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return adaptiveEncryptResult{}, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+	return adaptiveEncryptResult{
+		encSize:    encRes.encSize,
+		sha256:     encRes.sha256,
+		compressed: encRes.compressed,
+	}, nil
 }
 
 func (s *FileService) storeFromReaderWithOptions(
@@ -204,36 +282,9 @@ func (s *FileService) storeFromReaderWithOptions(
 
 	fileID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
-	putSize := adaptivePutSize(mimeType, cleanName, size)
-	keyRing := s.getKeyRing()
-
-	pr, pw := io.Pipe()
-	type encryptResult struct {
-		encSize    int64
-		sha256     string
-		compressed bool
-		err        error
-	}
-	resCh := make(chan encryptResult, 1)
-	go func() {
-		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, objectKey, mimeType, cleanName, size, plainReader, pw)
-		_ = pw.CloseWithError(encErr)
-		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
-	}()
-
-	putErr := s.storageBackend.Put(ctx, objectKey, pr, putSize)
-	_ = pr.Close()
-	encRes := <-resCh
-
-	if putErr != nil {
-		s.headerCache.Delete(objectKey)
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
-		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
-	}
-	if encRes.err != nil {
-		s.headerCache.Delete(objectKey)
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
-		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	encRes, err := s.encryptAndPutAdaptive(ctx, objectKey, mimeType, cleanName, size, plainReader)
+	if err != nil {
+		return nil, err
 	}
 
 	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
@@ -579,36 +630,9 @@ func (s *FileService) ReplaceOrUploadStream(
 
 	fileID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
-	putSize := adaptivePutSize(mimeType, cleanName, size)
-	keyRing := s.getKeyRing()
-
-	pr, pw := io.Pipe()
-	type encryptResult struct {
-		encSize    int64
-		sha256     string
-		compressed bool
-		err        error
-	}
-	resCh := make(chan encryptResult, 1)
-	go func() {
-		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, objectKey, mimeType, cleanName, size, plainReader, pw)
-		_ = pw.CloseWithError(encErr)
-		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
-	}()
-
-	putErr := s.storageBackend.Put(ctx, objectKey, pr, putSize)
-	_ = pr.Close()
-	encRes := <-resCh
-
-	if putErr != nil {
-		s.headerCache.Delete(objectKey)
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
-		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
-	}
-	if encRes.err != nil {
-		s.headerCache.Delete(objectKey)
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
-		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	encRes, err := s.encryptAndPutAdaptive(ctx, objectKey, mimeType, cleanName, size, plainReader)
+	if err != nil {
+		return nil, err
 	}
 
 	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())

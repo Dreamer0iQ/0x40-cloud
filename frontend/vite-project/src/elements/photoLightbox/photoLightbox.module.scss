@@ -396,8 +396,11 @@
     max-height: 100%;
     border-radius: 6px;
     background: #000000;
-    outline: none;
     transition: opacity 0.18s ease;
+
+    &:focus:not(:focus-visible) {
+        outline: none;
+    }
 }
 
 .dangerBtn {

@@ -22,12 +22,13 @@ const (
 	defaultStaleUploadAge    = 24 * time.Hour
 	defaultTempUploadDir     = "/tmp/0x40-uploads"
 	reservedSystemPrefix     = "_0x40/"
+	defaultJanitorBatchSize  = 500
 )
 
 // JanitorFileStore defines file repository operations required by JanitorService.
 type JanitorFileStore interface {
 	FindTrashedOlderThan(cutoff time.Time) ([]models.File, error)
-	DeleteTrashedPermanently(ctx context.Context, id uuid.UUID) (bool, error)
+	DeleteTrashedPermanently(ctx context.Context, id uuid.UUID, cutoff time.Time) (bool, error)
 	ListAllReferencedKeys() (map[string]struct{}, error)
 }
 
@@ -60,6 +61,22 @@ type sizedZKShareCleaner interface {
 	DeleteExpiredOrExhaustedZKSharesWithSizes(ctx context.Context, now time.Time) (int64, []repositories.DeletedZKBlob, error)
 }
 
+type batchedTrashedFinder interface {
+	FindTrashedOlderThanBatch(ctx context.Context, cutoff time.Time, afterDeletedAt *time.Time, afterID *uuid.UUID, limit int) ([]models.File, error)
+}
+
+type versionCollectingTrashDeleter interface {
+	DeleteTrashedPermanentlyWithVersions(ctx context.Context, id uuid.UUID, cutoff time.Time) (bool, []models.FileVersion, error)
+}
+
+type batchVersionFinder interface {
+	FindByFileIDs(fileIDs []uuid.UUID) (map[uuid.UUID][]models.FileVersion, error)
+}
+
+type chunkedReferencedKeyFinder interface {
+	FindExistingReferencedKeys(ctx context.Context, candidateKeys []string) (map[string]struct{}, error)
+}
+
 type purgeTarget struct {
 	key       string
 	knownSize int64
@@ -67,13 +84,17 @@ type purgeTarget struct {
 
 // Compile-time interface satisfaction checks.
 var (
-	_ JanitorFileStore       = (*repositories.FileRepository)(nil)
-	_ JanitorVersionStore    = (*repositories.FileVersionRepository)(nil)
-	_ JanitorSessionStore    = (*repositories.SessionRepository)(nil)
-	_ JanitorTokenStore      = (*repositories.APITokenRepository)(nil)
-	_ JanitorShareStore      = (*repositories.SharedFileRepository)(nil)
-	_ contextAwareShareStore = (*repositories.SharedFileRepository)(nil)
-	_ sizedZKShareCleaner    = (*repositories.SharedFileRepository)(nil)
+	_ JanitorFileStore              = (*repositories.FileRepository)(nil)
+	_ JanitorVersionStore           = (*repositories.FileVersionRepository)(nil)
+	_ JanitorSessionStore           = (*repositories.SessionRepository)(nil)
+	_ JanitorTokenStore             = (*repositories.APITokenRepository)(nil)
+	_ JanitorShareStore             = (*repositories.SharedFileRepository)(nil)
+	_ contextAwareShareStore        = (*repositories.SharedFileRepository)(nil)
+	_ sizedZKShareCleaner           = (*repositories.SharedFileRepository)(nil)
+	_ batchedTrashedFinder          = (*repositories.FileRepository)(nil)
+	_ versionCollectingTrashDeleter = (*repositories.FileRepository)(nil)
+	_ batchVersionFinder            = (*repositories.FileVersionRepository)(nil)
+	_ chunkedReferencedKeyFinder    = (*repositories.FileRepository)(nil)
 )
 
 // JanitorReport summarizes the actions (or dry-run scan findings) of a janitor pass.
@@ -105,6 +126,7 @@ type JanitorService struct {
 	orphanGracePeriod time.Duration
 	tempUploadDir     string
 	nowFunc           func() time.Time
+	batchSize         int
 
 	mu sync.Mutex
 }
@@ -169,6 +191,7 @@ func NewJanitorServiceWithStores(
 		getRetentionDays:  getRetentionDays,
 		orphanGracePeriod: orphanGracePeriod,
 		nowFunc:           time.Now,
+		batchSize:         defaultJanitorBatchSize,
 	}
 }
 
@@ -202,10 +225,175 @@ func (s *JanitorService) now() time.Time {
 	return time.Now()
 }
 
+func (s *JanitorService) effectiveBatchSize() int {
+	if s.batchSize > 0 {
+		return s.batchSize
+	}
+	return defaultJanitorBatchSize
+}
+
+func (s *JanitorService) purgeTrashedBatch(
+	ctx context.Context,
+	fileStore JanitorFileStore,
+	versionStore JanitorVersionStore,
+	batch []models.File,
+	cutoff time.Time,
+	dryRun bool,
+	report *JanitorReport,
+) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if dryRun {
+		// SEC-68: Report eligible trashed files in dry-run preview without deleting anything.
+		report.TrashedPurged += len(batch)
+		return nil
+	}
+
+	var versionsByFile map[uuid.UUID][]models.FileVersion
+	if versionStore != nil {
+		if bf, ok := versionStore.(batchVersionFinder); ok {
+			fileIDs := make([]uuid.UUID, 0, len(batch))
+			for _, f := range batch {
+				fileIDs = append(fileIDs, f.ID)
+			}
+			var err error
+			versionsByFile, err = bf.FindByFileIDs(fileIDs)
+			if err != nil {
+				return fmt.Errorf("janitor: batch load versions for %d trashed files: %w", len(fileIDs), err)
+			}
+		}
+	}
+
+	atomicDeleter, hasAtomicVersions := fileStore.(versionCollectingTrashDeleter)
+
+	var purgeTargets []purgeTarget
+	purgeSeen := make(map[string]struct{}, len(batch)*2)
+	for _, f := range batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var versions []models.FileVersion
+		if versionsByFile != nil {
+			versions = versionsByFile[f.ID]
+		} else if versionStore != nil && !hasAtomicVersions {
+			var err error
+			versions, err = versionStore.FindByFileID(f.ID)
+			if err != nil {
+				return fmt.Errorf("janitor: load versions for trashed file %s: %w", f.ID, err)
+			}
+		}
+
+		var (
+			deleted    bool
+			txVersions []models.FileVersion
+			err        error
+		)
+		if hasAtomicVersions {
+			deleted, txVersions, err = atomicDeleter.DeleteTrashedPermanentlyWithVersions(ctx, f.ID, cutoff)
+		} else {
+			deleted, err = fileStore.DeleteTrashedPermanently(ctx, f.ID, cutoff)
+		}
+		if err != nil {
+			return fmt.Errorf("janitor: permanently delete trashed file %s: %w", f.ID, err)
+		}
+		if !deleted {
+			// P0-1 / P1-4: File was restored, re-trashed after cutoff, or already deleted concurrently.
+			continue
+		}
+
+		report.TrashedPurged++
+
+		if s.storageBackend != nil {
+			combinedVersions := versions
+			if len(txVersions) > 0 {
+				combinedVersions = append(append([]models.FileVersion(nil), versions...), txVersions...)
+			}
+			for _, target := range collectFilePurgeTargets(f, combinedVersions) {
+				if _, dup := purgeSeen[target.key]; dup {
+					continue
+				}
+				purgeSeen[target.key] = struct{}{}
+				purgeTargets = append(purgeTargets, target)
+			}
+		}
+	}
+
+	if s.storageBackend != nil && len(purgeTargets) > 0 {
+		reclaimed, err := s.batchDeleteAndMeasure(ctx, purgeTargets)
+		if err != nil {
+			return err
+		}
+		report.BytesReclaimed += reclaimed
+	}
+	return nil
+}
+
+func (s *JanitorService) flushOrphanBatch(
+	ctx context.Context,
+	chunkedFinder chunkedReferencedKeyFinder,
+	candidates []storage.ObjectInfo,
+	dryRun bool,
+	report *JanitorReport,
+) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(candidates))
+	for _, obj := range candidates {
+		keys = append(keys, obj.Key)
+	}
+	referenced, err := chunkedFinder.FindExistingReferencedKeys(ctx, keys)
+	if err != nil {
+		return fmt.Errorf("janitor: check referenced storage keys: %w", err)
+	}
+
+	validOrphans := make([]storage.ObjectInfo, 0, len(candidates))
+	orphanKeys := make([]string, 0, len(candidates))
+	var totalOrphanBytes int64
+	for _, obj := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if isReservedSystemKey(obj.Key) {
+			continue
+		}
+		if _, ok := referenced[obj.Key]; ok {
+			continue
+		}
+		validOrphans = append(validOrphans, obj)
+		orphanKeys = append(orphanKeys, obj.Key)
+		if obj.Size > 0 {
+			totalOrphanBytes += obj.Size
+		}
+	}
+
+	report.OrphansFound += len(validOrphans)
+	if !dryRun && len(orphanKeys) > 0 {
+		deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
+		if delErr != nil {
+			log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
+			report.OrphansDeleted += deletedCount
+			for _, obj := range validOrphans {
+				if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
+					if obj.Size > 0 {
+						report.BytesReclaimed += obj.Size
+					}
+				}
+			}
+		} else {
+			report.OrphansDeleted += deletedCount
+			report.BytesReclaimed += totalOrphanBytes
+		}
+	}
+	return nil
+}
+
 // Run executes a single serialized janitor cycle:
-//  1. Trash auto-purge (files soft-deleted longer than trash_retention_days)
+//  1. Trash auto-purge (files soft-deleted longer than trash_retention_days, cursor-batched)
 //  1b. Expired / download-exhausted shares & ZK ciphertext cleanup (SEC-39)
-//  2. Orphaned storage object GC across users/ and thumbs/ (strictly preserving _0x40/ and grace period)
+//  2. Orphaned storage object GC across users/ and thumbs/ (chunked DB lookup, preserving _0x40/ and grace period)
 //  3. Expired session & API token DB cleanup
 //  4. Stale abandoned chunked/WebDAV upload staging cleanup
 func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, error) {
@@ -236,66 +424,60 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		shareStore = cr.WithContext(ctx)
 	}
 
-	// Step 1: Trash Auto-Purge
+	batchSize := s.effectiveBatchSize()
+
+	// Step 1: Trash Auto-Purge (bounded cursor batches + batch version lookup + cutoff guard)
 	retentionDays := 0
 	if s.getRetentionDays != nil {
 		retentionDays = s.getRetentionDays()
 	}
 	if retentionDays > 0 && fileStore != nil {
 		cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
-		expiredFiles, err := fileStore.FindTrashedOlderThan(cutoff)
-		if err != nil {
-			return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
-		}
-
-		var purgeTargets []purgeTarget
-		purgeSeen := make(map[string]struct{})
-		for _, f := range expiredFiles {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if dryRun {
-				// SEC-68: Report eligible trashed files in dry-run preview without deleting anything.
-				report.TrashedPurged++
-				continue
-			}
-
-			var versions []models.FileVersion
-			if versionStore != nil {
-				versions, err = versionStore.FindByFileID(f.ID)
+		if batchedFinder, ok := fileStore.(batchedTrashedFinder); ok {
+			var (
+				afterDeletedAt *time.Time
+				afterID        *uuid.UUID
+			)
+			for {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				batch, err := batchedFinder.FindTrashedOlderThanBatch(ctx, cutoff, afterDeletedAt, afterID, batchSize)
 				if err != nil {
-					return nil, fmt.Errorf("janitor: load versions for trashed file %s: %w", f.ID, err)
+					return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
+				}
+				if len(batch) == 0 {
+					break
+				}
+				if err := s.purgeTrashedBatch(ctx, fileStore, versionStore, batch, cutoff, dryRun, report); err != nil {
+					return nil, err
+				}
+				if len(batch) < batchSize {
+					break
+				}
+				last := batch[len(batch)-1]
+				if !last.DeletedAt.Valid {
+					break
+				}
+				lastDelAt := last.DeletedAt.Time
+				lastID := last.ID
+				afterDeletedAt = &lastDelAt
+				afterID = &lastID
+			}
+		} else {
+			expiredFiles, err := fileStore.FindTrashedOlderThan(cutoff)
+			if err != nil {
+				return nil, fmt.Errorf("janitor: find trashed files older than %d days: %w", retentionDays, err)
+			}
+			for start := 0; start < len(expiredFiles); start += batchSize {
+				end := start + batchSize
+				if end > len(expiredFiles) {
+					end = len(expiredFiles)
+				}
+				if err := s.purgeTrashedBatch(ctx, fileStore, versionStore, expiredFiles[start:end], cutoff, dryRun, report); err != nil {
+					return nil, err
 				}
 			}
-
-			deleted, err := fileStore.DeleteTrashedPermanently(ctx, f.ID)
-			if err != nil {
-				return nil, fmt.Errorf("janitor: permanently delete trashed file %s: %w", f.ID, err)
-			}
-			if !deleted {
-				// P0-1: File was restored (or already deleted) concurrently — never delete its physical objects.
-				continue
-			}
-
-			report.TrashedPurged++
-
-			if s.storageBackend != nil {
-				for _, target := range collectFilePurgeTargets(f, versions) {
-					if _, dup := purgeSeen[target.key]; dup {
-						continue
-					}
-					purgeSeen[target.key] = struct{}{}
-					purgeTargets = append(purgeTargets, target)
-				}
-			}
-		}
-
-		if !dryRun && s.storageBackend != nil && len(purgeTargets) > 0 {
-			reclaimed, err := s.batchDeleteAndMeasure(ctx, purgeTargets)
-			if err != nil {
-				return nil, err
-			}
-			report.BytesReclaimed += reclaimed
 		}
 	}
 
@@ -351,73 +533,112 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 
 	// Step 2: Orphaned Object GC (users/ and thumbs/ only; strictly never _0x40/)
 	if s.storageBackend != nil && fileStore != nil {
-		referenced, err := fileStore.ListAllReferencedKeys()
-		if err != nil {
-			return nil, fmt.Errorf("janitor: list referenced storage keys: %w", err)
-		}
-
-		var candidates []storage.ObjectInfo
-		for _, prefix := range []string{"users/", "thumbs/"} {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			err := s.storageBackend.List(ctx, prefix, func(obj storage.ObjectInfo) error {
+		if chunkedFinder, ok := fileStore.(chunkedReferencedKeyFinder); ok {
+			candidateBatch := make([]storage.ObjectInfo, 0, batchSize)
+			for _, prefix := range []string{"users/", "thumbs/"} {
 				if err := ctx.Err(); err != nil {
-					return err
+					return nil, err
+				}
+				err := s.storageBackend.List(ctx, prefix, func(obj storage.ObjectInfo) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if isReservedSystemKey(obj.Key) {
+						return nil
+					}
+					if obj.LastModified.IsZero() {
+						return nil
+					}
+					if now.Sub(obj.LastModified) < s.orphanGracePeriod {
+						return nil
+					}
+					candidateBatch = append(candidateBatch, obj)
+					if len(candidateBatch) >= batchSize {
+						if flushErr := s.flushOrphanBatch(ctx, chunkedFinder, candidateBatch, dryRun, report); flushErr != nil {
+							return flushErr
+						}
+						candidateBatch = candidateBatch[:0]
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err)
+				}
+			}
+			if len(candidateBatch) > 0 {
+				if err := s.flushOrphanBatch(ctx, chunkedFinder, candidateBatch, dryRun, report); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			referenced, err := fileStore.ListAllReferencedKeys()
+			if err != nil {
+				return nil, fmt.Errorf("janitor: list referenced storage keys: %w", err)
+			}
+
+			var candidates []storage.ObjectInfo
+			for _, prefix := range []string{"users/", "thumbs/"} {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				err := s.storageBackend.List(ctx, prefix, func(obj storage.ObjectInfo) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if isReservedSystemKey(obj.Key) {
+						return nil
+					}
+					if _, ok := referenced[obj.Key]; ok {
+						return nil
+					}
+					if obj.LastModified.IsZero() {
+						return nil
+					}
+					if now.Sub(obj.LastModified) < s.orphanGracePeriod {
+						return nil
+					}
+					candidates = append(candidates, obj)
+					return nil
+				})
+				if err != nil {
+					return nil, fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err)
+				}
+			}
+
+			validCandidates := make([]storage.ObjectInfo, 0, len(candidates))
+			orphanKeys := make([]string, 0, len(candidates))
+			var totalOrphanBytes int64
+			for _, obj := range candidates {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
 				if isReservedSystemKey(obj.Key) {
-					return nil
+					continue
 				}
-				if _, ok := referenced[obj.Key]; ok {
-					return nil
+				validCandidates = append(validCandidates, obj)
+				orphanKeys = append(orphanKeys, obj.Key)
+				if obj.Size > 0 {
+					totalOrphanBytes += obj.Size
 				}
-				if obj.LastModified.IsZero() {
-					return nil
-				}
-				if now.Sub(obj.LastModified) < s.orphanGracePeriod {
-					return nil
-				}
-				candidates = append(candidates, obj)
-				return nil
-			})
-			if err != nil {
-				return nil, fmt.Errorf("janitor: list storage prefix %q: %w", prefix, err)
 			}
-		}
 
-		validCandidates := make([]storage.ObjectInfo, 0, len(candidates))
-		orphanKeys := make([]string, 0, len(candidates))
-		var totalOrphanBytes int64
-		for _, obj := range candidates {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if isReservedSystemKey(obj.Key) {
-				continue
-			}
-			validCandidates = append(validCandidates, obj)
-			orphanKeys = append(orphanKeys, obj.Key)
-			if obj.Size > 0 {
-				totalOrphanBytes += obj.Size
-			}
-		}
-
-		report.OrphansFound += len(validCandidates)
-		if !dryRun && len(orphanKeys) > 0 {
-			deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
-			if delErr != nil {
-				log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
-				report.OrphansDeleted += deletedCount
-				for _, obj := range validCandidates {
-					if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
-						if obj.Size > 0 {
-							report.BytesReclaimed += obj.Size
+			report.OrphansFound += len(validCandidates)
+			if !dryRun && len(orphanKeys) > 0 {
+				deletedCount, delErr := storage.DeleteBatch(ctx, s.storageBackend, orphanKeys)
+				if delErr != nil {
+					log.Printf("Warning: janitor batch delete of %d orphaned objects reported errors: %v", len(orphanKeys), delErr)
+					report.OrphansDeleted += deletedCount
+					for _, obj := range validCandidates {
+						if _, statErr := s.storageBackend.Stat(ctx, obj.Key); errors.Is(statErr, storage.ErrNotFound) {
+							if obj.Size > 0 {
+								report.BytesReclaimed += obj.Size
+							}
 						}
 					}
+				} else {
+					report.OrphansDeleted += deletedCount
+					report.BytesReclaimed += totalOrphanBytes
 				}
-			} else {
-				report.OrphansDeleted += deletedCount
-				report.BytesReclaimed += totalOrphanBytes
 			}
 		}
 	}

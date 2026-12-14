@@ -44,6 +44,13 @@ type BatchDeleter interface {
 	DeleteBatch(ctx context.Context, keys []string) (deleted int, err error)
 }
 
+// ChecksumProvider is an optional extension interface implemented by storage backends
+// capable of returning an object's whole-object SHA-256 hex digest from metadata
+// (such as S3 HeadObject with ChecksumMode=ENABLED) without re-downloading the body.
+type ChecksumProvider interface {
+	StatSHA256(ctx context.Context, key string) (size int64, sha256Hex string, ok bool, err error)
+}
+
 // DeleteBatch removes multiple keys from b, delegating to BatchDeleter when supported
 // and falling back to sequential b.Delete calls otherwise.
 func DeleteBatch(ctx context.Context, b Backend, keys []string) (int, error) {

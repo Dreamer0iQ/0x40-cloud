@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
@@ -12,6 +12,7 @@ import SettingsTokensTab from './SettingsTokensTab';
 import styles from './settings.module.scss';
 
 type SettingsTab = 'profile' | '2fa' | 'sessions' | 'api';
+const SETTINGS_TABS: readonly SettingsTab[] = ['profile', '2fa', 'sessions', 'api'];
 
 function parseUserAgent(ua: string): { browser: string; os: string } {
     const s = ua || '';
@@ -51,11 +52,19 @@ export default function Settings() {
     const { user, loading, refreshUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
+    const tabsId = useId();
+    const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
+        profile: null,
+        '2fa': null,
+        sessions: null,
+        api: null,
+    });
 
     // Change Password state
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
+    const [totpCode, setTotpCode] = useState('');
     const [revokeOtherDevices, setRevokeOtherDevices] = useState(true);
     const [changingPassword, setChangingPassword] = useState(false);
 
@@ -82,6 +91,7 @@ export default function Settings() {
             setCurrentPassword('');
             setNewPassword('');
             setConfirmPassword('');
+            setTotpCode('');
         }
         if (activeTab === 'sessions') {
             void loadSessions();
@@ -100,6 +110,26 @@ export default function Settings() {
         [addToast]
     );
 
+    const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: SettingsTab) => {
+        const idx = SETTINGS_TABS.indexOf(current);
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') {
+            nextIdx = (idx + 1) % SETTINGS_TABS.length;
+        } else if (e.key === 'ArrowLeft') {
+            nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        } else if (e.key === 'Home') {
+            nextIdx = 0;
+        } else if (e.key === 'End') {
+            nextIdx = SETTINGS_TABS.length - 1;
+        }
+        if (nextIdx >= 0) {
+            e.preventDefault();
+            const nextTab = SETTINGS_TABS[nextIdx];
+            setActiveTab(nextTab);
+            tabRefs.current[nextTab]?.focus();
+        }
+    };
+
     const handleChangePassword = async (e: React.FormEvent) => {
         e.preventDefault();
         if (newPassword !== confirmPassword) {
@@ -110,18 +140,32 @@ export default function Settings() {
             addToast('New password must be at least 8 characters', 'error');
             return;
         }
+        if (user?.totp_enabled && !totpCode.trim()) {
+            addToast('Enter your 2FA authenticator or backup code to change your password', 'error');
+            return;
+        }
 
         try {
             setChangingPassword(true);
-            await authService.changePassword(currentPassword, newPassword, revokeOtherDevices);
+            await authService.changePassword(
+                currentPassword,
+                newPassword,
+                revokeOtherDevices,
+                user?.totp_enabled ? totpCode.trim() : undefined
+            );
             setCurrentPassword('');
             setNewPassword('');
             setConfirmPassword('');
+            setTotpCode('');
             addToast('Password updated successfully', 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to change password';
+            const errData = (
+                err as { response?: { data?: { error?: string; requires_2fa?: boolean } } }
+            )?.response?.data;
+            if (errData?.requires_2fa) {
+                void refreshUser();
+            }
+            const msg = errData?.error || 'Failed to change password';
             addToast(msg, 'error');
         } finally {
             setChangingPassword(false);
@@ -183,242 +227,293 @@ export default function Settings() {
 
             <div className={styles.tabs} role="tablist" aria-label="Settings sections">
                 <button
+                    ref={(el) => {
+                        tabRefs.current.profile = el;
+                    }}
+                    id={`${tabsId}-tab-profile`}
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'profile'}
+                    aria-controls={`${tabsId}-panel-profile`}
+                    tabIndex={activeTab === 'profile' ? 0 : -1}
                     className={`${styles.tabBtn} ${activeTab === 'profile' ? styles.tabActive : ''}`}
                     onClick={() => setActiveTab('profile')}
+                    onKeyDown={(e) => handleTabKeyDown(e, 'profile')}
                 >
                     Profile &amp; Password
                 </button>
                 <button
+                    ref={(el) => {
+                        tabRefs.current['2fa'] = el;
+                    }}
+                    id={`${tabsId}-tab-2fa`}
                     type="button"
                     role="tab"
                     aria-selected={activeTab === '2fa'}
+                    aria-controls={`${tabsId}-panel-2fa`}
+                    tabIndex={activeTab === '2fa' ? 0 : -1}
                     className={`${styles.tabBtn} ${activeTab === '2fa' ? styles.tabActive : ''}`}
                     onClick={() => setActiveTab('2fa')}
+                    onKeyDown={(e) => handleTabKeyDown(e, '2fa')}
                 >
                     Security &amp; 2FA
-                    {user?.totp_enabled && <span className={`${styles.dot} ${styles.dotSuccess}`} />}
+                    {user?.totp_enabled && <span className={`${styles.dot} ${styles.dotSuccess}`} aria-hidden="true" />}
                 </button>
                 <button
+                    ref={(el) => {
+                        tabRefs.current.sessions = el;
+                    }}
+                    id={`${tabsId}-tab-sessions`}
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'sessions'}
+                    aria-controls={`${tabsId}-panel-sessions`}
+                    tabIndex={activeTab === 'sessions' ? 0 : -1}
                     className={`${styles.tabBtn} ${activeTab === 'sessions' ? styles.tabActive : ''}`}
                     onClick={() => setActiveTab('sessions')}
+                    onKeyDown={(e) => handleTabKeyDown(e, 'sessions')}
                 >
                     Active Sessions
                 </button>
                 <button
+                    ref={(el) => {
+                        tabRefs.current.api = el;
+                    }}
+                    id={`${tabsId}-tab-api`}
                     type="button"
                     role="tab"
                     aria-selected={activeTab === 'api'}
+                    aria-controls={`${tabsId}-panel-api`}
+                    tabIndex={activeTab === 'api' ? 0 : -1}
                     className={`${styles.tabBtn} ${activeTab === 'api' ? styles.tabActive : ''}`}
                     onClick={() => setActiveTab('api')}
+                    onKeyDown={(e) => handleTabKeyDown(e, 'api')}
                 >
                     API &amp; WebDAV
                 </button>
             </div>
 
-            {activeTab === 'profile' && user && (
-                <div className={styles.stack}>
-                    <section className={styles.card}>
-                        <div className={styles.cardBody}>
-                            <div className={styles.profileRow}>
-                                <div className={styles.avatar}>
-                                    {user.username.slice(0, 2).toUpperCase()}
-                                </div>
-                                <div className={styles.profileInfo}>
-                                    <div className={styles.profileNameRow}>
-                                        <h2>{user.username}</h2>
-                                        <span className={styles.roleTag}>
-                                            {user.role === 'admin' ? 'Admin' : 'User'}
-                                        </span>
-                                        <span
-                                            className={`${styles.statusInline} ${!user.totp_enabled ? styles.statusMuted : ''}`}
-                                        >
-                                            <span
-                                                className={`${styles.dot} ${user.totp_enabled ? styles.dotSuccess : styles.dotHollow}`}
-                                            />
-                                            {user.totp_enabled ? '2FA Enabled' : '2FA Off'}
-                                        </span>
+            <div
+                id={`${tabsId}-panel-${activeTab}`}
+                role="tabpanel"
+                aria-labelledby={`${tabsId}-tab-${activeTab}`}
+            >
+                {activeTab === 'profile' && user && (
+                    <div className={styles.stack}>
+                        <section className={styles.card}>
+                            <div className={styles.cardBody}>
+                                <div className={styles.profileRow}>
+                                    <div className={styles.avatar}>
+                                        {user.username.slice(0, 2).toUpperCase()}
                                     </div>
-                                    <div className={styles.profileEmail}>{user.email}</div>
-                                    <div className={styles.profileMeta}>
-                                        Member since {new Date(user.created_at).toLocaleDateString()} · Quota:{' '}
-                                        {user.storage_limit > 0
-                                            ? fileService.formatFileSize(user.storage_limit)
-                                            : 'System default'}
+                                    <div className={styles.profileInfo}>
+                                        <div className={styles.profileNameRow}>
+                                            <h2>{user.username}</h2>
+                                            <span className={styles.roleTag}>
+                                                {user.role === 'admin' ? 'Admin' : 'User'}
+                                            </span>
+                                            <span
+                                                className={`${styles.statusInline} ${!user.totp_enabled ? styles.statusMuted : ''}`}
+                                            >
+                                                <span
+                                                    className={`${styles.dot} ${user.totp_enabled ? styles.dotSuccess : styles.dotHollow}`}
+                                                    aria-hidden="true"
+                                                />
+                                                {user.totp_enabled ? '2FA Enabled' : '2FA Off'}
+                                            </span>
+                                        </div>
+                                        <div className={styles.profileEmail}>{user.email}</div>
+                                        <div className={styles.profileMeta}>
+                                            Member since {new Date(user.created_at).toLocaleDateString()} · Quota:{' '}
+                                            {user.storage_limit > 0
+                                                ? fileService.formatFileSize(user.storage_limit)
+                                                : 'System default'}
+                                        </div>
                                     </div>
                                 </div>
                             </div>
-                        </div>
-                    </section>
+                        </section>
 
+                        <section className={styles.card}>
+                            <div className={styles.cardHeader}>
+                                <div>
+                                    <h2 className={styles.cardTitle}>Change Password</h2>
+                                    <p className={styles.cardDesc}>
+                                        Use a strong password you don&apos;t reuse anywhere else.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <form onSubmit={handleChangePassword}>
+                                <div className={styles.cardBody}>
+                                    <div className={styles.field}>
+                                        <label htmlFor="cur-pw">Current Password</label>
+                                        <input
+                                            id="cur-pw"
+                                            type="password"
+                                            autoComplete="current-password"
+                                            value={currentPassword}
+                                            onChange={(e) => setCurrentPassword(e.target.value)}
+                                            placeholder="••••••••"
+                                            required
+                                        />
+                                    </div>
+
+                                    <div className={styles.twoCol}>
+                                        <div className={styles.field}>
+                                            <label htmlFor="new-pw">New Password</label>
+                                            <input
+                                                id="new-pw"
+                                                type="password"
+                                                autoComplete="new-password"
+                                                value={newPassword}
+                                                onChange={(e) => setNewPassword(e.target.value)}
+                                                placeholder="Minimum 8 characters"
+                                                minLength={8}
+                                                required
+                                            />
+                                        </div>
+                                        <div className={styles.field}>
+                                            <label htmlFor="confirm-pw">Confirm New Password</label>
+                                            <input
+                                                id="confirm-pw"
+                                                type="password"
+                                                autoComplete="new-password"
+                                                value={confirmPassword}
+                                                onChange={(e) => setConfirmPassword(e.target.value)}
+                                                placeholder="••••••••"
+                                                minLength={8}
+                                                required
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {user.totp_enabled && (
+                                        <div className={styles.field}>
+                                            <label htmlFor="change-pw-totp">2FA Authenticator or Backup Code</label>
+                                            <input
+                                                id="change-pw-totp"
+                                                type="text"
+                                                inputMode="text"
+                                                autoComplete="one-time-code"
+                                                value={totpCode}
+                                                onChange={(e) => setTotpCode(e.target.value)}
+                                                placeholder="6-digit code or backup code"
+                                                required
+                                            />
+                                        </div>
+                                    )}
+
+                                    <label className={styles.checkboxRow}>
+                                        <input
+                                            type="checkbox"
+                                            checked={revokeOtherDevices}
+                                            onChange={(e) => setRevokeOtherDevices(e.target.checked)}
+                                        />
+                                        <span>Log out all other devices after changing password</span>
+                                    </label>
+                                </div>
+
+                                <div className={styles.cardFooter}>
+                                    <button type="submit" className={styles.primaryBtn} disabled={changingPassword}>
+                                        {changingPassword ? 'Updating...' : 'Update Password'}
+                                    </button>
+                                </div>
+                            </form>
+                        </section>
+                    </div>
+                )}
+
+                {activeTab === '2fa' && user && (
+                    <SettingsSecurityTab
+                        user={user}
+                        refreshUser={refreshUser}
+                        onCopy={copyText}
+                        formatRelativeTime={formatRelativeTime}
+                    />
+                )}
+
+                {activeTab === 'sessions' && (
                     <section className={styles.card}>
                         <div className={styles.cardHeader}>
                             <div>
-                                <h3 className={styles.cardTitle}>Change Password</h3>
+                                <div className={styles.titleInline}>
+                                    <h2 className={styles.cardTitle}>Active Sessions</h2>
+                                    <span className={styles.countTag}>{sessions.length}</span>
+                                </div>
                                 <p className={styles.cardDesc}>
-                                    Use a strong password you don&apos;t reuse anywhere else.
+                                    Devices currently signed in to your account.
                                 </p>
                             </div>
-                        </div>
-
-                        <form onSubmit={handleChangePassword}>
-                            <div className={styles.cardBody}>
-                                <div className={styles.field}>
-                                    <label htmlFor="cur-pw">Current Password</label>
-                                    <input
-                                        id="cur-pw"
-                                        type="password"
-                                        autoComplete="current-password"
-                                        value={currentPassword}
-                                        onChange={(e) => setCurrentPassword(e.target.value)}
-                                        placeholder="••••••••"
-                                        required
-                                    />
-                                </div>
-
-                                <div className={styles.twoCol}>
-                                    <div className={styles.field}>
-                                        <label htmlFor="new-pw">New Password</label>
-                                        <input
-                                            id="new-pw"
-                                            type="password"
-                                            autoComplete="new-password"
-                                            value={newPassword}
-                                            onChange={(e) => setNewPassword(e.target.value)}
-                                            placeholder="Minimum 8 characters"
-                                            minLength={8}
-                                            required
-                                        />
-                                    </div>
-                                    <div className={styles.field}>
-                                        <label htmlFor="confirm-pw">Confirm New Password</label>
-                                        <input
-                                            id="confirm-pw"
-                                            type="password"
-                                            autoComplete="new-password"
-                                            value={confirmPassword}
-                                            onChange={(e) => setConfirmPassword(e.target.value)}
-                                            placeholder="••••••••"
-                                            minLength={8}
-                                            required
-                                        />
-                                    </div>
-                                </div>
-
-                                <label className={styles.checkboxRow}>
-                                    <input
-                                        type="checkbox"
-                                        checked={revokeOtherDevices}
-                                        onChange={(e) => setRevokeOtherDevices(e.target.checked)}
-                                    />
-                                    <span>Log out all other devices after changing password</span>
-                                </label>
-                            </div>
-
-                            <div className={styles.cardFooter}>
-                                <button type="submit" className={styles.primaryBtn} disabled={changingPassword}>
-                                    {changingPassword ? 'Updating...' : 'Update Password'}
+                            {otherSessionsCount > 0 && (
+                                <button
+                                    type="button"
+                                    className={styles.dangerGhostOutlinedBtn}
+                                    onClick={handleRevokeAllOther}
+                                    disabled={revokingId !== null}
+                                >
+                                    {revokingId === 'all' ? 'Revoking...' : 'Revoke All Other'}
                                 </button>
-                            </div>
-                        </form>
-                    </section>
-                </div>
-            )}
-
-            {activeTab === '2fa' && user && (
-                <SettingsSecurityTab
-                    user={user}
-                    refreshUser={refreshUser}
-                    onCopy={copyText}
-                    formatRelativeTime={formatRelativeTime}
-                />
-            )}
-
-            {activeTab === 'sessions' && (
-                <section className={styles.card}>
-                    <div className={styles.cardHeader}>
-                        <div>
-                            <div className={styles.titleInline}>
-                                <h3 className={styles.cardTitle}>Active Sessions</h3>
-                                <span className={styles.countTag}>{sessions.length}</span>
-                            </div>
-                            <p className={styles.cardDesc}>
-                                Devices currently signed in to your account.
-                            </p>
+                            )}
                         </div>
-                        {otherSessionsCount > 0 && (
-                            <button
-                                type="button"
-                                className={styles.dangerGhostOutlinedBtn}
-                                onClick={handleRevokeAllOther}
-                                disabled={revokingId !== null}
-                            >
-                                {revokingId === 'all' ? 'Revoking...' : 'Revoke All Other'}
-                            </button>
-                        )}
-                    </div>
 
-                    {sessionsLoading ? (
-                        <div className={styles.sessionsEmpty}>Loading sessions...</div>
-                    ) : sessions.length === 0 ? (
-                        <div className={styles.sessionsEmpty}>No active sessions found.</div>
-                    ) : (
-                        <div className={styles.flushList}>
-                            {sessions.map((session) => {
-                                const parsed = parseUserAgent(session.user_agent);
-                                return (
-                                    <div key={session.id} className={styles.listRow}>
-                                        <div className={styles.rowInfo}>
-                                            <div className={styles.rowTop}>
-                                                <span className={styles.rowTitle}>
-                                                    {parsed.browser} on {parsed.os}
-                                                </span>
-                                                {session.is_current && (
-                                                    <span className={styles.statusInline}>
-                                                        <span className={`${styles.dot} ${styles.dotSuccess}`} />
-                                                        Current
+                        {sessionsLoading ? (
+                            <div className={styles.sessionsEmpty}>Loading sessions...</div>
+                        ) : sessions.length === 0 ? (
+                            <div className={styles.sessionsEmpty}>No active sessions found.</div>
+                        ) : (
+                            <div className={styles.flushList}>
+                                {sessions.map((session) => {
+                                    const parsed = parseUserAgent(session.user_agent);
+                                    return (
+                                        <div key={session.id} className={styles.listRow}>
+                                            <div className={styles.rowInfo}>
+                                                <div className={styles.rowTop}>
+                                                    <span className={styles.rowTitle}>
+                                                        {parsed.browser} on {parsed.os}
                                                     </span>
-                                                )}
+                                                    {session.is_current && (
+                                                        <span className={styles.statusInline}>
+                                                            <span className={`${styles.dot} ${styles.dotSuccess}`} aria-hidden="true" />
+                                                            Current
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div className={styles.rowMeta}>
+                                                    <span>IP: {session.ip_address || 'Unknown'}</span>
+                                                    <span>·</span>
+                                                    <span>Last active {formatRelativeTime(session.last_used_at)}</span>
+                                                    <span>·</span>
+                                                    <span>Signed in {new Date(session.created_at).toLocaleDateString()}</span>
+                                                </div>
                                             </div>
-                                            <div className={styles.rowMeta}>
-                                                <span>IP: {session.ip_address || 'Unknown'}</span>
-                                                <span>·</span>
-                                                <span>Last active {formatRelativeTime(session.last_used_at)}</span>
-                                                <span>·</span>
-                                                <span>Signed in {new Date(session.created_at).toLocaleDateString()}</span>
-                                            </div>
+
+                                            {!session.is_current && (
+                                                <button
+                                                    type="button"
+                                                    className={styles.revokeGhostBtn}
+                                                    onClick={() => void handleRevokeSession(session.id)}
+                                                    disabled={revokingId !== null}
+                                                >
+                                                    {revokingId === session.id ? 'Revoking...' : 'Revoke'}
+                                                </button>
+                                            )}
                                         </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </section>
+                )}
 
-                                        {!session.is_current && (
-                                            <button
-                                                type="button"
-                                                className={styles.revokeGhostBtn}
-                                                onClick={() => void handleRevokeSession(session.id)}
-                                                disabled={revokingId !== null}
-                                            >
-                                                {revokingId === session.id ? 'Revoking...' : 'Revoke'}
-                                            </button>
-                                        )}
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
-                </section>
-            )}
-
-            {activeTab === 'api' && user && (
-                <SettingsTokensTab
-                    user={user}
-                    onCopy={copyText}
-                    formatRelativeTime={formatRelativeTime}
-                />
-            )}
+                {activeTab === 'api' && user && (
+                    <SettingsTokensTab
+                        user={user}
+                        onCopy={copyText}
+                        formatRelativeTime={formatRelativeTime}
+                    />
+                )}
+            </div>
         </div>
     );
 }

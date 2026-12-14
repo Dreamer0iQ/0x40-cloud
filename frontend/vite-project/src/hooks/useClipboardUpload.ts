@@ -3,6 +3,7 @@ import { fileService } from '../services/fileService';
 import { shareService } from '../services/shareService';
 import { useToast } from '../contexts/useToast';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { emitStorageChanged } from '../utils/storageEvents';
 
 interface UseClipboardUploadOptions {
     currentPath?: string;
@@ -132,8 +133,8 @@ export function useClipboardUpload({
                 2500
             );
 
+            const uploadedResults: { uploaded: Awaited<ReturnType<typeof fileService.uploadFileSmart>>; fileName: string }[] = [];
             try {
-                const uploadedResults = [];
                 for (const file of preparedFiles) {
                     const uploaded = await fileService.uploadFileSmart(
                         file,
@@ -143,6 +144,7 @@ export function useClipboardUpload({
                     uploadedResults.push({ uploaded, fileName: uploaded.original_name || file.name });
                 }
 
+                emitStorageChanged();
                 onUploadedRef.current?.();
 
                 if (uploadedResults.length === 1) {
@@ -178,6 +180,10 @@ export function useClipboardUpload({
                     addToast(`Uploaded ${uploadedResults.length} files from clipboard`, 'success');
                 }
             } catch (err: unknown) {
+                if (uploadedResults.length > 0) {
+                    emitStorageChanged();
+                    onUploadedRef.current?.();
+                }
                 console.error('Clipboard upload failed:', err);
                 const msg =
                     (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||

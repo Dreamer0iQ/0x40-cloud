@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -369,37 +370,48 @@ func (s *FileService) GetImagesContext(ctx context.Context, userID uint, limit i
 	return s.EnrichFilesWithStarredContext(ctx, images, userID)
 }
 
-func encodeMediaTimelineCursor(t time.Time, id uuid.UUID) string {
+func encodeMediaTimelineCursor(t time.Time, id uuid.UUID, total int64) string {
 	raw := t.UTC().Format(time.RFC3339Nano) + "|" + id.String()
+	if total > 0 {
+		raw += "|" + strconv.FormatInt(total, 10)
+	}
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
-func decodeMediaTimelineCursor(cursor string) (*time.Time, *uuid.UUID, error) {
+func decodeMediaTimelineCursor(cursor string) (*time.Time, *uuid.UUID, int64, error) {
 	cursor = strings.TrimSpace(cursor)
 	if cursor == "" {
-		return nil, nil, nil
+		return nil, nil, 0, nil
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
 		raw, err = base64.URLEncoding.DecodeString(cursor)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: invalid cursor encoding", ErrInvalidInput)
+			return nil, nil, 0, fmt.Errorf("%w: invalid cursor encoding", ErrInvalidInput)
 		}
 	}
 	parts := strings.Split(string(raw), "|")
-	if len(parts) != 2 {
-		return nil, nil, fmt.Errorf("%w: invalid cursor format", ErrInvalidInput)
+	if len(parts) != 2 && len(parts) != 3 {
+		return nil, nil, 0, fmt.Errorf("%w: invalid cursor format", ErrInvalidInput)
 	}
 	ts, err := time.Parse(time.RFC3339Nano, parts[0])
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid cursor timestamp", ErrInvalidInput)
+		return nil, nil, 0, fmt.Errorf("%w: invalid cursor timestamp", ErrInvalidInput)
 	}
 	id, err := uuid.Parse(parts[1])
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: invalid cursor id", ErrInvalidInput)
+		return nil, nil, 0, fmt.Errorf("%w: invalid cursor id", ErrInvalidInput)
+	}
+	var total int64
+	if len(parts) == 3 {
+		parsedTotal, parseErr := strconv.ParseInt(parts[2], 10, 64)
+		if parseErr != nil || parsedTotal < 0 {
+			return nil, nil, 0, fmt.Errorf("%w: invalid cursor total", ErrInvalidInput)
+		}
+		total = parsedTotal
 	}
 	utc := ts.UTC()
-	return &utc, &id, nil
+	return &utc, &id, total, nil
 }
 
 // GetMediaTimeline returns cursor-paginated images and/or videos for userID sorted by
@@ -410,7 +422,7 @@ func (s *FileService) GetMediaTimeline(userID uint, mediaType, cursor string, li
 
 // GetMediaTimelineContext is the context-aware counterpart of GetMediaTimeline.
 // It fetches limit+1 rows in a single query via FindMediaTimelinePage to determine hasMore
-// cleanly without issuing a second peek query or redundant COUNT(*) (P1-7).
+// cleanly without issuing a second peek query or redundant COUNT(*) on paginated pages (P1-7).
 func (s *FileService) GetMediaTimelineContext(ctx context.Context, userID uint, mediaType, cursor string, limit int) (*models.MediaTimelineResponse, error) {
 	normalizedType := strings.ToLower(strings.TrimSpace(mediaType))
 	switch normalizedType {
@@ -431,7 +443,7 @@ func (s *FileService) GetMediaTimelineContext(ctx context.Context, userID uint, 
 		limit = 200
 	}
 
-	cursorTime, cursorID, err := decodeMediaTimelineCursor(cursor)
+	cursorTime, cursorID, cursorTotal, err := decodeMediaTimelineCursor(cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -447,6 +459,9 @@ func (s *FileService) GetMediaTimelineContext(ctx context.Context, userID uint, 
 		files, total, hasMore, err = pager.FindMediaTimelinePage(ctx, userID, normalizedType, cursorTime, cursorID, limit)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch media timeline: %w", err)
+		}
+		if cursorTime != nil && total == 0 && cursorTotal > 0 {
+			total = cursorTotal
 		}
 	} else {
 		files, total, err = repo.FindMediaTimeline(userID, normalizedType, cursorTime, cursorID, limit)
@@ -483,7 +498,7 @@ func (s *FileService) GetMediaTimelineContext(ctx context.Context, userID uint, 
 		if last.TakenAt != nil {
 			lastTime = last.TakenAt.UTC()
 		}
-		nextCursor = encodeMediaTimelineCursor(lastTime, last.ID)
+		nextCursor = encodeMediaTimelineCursor(lastTime, last.ID, total)
 	}
 
 	return &models.MediaTimelineResponse{

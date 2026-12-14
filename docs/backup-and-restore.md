@@ -42,28 +42,36 @@ If you bind-mount `/data` on the host (e.g., `./data:/data`):
 
 ```bash
 mkdir -p ./backups && chmod 700 ./backups
-sqlite3 ./data/0x40.db ".backup './backups/0x40-$(date -u +%Y%m%dT%H%M%SZ).db'"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+(umask 077 && sqlite3 ./data/0x40.db ".backup './backups/0x40-${TS}.db'")
+chmod 600 "./backups/0x40-${TS}.db"
 ```
 
 If you use the default named Docker volume (`0x40_data`) from `docker-compose.aio.yml` (the minimal AIO image does not ship `sqlite3`, so run it via a one-shot Alpine helper container sharing the volume):
 
 ```bash
 mkdir -p ./backups && chmod 700 ./backups
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DATA_VOL="$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Name }}{{ end }}{{ end }}' 0x40-cloud)"
 
 docker run --rm \
+  -e "TS=${TS}" \
   -v "${DATA_VOL}:/data" \
   -v "$(pwd)/backups:/backup" \
   alpine:3.21 sh -ec '
+    umask 077
     apk add --no-cache sqlite >/dev/null
-    sqlite3 /data/0x40.db ".backup '\''/backup/0x40-'"$(date -u +%Y%m%dT%H%M%SZ)"'.db'\''"
+    out="/backup/0x40-${TS}.db"
+    sqlite3 /data/0x40.db ".backup '\''${out}'\''"
+    chmod 600 "$out"
   '
 ```
 
-Verify the backup snapshot immediately:
+Verify the latest backup snapshot immediately (avoiding unquoted globs when multiple snapshots exist):
 
 ```bash
-sqlite3 ./backups/0x40-*.db "PRAGMA integrity_check;"
+LATEST="$(ls -1t ./backups/0x40-*.db | head -n1)"
+sqlite3 "$LATEST" "PRAGMA integrity_check;"
 # Expected output: ok
 ```
 
@@ -72,7 +80,7 @@ If `sqlite3` is unavailable, stop the container cleanly so SQLite checkpoints an
 
 ```bash
 docker compose -f docker-compose.aio.yml stop 0x40-cloud
-# Copy /data/0x40.db (and any remaining -wal/-shm files)
+# Copy /data/0x40.db (and any remaining -wal/-shm files) with mode 0600
 docker compose -f docker-compose.aio.yml start 0x40-cloud
 ```
 
@@ -82,16 +90,16 @@ Use `pg_dump` in custom compressed format (`-Fc`) for consistent online backups 
 
 ```bash
 mkdir -p ./backups && chmod 700 ./backups
-docker compose exec -T postgres \
-  pg_dump -U postgres -Fc 0x40_cloud \
-  > "./backups/0x40_cloud-$(date -u +%Y%m%dT%H%M%SZ).dump"
-chmod 600 ./backups/0x40_cloud-*.dump
+DUMP_FILE="./backups/0x40_cloud-$(date -u +%Y%m%dT%H%M%SZ).dump"
+(umask 077 && docker compose exec -T postgres pg_dump -U postgres -Fc 0x40_cloud > "$DUMP_FILE")
+chmod 600 "$DUMP_FILE"
 ```
 
-Verify the dump archive structure:
+Verify the latest dump archive structure:
 
 ```bash
-docker compose exec -T postgres pg_restore --list < ./backups/0x40_cloud-*.dump | head -n 20
+LATEST="$(ls -1t ./backups/0x40_cloud-*.dump | head -n1)"
+docker compose exec -T postgres pg_restore --list < "$LATEST" | head -n 20
 ```
 
 ---
@@ -136,39 +144,44 @@ docker run --rm \
    ```bash
    docker compose -f docker-compose.aio.yml down
    ```
-2. Restore `/data/0x40.db` (removing any stale `0x40.db-wal` and `0x40.db-shm` files so SQLite does not replay old WAL pages onto the restored DB), `/data/.0x40-secrets.env` (if not passed via env vars), and `/data/storage/`:
+2. Export your separately stored `0x40-secrets.env.bak` from your password manager / encrypted vault to a private temporary path (for example, `./0x40-secrets.env.bak` with `chmod 600` — **never** keep it inside `./backups/`). *(Skip mounting the secrets file if you pass `ENCRYPTION_KEY` and `JWT_SECRET` directly via `.env`.)*
+3. Restore `/data/0x40.db` (removing any stale `0x40.db-wal` and `0x40.db-shm` files so SQLite does not replay old WAL pages onto the restored DB), `/data/.0x40-secrets.env` (from its separate secrets mount), and `/data/storage/`. Replace `<TIMESTAMP>` with your chosen snapshot filename (e.g., `20261214T120000Z`):
    ```bash
    DATA_VOL="$(docker volume ls -q --filter name=0x40_data | head -n 1)"
    docker run --rm \
      -v "${DATA_VOL}:/data" \
-     -v "$(pwd)/backups:/backup:ro" \
+     -v "$(pwd)/backups/0x40-<TIMESTAMP>.db:/restore/0x40.db:ro" \
+     -v "$(pwd)/0x40-secrets.env.bak:/secrets/0x40-secrets.env.bak:ro" \
      -v /mnt/backups/0x40-storage:/storage_backup:ro \
      alpine:3.21 sh -ec '
+       umask 077
        rm -f /data/0x40.db /data/0x40.db-wal /data/0x40.db-shm
-       cp /backup/0x40-YYYYMMDDTHHMMSSZ.db /data/0x40.db
-       cp /backup/0x40-secrets.env.bak /data/.0x40-secrets.env
+       cp /restore/0x40.db /data/0x40.db
+       cp /secrets/0x40-secrets.env.bak /data/.0x40-secrets.env
        mkdir -p /data/storage
        cp -a /storage_backup/. /data/storage/
        chown -R 1000:1000 /data
        chmod 700 /data /data/storage
        chmod 600 /data/0x40.db /data/.0x40-secrets.env
      '
+   # Remove the temporary host copy of the secrets file after verifying the restore
+   rm -f ./0x40-secrets.env.bak
    ```
-3. Start the container:
+4. Start the container:
    ```bash
    docker compose -f docker-compose.aio.yml up -d
    ```
 
 ### Restoring Multi-Container Stack (PostgreSQL + Local/S3)
 
-1. Restore `.env` (`chmod 600 .env`) and local storage if `STORAGE_BACKEND=local`:
+1. Restore `.env` from your separate secrets vault (`chmod 600 .env`) and local storage if `STORAGE_BACKEND=local`:
    ```bash
    mkdir -p ./backend/storage
    chmod 700 ./backend/storage
    rsync -a /mnt/backups/0x40-storage/ ./backend/storage/
    sudo chown -R 1000:1000 ./backend/storage
    ```
-2. Start PostgreSQL alone and restore the dump:
+2. Start PostgreSQL alone and restore the specific dump snapshot (replace `<TIMESTAMP>` with your dump timestamp):
    ```bash
    docker compose up -d postgres
    # Wait until postgres reports healthy:
@@ -176,7 +189,7 @@ docker run --rm \
 
    docker compose exec -T postgres \
      pg_restore -U postgres -d 0x40_cloud --clean --if-exists \
-     < ./backups/0x40_cloud-YYYYMMDDTHHMMSSZ.dump
+     < ./backups/0x40_cloud-<TIMESTAMP>.dump
    ```
 3. Start the full stack:
    ```bash

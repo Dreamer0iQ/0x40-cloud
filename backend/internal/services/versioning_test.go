@@ -319,6 +319,18 @@ func (r *memFileRepo) UpdateThumbnail(fileID uuid.UUID, thumbnailKey string) err
 	return nil
 }
 
+func (r *memFileRepo) UpdateThumbnailIfObjectKeyMatches(fileID uuid.UUID, expectedObjectKey, thumbnailKey string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, ok := r.files[fileID]
+	if !ok || f.DeletedAt.Valid || f.ObjectKey != expectedObjectKey {
+		return false, nil
+	}
+	f.HasThumbnail = thumbnailKey != ""
+	f.ThumbnailKey = thumbnailKey
+	return true, nil
+}
+
 func (r *memFileRepo) Delete(id uuid.UUID) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

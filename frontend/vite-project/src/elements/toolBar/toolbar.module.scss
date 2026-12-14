@@ -21,13 +21,21 @@
     height: calc(60px + env(safe-area-inset-bottom, 0px));
     flex-direction: row;
     align-items: center;
-    justify-content: space-around;
+    justify-content: flex-start;
+    gap: 4px;
     padding: 0 8px env(safe-area-inset-bottom, 0px);
     top: auto;
     bottom: 0;
     border-right: none;
     border-top: 1px solid var(--border-primary);
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scroll-behavior: smooth;
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
   }
 }
 

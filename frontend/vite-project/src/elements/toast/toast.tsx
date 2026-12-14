@@ -59,11 +59,13 @@ const ToastItem = ({ toast, onRemove }: ToastItemProps) => {
         }
     };
 
+    const isError = toast.type === 'error';
+
     return (
         <div
             className={`${styles.toast} ${styles[toast.type]}`}
-            role="status"
-            aria-live="polite"
+            role={isError ? 'alert' : 'status'}
+            aria-live={isError ? 'assertive' : 'polite'}
             aria-atomic="true"
         >
             {getIcon()}
@@ -92,7 +94,7 @@ const ToastItem = ({ toast, onRemove }: ToastItemProps) => {
 
 export default function ToastContainer({ toasts, removeToast }: { toasts: Toast[]; removeToast: (id: string) => void }) {
     return (
-        <div className={styles.toastContainer} role="status" aria-live="polite" aria-label="Notifications">
+        <div className={styles.toastContainer} role="region" aria-label="Notifications">
             {toasts.map((toast) => (
                 <ToastItem key={toast.id} toast={toast} onRemove={removeToast} />
             ))}

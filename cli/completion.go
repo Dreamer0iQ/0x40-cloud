@@ -131,7 +131,7 @@ _0x40_completions() {
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         keygen)
-            COMPREPLY=( $(compgen -W "--out --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--out --force --json" -- "$cur") )
             ;;
         decrypt)
             if [[ "$cur" == -* ]]; then
@@ -266,6 +266,7 @@ _0x40() {
                 keygen)
                     _arguments \
                         '--out[Write Recovery Kit file with 0600 permissions]:file:_files' \
+                        '--force[Overwrite existing Recovery Kit file when used with --out]' \
                         '--json[Output structured JSON]'
                     ;;
                 decrypt)
@@ -378,6 +379,7 @@ complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l reset-state -d 'Rese
 
 # keygen
 complete -c 0x40 -n '__fish_seen_subcommand_from keygen' -l out -r -F -d 'Write Recovery Kit file (mode 0600)'
+complete -c 0x40 -n '__fish_seen_subcommand_from keygen' -l force -d 'Overwrite existing Recovery Kit file when used with --out'
 
 # decrypt
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l key -r -F -d 'Post-Quantum private key or recovery kit file'

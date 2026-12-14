@@ -4,6 +4,7 @@ services:
     image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: 0x40-postgres
     restart: unless-stopped
+    stop_grace_period: 25s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -93,9 +94,10 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.7.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.8.0}
     container_name: 0x40-backend
     restart: unless-stopped
+    stop_grace_period: 25s
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
@@ -174,6 +176,7 @@ services:
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
       - STORAGE_PATH=/app/storage
       - TEMP_UPLOAD_DIR=/tmp/0x40-uploads
+      - TMPDIR=/tmp/0x40-uploads
       - STORAGE_LIMIT_BYTES=${STORAGE_LIMIT_BYTES:-10737418240}
       - MAX_UPLOAD_SIZE=${MAX_UPLOAD_SIZE:-5368709120}
       - TRASH_RETENTION_DAYS=${TRASH_RETENTION_DAYS:-30}
@@ -207,7 +210,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.7.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.8.0}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true

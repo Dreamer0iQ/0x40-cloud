@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -141,10 +143,70 @@ type gormDBProvider interface {
 	DB() *gorm.DB
 }
 
+type guardedThumbnailUpdater interface {
+	UpdateThumbnailIfObjectKeyMatches(fileID uuid.UUID, expectedObjectKey, thumbnailKey string) (bool, error)
+}
+
+type strictQuotaProvider interface {
+	GetUserStorageLimitWithError(userID uint) (int64, error)
+}
+
 type fileLockEntry struct {
 	mu   sync.Mutex
 	refs int
 }
+
+const (
+	defaultQuotaReservationTTL = 15 * time.Minute
+	defaultQuotaLockTTL        = 15 * time.Second
+	defaultQuotaLockWait       = 3 * time.Second
+)
+
+var (
+	quotaSumActiveScript = redis.NewScript(`
+local key = KEYS[1]
+local nowMs = tonumber(ARGV[1])
+local all = redis.call("HGETALL", key)
+local total = 0
+local expired = {}
+for i = 1, #all, 2 do
+	local field = all[i]
+	local val = all[i + 1]
+	local sep = string.find(val, ":", 1, true)
+	if not sep then
+		table.insert(expired, field)
+	else
+		local bytes = tonumber(string.sub(val, 1, sep - 1))
+		local expMs = tonumber(string.sub(val, sep + 1))
+		if not bytes or not expMs or expMs <= nowMs then
+			table.insert(expired, field)
+		elseif bytes > 0 then
+			total = total + bytes
+		end
+	end
+end
+for i = 1, #expired do
+	redis.call("HDEL", key, expired[i])
+end
+return total
+`)
+
+	quotaReserveEntryScript = redis.NewScript(`
+redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
+redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[3]))
+return 1
+`)
+
+	quotaLockReleaseScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+)
+
+func quotaLockKey(userID uint) string     { return fmt.Sprintf("quota:lock:%d", userID) }
+func quotaReservedKey(userID uint) string { return fmt.Sprintf("quota:reserved:%d", userID) }
 
 // Compile-time interface satisfaction checks.
 var (
@@ -159,6 +221,8 @@ var (
 	_ mediaTimelinePager       = (*repositories.FileRepository)(nil)
 	_ atomicTrashEmptier       = (*repositories.FileRepository)(nil)
 	_ gormDBProvider           = (*repositories.FileRepository)(nil)
+	_ guardedThumbnailUpdater  = (*repositories.FileRepository)(nil)
+	_ strictQuotaProvider      = (*SettingsService)(nil)
 )
 
 type FileService struct {
@@ -173,6 +237,8 @@ type FileService struct {
 	quotaProvider       QuotaProvider
 	maxVersionsProvider func() int
 	thumbnailService    *ThumbnailService
+	redisClient         *redis.Client
+	quotaReservationTTL time.Duration
 
 	fileLocksMu sync.Mutex
 	fileLocks   map[uuid.UUID]*fileLockEntry
@@ -237,8 +303,35 @@ func (s *FileService) lockObjectKey(objectKey string) func() {
 	}
 }
 
-// lockUserQuota acquires a per-user mutex serializing quota checks and in-flight
-// byte reservations across concurrent uploads, copies, deduplication, and edits (SEC-12).
+// SetRedisClient attaches an optional Redis client so per-user quota locking and
+// in-flight byte reservations coordinate across horizontally scaled replicas.
+// When unset (all-in-one mode), FileService uses local in-memory locks and counters.
+func (s *FileService) SetRedisClient(client *redis.Client) {
+	s.mu.Lock()
+	s.redisClient = client
+	s.mu.Unlock()
+}
+
+func (s *FileService) getRedisClient() *redis.Client {
+	s.mu.RLock()
+	rc := s.redisClient
+	s.mu.RUnlock()
+	return rc
+}
+
+func (s *FileService) getQuotaReservationTTL() time.Duration {
+	s.mu.RLock()
+	ttl := s.quotaReservationTTL
+	s.mu.RUnlock()
+	if ttl <= 0 {
+		return defaultQuotaReservationTTL
+	}
+	return ttl
+}
+
+// lockUserQuota acquires a per-user mutex (plus a distributed Redis mutex when
+// Redis is configured) serializing quota checks and in-flight byte reservations
+// across concurrent uploads, copies, deduplication, and edits (SEC-12, P1-6).
 func (s *FileService) lockUserQuota(userID uint) func() {
 	s.quotaLocksMu.Lock()
 	if s.quotaLocks == nil {
@@ -253,7 +346,42 @@ func (s *FileService) lockUserQuota(userID uint) func() {
 	s.quotaLocksMu.Unlock()
 
 	entry.mu.Lock()
+
+	var (
+		rc           = s.getRedisClient()
+		lockKey      string
+		lockToken    string
+		redisLocked  bool
+	)
+	if rc != nil {
+		lockKey = quotaLockKey(userID)
+		lockToken = uuid.NewString()
+		deadline := time.Now().Add(defaultQuotaLockWait)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			acquired, err := rc.SetNX(ctx, lockKey, lockToken, defaultQuotaLockTTL).Result()
+			cancel()
+			if err != nil {
+				log.Printf("Warning: distributed quota lock unavailable for user %d, falling back to local lock: %v", userID, err)
+				break
+			}
+			if acquired {
+				redisLocked = true
+				break
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
 	return func() {
+		if redisLocked && rc != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = quotaLockReleaseScript.Run(ctx, rc, []string{lockKey}, lockToken).Result()
+			cancel()
+		}
 		entry.mu.Unlock()
 		s.quotaLocksMu.Lock()
 		entry.refs--
@@ -264,13 +392,27 @@ func (s *FileService) lockUserQuota(userID uint) func() {
 	}
 }
 
-func (s *FileService) getReservedQuota(userID uint) int64 {
+func (s *FileService) getLocalReservedQuota(userID uint) int64 {
 	s.quotaLocksMu.Lock()
 	defer s.quotaLocksMu.Unlock()
 	if s.quotaReserved == nil {
 		return 0
 	}
 	return s.quotaReserved[userID]
+}
+
+func (s *FileService) getReservedQuota(userID uint) int64 {
+	localReserved := s.getLocalReservedQuota(userID)
+	if rc := s.getRedisClient(); rc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		res, err := quotaSumActiveScript.Run(ctx, rc, []string{quotaReservedKey(userID)}, strconv.FormatInt(time.Now().UnixMilli(), 10)).Int64()
+		cancel()
+		if err == nil {
+			return res + localReserved
+		}
+		log.Printf("Warning: failed to read distributed quota reservations for user %d: %v", userID, err)
+	}
+	return localReserved
 }
 
 func (s *FileService) addReservedQuota(userID uint, delta int64) {
@@ -287,6 +429,46 @@ func (s *FileService) addReservedQuota(userID uint, delta int64) {
 		delete(s.quotaReserved, userID)
 	} else {
 		s.quotaReserved[userID] = next
+	}
+}
+
+func (s *FileService) trackQuotaReservation(userID uint, bytes int64) func() {
+	if bytes <= 0 {
+		return func() {}
+	}
+	if rc := s.getRedisClient(); rc != nil {
+		resID := uuid.NewString()
+		ttl := s.getQuotaReservationTTL()
+		expMs := time.Now().Add(ttl).UnixMilli()
+		ttlMs := ttl.Milliseconds()
+		if ttlMs < 1000 {
+			ttlMs = 1000
+		}
+		val := fmt.Sprintf("%d:%d", bytes, expMs)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := quotaReserveEntryScript.Run(ctx, rc, []string{quotaReservedKey(userID)}, resID, val, strconv.FormatInt(ttlMs, 10)).Result()
+		cancel()
+		if err == nil {
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = rc.HDel(relCtx, quotaReservedKey(userID), resID).Err()
+					relCancel()
+				})
+			}
+		}
+		log.Printf("Warning: failed to persist distributed quota reservation for user %d, using local reservation: %v", userID, err)
+	}
+
+	s.addReservedQuota(userID, bytes)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u := s.lockUserQuota(userID)
+			s.addReservedQuota(userID, -bytes)
+			u()
+		})
 	}
 }
 
@@ -363,7 +545,11 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 	unlock := s.lockUserQuota(userID)
 	defer unlock()
 
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
+	limit, err := s.getUserStorageLimitStrict(userID)
+	if err != nil {
+		return func() {}, fmt.Errorf("failed to check storage quota limit: %w", err)
+	}
+	if limit > 0 {
 		stats, err := s.fileRepo.GetStorageStats(userID)
 		if err != nil {
 			return func() {}, fmt.Errorf("failed to check storage quota: %w", err)
@@ -380,15 +566,7 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 	if size == 0 {
 		return func() {}, nil
 	}
-	s.addReservedQuota(userID, size)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			u := s.lockUserQuota(userID)
-			s.addReservedQuota(userID, -size)
-			u()
-		})
-	}, nil
+	return s.trackQuotaReservation(userID, size), nil
 }
 
 // ReserveUploadQuotaWithPending atomically verifies max upload size (against plaintext size)
@@ -407,7 +585,11 @@ func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pen
 	unlock := s.lockUserQuota(userID)
 	defer unlock()
 
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
+	limit, err := s.getUserStorageLimitStrict(userID)
+	if err != nil {
+		return func() {}, fmt.Errorf("failed to check storage quota limit: %w", err)
+	}
+	if limit > 0 {
 		stats, err := s.fileRepo.GetStorageStats(userID)
 		if err != nil {
 			return func() {}, fmt.Errorf("failed to check storage quota: %w", err)
@@ -423,19 +605,12 @@ func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pen
 	if billedSize == 0 {
 		return func() {}, nil
 	}
-	s.addReservedQuota(userID, billedSize)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			u := s.lockUserQuota(userID)
-			s.addReservedQuota(userID, -billedSize)
-			u()
-		})
-	}, nil
+	return s.trackQuotaReservation(userID, billedSize), nil
 }
 
-// CheckUploadQuotaWithPending verifies whether adding size + pendingBytes fits within
-// userID's storage quota under the per-user quota lock (SEC-12).
+// CheckUploadQuotaWithPending verifies whether adding the estimated billed encrypted size
+// of a file (plus pendingBytes) fits within userID's storage quota under the per-user quota
+// lock (SEC-12, P1-6). Max upload size continues to be checked against plaintext size.
 func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendingBytes int64) error {
 	if size < 0 {
 		return fmt.Errorf("%w: negative file size", ErrInvalidInput)
@@ -443,10 +618,16 @@ func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendi
 	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
 		return fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
 	}
+	billedSize := estimatedBilledEncryptedSize(size)
+
 	unlock := s.lockUserQuota(userID)
 	defer unlock()
 
-	if limit := s.getUserStorageLimit(userID); limit > 0 {
+	limit, err := s.getUserStorageLimitStrict(userID)
+	if err != nil {
+		return fmt.Errorf("failed to check storage quota limit: %w", err)
+	}
+	if limit > 0 {
 		stats, err := s.fileRepo.GetStorageStats(userID)
 		if err != nil {
 			return fmt.Errorf("failed to check storage quota: %w", err)
@@ -454,7 +635,7 @@ func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendi
 		if pendingBytes < 0 {
 			pendingBytes = 0
 		}
-		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+size > limit {
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+billedSize > limit {
 			return ErrQuotaExceeded
 		}
 	}
@@ -584,6 +765,16 @@ func (s *FileService) getUserStorageLimit(userID uint) int64 {
 	return s.quotaProvider.GetUserStorageLimit(userID)
 }
 
+func (s *FileService) getUserStorageLimitStrict(userID uint) (int64, error) {
+	if s.quotaProvider == nil {
+		return 0, nil
+	}
+	if sp, ok := s.quotaProvider.(strictQuotaProvider); ok {
+		return sp.GetUserStorageLimitWithError(userID)
+	}
+	return s.quotaProvider.GetUserStorageLimit(userID), nil
+}
+
 func (s *FileService) getMaxUploadSize() int64 {
 	if s.quotaProvider == nil {
 		return 0
@@ -602,7 +793,8 @@ func (s *FileService) IsVersioningEnabled() bool {
 }
 
 // WaitBackgroundTasks blocks until all tracked asynchronous FileService goroutines
-// (such as background thumbnail generation) exit or ctx expires (P1-3).
+// (such as background thumbnail generation) AND ThumbnailService in-flight singleflight
+// generation goroutines exit or ctx expires (P1-3).
 func (s *FileService) WaitBackgroundTasks(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
@@ -611,14 +803,17 @@ func (s *FileService) WaitBackgroundTasks(ctx context.Context) error {
 	}()
 	if ctx == nil {
 		<-done
-		return nil
+	} else {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if s.thumbnailService != nil {
+		return s.thumbnailService.WaitBackgroundTasks(ctx)
 	}
+	return nil
 }
 
 // StorageBackend returns the underlying object storage backend.
@@ -630,6 +825,42 @@ func (s *FileService) StorageBackend() storage.Backend {
 // accounting for concurrent in-flight quota reservations (SEC-12).
 func (s *FileService) CheckUploadQuota(userID uint, size int64) error {
 	return s.CheckUploadQuotaWithPending(userID, size, 0)
+}
+
+// persistThumbnailIfCurrent writes thumbKey to the file record ONLY if the file's
+// object_key still matches expectedObjectKey (P1-2). If the file was overwritten or
+// deleted concurrently (or the DB write fails), the orphaned thumbKey is removed
+// from object storage immediately so stale async thumbnails can never overwrite a
+// newer version's thumbnail_key or leak unreferenced objects.
+func (s *FileService) persistThumbnailIfCurrent(ctx context.Context, fileID uuid.UUID, expectedObjectKey, thumbKey string) (bool, error) {
+	cleanupOrphan := func() {
+		if thumbKey == "" {
+			return
+		}
+		delCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s.deleteStorageKeys(delCtx, []string{thumbKey})
+	}
+
+	repo := s.repoFor(ctx)
+	if guarded, ok := repo.(guardedThumbnailUpdater); ok && expectedObjectKey != "" {
+		matched, err := guarded.UpdateThumbnailIfObjectKeyMatches(fileID, expectedObjectKey, thumbKey)
+		if err != nil {
+			cleanupOrphan()
+			return false, err
+		}
+		if !matched {
+			cleanupOrphan()
+			return false, nil
+		}
+		return true, nil
+	}
+
+	if err := repo.UpdateThumbnail(fileID, thumbKey); err != nil {
+		cleanupOrphan()
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *models.File) {
@@ -645,8 +876,12 @@ func (s *FileService) triggerThumbnailGeneration(ctx context.Context, file *mode
 			log.Printf("Warning: thumbnail generation failed for file %s: %v", file.ID, err)
 			return
 		}
-		if err := s.repoFor(thumbCtx).UpdateThumbnail(file.ID, thumbKey); err != nil {
+		matched, err := s.persistThumbnailIfCurrent(thumbCtx, file.ID, file.ObjectKey, thumbKey)
+		if err != nil {
 			log.Printf("Warning: failed to persist thumbnail metadata for file %s: %v", file.ID, err)
+			return
+		}
+		if !matched {
 			return
 		}
 		file.HasThumbnail = true
@@ -672,7 +907,7 @@ func (s *FileService) triggerAsyncThumbnailGeneration(file *models.File) {
 			log.Printf("Warning: async thumbnail generation failed for file %s: %v", fileCopy.ID, err)
 			return
 		}
-		if err := s.repoFor(bgCtx).UpdateThumbnail(fileCopy.ID, thumbKey); err != nil {
+		if _, err := s.persistThumbnailIfCurrent(bgCtx, fileCopy.ID, fileCopy.ObjectKey, thumbKey); err != nil {
 			log.Printf("Warning: failed to persist async thumbnail metadata for file %s: %v", fileCopy.ID, err)
 		}
 	}()
@@ -720,8 +955,37 @@ func (s *FileService) GetThumbnail(ctx context.Context, fileID uuid.UUID, userID
 		if genErr != nil {
 			return ErrThumbnailNotFound
 		}
-		if updateErr := s.repoFor(ctx).UpdateThumbnail(file.ID, thumbKey); updateErr != nil {
+		matched, updateErr := s.persistThumbnailIfCurrent(ctx, file.ID, file.ObjectKey, thumbKey)
+		if updateErr != nil {
 			log.Printf("Warning: failed to persist on-demand thumbnail for file %s: %v", file.ID, updateErr)
+			return ErrThumbnailNotFound
+		}
+		if !matched {
+			// File was concurrently overwritten (or deleted); reload latest version once.
+			reloaded, reloadErr := s.GetFileContext(ctx, fileID, userID)
+			if reloadErr != nil {
+				return reloadErr
+			}
+			if reloaded.IsE2EE {
+				return ErrThumbnailNotFound
+			}
+			if reloaded.HasThumbnail && reloaded.ThumbnailKey != "" {
+				return s.thumbnailService.GetThumbnail(ctx, reloaded, dst)
+			}
+			if !s.thumbnailService.IsSupportedImageMime(reloaded.MimeType) {
+				return ErrThumbnailNotFound
+			}
+			retryKey, retryGenErr := s.thumbnailService.GenerateForFile(ctx, reloaded)
+			if retryGenErr != nil {
+				return ErrThumbnailNotFound
+			}
+			retryMatched, retryUpdateErr := s.persistThumbnailIfCurrent(ctx, reloaded.ID, reloaded.ObjectKey, retryKey)
+			if retryUpdateErr != nil || !retryMatched {
+				return ErrThumbnailNotFound
+			}
+			reloaded.HasThumbnail = true
+			reloaded.ThumbnailKey = retryKey
+			return s.thumbnailService.GetThumbnail(ctx, reloaded, dst)
 		}
 		file.HasThumbnail = true
 		file.ThumbnailKey = thumbKey
@@ -796,7 +1060,11 @@ func (s *FileService) GetStorageStats(ctx context.Context, userID uint) (*models
 		return nil, err
 	}
 
-	stats.Limit = s.getUserStorageLimit(userID)
+	limit, err := s.getUserStorageLimitStrict(userID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve user storage quota: %w", err)
+	}
+	stats.Limit = limit
 	stats.StorageBackend = s.storageBackend.Name()
 
 	if total, free, available := s.storageBackend.DiskUsage(ctx); available {

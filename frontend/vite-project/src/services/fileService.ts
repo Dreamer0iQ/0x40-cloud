@@ -313,9 +313,10 @@ export const fileService = {
     return response.data.files || [];
   },
 
-  getFilesByPath: async (path: string = '/'): Promise<FileMetadata[]> => {
+  getFilesByPath: async (path: string = '/', signal?: AbortSignal): Promise<FileMetadata[]> => {
     const response = await api.get<FileListResponse>('/files/by-path', {
       params: { path },
+      signal,
     });
     return response.data.files || [];
   },
@@ -382,8 +383,8 @@ export const fileService = {
     return response.data;
   },
 
-  getStarredFiles: async (): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>('/files/starred');
+  getStarredFiles: async (signal?: AbortSignal): Promise<FileMetadata[]> => {
+    const response = await api.get<FileListResponse>('/files/starred', { signal });
     return response.data.files || [];
   },
 
@@ -404,8 +405,8 @@ export const fileService = {
     return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i];
   },
 
-  getDeletedFiles: async (): Promise<FileMetadata[]> => {
-    const response = await api.get<FileListResponse>('/files/trash');
+  getDeletedFiles: async (signal?: AbortSignal): Promise<FileMetadata[]> => {
+    const response = await api.get<FileListResponse>('/files/trash', { signal });
     return response.data.files || [];
   },
 

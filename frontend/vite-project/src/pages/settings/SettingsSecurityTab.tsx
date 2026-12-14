@@ -166,7 +166,7 @@ export default function SettingsSecurityTab({
                     </div>
                     <div className={styles.cardHeader}>
                         <div>
-                            <h3 className={styles.cardTitle}>Save Your Backup Codes</h3>
+                            <h2 className={styles.cardTitle}>Save Your Backup Codes</h2>
                             <p className={styles.cardDesc}>
                                 Store these one-time recovery codes in a safe place. Each code can be used once if you lose access to your authenticator app. You won&apos;t be able to view them again.
                             </p>
@@ -203,7 +203,7 @@ export default function SettingsSecurityTab({
                     <div className={styles.cardHeader}>
                         <div>
                             <div className={styles.titleInline}>
-                                <h3 className={styles.cardTitle}>Two-Factor Authentication (TOTP)</h3>
+                                <h2 className={styles.cardTitle}>Two-Factor Authentication (TOTP)</h2>
                                 <span className={`${styles.statusInline} ${styles.statusMuted}`}>
                                     <span className={`${styles.dot} ${styles.dotHollow}`} />
                                     2FA Off
@@ -304,7 +304,7 @@ export default function SettingsSecurityTab({
                     </div>
                     <div className={styles.cardHeader}>
                         <div>
-                            <h3 className={styles.cardTitle}>Disable Two-Factor Authentication</h3>
+                            <h2 className={styles.cardTitle}>Disable Two-Factor Authentication</h2>
                             <p className={styles.cardDesc}>
                                 To turn off 2FA, confirm your account password and enter a current 6-digit authenticator code (or a backup code).
                             </p>
@@ -353,7 +353,7 @@ export default function SettingsSecurityTab({
                 <div className={styles.cardHeader}>
                     <div>
                         <div className={styles.titleInline}>
-                            <h3 className={styles.cardTitle}>Passkeys (WebAuthn)</h3>
+                            <h2 className={styles.cardTitle}>Passkeys (WebAuthn)</h2>
                             <span className={styles.countTag}>{passkeys.length}</span>
                         </div>
                         <p className={styles.cardDesc}>
@@ -447,7 +447,7 @@ export default function SettingsSecurityTab({
                 <div className={styles.cardHeader}>
                     <div>
                         <div className={styles.titleInline}>
-                            <h3 className={styles.cardTitle}>Cryptographic Posture</h3>
+                            <h2 className={styles.cardTitle}>Cryptographic Posture</h2>
                             <code className={styles.monoTag}>0X40V2</code>
                         </div>
                         <p className={styles.cardDesc}>

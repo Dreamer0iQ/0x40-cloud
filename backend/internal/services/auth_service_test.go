@@ -564,7 +564,8 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 		}
 	}
 
-	// 4. ChangePassword emits auth.password.change; Disable2FA emits auth.2fa.disable.
+	// 4. ChangePassword requires 2FA step-up when TOTPEnabled==true and emits auth.password.change;
+	// Disable2FA emits auth.2fa.disable.
 	claims, err := authSvc.ValidateSessionToken(ctx, loginOK.Token)
 	if err != nil {
 		t.Fatalf("ValidateSessionToken: %v", err)
@@ -575,8 +576,16 @@ func TestAuthService_PerUser2FALockoutVerifyEnableRateLimitAndAudit(t *testing.T
 		CurrentPassword:     "StartPass!123",
 		NewPassword:         "RotatedPass!789",
 		RevokeOtherSessions: &falseVal,
-	}); err != nil {
-		t.Fatalf("ChangePassword: %v", err)
+	}); !errors.Is(err, Err2FARequired) {
+		t.Fatalf("ChangePassword without 2FA code: expected Err2FARequired, got %v", err)
+	}
+	authSvc.clear2FAAttempts(ctx, twoFAUserScope(user.ID))
+	if err := authSvc.ChangePasswordWithOptions(actorCtx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword:     "StartPass!123",
+		NewPassword:         "RotatedPass!789",
+		RevokeOtherSessions: &falseVal,
+	}, ChangePasswordOptions{TOTPCode: backupCodes[1]}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions with backup code: %v", err)
 	}
 	if !audit.hasAction("auth.password.change") {
 		t.Fatalf("expected auth.password.change audit event")
@@ -881,7 +890,7 @@ func TestAuthRegister_NoFirstAdminElevationAndUniformConflict(t *testing.T) {
 	}
 }
 
-func TestAuthChangePasswordWithOptions_PATRevocationAndOptionalTOTP(t *testing.T) {
+func TestAuthChangePasswordWithOptions_PATRevocationAndMandatory2FA(t *testing.T) {
 	ctx := context.Background()
 	db, err := gorm.Open(sqlite.Open("file:auth_changepw_opts?mode=memory&cache=shared"), &gorm.Config{})
 	if err != nil {
@@ -921,54 +930,98 @@ func TestAuthChangePasswordWithOptions_PATRevocationAndOptionalTOTP(t *testing.T
 		t.Fatalf("userRepo.Create: %v", err)
 	}
 
-	// Enable 2FA so we can test both omitted TOTP (Settings.tsx compatibility) and provided TOTP.
+	// Enable 2FA so mandatory step-up is enforced on password change.
 	secret, _, err := authSvc.Setup2FA(user.ID)
 	if err != nil {
 		t.Fatalf("Setup2FA: %v", err)
 	}
-	validCode, err := totp.GenerateCode(secret, time.Now())
+	validCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
 	if err != nil {
 		t.Fatalf("totp.GenerateCode: %v", err)
 	}
-	if _, err := authSvc.VerifyAndEnable2FA(user.ID, validCode); err != nil {
-		t.Fatalf("VerifyAndEnable2FA: %v", err)
+	backupCodes, err := authSvc.VerifyAndEnable2FA(user.ID, validCode)
+	if err != nil || len(backupCodes) < 2 {
+		t.Fatalf("VerifyAndEnable2FA: err=%v codes=%d", err, len(backupCodes))
 	}
 
 	_, tok1, err := authSvc.IssueSessionForUser(user, "S1", "10.0.0.1")
 	if err != nil {
 		t.Fatalf("IssueSessionForUser(1): %v", err)
 	}
+	_, tok2, err := authSvc.IssueSessionForUser(user, "S2", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(2): %v", err)
+	}
 	c1, _ := authSvc.ValidateSessionToken(ctx, tok1)
 
-	// 1. Default ChangePassword (no totp_code, default revoke_other_sessions=true) succeeds and revokes PATs.
+	// 1. Omitting totp_code when 2FA is enabled MUST fail with Err2FARequired and NOT revoke PATs/sessions.
 	if err := authSvc.ChangePassword(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
 		CurrentPassword: "InitialPass!2026",
 		NewPassword:     "SecondPass!2026",
-	}); err != nil {
-		t.Fatalf("ChangePassword(default): %v", err)
+	}); !errors.Is(err, Err2FARequired) {
+		t.Fatalf("ChangePassword without totp_code: expected Err2FARequired, got %v", err)
 	}
-	if revoker.count() != 1 {
-		t.Fatalf("expected 1 PAT revocation call by default, got %d", revoker.count())
+	if revoker.count() != 0 {
+		t.Fatalf("expected 0 PAT revocations on rejected missing-2FA password change, got %d", revoker.count())
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, tok2); err != nil {
+		t.Fatalf("other session should still be valid after rejected password change: %v", err)
 	}
 
 	// 2. Providing an invalid TOTP code when 2FA is enabled MUST be rejected.
 	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
-		CurrentPassword: "SecondPass!2026",
-		NewPassword:     "ThirdPass!2026",
+		CurrentPassword: "InitialPass!2026",
+		NewPassword:     "SecondPass!2026",
 	}, ChangePasswordOptions{TOTPCode: "000000"}); !errors.Is(err, ErrInvalid2FACode) {
-		t.Fatalf("expected ErrInvalid2FACode for wrong optional TOTP code, got %v", err)
+		t.Fatalf("expected ErrInvalid2FACode for wrong TOTP code, got %v", err)
 	}
 
-	// 3. Explicit RevokeAPITokens=false skips PAT revocation even when revoke_other_sessions=true.
+	// 3. Valid live TOTP code (distinct 30s step from setup) succeeds and revokes other sessions & PATs by default.
+	liveCode, err := totp.GenerateCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	if liveCode == validCode {
+		liveCode, err = totp.GenerateCode(secret, time.Now().Add(30*time.Second))
+		if err != nil {
+			t.Fatalf("totp.GenerateCode(+30s): %v", err)
+		}
+	}
+	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "InitialPass!2026",
+		NewPassword:     "SecondPass!2026",
+	}, ChangePasswordOptions{TOTPCode: liveCode}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions(valid TOTP): %v", err)
+	}
+	if revoker.count() != 1 {
+		t.Fatalf("expected 1 PAT revocation call by default, got %d", revoker.count())
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, tok2); err == nil {
+		t.Fatalf("expected other session tok2 to be revoked by default after password change")
+	}
+	if _, err := authSvc.ValidateSessionToken(ctx, tok1); err != nil {
+		t.Fatalf("expected current session tok1 to remain valid: %v", err)
+	}
+
+	// 4. Valid backup code with explicit RevokeAPITokens=false succeeds, consumes the backup
+	// code atomically, and skips PAT revocation.
 	keepPATs := false
 	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
 		CurrentPassword: "SecondPass!2026",
 		NewPassword:     "ThirdPass!2026",
-	}, ChangePasswordOptions{RevokeAPITokens: &keepPATs}); err != nil {
-		t.Fatalf("ChangePasswordWithOptions(keepPATs=false): %v", err)
+	}, ChangePasswordOptions{TOTPCode: backupCodes[0], RevokeAPITokens: &keepPATs}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions(backup code, keepPATs=false): %v", err)
 	}
 	if revoker.count() != 1 {
 		t.Fatalf("expected PAT revocation count to stay 1 when revoke_api_tokens=false, got %d", revoker.count())
+	}
+
+	// 5. Reusing the consumed backup code MUST fail with ErrInvalid2FACode.
+	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, c1.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "ThirdPass!2026",
+		NewPassword:     "FourthPass!2026",
+	}, ChangePasswordOptions{TOTPCode: backupCodes[0]}); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("reusing consumed backup code: expected ErrInvalid2FACode, got %v", err)
 	}
 }
 

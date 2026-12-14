@@ -52,7 +52,15 @@ export function useFileListKeyboard({
   useEffect(() => {
     if (!enabled || allItems.length === 0) return;
 
+    const escapeAttr = (value: string): string => {
+      if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+        return CSS.escape(value);
+      }
+      return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (suppressed) return;
 
       // Suppress when an external dialog (confirm modal, upload modal, command palette) is open
@@ -115,9 +123,10 @@ export function useFileListKeyboard({
             onSetInspectorKey(nextKey);
           }
           const el = containerRef.current?.querySelector<HTMLElement>(
-            `[data-item-key="${CSS.escape(nextKey)}"]`
+            `[data-item-key="${escapeAttr(nextKey)}"]`
           );
-          el?.scrollIntoView({ block: 'nearest' });
+          el?.focus({ preventScroll: false });
+          el?.scrollIntoView?.({ block: 'nearest' });
         }
         return;
       }

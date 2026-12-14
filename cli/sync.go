@@ -89,14 +89,24 @@ func walkLocalSyncFiles(localDir string, ignorer *IgnoreMatcher, statCache *Stat
 		return nil, nil, err
 	}
 	defer root.Close()
-	return walkLocalSyncFilesInRoot(localDir, root, ignorer, statCache)
+	return walkLocalSyncFilesInRoot(context.Background(), localDir, root, ignorer, statCache)
 }
 
-func walkLocalSyncFilesInRoot(localDir string, root *os.Root, ignorer *IgnoreMatcher, statCache *StatCache) ([]localSyncFile, map[string]localSyncFile, error) {
+func walkLocalSyncFilesInRoot(ctx context.Context, localDir string, root *os.Root, ignorer *IgnoreMatcher, statCache *StatCache) ([]localSyncFile, map[string]localSyncFile, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	var localFiles []localSyncFile
 	localMap := make(map[string]localSyncFile)
 
 	err := filepath.WalkDir(localDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -146,16 +156,22 @@ func walkLocalSyncFilesInRoot(localDir string, root *os.Root, ignorer *IgnoreMat
 				statCache.Hits++
 				sum = cached
 			} else {
-				sum, err = hashFileSHA256InRoot(root, relOS)
+				sum, err = hashFileSHA256InRoot(ctx, root, relOS)
 				if err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
 					return fmt.Errorf("failed to hash %s: %w", p, err)
 				}
 				statCache.Misses++
 				statCache.Put(relSlash, st.Size(), st.ModTime().UnixNano(), sum)
 			}
 		} else {
-			sum, err = hashFileSHA256InRoot(root, relOS)
+			sum, err = hashFileSHA256InRoot(ctx, root, relOS)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return fmt.Errorf("failed to hash %s: %w", p, err)
 			}
 		}
@@ -305,8 +321,11 @@ func (a *App) cmdSync(args []string) error {
 
 	existingDirs, remoteFiles := buildRemoteSyncIndex(allRemote, remotePrefix, ignorer)
 
-	localFiles, localMap, err := walkLocalSyncFilesInRoot(localAbs, localRoot, ignorer, statCache)
+	localFiles, localMap, err := walkLocalSyncFilesInRoot(ctx, localAbs, localRoot, ignorer, statCache)
 	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("sync interrupted: %w", ctx.Err())
+		}
 		return fmt.Errorf("failed to walk %s: %w", localDir, err)
 	}
 
@@ -514,7 +533,13 @@ func (a *App) cmdSync(args []string) error {
 	return nil
 }
 
-func hashFileSHA256InRoot(root *os.Root, relOS string) (string, error) {
+func hashFileSHA256InRoot(ctx context.Context, root *os.Root, relOS string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	f, err := root.Open(relOS)
 	if err != nil {
 		return "", err
@@ -522,7 +547,11 @@ func hashFileSHA256InRoot(root *os.Root, relOS string) (string, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	buf := make([]byte, 32*1024)
+	if _, err := io.CopyBuffer(h, &ctxReader{ctx: ctx, r: f}, buf); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

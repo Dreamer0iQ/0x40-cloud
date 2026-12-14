@@ -79,4 +79,42 @@ describe('ErrorBoundary component tests', () => {
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(onReload).toHaveBeenCalledTimes(1);
   });
+
+  it('resets automatically when resetKey changes (route navigation recovery)', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const { rerender } = render(
+      <ErrorBoundary isDev={false} resetKey="/broken">
+        <ThrowingChild message="Broken route" shouldThrow={true} />
+      </ErrorBoundary>
+    );
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    rerender(
+      <ErrorBoundary isDev={false} resetKey="/dashboard">
+        <ThrowingChild message="Healthy route" shouldThrow={false} />
+      </ErrorBoundary>
+    );
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByText('Recovered Content')).toBeInTheDocument();
+  });
+
+  it('offers Reload page instead of Dashboard navigation on public routes (/share/ and /drop/)', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onReload = vi.fn();
+
+    render(
+      <ErrorBoundary isDev={false} isPublicRoute={true} onReload={onReload}>
+        <ThrowingChild message="Share page crash" />
+      </ErrorBoundary>
+    );
+
+    expect(screen.queryByRole('button', { name: /Dashboard/i })).not.toBeInTheDocument();
+    const reloadBtn = screen.getByRole('button', { name: 'Reload page' });
+    await user.click(reloadBtn);
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1,10 +1,11 @@
 import styles from './toolbar.module.scss'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import Logo from '../Logo/Logo'
 import { useTheme } from '../../contexts/useTheme'
 import { useAuth } from '../../contexts/useAuth'
 import { fileService } from '../../services/fileService'
+import { onStorageChanged } from '../../utils/storageEvents'
 import type { StorageStats } from '../../types/file'
 
 interface ToolBarProps {
@@ -17,9 +18,25 @@ export default function ToolBar({ children }: ToolBarProps) {
     const { theme, toggleTheme } = useTheme();
     const { user } = useAuth();
     const [storage, setStorage] = useState<StorageStats | null>(null);
+    const workspaceLabelId = useId();
 
     useEffect(() => {
-        fileService.getStorageStats().then(setStorage).catch(() => {});
+        let active = true;
+        const refreshStorage = () => {
+            fileService
+                .getStorageStats()
+                .then((data) => {
+                    if (active) setStorage(data);
+                })
+                .catch(() => {});
+        };
+
+        refreshStorage();
+        const unsubscribe = onStorageChanged(refreshStorage);
+        return () => {
+            active = false;
+            unsubscribe();
+        };
     }, []);
 
     const isActive = (path: string) => {
@@ -145,8 +162,8 @@ export default function ToolBar({ children }: ToolBarProps) {
                     </nav>
 
                     <div className={styles.navGroup}>
-                        <div className={styles.sectionLabel}>Workspace</div>
-                        <div className={styles.navList}>
+                        <div className={styles.sectionLabel} id={workspaceLabelId}>Workspace</div>
+                        <nav className={styles.navList} aria-labelledby={workspaceLabelId}>
                             {isAdmin && (
                                 <button
                                     type="button"
@@ -177,7 +194,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                                 </svg>
                                 <span>Settings</span>
                             </button>
-                        </div>
+                        </nav>
                     </div>
                 </div>
 
@@ -234,6 +251,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                                 }}
                                 title="Light theme"
                                 aria-label="Light theme"
+                                aria-pressed={theme === 'light'}
                             >
                                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <circle cx="12" cy="12" r="4.5" />
@@ -255,6 +273,7 @@ export default function ToolBar({ children }: ToolBarProps) {
                                 }}
                                 title="Dark theme"
                                 aria-label="Dark theme"
+                                aria-pressed={theme === 'dark'}
                             >
                                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                     <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />

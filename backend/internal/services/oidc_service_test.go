@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -118,6 +119,7 @@ type mockOIDCProvider struct {
 	// Optional overrides for negative security testing:
 	overrideNonce   string
 	overrideAud     string
+	overrideAZP     string
 	overrideExpPast bool
 	overrideBadKey  bool
 	userinfoPayload map[string]any
@@ -211,6 +213,7 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 		signAlg := p.signAlg
 		overrideNonce := p.overrideNonce
 		overrideAud := p.overrideAud
+		overrideAZP := p.overrideAZP
 		overrideExpPast := p.overrideExpPast
 		overrideBadKey := p.overrideBadKey
 		p.mu.Unlock()
@@ -244,6 +247,7 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 
 		claims := oidcIDTokenClaims{
 			Nonce:             nonce,
+			AuthorizedParty:   overrideAZP,
 			Email:             rec.Email,
 			EmailVerified:     rec.EmailVerified,
 			PreferredUsername: rec.PreferredUser,
@@ -1020,4 +1024,74 @@ func TestOIDCEndpointSchemeAndSSRFGuards(t *testing.T) {
 		t.Fatalf("empty jwtSecret produced deterministic identical OIDC state HMAC across instances")
 	}
 }
+
+func TestOIDC_AZPValidationAndIPv6TransitionSSRF(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. OIDC Core 1.0 §3.1.3.7: Whenever azp is present (even on single-audience ID tokens),
+	// azp MUST equal ClientID.
+	idp := newMockOIDCProvider(t)
+	userStore := newMemOIDCUserStore()
+	issuer := &mockSessionIssuer{}
+	svc := NewOIDCService(
+		userStore,
+		issuer,
+		nil,
+		"oidc-azp-test-secret",
+		OIDCConfig{
+			DisplayName:  "AZPIdP",
+			IssuerURL:    idp.server.URL,
+			ClientID:     "client-123",
+			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister: true,
+			HTTPClient:   idp.server.Client(),
+		},
+		ForwardAuthConfig{},
+	)
+
+	// Single-audience token with aud=["client-123"] but mismatched azp="evil-client" -> REJECT!
+	idp.mu.Lock()
+	idp.overrideAZP = "evil-client"
+	idp.mu.Unlock()
+	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(bad azp): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-bad-azp", "sub-azp-1", "azp@example.com", true, "azpuser")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state, "code-bad-azp", "UA", "10.0.0.1"); !errors.Is(err, ErrOIDCInvalidIDToken) {
+		t.Fatalf("expected ErrOIDCInvalidIDToken when single-audience token has mismatched azp, got %v", err)
+	}
+
+	// Single-audience token with matching azp="client-123" -> ACCEPT!
+	idp.mu.Lock()
+	idp.overrideAZP = "client-123"
+	idp.mu.Unlock()
+	authURL, state, err = svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(good azp): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-good-azp", "sub-azp-1", "azp@example.com", true, "azpuser")
+	if resp, _, err := svc.CompleteOIDCCallback(ctx, state, "code-good-azp", "UA", "10.0.0.1"); err != nil || resp == nil {
+		t.Fatalf("expected matching azp to succeed, got resp=%v err=%v", resp, err)
+	}
+
+	// 2. IPv6 transition prefixes (NAT64, 6to4, Teredo) MUST be blocked by isBlockedMetadataIP
+	// and validateOIDCEndpointURL to prevent metadata SSRF tunneling.
+	blockedTransitionIPs := []string{
+		"64:ff9b::a9fe:a9fe",                  // NAT64 well-known (169.254.169.254)
+		"64:ff9b:1::a9fe:a9fe",                // NAT64 local-use
+		"2002:a9fe:a9fe::1",                   // 6to4 embedding 169.254.169.254
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+	}
+	for _, rawIP := range blockedTransitionIPs {
+		addr := netip.MustParseAddr(rawIP)
+		if !isBlockedMetadataIP(addr) {
+			t.Fatalf("expected isBlockedMetadataIP(%q) = true, got false", rawIP)
+		}
+		if _, err := validateOIDCEndpointURL("https://["+rawIP+"]/oidc", false); !errors.Is(err, ErrOIDCInvalidEndpoint) {
+			t.Fatalf("expected validateOIDCEndpointURL to block %q with ErrOIDCInvalidEndpoint, got %v", rawIP, err)
+		}
+	}
+}
+
 

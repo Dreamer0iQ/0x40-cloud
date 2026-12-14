@@ -33,27 +33,56 @@ jobs:
 
       - name: Verify release tag matches repository versions
         run: |
+          set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
           TAG_VERSION="${TAG_NAME#v}"
+
           CLI_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' cli/main.go | head -n1)"
           MGMT_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' management/main.go | head -n1)"
           INSTALL_TAG="$(sed -n 's/^DEFAULT_IMAGE_TAG="\([^"]*\)"/\1/p' install.sh | head -n1)"
-          if [ "$CLI_VER" != "$TAG_VERSION" ]; then
-            echo "ERROR: tag ${TAG_NAME} does not match cli/main.go Version=${CLI_VER}" >&2
-            exit 1
-          fi
-          if [ "$MGMT_VER" != "$TAG_VERSION" ]; then
-            echo "ERROR: tag ${TAG_NAME} does not match management/main.go Version=${MGMT_VER}" >&2
-            exit 1
-          fi
-          if [ "$INSTALL_TAG" != "$TAG_NAME" ]; then
-            echo "ERROR: tag ${TAG_NAME} does not match install.sh DEFAULT_IMAGE_TAG=${INSTALL_TAG}" >&2
-            exit 1
-          fi
-          if ! grep -Fq "IMAGE_TAG:-${TAG_NAME}" docker-compose.yml || ! grep -Fq "IMAGE_TAG:-${TAG_NAME}" docker-compose.aio.yml; then
-            echo "ERROR: tag ${TAG_NAME} does not match default IMAGE_TAG in docker-compose*.yml" >&2
-            exit 1
-          fi
+          BACKEND_VER="$(sed -n 's/^const AppVersion = "\([^"]*\)"/\1/p' backend/internal/handlers/setup_handler.go | head -n1)"
+          PKG_VER="$(jq -r '.version' frontend/vite-project/package.json)"
+          WASM_VER="$(sed -n "s/^export const WASM_ASSET_VERSION = '\([^']*\)';/\1/p" frontend/vite-project/src/utils/wasmCrypto.ts | head -n1)"
+          MGMT_DOCKER_VER="$(sed -n 's/^ARG VERSION=\(.*\)$/\1/p' management/Dockerfile | head -n1)"
+          ENV_TAG="$(sed -n 's/^IMAGE_TAG=\(.*\)$/\1/p' .env.example | head -n1)"
+
+          check_eq() {
+            local label="$1" actual="$2" expected="$3"
+            if [ "$actual" != "$expected" ]; then
+              echo "ERROR: tag ${TAG_NAME} does not match ${label}: got '${actual}', expected '${expected}'" >&2
+              exit 1
+            fi
+          }
+
+          check_eq "cli/main.go Version" "$CLI_VER" "$TAG_VERSION"
+          check_eq "management/main.go Version" "$MGMT_VER" "$TAG_VERSION"
+          check_eq "install.sh DEFAULT_IMAGE_TAG" "$INSTALL_TAG" "$TAG_NAME"
+          check_eq "backend/internal/handlers/setup_handler.go AppVersion" "$BACKEND_VER" "$TAG_VERSION"
+          check_eq "frontend/vite-project/package.json version" "$PKG_VER" "$TAG_VERSION"
+          check_eq "frontend/vite-project/src/utils/wasmCrypto.ts WASM_ASSET_VERSION" "$WASM_VER" "$TAG_VERSION"
+          check_eq "management/Dockerfile ARG VERSION" "$MGMT_DOCKER_VER" "$TAG_VERSION"
+          check_eq ".env.example IMAGE_TAG" "$ENV_TAG" "$TAG_NAME"
+
+          check_compose_tags() {
+            local file="$1" min_count="$2"
+            local tags count tag
+            tags="$(grep -Eo 'IMAGE_TAG:-[^}[:space:]]+' "$file" || true)"
+            count="$(printf '%s\n' "$tags" | sed '/^$/d' | wc -l | tr -d ' ')"
+            if [ "$count" -lt "$min_count" ]; then
+              echo "ERROR: expected at least ${min_count} IMAGE_TAG defaults in ${file}, found ${count}" >&2
+              exit 1
+            fi
+            for tag in $tags; do
+              if [ "$tag" != "IMAGE_TAG:-${TAG_NAME}" ]; then
+                echo "ERROR: ${file} contains '${tag}', expected 'IMAGE_TAG:-${TAG_NAME}'" >&2
+                exit 1
+              fi
+            done
+          }
+
+          check_compose_tags docker-compose.yml 2
+          check_compose_tags docker-compose.aio.yml 1
+          echo "All 10 version references match ${TAG_NAME} (${TAG_VERSION})."
 
       - name: Verify backend
         working-directory: ./backend
@@ -119,7 +148,7 @@ jobs:
           npx tsc -b
           npm run build
 
-      - name: Validate shell scripts & Docker Compose
+      - name: Validate shell scripts, Docker Compose & proxy configs
         env:
           DB_PASSWORD: release_ci_dummy_db_password
           REDIS_PASSWORD: release_ci_dummy_redis_password
@@ -133,6 +162,14 @@ jobs:
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.aio.yml config -q
+          docker run --rm \
+            -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.9-alpine@sha256:b4e3952384eb9524a887633ce65c752dd7c71314d2c2acf98cd5c715aaa534f0 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          docker run --rm \
+            -v "${PWD}/frontend/vite-project/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e \
+            nginx -t
 
   docker-release:
     name: Build & Push Multi-Arch Release (${{ matrix.component }})
@@ -208,6 +245,29 @@ jobs:
             org.opencontainers.image.description=${{ matrix.description }}
             org.opencontainers.image.licenses=MIT
 
+      - name: Build local release image for Trivy scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          load: true
+          build-args: ${{ matrix.component == 'management' && format('VERSION={0}', env.RELEASE_VERSION) || '' }}
+          tags: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}
+          cache-from: type=gha,scope=release-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.component }}
+
+      - name: Trivy CVE scan (${{ matrix.component }})
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: 0x40-cloud-release-scan/${{ matrix.component }}:${{ env.RELEASE_VERSION }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+
       - name: Build and push multi-arch release image
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -218,8 +278,7 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          build-args: |
-            VERSION=${{ env.RELEASE_VERSION }}
+          build-args: ${{ matrix.component == 'management' && format('VERSION={0}', env.RELEASE_VERSION) || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=release-${{ matrix.component }}

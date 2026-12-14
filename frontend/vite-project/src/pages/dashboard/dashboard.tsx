@@ -85,6 +85,7 @@ export default function Dashboard() {
                 </div>
             )}
             <div className={styles.container}>
+                <h1 className="srOnly">Dashboard</h1>
                 <div style={{ marginBottom: '24px' }}>
                     <StorageWidget
                         refreshTrigger={refreshTrigger}

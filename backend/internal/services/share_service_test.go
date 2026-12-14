@@ -12,6 +12,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -299,3 +300,83 @@ func TestShareService_PerTokenUnlockLockoutAndContextCancellation(t *testing.T) 
 		t.Fatalf("unlockAttemptTracker exceeded bounded maxEntries=16: got %d", gotLen)
 	}
 }
+
+type failingMidStreamWriter struct {
+	limit   int
+	written int
+}
+
+func (w *failingMidStreamWriter) Write(p []byte) (int, error) {
+	if w.written >= w.limit {
+		return 0, errors.New("simulated client disconnect mid-stream")
+	}
+	remain := w.limit - w.written
+	if len(p) > remain {
+		w.written += remain
+		return remain, errors.New("simulated client disconnect mid-stream")
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+func TestShareService_BurnAfterReadIgnoresRangeAndMidStreamFailurePreservesShare(t *testing.T) {
+	ctx := context.Background()
+	db, faulty, _, shareSvc, user := setupTestShareEnv(t, "share-burn-p0-secret")
+	shareRepo := repositories.NewSharedFileRepository(db)
+
+	zkPlain := bytes.Repeat([]byte("zero-knowledge-burn-after-read-payload-"), 64) // ~2.5 KiB
+	zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+	zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+	if err != nil {
+		t.Fatalf("EncryptZKBytes: %v", err)
+	}
+	zkFH := makeMultipartFileHeader(t, "burn-zk.bin", zkCT)
+	zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, zkFH, "burn-zk.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+		BurnAfterRead: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateZKShare(burn): %v", err)
+	}
+
+	// 1. Mid-stream write failure MUST NOT burn the share, consume its download slot,
+	// or delete the ZK ciphertext blob so the user can retry cleanly.
+	failW := &failingMidStreamWriter{limit: 32}
+	err = shareSvc.StreamPublicShare(ctx, zkShare.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, failW)
+	if err == nil {
+		t.Fatalf("expected StreamPublicShare to return mid-stream writer error")
+	}
+	stillThere, err := shareRepo.GetByToken(zkShare.Token)
+	if err != nil || stillThere == nil || stillThere.Downloads != 0 {
+		t.Fatalf("mid-stream write failure damaged burn-after-read share: share=%+v err=%v", stillThere, err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
+		t.Fatalf("mid-stream write failure deleted ZK ciphertext blob: %v", statErr)
+	}
+
+	// 2. Concurrent burn-after-read download lease rejects overlapping callers and releases cleanly.
+	release, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare.Token)
+	if err != nil {
+		t.Fatalf("AcquireBurnDownloadLease(#1): %v", err)
+	}
+	if _, err := shareSvc.AcquireBurnDownloadLease(ctx, zkShare.Token); !errors.Is(err, ErrShareBurnInProgress) {
+		t.Fatalf("expected ErrShareBurnInProgress while lease held, got %v", err)
+	}
+	release()
+
+	// 3. Passing a partial ByteRange on a Burn-After-Read share MUST be completely ignored
+	// (full body streamed), and only AFTER full write succeeds is the share burned & ZK blob deleted!
+	var out bytes.Buffer
+	if err := shareSvc.StreamPublicShare(ctx, zkShare.Token, nil, true, &utils.ByteRange{Start: 0, End: 63}, true, &out); err != nil {
+		t.Fatalf("StreamPublicShare(retry with partial range): %v", err)
+	}
+	if !bytes.Equal(out.Bytes(), zkCT) {
+		t.Fatalf("expected full %d-byte ZK ciphertext despite partial byteRange, got %d bytes", len(zkCT), out.Len())
+	}
+	if _, err := shareRepo.GetByToken(zkShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("expected burn-after-read share to be burned after successful full-body stream, got err=%v", err)
+	}
+	if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+		t.Fatalf("expected ZK ciphertext blob to be deleted after successful burn, got %v", statErr)
+	}
+}
+

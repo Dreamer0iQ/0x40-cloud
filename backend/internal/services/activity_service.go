@@ -2,7 +2,9 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"sync"
@@ -23,8 +25,12 @@ const (
 
 const (
 	// ActivityTTL is the retention period for user file activity (90 days).
-	ActivityTTL       = 90 * 24 * time.Hour
-	maxActivityPerKey = 20
+	ActivityTTL                = 90 * 24 * time.Hour
+	maxActivityPerKey          = 20
+	maxMemActivityKeys         = 50_000
+	memActivityGCInterval      = time.Minute
+	activityAsyncQueueCapacity = 1024
+	activityAsyncRecordTimeout = 5 * time.Second
 )
 
 type memActivitySet struct {
@@ -38,14 +44,33 @@ type memScoredMember struct {
 }
 
 type memActivityStore struct {
-	mu   sync.RWMutex
-	sets map[string]*memActivitySet
+	mu      sync.RWMutex
+	sets    map[string]*memActivitySet
+	maxSets int
+	lastGC  time.Time
 }
 
 func newMemActivityStore() *memActivityStore {
 	return &memActivityStore{
-		sets: make(map[string]*memActivitySet),
+		sets:    make(map[string]*memActivitySet),
+		maxSets: maxMemActivityKeys,
+		lastGC:  time.Now(),
 	}
+}
+
+func (m *memActivityStore) evictExpiredLocked(now time.Time) {
+	for k, set := range m.sets {
+		if !now.Before(set.expiresAt) {
+			delete(m.sets, k)
+		}
+	}
+	m.lastGC = now
+}
+
+func (m *memActivityStore) evictExpired(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evictExpiredLocked(now)
 }
 
 func (m *memActivityStore) add(key, member string, score float64, ttl time.Duration, maxItems int) {
@@ -53,8 +78,30 @@ func (m *memActivityStore) add(key, member string, score float64, ttl time.Durat
 	defer m.mu.Unlock()
 
 	now := time.Now()
+	maxSets := m.maxSets
+	if maxSets <= 0 {
+		maxSets = maxMemActivityKeys
+	}
+	if len(m.sets) >= maxSets || (len(m.sets) > 256 && now.Sub(m.lastGC) >= memActivityGCInterval) {
+		m.evictExpiredLocked(now)
+	}
+
 	set, ok := m.sets[key]
 	if !ok || !now.Before(set.expiresAt) {
+		if !ok && len(m.sets) >= maxSets {
+			// Evict earliest-expiring key so memActivityStore remains strictly bounded.
+			var oldestKey string
+			var oldestExp time.Time
+			for k, s := range m.sets {
+				if oldestKey == "" || s.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = s.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(m.sets, oldestKey)
+			}
+		}
 		set = &memActivitySet{
 			entries: make(map[string]float64),
 		}
@@ -138,12 +185,30 @@ func (m *memActivityStore) remRangeByScore(key string, maxScore float64) {
 			delete(set.entries, id)
 		}
 	}
+	if len(set.entries) == 0 {
+		delete(m.sets, key)
+	}
+}
+
+type activityRecordTask struct {
+	userID       uint
+	fileID       uuid.UUID
+	activityType ActivityType
 }
 
 type ActivityService struct {
 	redis    *redis.Client
 	mem      *memActivityStore
 	fileRepo *repositories.FileRepository
+
+	asyncMu      sync.Mutex
+	asyncQueue   chan activityRecordTask
+	asyncStopCh  chan struct{}
+	asyncDoneCh  chan struct{}
+	asyncCtx     context.Context
+	asyncCancel  context.CancelFunc
+	asyncStarted bool
+	asyncClosed  bool
 }
 
 func NewActivityService(redisClient *redis.Client, fileRepo *repositories.FileRepository) *ActivityService {
@@ -155,6 +220,115 @@ func NewActivityService(redisClient *redis.Client, fileRepo *repositories.FileRe
 		redis:    redisClient,
 		mem:      mem,
 		fileRepo: fileRepo,
+	}
+}
+
+// RecordActivityAsync enqueues a best-effort activity update onto a bounded worker queue
+// without spawning unbounded per-request goroutines (P1-3). If the queue is full or the
+// service is shutting down, the event is dropped rather than blocking downloads.
+func (s *ActivityService) RecordActivityAsync(userID uint, fileID uuid.UUID, activityType ActivityType) {
+	if s == nil {
+		return
+	}
+
+	s.asyncMu.Lock()
+	if s.asyncClosed {
+		s.asyncMu.Unlock()
+		return
+	}
+	if !s.asyncStarted {
+		s.asyncQueue = make(chan activityRecordTask, activityAsyncQueueCapacity)
+		s.asyncStopCh = make(chan struct{})
+		s.asyncDoneCh = make(chan struct{})
+		s.asyncCtx, s.asyncCancel = context.WithCancel(context.Background())
+		s.asyncStarted = true
+		go s.activityWorker(s.asyncCtx, s.asyncQueue, s.asyncStopCh, s.asyncDoneCh)
+	}
+	q := s.asyncQueue
+	stopCh := s.asyncStopCh
+	s.asyncMu.Unlock()
+
+	select {
+	case <-stopCh:
+		return
+	case q <- activityRecordTask{userID: userID, fileID: fileID, activityType: activityType}:
+	default:
+		// Bounded queue full: drop best-effort activity event to keep downloads non-blocking.
+	}
+}
+
+func (s *ActivityService) activityWorker(baseCtx context.Context, q <-chan activityRecordTask, stopCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
+	process := func(task activityRecordTask) {
+		recCtx, cancel := context.WithTimeout(baseCtx, activityAsyncRecordTimeout)
+		if err := s.RecordActivity(recCtx, task.userID, task.fileID, task.activityType); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("Warning: failed to record %s activity: %v", task.activityType, err)
+		}
+		cancel()
+	}
+	for {
+		select {
+		case task := <-q:
+			process(task)
+		case <-stopCh:
+			for {
+				select {
+				case task := <-q:
+					if baseCtx.Err() != nil {
+						return
+					}
+					process(task)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// Close stops accepting new asynchronous activity events, flushes buffered events while ctx
+// remains active, cancels any in-flight work if ctx expires, and waits for the worker to exit (P1-3).
+func (s *ActivityService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+
+	s.asyncMu.Lock()
+	alreadyClosed := s.asyncClosed
+	s.asyncClosed = true
+	started := s.asyncStarted
+	stopCh := s.asyncStopCh
+	doneCh := s.asyncDoneCh
+	cancel := s.asyncCancel
+	s.asyncMu.Unlock()
+
+	if !started {
+		return nil
+	}
+	if !alreadyClosed {
+		close(stopCh)
+	}
+
+	if ctx == nil {
+		<-doneCh
+		if cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+
+	select {
+	case <-doneCh:
+		if cancel != nil {
+			cancel()
+		}
+		return nil
+	case <-ctx.Done():
+		if cancel != nil {
+			cancel()
+		}
+		<-doneCh
+		return ctx.Err()
 	}
 }
 

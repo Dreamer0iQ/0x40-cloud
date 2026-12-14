@@ -290,8 +290,11 @@
     color: var(--text-primary);
     font-family: var(--font-mono);
     font-size: 12px;
-    outline: none;
     transition: border-color 0.15s ease;
+
+    &:focus:not(:focus-visible) {
+        outline: none;
+    }
 
     &::placeholder {
         color: var(--text-muted);

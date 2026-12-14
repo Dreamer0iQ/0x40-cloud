@@ -401,13 +401,12 @@ export default function SearchBar() {
                     )}
 
                     {isPaletteOpen && (
-                        <div
-                            id={listboxId}
-                            role="listbox"
-                            aria-label="Search results and quick actions"
-                            className={styles.resultsDropdown}
-                        >
-                            <div className={styles.filterStrip} aria-label="Spotlight search filters">
+                        <div className={styles.resultsDropdown}>
+                            <div
+                                className={styles.filterStrip}
+                                role="group"
+                                aria-label="Spotlight search filters"
+                            >
                                 {SPOTLIGHT_CHIPS.map((chip) => {
                                     const isActive =
                                         chip.token === 'in:'
@@ -419,6 +418,7 @@ export default function SearchBar() {
                                             type="button"
                                             className={`${styles.filterChip} ${isActive ? styles.filterChipActive : ''}`}
                                             title={chip.title}
+                                            aria-pressed={isActive}
                                             onMouseDown={(e) => e.preventDefault()}
                                             onClick={() => handleChipClick(chip)}
                                         >
@@ -429,99 +429,105 @@ export default function SearchBar() {
                             </div>
 
                             {loading && (
-                                <div className={styles.loadingState}>
-                                    <div className={styles.spinner}></div>
+                                <div className={styles.loadingState} role="status" aria-live="polite">
+                                    <div className={styles.spinner} aria-hidden="true"></div>
                                     <span>Searching...</span>
                                 </div>
                             )}
 
-                            {!loading && results.length > 0 && (
-                                <>
-                                    <div className={styles.resultsHeader} role="presentation">
-                                        {resultsSectionLabel}
-                                    </div>
-                                    {results.map((file, idx) => {
-                                        const isFolder = file.mime_type === 'inode/directory';
-                                        return (
-                                            <div
-                                                key={file.id}
-                                                id={`${listboxId}-opt-${idx}`}
-                                                role="option"
-                                                aria-selected={activeIndex === idx}
-                                                className={`${styles.resultItem} ${activeIndex === idx ? styles.resultItemActive : ''}`}
-                                                onMouseEnter={() => setActiveIndex(idx)}
-                                                onClick={() => handleResultClick(file)}
-                                            >
-                                                <span className={`${styles.fileIcon} ${isFolder ? styles.folderIcon : ''}`}>
-                                                    {isFolder ? (
-                                                        <svg
-                                                            width="14"
-                                                            height="14"
-                                                            viewBox="0 0 24 24"
-                                                            fill="none"
-                                                            stroke="currentColor"
-                                                            strokeWidth="2"
-                                                            strokeLinecap="round"
-                                                            strokeLinejoin="round"
-                                                            aria-hidden="true"
-                                                        >
-                                                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                                                        </svg>
-                                                    ) : (
-                                                        getFileBadge(file.mime_type)
-                                                    )}
-                                                </span>
-                                                <div className={styles.fileInfo}>
-                                                    <div className={styles.fileNameRow}>
-                                                        <span className={styles.fileName}>{file.original_name}</span>
-                                                        {isFolder && <span className={styles.dirBadge}>DIR</span>}
-                                                        {file.is_e2ee && <span className={styles.e2eeBadge}>E2EE</span>}
-                                                    </div>
-                                                    <span className={styles.filePath}>
-                                                        {isFolder
-                                                            ? `Folder in ${formatPath(file.virtual_path)}`
-                                                            : `in ${formatPath(file.virtual_path)} · ${fileService.formatFileSize(file.size)}`}
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-                                </>
-                            )}
-
                             {!loading && query.trim() && results.length === 0 && filteredActions.length === 0 && (
-                                <div className={styles.emptyState}>
+                                <div className={styles.emptyState} role="status" aria-live="polite">
                                     No files or actions found for &ldquo;{query}&rdquo;
                                 </div>
                             )}
 
-                            {filteredActions.length > 0 && (
-                                <>
-                                    <div className={styles.resultsHeader} role="presentation">
-                                        Quick Actions
-                                    </div>
-                                    {filteredActions.map((action, aIdx) => {
-                                        const entryIdx = results.length + aIdx;
-                                        return (
-                                            <div
-                                                key={action.id}
-                                                id={`${listboxId}-opt-${entryIdx}`}
-                                                role="option"
-                                                aria-selected={activeIndex === entryIdx}
-                                                className={`${styles.resultItem} ${activeIndex === entryIdx ? styles.resultItemActive : ''}`}
-                                                onMouseEnter={() => setActiveIndex(entryIdx)}
-                                                onClick={() => handleActionClick(action)}
-                                            >
-                                                <span className={styles.actionIcon} aria-hidden="true">→</span>
-                                                <div className={styles.fileInfo}>
-                                                    <span className={styles.fileName}>{action.label}</span>
-                                                    <span className={styles.filePath}>{action.hint}</span>
+                            <div
+                                id={listboxId}
+                                role="listbox"
+                                aria-label="Search results and quick actions"
+                            >
+                                {!loading && results.length > 0 && (
+                                    <div role="group" aria-label={resultsSectionLabel}>
+                                        <div className={styles.resultsHeader} aria-hidden="true">
+                                            {resultsSectionLabel}
+                                        </div>
+                                        {results.map((file, idx) => {
+                                            const isFolder = file.mime_type === 'inode/directory';
+                                            return (
+                                                <div
+                                                    key={file.id}
+                                                    id={`${listboxId}-opt-${idx}`}
+                                                    role="option"
+                                                    aria-selected={activeIndex === idx}
+                                                    className={`${styles.resultItem} ${activeIndex === idx ? styles.resultItemActive : ''}`}
+                                                    onMouseEnter={() => setActiveIndex(idx)}
+                                                    onClick={() => handleResultClick(file)}
+                                                >
+                                                    <span className={`${styles.fileIcon} ${isFolder ? styles.folderIcon : ''}`} aria-hidden="true">
+                                                        {isFolder ? (
+                                                            <svg
+                                                                width="14"
+                                                                height="14"
+                                                                viewBox="0 0 24 24"
+                                                                fill="none"
+                                                                stroke="currentColor"
+                                                                strokeWidth="2"
+                                                                strokeLinecap="round"
+                                                                strokeLinejoin="round"
+                                                                aria-hidden="true"
+                                                            >
+                                                                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                                                            </svg>
+                                                        ) : (
+                                                            getFileBadge(file.mime_type)
+                                                        )}
+                                                    </span>
+                                                    <div className={styles.fileInfo}>
+                                                        <div className={styles.fileNameRow}>
+                                                            <span className={styles.fileName}>{file.original_name}</span>
+                                                            {isFolder && <span className={styles.dirBadge}>DIR</span>}
+                                                            {file.is_e2ee && <span className={styles.e2eeBadge}>E2EE</span>}
+                                                        </div>
+                                                        <span className={styles.filePath}>
+                                                            {isFolder
+                                                                ? `Folder in ${formatPath(file.virtual_path)}`
+                                                                : `in ${formatPath(file.virtual_path)} · ${fileService.formatFileSize(file.size)}`}
+                                                        </span>
+                                                    </div>
                                                 </div>
-                                            </div>
-                                        );
-                                    })}
-                                </>
-                            )}
+                                            );
+                                        })}
+                                    </div>
+                                )}
+
+                                {filteredActions.length > 0 && (
+                                    <div role="group" aria-label="Quick Actions">
+                                        <div className={styles.resultsHeader} aria-hidden="true">
+                                            Quick Actions
+                                        </div>
+                                        {filteredActions.map((action, aIdx) => {
+                                            const entryIdx = results.length + aIdx;
+                                            return (
+                                                <div
+                                                    key={action.id}
+                                                    id={`${listboxId}-opt-${entryIdx}`}
+                                                    role="option"
+                                                    aria-selected={activeIndex === entryIdx}
+                                                    className={`${styles.resultItem} ${activeIndex === entryIdx ? styles.resultItemActive : ''}`}
+                                                    onMouseEnter={() => setActiveIndex(entryIdx)}
+                                                    onClick={() => handleActionClick(action)}
+                                                >
+                                                    <span className={styles.actionIcon} aria-hidden="true">→</span>
+                                                    <div className={styles.fileInfo}>
+                                                        <span className={styles.fileName}>{action.label}</span>
+                                                        <span className={styles.filePath}>{action.hint}</span>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                )}
+                            </div>
                         </div>
                     )}
                 </div>

@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2.7.0
+ARG VERSION=2.8.0
 
 WORKDIR /app
 
@@ -17,16 +17,17 @@ COPY . .
 # Build statically linked binary
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags="-w -s -buildid= -X main.Version=${VERSION}" -o management .
 
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 WORKDIR /app
 
-# Install docker CLI, compose plugin, and CA certificates
-RUN apk add --no-cache docker-cli docker-cli-compose ca-certificates
+# Upgrade base packages and install docker CLI, compose plugin, and CA certificates
+RUN apk upgrade --no-cache \
+    && apk add --no-cache docker-cli docker-cli-compose ca-certificates
 
 COPY --from=builder /app/management /app/management
 RUN chown root:root /app /app/management \
     && chmod 0755 /app \
     && chmod 0555 /app/management
 
-CMD ["/app/management"]
+ENTRYPOINT ["/app/management"]

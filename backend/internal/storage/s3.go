@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,8 +27,9 @@ const (
 )
 
 var (
-	_ Backend      = (*S3Backend)(nil)
-	_ BatchDeleter = (*S3Backend)(nil)
+	_ Backend          = (*S3Backend)(nil)
+	_ BatchDeleter     = (*S3Backend)(nil)
+	_ ChecksumProvider = (*S3Backend)(nil)
 )
 
 // S3Backend stores objects in Amazon S3 or any S3-compatible object store (MinIO, R2, B2, etc.).
@@ -164,59 +167,66 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 		return err
 	}
 
-	// Single-shot PutObject fast path for small objects (<= 5 MiB) avoids manager.Uploader's
-	// 8 MiB part buffer allocation and multipart orchestration overhead.
-	if 0 <= size && size <= s3SingleShotMaxSize {
+	// Single-shot PutObject fast path for small objects (<= 5 MiB) and unknown-size
+	// streams (size < 0, e.g. Zstd-compressed payloads) that fit within 5 MiB avoids
+	// manager.Uploader's 8 MiB part buffer allocation and multipart orchestration overhead.
+	if size <= s3SingleShotMaxSize {
 		if size == 0 {
 			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:        aws.String(b.bucket),
-				Key:           aws.String(fullKey),
-				Body:          bytes.NewReader(nil),
-				ContentLength: aws.Int64(0),
+				Bucket:            aws.String(b.bucket),
+				Key:               aws.String(fullKey),
+				Body:              bytes.NewReader(nil),
+				ContentLength:     aws.Int64(0),
+				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
 			})
 			if err != nil {
 				return fmt.Errorf("storage: s3 put %q: %w", key, err)
 			}
 			return nil
 		}
-		if rs, ok := r.(io.ReadSeeker); ok {
-			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:        aws.String(b.bucket),
-				Key:           aws.String(fullKey),
-				Body:          rs,
-				ContentLength: aws.Int64(size),
-			})
-			if err != nil {
-				return fmt.Errorf("storage: s3 put %q: %w", key, err)
+		if size > 0 {
+			if rs, ok := r.(io.ReadSeeker); ok {
+				_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket:            aws.String(b.bucket),
+					Key:               aws.String(fullKey),
+					Body:              rs,
+					ContentLength:     aws.Int64(size),
+					ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+				})
+				if err != nil {
+					return fmt.Errorf("storage: s3 put %q: %w", key, err)
+				}
+				return nil
 			}
-			return nil
 		}
-		// Non-seekable stream (e.g. io.PipeReader): buffer up to 5 MiB so SigV4 payload
-		// signing and SDK retries work universally across S3/R2/MinIO/B2.
+		// Non-seekable or unknown-size stream: probe up to 5 MiB so small streams use
+		// single-shot PutObject (with SigV4 + SHA-256 checksum) across S3/R2/MinIO/B2.
 		buf, readErr := io.ReadAll(io.LimitReader(r, s3SingleShotMaxSize+1))
 		if readErr != nil {
 			return fmt.Errorf("storage: s3 read payload %q: %w", key, readErr)
 		}
 		if int64(len(buf)) <= s3SingleShotMaxSize {
 			_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:        aws.String(b.bucket),
-				Key:           aws.String(fullKey),
-				Body:          bytes.NewReader(buf),
-				ContentLength: aws.Int64(int64(len(buf))),
+				Bucket:            aws.String(b.bucket),
+				Key:               aws.String(fullKey),
+				Body:              bytes.NewReader(buf),
+				ContentLength:     aws.Int64(int64(len(buf))),
+				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
 			})
 			if err != nil {
 				return fmt.Errorf("storage: s3 put %q: %w", key, err)
 			}
 			return nil
 		}
-		// Stream exceeded 5 MiB despite declared size; fall back to streaming multipart uploader.
+		// Stream exceeded 5 MiB; stitch buffered prefix back and stream via multipart uploader.
 		r = io.MultiReader(bytes.NewReader(buf), r)
 	}
 
 	_, err = b.uploader.Upload(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(b.bucket),
-		Key:    aws.String(fullKey),
-		Body:   r,
+		Bucket:            aws.String(b.bucket),
+		Key:               aws.String(fullKey),
+		Body:              r,
+		ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
 	})
 	if err != nil {
 		return fmt.Errorf("storage: s3 upload %q: %w", key, err)
@@ -256,6 +266,13 @@ func (b *S3Backend) GetRange(ctx context.Context, key string, offset, length int
 	}
 
 	if length == 0 {
+		objSize, statErr := b.Stat(ctx, key)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if offset > objSize {
+			return nil, fmt.Errorf("%w: offset %d exceeds size %d", ErrInvalidRange, offset, objSize)
+		}
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 
@@ -290,6 +307,48 @@ func (b *S3Backend) Stat(ctx context.Context, key string) (int64, error) {
 		length = *out.ContentLength
 	}
 	return length, nil
+}
+
+// StatSHA256 issues a HeadObject request with ChecksumMode=ENABLED to retrieve the
+// stored whole-object SHA-256 digest without downloading the object payload (P1-5).
+// Composite multipart checksums (e.g. "<b64>-<partCount>") are ignored so callers
+// safely fall back to full stream hashing when whole-object SHA-256 is unavailable.
+func (b *S3Backend) StatSHA256(ctx context.Context, key string) (int64, string, bool, error) {
+	fullKey, err := b.objectKey(key)
+	if err != nil {
+		return 0, "", false, err
+	}
+
+	out, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket:       aws.String(b.bucket),
+		Key:          aws.String(fullKey),
+		ChecksumMode: s3types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		return 0, "", false, wrapS3Error("stat sha256", key, err)
+	}
+
+	var length int64
+	if out.ContentLength != nil {
+		length = *out.ContentLength
+	}
+
+	if out.ChecksumSHA256 != nil && out.ChecksumType != s3types.ChecksumTypeComposite {
+		raw := strings.TrimSpace(*out.ChecksumSHA256)
+		if raw != "" && !strings.Contains(raw, "-") {
+			if decoded, decErr := base64.StdEncoding.DecodeString(raw); decErr == nil && len(decoded) == 32 {
+				return length, hex.EncodeToString(decoded), true, nil
+			}
+		}
+	}
+
+	if metaHex := strings.ToLower(strings.TrimSpace(out.Metadata["ox40-sha256"])); len(metaHex) == 64 {
+		if _, decErr := hex.DecodeString(metaHex); decErr == nil {
+			return length, metaHex, true, nil
+		}
+	}
+
+	return length, "", false, nil
 }
 
 func (b *S3Backend) Delete(ctx context.Context, key string) error {

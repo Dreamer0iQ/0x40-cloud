@@ -70,7 +70,8 @@ if [ "$(id -u)" = "0" ]; then
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
 
-	export PUID PGID
+	TMPDIR="$UPLOAD_DIR"
+	export PUID PGID TMPDIR
 	_0X40_DROPPED=1 exec su-exec "${PUID}:${PGID}" "$0" "$@"
 fi
 
@@ -87,5 +88,9 @@ safe_mkdir "$STORAGE_DIR"
 safe_mkdir "$UPLOAD_DIR"
 safe_chmod_dir 700 "$STORAGE_DIR"
 safe_chmod_dir 700 "$UPLOAD_DIR"
+
+# Direct Go os.TempDir() / multipart temp files to persistent upload dir instead of 64 MiB /tmp tmpfs.
+TMPDIR="$UPLOAD_DIR"
+export TMPDIR
 
 exec /app/server "$@"

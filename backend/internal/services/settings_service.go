@@ -14,6 +14,8 @@ import (
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"golang.org/x/sync/singleflight"
+	"gorm.io/gorm"
 )
 
 const (
@@ -44,13 +46,16 @@ type settingsSnapshot struct {
 type SettingsService struct {
 	settingsRepo    *repositories.SettingsRepository
 	userRepo        *repositories.UserRepository
+	db              *gorm.DB
 	cfg             *config.Config
 	settingsKey     []byte
 	prevSettingsKey []byte
 
-	mu       sync.RWMutex
-	cached   *settingsSnapshot
-	cachedAt time.Time
+	mu         sync.RWMutex
+	cached     *settingsSnapshot
+	cachedAt   time.Time
+	cacheEpoch uint64
+	sf         singleflight.Group
 }
 
 // Compile-time checks that SettingsService implements required provider interfaces.
@@ -191,6 +196,30 @@ func (s *SettingsService) defaults() settingsSnapshot {
 	}
 }
 
+// SetDB attaches the GORM handle so UpdateSettings persists all updated settings atomically
+// inside a single database transaction (P2).
+func (s *SettingsService) SetDB(db *gorm.DB) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.db = db
+	s.mu.Unlock()
+}
+
+func (s *SettingsService) settingsDB() *gorm.DB {
+	s.mu.RLock()
+	db := s.db
+	s.mu.RUnlock()
+	if db != nil {
+		return db
+	}
+	if prov, ok := any(s.settingsRepo).(gormDBProvider); ok && prov != nil {
+		return prov.DB()
+	}
+	return nil
+}
+
 func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 	s.mu.RLock()
 	if s.cached != nil && time.Since(s.cachedAt) < settingsCacheTTL {
@@ -200,75 +229,93 @@ func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 	}
 	s.mu.RUnlock()
 
-	snap := s.defaults()
-	if s.settingsRepo != nil {
-		rows, err := s.settingsRepo.GetAll()
-		if err != nil {
-			return snap, err
+	val, err, _ := s.sf.Do("snapshot", func() (any, error) {
+		s.mu.RLock()
+		if s.cached != nil && time.Since(s.cachedAt) < settingsCacheTTL {
+			snap := *s.cached
+			s.mu.RUnlock()
+			return snap, nil
 		}
-		for _, row := range rows {
-			switch row.Key {
-			case models.SettingDisableRegistration:
-				if val, err := strconv.ParseBool(row.Value); err == nil {
-					snap.dto.DisableRegistration = val
+		startEpoch := s.cacheEpoch
+		s.mu.RUnlock()
+
+		snap := s.defaults()
+		if s.settingsRepo != nil {
+			rows, err := s.settingsRepo.GetAll()
+			if err != nil {
+				return snap, err
+			}
+			for _, row := range rows {
+				switch row.Key {
+				case models.SettingDisableRegistration:
+					if val, err := strconv.ParseBool(row.Value); err == nil {
+						snap.dto.DisableRegistration = val
+					}
+				case models.SettingDefaultStorageLimit:
+					if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
+						snap.dto.DefaultStorageLimit = val
+					}
+				case models.SettingMaxUploadSize:
+					if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
+						snap.dto.MaxUploadSize = val
+					}
+				case models.SettingTrashRetentionDays:
+					if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 {
+						snap.dto.TrashRetentionDays = val
+					}
+				case models.SettingMaxVersionsPerFile:
+					if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 && val <= maxAllowedVersionsPerFile {
+						snap.dto.MaxVersionsPerFile = val
+					}
+				case models.SettingInstanceName:
+					if name := strings.TrimSpace(row.Value); name != "" {
+						snap.dto.InstanceName = name
+						snap.notify.InstanceName = name
+					}
+				case models.SettingInstanceTagline:
+					snap.dto.InstanceTagline = strings.TrimSpace(row.Value)
+				case models.SettingWebhookURL:
+					val := strings.TrimSpace(row.Value)
+					snap.dto.WebhookURL = val
+					snap.notify.WebhookURL = val
+				case models.SettingWebhookSecret:
+					val := s.decryptSettingSecret(models.SettingWebhookSecret, row.Value)
+					snap.notify.WebhookSecret = val
+					snap.dto.WebhookSecretConfigured = val != ""
+				case models.SettingTelegramBotToken:
+					val := s.decryptSettingSecret(models.SettingTelegramBotToken, row.Value)
+					snap.notify.TelegramBotToken = val
+					snap.dto.TelegramBotConfigured = val != ""
+				case models.SettingTelegramChatID:
+					val := strings.TrimSpace(row.Value)
+					snap.dto.TelegramChatID = val
+					snap.notify.TelegramChatID = val
+				case models.SettingNtfyURL:
+					val := strings.TrimSpace(row.Value)
+					snap.dto.NtfyURL = val
+					snap.notify.NtfyURL = val
+				case models.SettingNtfyTopic:
+					val := strings.TrimSpace(row.Value)
+					snap.dto.NtfyTopic = val
+					snap.notify.NtfyTopic = val
 				}
-			case models.SettingDefaultStorageLimit:
-				if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
-					snap.dto.DefaultStorageLimit = val
-				}
-			case models.SettingMaxUploadSize:
-				if val, err := strconv.ParseInt(row.Value, 10, 64); err == nil && val > 0 {
-					snap.dto.MaxUploadSize = val
-				}
-			case models.SettingTrashRetentionDays:
-				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 {
-					snap.dto.TrashRetentionDays = val
-				}
-			case models.SettingMaxVersionsPerFile:
-				if val, err := strconv.Atoi(row.Value); err == nil && val >= 0 && val <= maxAllowedVersionsPerFile {
-					snap.dto.MaxVersionsPerFile = val
-				}
-			case models.SettingInstanceName:
-				if name := strings.TrimSpace(row.Value); name != "" {
-					snap.dto.InstanceName = name
-					snap.notify.InstanceName = name
-				}
-			case models.SettingInstanceTagline:
-				snap.dto.InstanceTagline = strings.TrimSpace(row.Value)
-			case models.SettingWebhookURL:
-				val := strings.TrimSpace(row.Value)
-				snap.dto.WebhookURL = val
-				snap.notify.WebhookURL = val
-			case models.SettingWebhookSecret:
-				val := s.decryptSettingSecret(models.SettingWebhookSecret, row.Value)
-				snap.notify.WebhookSecret = val
-				snap.dto.WebhookSecretConfigured = val != ""
-			case models.SettingTelegramBotToken:
-				val := s.decryptSettingSecret(models.SettingTelegramBotToken, row.Value)
-				snap.notify.TelegramBotToken = val
-				snap.dto.TelegramBotConfigured = val != ""
-			case models.SettingTelegramChatID:
-				val := strings.TrimSpace(row.Value)
-				snap.dto.TelegramChatID = val
-				snap.notify.TelegramChatID = val
-			case models.SettingNtfyURL:
-				val := strings.TrimSpace(row.Value)
-				snap.dto.NtfyURL = val
-				snap.notify.NtfyURL = val
-			case models.SettingNtfyTopic:
-				val := strings.TrimSpace(row.Value)
-				snap.dto.NtfyTopic = val
-				snap.notify.NtfyTopic = val
 			}
 		}
+
+		s.mu.Lock()
+		if s.cacheEpoch == startEpoch {
+			copySnap := snap
+			s.cached = &copySnap
+			s.cachedAt = time.Now()
+		}
+		s.mu.Unlock()
+
+		return snap, nil
+	})
+	snap, _ := val.(settingsSnapshot)
+	if err != nil {
+		return snap, err
 	}
-
-	s.mu.Lock()
-	copySnap := snap
-	s.cached = &copySnap
-	s.cachedAt = time.Now()
-	s.mu.Unlock()
-
 	return snap, nil
 }
 
@@ -279,9 +326,11 @@ func (s *SettingsService) loadSettings() (models.SystemSettingsDTO, error) {
 
 func (s *SettingsService) invalidateCache() {
 	s.mu.Lock()
+	s.cacheEpoch++
 	s.cached = nil
 	s.cachedAt = time.Time{}
 	s.mu.Unlock()
+	s.sf.Forget("snapshot")
 }
 
 func (s *SettingsService) GetSettings() (*models.SystemSettingsDTO, error) {
@@ -443,69 +492,70 @@ func (s *SettingsService) UpdateSettings(req *models.UpdateSystemSettingsRequest
 		ntfyTopic = &v
 	}
 
+	type settingKV struct {
+		key string
+		val string
+	}
+	updates := make([]settingKV, 0, 13)
 	if req.DisableRegistration != nil {
-		if err := s.settingsRepo.Set(models.SettingDisableRegistration, strconv.FormatBool(*req.DisableRegistration)); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingDisableRegistration, strconv.FormatBool(*req.DisableRegistration)})
 	}
 	if req.DefaultStorageLimit != nil {
-		if err := s.settingsRepo.Set(models.SettingDefaultStorageLimit, strconv.FormatInt(*req.DefaultStorageLimit, 10)); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingDefaultStorageLimit, strconv.FormatInt(*req.DefaultStorageLimit, 10)})
 	}
 	if req.MaxUploadSize != nil {
-		if err := s.settingsRepo.Set(models.SettingMaxUploadSize, strconv.FormatInt(*req.MaxUploadSize, 10)); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingMaxUploadSize, strconv.FormatInt(*req.MaxUploadSize, 10)})
 	}
 	if req.TrashRetentionDays != nil {
-		if err := s.settingsRepo.Set(models.SettingTrashRetentionDays, strconv.Itoa(*req.TrashRetentionDays)); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingTrashRetentionDays, strconv.Itoa(*req.TrashRetentionDays)})
 	}
 	if req.MaxVersionsPerFile != nil {
-		if err := s.settingsRepo.Set(models.SettingMaxVersionsPerFile, strconv.Itoa(*req.MaxVersionsPerFile)); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingMaxVersionsPerFile, strconv.Itoa(*req.MaxVersionsPerFile)})
 	}
 	if instanceName != nil {
-		if err := s.settingsRepo.Set(models.SettingInstanceName, *instanceName); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingInstanceName, *instanceName})
 	}
 	if instanceTagline != nil {
-		if err := s.settingsRepo.Set(models.SettingInstanceTagline, *instanceTagline); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingInstanceTagline, *instanceTagline})
 	}
 	if webhookURL != nil {
-		if err := s.settingsRepo.Set(models.SettingWebhookURL, *webhookURL); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingWebhookURL, *webhookURL})
 	}
 	if webhookSecret != nil {
-		if err := s.settingsRepo.Set(models.SettingWebhookSecret, *webhookSecret); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingWebhookSecret, *webhookSecret})
 	}
 	if telegramToken != nil {
-		if err := s.settingsRepo.Set(models.SettingTelegramBotToken, *telegramToken); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingTelegramBotToken, *telegramToken})
 	}
 	if telegramChatID != nil {
-		if err := s.settingsRepo.Set(models.SettingTelegramChatID, *telegramChatID); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingTelegramChatID, *telegramChatID})
 	}
 	if ntfyURL != nil {
-		if err := s.settingsRepo.Set(models.SettingNtfyURL, *ntfyURL); err != nil {
-			return nil, err
-		}
+		updates = append(updates, settingKV{models.SettingNtfyURL, *ntfyURL})
 	}
 	if ntfyTopic != nil {
-		if err := s.settingsRepo.Set(models.SettingNtfyTopic, *ntfyTopic); err != nil {
-			return nil, err
+		updates = append(updates, settingKV{models.SettingNtfyTopic, *ntfyTopic})
+	}
+
+	if len(updates) > 0 {
+		if db := s.settingsDB(); db != nil {
+			if err := db.Transaction(func(tx *gorm.DB) error {
+				txRepo := repositories.NewSettingsRepository(tx)
+				for _, kv := range updates {
+					if err := txRepo.Set(kv.key, kv.val); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		} else {
+			for _, kv := range updates {
+				if err := s.settingsRepo.Set(kv.key, kv.val); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
@@ -557,17 +607,36 @@ func (s *SettingsService) GetDefaultStorageLimit() int64 {
 	return dto.DefaultStorageLimit
 }
 
+// GetUserStorageLimitWithError resolves the user's effective storage limit (custom per-user
+// quota when > 0, otherwise dynamic default storage limit) and surfaces database errors
+// instead of silently falling back on DB failure (P2).
+func (s *SettingsService) GetUserStorageLimitWithError(userID uint) (int64, error) {
+	if s.userRepo != nil {
+		user, err := s.userRepo.FindByID(userID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to lookup user %d storage limit: %w", userID, err)
+		}
+		if user != nil && user.StorageLimit > 0 {
+			return user.StorageLimit, nil
+		}
+	}
+	dto, err := s.loadSettings()
+	if err != nil {
+		return 0, fmt.Errorf("failed to load default storage limit: %w", err)
+	}
+	return dto.DefaultStorageLimit, nil
+}
+
 // GetUserStorageLimit implements QuotaProvider.
 // Returns the user's custom storage limit if configured (> 0),
 // otherwise falls back to the dynamic default storage limit.
 func (s *SettingsService) GetUserStorageLimit(userID uint) int64 {
-	if s.userRepo != nil {
-		user, err := s.userRepo.FindByID(userID)
-		if err == nil && user != nil && user.StorageLimit > 0 {
-			return user.StorageLimit
-		}
+	limit, err := s.GetUserStorageLimitWithError(userID)
+	if err != nil {
+		log.Printf("Warning: GetUserStorageLimit(%d) failed: %v", userID, err)
+		return s.defaults().dto.DefaultStorageLimit
 	}
-	return s.GetDefaultStorageLimit()
+	return limit
 }
 
 // GetMaxUploadSize implements QuotaProvider.
