@@ -77,6 +77,11 @@ func authMiddleware(authValidator sessionTokenValidator, tokenValidator apiToken
 			c.Set("username", claims.Username)
 			c.Set("token_scopes", claims.Scopes)
 			c.Set("token_id", claims.TokenID)
+			c.Request = c.Request.WithContext(services.WithAuditActor(c.Request.Context(), services.AuditActor{
+				UserID:   claims.UserID,
+				Username: claims.Username,
+				IP:       c.ClientIP(),
+			}))
 
 			c.Next()
 			return
@@ -119,6 +124,11 @@ func authMiddleware(authValidator sessionTokenValidator, tokenValidator apiToken
 		c.Set("session_id", claims.SessionID)
 		c.Set("email", claims.Email)
 		c.Set("username", claims.Username)
+		c.Request = c.Request.WithContext(services.WithAuditActor(c.Request.Context(), services.AuditActor{
+			UserID:   claims.UserID,
+			Username: claims.Username,
+			IP:       c.ClientIP(),
+		}))
 
 		c.Next()
 	}

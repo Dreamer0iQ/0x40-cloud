@@ -188,7 +188,7 @@ func (h *OIDCHandler) OIDCCallback(c *gin.Context) {
 
 // ForwardAuthLogin authenticates a user from a trusted reverse proxy identity header.
 // Strictly inspects c.Request.RemoteAddr (never spoofable X-Forwarded-For) against TrustedCIDRs.
-// POST /api/auth/forward-login | GET /api/auth/forward-login
+// POST /api/auth/forward-login
 func (h *OIDCHandler) ForwardAuthLogin(c *gin.Context) {
 	if h.service == nil || !h.service.IsForwardAuthEnabled() {
 		c.JSON(http.StatusForbidden, gin.H{"error": services.ErrForwardAuthDisabled.Error()})

@@ -919,39 +919,12 @@ func (c *Client) uploadFileDirectOnce(cleanName, cleanPath string, r io.Reader, 
 	return &uploaded, 0, false, false, nil
 }
 
-type chunkSliceReader struct {
-	chunks [][]byte
-	idx    int
-	off    int
-}
-
-func (r *chunkSliceReader) Read(p []byte) (int, error) {
-	for r.idx < len(r.chunks) {
-		cur := r.chunks[r.idx]
-		if r.off >= len(cur) {
-			r.chunks[r.idx] = nil
-			r.idx++
-			r.off = 0
-			continue
-		}
-		n := copy(p, cur[r.off:])
-		r.off += n
-		if r.off >= len(cur) {
-			r.chunks[r.idx] = nil
-			r.idx++
-			r.off = 0
-		}
-		return n, nil
-	}
-	return 0, io.EOF
-}
-
-// UploadStream uploads an unknown-length stream (such as stdin) without creating
-// any temporary file on disk. If the entire stream fits within ChunkThreshold
-// (default 5 MiB) on the first read, it performs a single direct multipart upload;
-// otherwise it reads stdin in ChunkSize (default 5 MiB) memory buffers, initializes
-// a chunked upload with exact size and SHA-256 (enabling instant server-side dedup),
-// streams PUT chunks/i (releasing each memory buffer immediately), and completes.
+// UploadStream uploads an unknown-length stream (such as stdin) in O(1) memory.
+// Streams up to ChunkThreshold (default 5 MiB) are uploaded directly in memory
+// without touching disk. Larger streams spool through a single 32 KiB buffer
+// into a private 0600 temporary file while hashing SHA-256 on the fly, then
+// stream ChunkSize (default 5 MiB) chunks via the resumable chunked upload API
+// (supporting pre-upload SHA-256 deduplication) and delete the temp file on exit.
 func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progress ProgressFunc) (*UploadResult, error) {
 	cleanName, err := sanitizeFilename(filename)
 	if err != nil {
@@ -966,61 +939,56 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 	threshold := c.chunkThreshold()
 	chunkSize := c.chunkSize()
 
-	firstBuf := make([]byte, threshold)
+	// Probe up to threshold + 1 byte in memory: streams <= threshold never touch disk.
+	firstBuf := make([]byte, threshold+1)
 	n, readErr := io.ReadFull(r, firstBuf)
-	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+	if int64(n) <= threshold && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
 		item, err := c.UploadFileDirect(cleanName, cleanPath, bytes.NewReader(firstBuf[:n]), int64(n), progress)
 		if err != nil {
 			return nil, err
 		}
 		return &UploadResult{File: item, Size: int64(n)}, nil
 	}
-	if readErr != nil {
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
 		return nil, fmt.Errorf("failed to read input stream: %w", readErr)
 	}
 
-	// Peek 1 byte to check whether stream ends right at the threshold.
-	var peek [1]byte
-	pn, peekErr := io.ReadFull(r, peek[:])
-	if pn == 0 && errors.Is(peekErr, io.EOF) {
-		item, err := c.UploadFileDirect(cleanName, cleanPath, bytes.NewReader(firstBuf), threshold, progress)
-		if err != nil {
-			return nil, err
-		}
-		return &UploadResult{File: item, Size: threshold}, nil
-	}
-	if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, io.ErrUnexpectedEOF) {
-		return nil, fmt.Errorf("failed to read input stream: %w", peekErr)
-	}
-
-	sampleLen := len(firstBuf)
+	sampleLen := n
 	if sampleLen > 512 {
 		sampleLen = 512
 	}
 	mimeType := detectMimeTypeFromSample(firstBuf[:sampleLen], cleanName)
 
-	// Read remaining stdin directly into ChunkSize (5 MiB) memory buffers — zero /tmp file.
-	hasher := sha256.New()
-	hasher.Write(firstBuf)
-	chunks := [][]byte{firstBuf}
-	totalBytes := int64(len(firstBuf))
+	// Stream exceeds threshold: spool to a private 0600 temp file while hashing SHA-256
+	// through a single 32 KiB copy buffer to maintain O(1) RAM regardless of stream size.
+	tmpFile, err := os.CreateTemp("", "0x40-stdin-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create stdin spool file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		return nil, fmt.Errorf("failed to secure stdin spool file: %w", err)
+	}
 
-	remReader := io.MultiReader(bytes.NewReader(peek[:pn]), r)
-	for {
-		buf := make([]byte, chunkSize)
-		cn, cErr := io.ReadFull(remReader, buf)
-		if cn > 0 {
-			slice := buf[:cn]
-			hasher.Write(slice)
-			chunks = append(chunks, slice)
-			totalBytes += int64(cn)
+	hasher := sha256.New()
+	if _, err := tmpFile.Write(firstBuf[:n]); err != nil {
+		return nil, fmt.Errorf("failed to write stdin spool file: %w", err)
+	}
+	_, _ = hasher.Write(firstBuf[:n])
+	totalBytes := int64(n)
+	firstBuf = nil // release initial probe buffer before streaming
+
+	if readErr == nil {
+		copyBuf := make([]byte, 32*1024)
+		copied, copyErr := io.CopyBuffer(io.MultiWriter(tmpFile, hasher), r, copyBuf)
+		if copyErr != nil {
+			return nil, fmt.Errorf("failed to spool input stream: %w", copyErr)
 		}
-		if errors.Is(cErr, io.EOF) || errors.Is(cErr, io.ErrUnexpectedEOF) {
-			break
-		}
-		if cErr != nil {
-			return nil, fmt.Errorf("failed to read input stream: %w", cErr)
-		}
+		totalBytes += copied
 	}
 
 	initReq := InitUploadRequest{
@@ -1055,52 +1023,38 @@ func (c *Client) UploadStream(filename, virtualPath string, r io.Reader, progres
 		uploadedSet[idx] = true
 	}
 
-	alignedChunks := status.ChunkSize == chunkSize && threshold == chunkSize && len(chunks) == status.TotalChunks
-	var (
-		streamSrc *chunkSliceReader
-		rechunk   []byte
-	)
-	if !alignedChunks {
-		streamSrc = &chunkSliceReader{chunks: chunks}
-		rechunk = make([]byte, status.ChunkSize)
-	}
-
+	// Stream chunks from the spooled temp file using a single reusable buffer (O(1) RAM).
+	chunkBuf := make([]byte, status.ChunkSize)
 	var uploadedBytes int64
 	for i := 0; i < status.TotalChunks; i++ {
-		var chunkData []byte
-		if alignedChunks {
-			chunkData = chunks[i]
-		} else {
-			offset := int64(i) * status.ChunkSize
-			chunkLen := status.ChunkSize
-			if offset+chunkLen > totalBytes {
-				chunkLen = totalBytes - offset
-			}
-			chunkData = rechunk[:chunkLen]
-			if chunkLen > 0 {
-				if _, err := io.ReadFull(streamSrc, chunkData); err != nil {
-					c.cancelUploadBestEffort(status.UploadID)
-					return nil, fmt.Errorf("failed to assemble stdin chunk %d: %w", i+1, err)
-				}
-			}
+		offset := int64(i) * status.ChunkSize
+		chunkLen := status.ChunkSize
+		if offset+chunkLen > totalBytes {
+			chunkLen = totalBytes - offset
+		}
+		if chunkLen < 0 {
+			chunkLen = 0
 		}
 
 		if uploadedSet[i] {
-			uploadedBytes += int64(len(chunkData))
-			if alignedChunks {
-				chunks[i] = nil
-			}
+			uploadedBytes += chunkLen
 			continue
+		}
+
+		chunkData := chunkBuf[:chunkLen]
+		if chunkLen > 0 {
+			sr := io.NewSectionReader(tmpFile, offset, chunkLen)
+			if _, err := io.ReadFull(sr, chunkData); err != nil {
+				c.cancelUploadBestEffort(status.UploadID)
+				return nil, fmt.Errorf("failed to read stdin chunk %d from spool file: %w", i+1, err)
+			}
 		}
 
 		if err := c.uploadChunkWithRetry(status.UploadID, i, chunkData, uploadedBytes, totalBytes, progress); err != nil {
 			c.cancelUploadBestEffort(status.UploadID)
 			return nil, fmt.Errorf("failed to upload stdin chunk %d/%d: %w", i+1, status.TotalChunks, err)
 		}
-		uploadedBytes += int64(len(chunkData))
-		if alignedChunks {
-			chunks[i] = nil // release buffer immediately after upload
-		}
+		uploadedBytes += chunkLen
 	}
 
 	var completed FileItem

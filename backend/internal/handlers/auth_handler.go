@@ -318,6 +318,8 @@ func (h *AuthHandler) Verify2FA(c *gin.Context) {
 	backupCodes, err := h.authService.VerifyAndEnable2FA(userID, req.Code)
 	if err != nil {
 		switch {
+		case errors.Is(err, services.ErrTooMany2FAAttempts):
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 		case errors.Is(err, services.Err2FAAlreadyEnabled),
 			errors.Is(err, services.Err2FANotSetup),
 			errors.Is(err, services.ErrInvalid2FACode):

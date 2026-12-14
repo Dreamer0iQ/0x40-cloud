@@ -98,8 +98,8 @@ func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
 	if !cfg.OIDC.Enabled() || cfg.OIDC.DisplayName != "SSO" || !cfg.OIDC.AutoRegister {
 		t.Fatalf("unexpected OIDC config: %+v", cfg.OIDC)
 	}
-	if !cfg.ForwardAuth.Enabled() || cfg.ForwardAuth.Header != "Remote-User" || cfg.ForwardAuth.EmailHeader != "Remote-Email" {
-		t.Fatalf("unexpected ForwardAuth config: %+v", cfg.ForwardAuth)
+	if !cfg.ForwardAuth.Enabled() || cfg.ForwardAuth.Header != "Remote-User" || cfg.ForwardAuth.EmailHeader != "Remote-Email" || cfg.ForwardAuth.AutoRegister {
+		t.Fatalf("unexpected ForwardAuth config (AutoRegister must default false): %+v", cfg.ForwardAuth)
 	}
 	if !slices.Equal(cfg.ForwardAuth.TrustedCIDRs, []string{"127.0.0.1/32", "10.0.0.0/8"}) {
 		t.Fatalf("unexpected TrustedCIDRs: %v", cfg.ForwardAuth.TrustedCIDRs)
@@ -115,6 +115,17 @@ func TestLoad_WaveBFieldsAndDefaults(t *testing.T) {
 	}
 	if cfg.Server.SPADir != "/srv/spa" || cfg.SPA.Dir != "/srv/spa" {
 		t.Fatalf("unexpected SPADir: server=%q spa=%q", cfg.Server.SPADir, cfg.SPA.Dir)
+	}
+
+	// Verify explicit CACHE_DRIVER=memory and TRUSTED_PROXY_AUTO_REGISTER=true parsing in Load().
+	t.Setenv("CACHE_DRIVER", "memory")
+	t.Setenv("TRUSTED_PROXY_AUTO_REGISTER", "true")
+	cfg2 := Load()
+	if cfg2.Redis.CacheDriver != "memory" {
+		t.Fatalf("expected Redis.CacheDriver=memory, got %q", cfg2.Redis.CacheDriver)
+	}
+	if !cfg2.ForwardAuth.AutoRegister {
+		t.Fatalf("expected ForwardAuth.AutoRegister=true when TRUSTED_PROXY_AUTO_REGISTER=true")
 	}
 }
 
@@ -177,9 +188,8 @@ func TestInitRedis_InMemoryFallback(t *testing.T) {
 		t.Fatalf("expected (nil, nil) for empty Redis host, got client=%v err=%v", client, err)
 	}
 
-	t.Setenv("CACHE_DRIVER", "memory")
-	client, err = InitRedis(&Config{Redis: RedisConfig{Host: "127.0.0.1", Port: "6379"}})
+	client, err = InitRedis(&Config{Redis: RedisConfig{Host: "127.0.0.1", Port: "6379", CacheDriver: "memory"}})
 	if err != nil || client != nil {
-		t.Fatalf("expected (nil, nil) for CACHE_DRIVER=memory, got client=%v err=%v", client, err)
+		t.Fatalf("expected (nil, nil) for CacheDriver=memory, got client=%v err=%v", client, err)
 	}
 }

@@ -100,7 +100,16 @@ func (r *FileVersionRepository) PruneOldest(fileID uuid.UUID, keep int) ([]model
 		for i, v := range pruned {
 			ids[i] = v.ID
 		}
-		return tx.Where("id IN ?", ids).Delete(&models.FileVersion{}).Error
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			if err := tx.Where("id IN ?", ids[start:end]).Delete(&models.FileVersion{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err

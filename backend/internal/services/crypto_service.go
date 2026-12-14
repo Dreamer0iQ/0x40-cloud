@@ -201,6 +201,7 @@ type CryptoService struct {
 	dataStore      ManifestDataStore
 	storageBackend storage.Backend
 	nowFunc        func() time.Time
+	audit          AuditRecorder
 
 	mu                    sync.Mutex
 	keyRing               *appcrypto.KeyRing
@@ -208,6 +209,11 @@ type CryptoService struct {
 	fallbackPATPeppers    [][]byte
 	fallbackBackupPeppers [][]byte
 	lastManifestSync      *time.Time
+}
+
+// SetAuditRecorder attaches an optional AuditRecorder for cryptographic lifecycle events.
+func (s *CryptoService) SetAuditRecorder(recorder AuditRecorder) {
+	s.audit = recorder
 }
 
 func NewCryptoService(
@@ -541,6 +547,13 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 	createdAt := newRow.CreatedAt
 	if createdAt.IsZero() {
 		createdAt = now
+	}
+
+	if s.audit != nil {
+		actor := auditActorFromContext(ctx)
+		s.audit.Record(actor.UserID, actor.Username, "admin.kek.rotate", fmt.Sprintf("kek:%d", nextID), actor.IP, map[string]any{
+			"active_kek_id": nextID,
+		})
 	}
 
 	return &RotateKEKResponse{

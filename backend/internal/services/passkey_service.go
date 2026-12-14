@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -60,17 +61,19 @@ var (
 
 // PasskeyConfig configures WebAuthn Relying Party settings.
 // When RPID is empty, RPID and RPOrigins are derived dynamically from each request's
-// Origin/Host headers to support zero-config self-hosted deployments.
+// Origin/Host headers (validated against AllowedOrigins / RPOrigins when configured).
 type PasskeyConfig struct {
-	Disabled      bool
-	RPDisplayName string
-	RPID          string
-	RPOrigins     []string
+	Disabled       bool
+	RPDisplayName  string
+	RPID           string
+	RPOrigins      []string
+	AllowedOrigins []string
 }
 
 type passkeyCeremonyRecord struct {
 	UserID       uint                 `json:"user_id"`
 	Discoverable bool                 `json:"discoverable"`
+	Dummy        bool                 `json:"dummy,omitempty"`
 	RPID         string               `json:"rp_id"`
 	RPOrigins    []string             `json:"rp_origins"`
 	Session      webauthn.SessionData `json:"session"`
@@ -355,7 +358,7 @@ func (s *PasskeyService) BeginLogin(
 
 	if trimmedEmail == "" {
 		assertion, session, err = wa.BeginDiscoverableLogin(
-			webauthn.WithUserVerification(protocol.VerificationPreferred),
+			webauthn.WithUserVerification(protocol.VerificationRequired),
 		)
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to begin discoverable passkey login: %w", err)
@@ -372,35 +375,58 @@ func (s *PasskeyService) BeginLogin(
 		if lookupErr != nil {
 			return nil, "", fmt.Errorf("failed to lookup user: %w", lookupErr)
 		}
-		if user == nil {
-			return nil, "", ErrPasskeyNoCredentials
-		}
-		if !user.IsActive {
-			return nil, "", ErrAccountDeactivated
+
+		var waUser *webAuthnUser
+		if user != nil && user.IsActive {
+			storedCreds, listErr := s.passkeyRepo.ListByUserID(user.ID)
+			if listErr != nil {
+				return nil, "", fmt.Errorf("failed to load user passkeys: %w", listErr)
+			}
+			waUser = buildWebAuthnUser(user, storedCreds)
 		}
 
-		storedCreds, listErr := s.passkeyRepo.ListByUserID(user.ID)
-		if listErr != nil {
-			return nil, "", fmt.Errorf("failed to load user passkeys: %w", listErr)
-		}
-		waUser := buildWebAuthnUser(user, storedCreds)
-		if len(waUser.creds) == 0 {
-			return nil, "", ErrPasskeyNoCredentials
-		}
-
-		assertion, session, err = wa.BeginLogin(
-			waUser,
-			webauthn.WithUserVerification(protocol.VerificationPreferred),
-		)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to begin passkey login: %w", err)
-		}
-		rec = passkeyCeremonyRecord{
-			UserID:       user.ID,
-			Discoverable: false,
-			RPID:         rpID,
-			RPOrigins:    rpOrigins,
-			Session:      *session,
+		// Anti-enumeration: never differentiate nonexistent, deactivated, or no-passkey
+		// accounts by HTTP status; emit a synthetic dummy challenge that always fails in FinishLogin.
+		if waUser == nil || len(waUser.creds) == 0 {
+			assertion, session, err = wa.BeginDiscoverableLogin(
+				webauthn.WithUserVerification(protocol.VerificationRequired),
+			)
+			if err != nil {
+				return nil, "", fmt.Errorf("failed to begin passkey login: %w", err)
+			}
+			fakeID := make([]byte, 32)
+			if _, randErr := rand.Read(fakeID); randErr != nil {
+				return nil, "", fmt.Errorf("failed to generate synthetic passkey credential: %w", randErr)
+			}
+			assertion.Response.AllowedCredentials = []protocol.CredentialDescriptor{
+				{
+					Type:         protocol.PublicKeyCredentialType,
+					CredentialID: protocol.URLEncodedBase64(fakeID),
+				},
+			}
+			rec = passkeyCeremonyRecord{
+				UserID:       0,
+				Discoverable: false,
+				Dummy:        true,
+				RPID:         rpID,
+				RPOrigins:    rpOrigins,
+				Session:      *session,
+			}
+		} else {
+			assertion, session, err = wa.BeginLogin(
+				waUser,
+				webauthn.WithUserVerification(protocol.VerificationRequired),
+			)
+			if err != nil {
+				return nil, "", fmt.Errorf("failed to begin passkey login: %w", err)
+			}
+			rec = passkeyCeremonyRecord{
+				UserID:       user.ID,
+				Discoverable: false,
+				RPID:         rpID,
+				RPOrigins:    rpOrigins,
+				Session:      *session,
+			}
 		}
 	}
 
@@ -452,6 +478,9 @@ func (s *PasskeyService) FinishLogin(
 	var rec passkeyCeremonyRecord
 	if err := json.Unmarshal(rawRec, &rec); err != nil {
 		return nil, "", ErrPasskeyCeremonyInvalid
+	}
+	if rec.Dummy {
+		return nil, "", ErrPasskeyVerifyFailed
 	}
 
 	wa, err := s.newWebAuthnInstance(rec.RPID, rec.RPOrigins)
@@ -547,6 +576,9 @@ func (s *PasskeyService) FinishLogin(
 	if matchedUser == nil || verified == nil {
 		return nil, "", ErrPasskeyVerifyFailed
 	}
+	if !verified.Flags.UserVerified {
+		return nil, "", fmt.Errorf("%w: user verification (UV=1) is required", ErrPasskeyVerifyFailed)
+	}
 	if !matchedUser.IsActive {
 		return nil, "", ErrAccountDeactivated
 	}
@@ -602,6 +634,7 @@ func (s *PasskeyService) FinishLogin(
 
 func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*webauthn.WebAuthn, string, []string, error) {
 	configuredOrigins := cleanPasskeyOrigins(s.cfg.RPOrigins)
+	allowedOrigins := cleanPasskeyOrigins(s.cfg.AllowedOrigins)
 	rpID := strings.TrimSpace(s.cfg.RPID)
 
 	var origins []string
@@ -613,35 +646,44 @@ func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*w
 		}
 	} else {
 		// Self-hosted dynamic fallback from request Origin / Host.
+		var candidateOrigin string
 		if normOrigin, host, ok := parseValidHTTPOrigin(reqOrigin); ok {
 			rpID = host
-			if len(configuredOrigins) > 0 {
-				origins = configuredOrigins
-			} else {
-				origins = []string{normOrigin}
-			}
+			candidateOrigin = normOrigin
 		} else if hostOnly := extractHostname(reqHost); hostOnly != "" {
 			rpID = hostOnly
-			if len(configuredOrigins) > 0 {
-				origins = configuredOrigins
-			} else {
-				scheme := strings.ToLower(strings.TrimSpace(reqScheme))
-				if scheme != "http" && scheme != "https" {
-					if isLoopbackHost(hostOnly) {
-						scheme = "http"
-					} else {
-						scheme = "https"
-					}
+			scheme := strings.ToLower(strings.TrimSpace(reqScheme))
+			if scheme != "http" && scheme != "https" {
+				if isLoopbackHost(hostOnly) {
+					scheme = "http"
+				} else {
+					scheme = "https"
 				}
-				origins = []string{scheme + "://" + strings.TrimSpace(reqHost)}
+			}
+			if normHostOrigin, _, ok := parseValidHTTPOrigin(scheme + "://" + strings.TrimSpace(reqHost)); ok {
+				candidateOrigin = normHostOrigin
+			} else {
+				candidateOrigin = scheme + "://" + strings.TrimSpace(reqHost)
 			}
 		} else {
 			rpID = "localhost"
-			if len(configuredOrigins) > 0 {
-				origins = configuredOrigins
-			} else {
-				origins = []string{"http://localhost", "https://localhost"}
+		}
+
+		// When RPOrigins or AllowedOrigins is configured, strictly validate the dynamic
+		// origin so untrusted Origin/Host headers cannot mint arbitrary RPIDs.
+		allowlist := configuredOrigins
+		if len(allowlist) == 0 {
+			allowlist = allowedOrigins
+		}
+		if len(allowlist) > 0 {
+			if candidateOrigin == "" || !originInList(candidateOrigin, allowlist) {
+				return nil, "", nil, fmt.Errorf("%w: untrusted passkey origin", ErrPasskeyVerifyFailed)
 			}
+			origins = []string{candidateOrigin}
+		} else if candidateOrigin != "" {
+			origins = []string{candidateOrigin}
+		} else {
+			origins = []string{"http://localhost", "https://localhost"}
 		}
 	}
 
@@ -650,6 +692,15 @@ func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*w
 		return nil, "", nil, err
 	}
 	return wa, rpID, origins, nil
+}
+
+func originInList(target string, allowed []string) bool {
+	for _, a := range allowed {
+		if a == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *PasskeyService) newWebAuthnInstance(rpID string, rpOrigins []string) (*webauthn.WebAuthn, error) {
@@ -663,7 +714,7 @@ func (s *PasskeyService) newWebAuthnInstance(rpID string, rpOrigins []string) (*
 		RPOrigins:     rpOrigins,
 		AuthenticatorSelection: protocol.AuthenticatorSelection{
 			ResidentKey:      protocol.ResidentKeyRequirementPreferred,
-			UserVerification: protocol.VerificationPreferred,
+			UserVerification: protocol.VerificationRequired,
 		},
 		AttestationPreference: protocol.PreferNoAttestation,
 	})

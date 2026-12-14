@@ -9,6 +9,10 @@
     background-color: rgba(0, 0, 0, 0.45);
     z-index: 940;
   }
+
+  @media (max-width: 768px) {
+    z-index: 1090;
+  }
 }
 
 .drawer {
@@ -28,6 +32,10 @@
 
   @media (max-width: 900px) {
     box-shadow: -12px 0 36px rgba(0, 0, 0, 0.36);
+  }
+
+  @media (max-width: 768px) {
+    z-index: 1100;
   }
 }
 
@@ -471,6 +479,10 @@
   border-top: 1px solid var(--border-primary);
   background-color: var(--bg-secondary);
   flex-shrink: 0;
+
+  @media (max-width: 768px) {
+    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 .deleteBtn {

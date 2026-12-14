@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import { shareService } from '../../services/shareService';
@@ -11,7 +11,7 @@ import SearchBar from '../../elements/searchBar/searchbar';
 import DropBoxModal from '../../elements/dropBoxModal/DropBoxModal';
 import styles from './sharedFiles.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 
 type SharedTab = 'shares' | 'dropboxes';
@@ -35,11 +35,7 @@ export default function SharedFiles() {
     const { addToast } = useToast();
     const confirm = useConfirm();
 
-    useEffect(() => {
-        loadAll();
-    }, []);
-
-    const loadAll = async () => {
+    const loadAll = useCallback(async () => {
         try {
             setLoading(true);
             const [sharesResult, dropBoxesResult] = await Promise.allSettled([
@@ -63,7 +59,11 @@ export default function SharedFiles() {
         } finally {
             setLoading(false);
         }
-    };
+    }, [addToast]);
+
+    useEffect(() => {
+        void loadAll();
+    }, [loadAll]);
 
     const handleSwitchTab = (tab: SharedTab) => {
         setActiveTab(tab);

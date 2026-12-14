@@ -7,7 +7,7 @@ import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import Logo from '../../elements/Logo/Logo';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
-import { useTheme } from '../../contexts/ThemeContext';
+import { useTheme } from '../../contexts/useTheme';
 import styles from './dropBoxPage.module.scss';
 
 const MAX_CLIENT_WASM_BYTES = 100 * 1024 * 1024; // 100 MiB browser RAM cap

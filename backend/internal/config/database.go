@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/glebarez/sqlite"
@@ -92,6 +93,14 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to database: %w", err)
 		}
+
+		sqlDB, sqlErr := db.DB()
+		if sqlErr != nil {
+			return nil, fmt.Errorf("failed to acquire postgres sql.DB: %w", sqlErr)
+		}
+		sqlDB.SetMaxOpenConns(25)
+		sqlDB.SetMaxIdleConns(10)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
 		log.Println("✓ PostgreSQL database connected successfully")
 

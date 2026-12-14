@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestRateLimitMiddleware_InMemoryFallback(t *testing.T) {
@@ -116,5 +118,62 @@ func TestRateLimitMiddleware_InMemoryConcurrent(t *testing.T) {
 
 	if okCount != 10 || dropCount != 15 {
 		t.Fatalf("expected 10 allowed and 15 rate-limited, got ok=%d drop=%d", okCount, dropCount)
+	}
+}
+
+func TestRateLimitMiddleware_RedisErrorFallsBackToMemory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Point Redis client at an unreachable closed local port with fast fail timeouts.
+	deadRedis := redis.NewClient(&redis.Options{
+		Addr:         "127.0.0.1:1",
+		DialTimeout:  20 * time.Millisecond,
+		ReadTimeout:  20 * time.Millisecond,
+		WriteTimeout: 20 * time.Millisecond,
+		MaxRetries:   0,
+	})
+	defer deadRedis.Close()
+
+	r := gin.New()
+	r.Use(RateLimitMiddleware(deadRedis, "redis-err", 2, time.Minute))
+	r.GET("/ping", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	for i := 1; i <= 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+		req.RemoteAddr = "198.51.100.77:5555"
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("req %d: expected 200 on memory fallback, got %d", i, w.Code)
+		}
+	}
+
+	// 3rd request MUST be blocked with 429 (fail closed to in-memory limiter, NOT fail open!).
+	req3 := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req3.RemoteAddr = "198.51.100.77:5555"
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusTooManyRequests {
+		t.Fatalf("req 3: expected 429 on Redis fallback, got %d", w3.Code)
+	}
+}
+
+func TestMemRateLimiter_EnforcesMaxEntriesCap(t *testing.T) {
+	origMax := memRateLimiterMaxEntries
+	memRateLimiterMaxEntries = 100
+	defer func() { memRateLimiterMaxEntries = origMax }()
+
+	limiter := newMemRateLimiter(time.Minute)
+	for i := 0; i < 350; i++ {
+		limiter.hit(fmt.Sprintf("ratelimit:test:10.0.%d.%d", i/256, i%256))
+	}
+
+	limiter.mu.Lock()
+	size := len(limiter.entries)
+	limiter.mu.Unlock()
+	if size > 100 {
+		t.Fatalf("memRateLimiter exceeded cap: len=%d > 100", size)
 	}
 }

@@ -15,7 +15,7 @@ import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './fileList.module.scss';
 import FilePreview, { getExtension, isStreamableFile } from '../filePreview/filePreview';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import ShareModal from '../shareModal/ShareModal';
@@ -1650,9 +1650,13 @@ export default function FileList({
       </div>
 
       {viewMode === 'list' ? (
-        <div className={`${styles.table} ${hasSelection ? styles.selectionActive : ''}`}>
-          <div className={styles.tableHeader}>
-            <div className={styles.colNameHeader}>
+        <div className={`${styles.table} ${hasSelection ? styles.selectionActive : ''}`} role="table" aria-label="Files">
+          <div className={styles.tableHeader} role="row">
+            <div
+              className={styles.colNameHeader}
+              role="columnheader"
+              aria-sort={sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+            >
               {selectableIdList.length > 0 ? (
                 <label
                   className={`${styles.rowCheckbox} ${styles.headerCheckbox}`}
@@ -1674,35 +1678,43 @@ export default function FileList({
                 type="button"
                 className={`${styles.sortBtn} ${sortKey === 'name' ? styles.sortActive : ''}`}
                 onClick={() => handleSortClick('name')}
-                aria-sort={sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                aria-pressed={sortKey === 'name'}
               >
                 <span>Name</span>
                 {renderSortArrow('name')}
               </button>
             </div>
-            <div className={styles.colModified}>
+            <div
+              className={styles.colModified}
+              role="columnheader"
+              aria-sort={sortKey === 'modified' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+            >
               <button
                 type="button"
                 className={`${styles.sortBtn} ${sortKey === 'modified' ? styles.sortActive : ''}`}
                 onClick={() => handleSortClick('modified')}
-                aria-sort={sortKey === 'modified' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                aria-pressed={sortKey === 'modified'}
               >
                 <span>Modified</span>
                 {renderSortArrow('modified')}
               </button>
             </div>
-            <div className={styles.colSize}>
+            <div
+              className={styles.colSize}
+              role="columnheader"
+              aria-sort={sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+            >
               <button
                 type="button"
                 className={`${styles.sortBtn} ${sortKey === 'size' ? styles.sortActive : ''}`}
                 onClick={() => handleSortClick('size')}
-                aria-sort={sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                aria-pressed={sortKey === 'size'}
               >
                 <span>Size</span>
                 {renderSortArrow('size')}
               </button>
             </div>
-            <div className={styles.colActions} />
+            <div className={styles.colActions} role="columnheader" aria-label="Actions" />
           </div>
 
           {/* Folders */}

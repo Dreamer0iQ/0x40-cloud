@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -155,6 +157,18 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 type rescueSource interface {
 	Kind() string
 	ReadManifest(ctx context.Context) ([]byte, error)
@@ -192,27 +206,17 @@ func (s *localRescueSource) OpenObject(_ context.Context, objectKey string) (io.
 }
 
 type s3RescueSource struct {
-	client      *S3Client
-	presentKeys map[string]bool
-	listed      bool
+	client *S3Client
 }
 
-func newS3RescueSource(ctx context.Context, client *S3Client) (*s3RescueSource, error) {
-	objs, err := client.ListObjectsV2(ctx, "")
-	if err != nil {
-		return nil, fmt.Errorf("failed to list S3 bucket %q: %w", client.cfg.Bucket, err)
+// newS3RescueSource builds an O(1)-memory S3 rescue source that fetches _0x40/manifest.enc
+// and referenced objects directly via GetObject without eagerly listing the entire bucket
+// (supporting least-privilege s3:GetObject-only IAM credentials and million-object buckets).
+func newS3RescueSource(_ context.Context, client *S3Client) (*s3RescueSource, error) {
+	if client == nil {
+		return nil, errors.New("s3 rescue source requires a non-nil S3Client")
 	}
-	present := make(map[string]bool, len(objs))
-	for _, obj := range objs {
-		if rel, ok := client.StripPrefix(obj.Key); ok {
-			present[rel] = true
-		}
-	}
-	return &s3RescueSource{
-		client:      client,
-		presentKeys: present,
-		listed:      true,
-	}, nil
+	return &s3RescueSource{client: client}, nil
 }
 
 func (s *s3RescueSource) Kind() string { return "s3" }
@@ -239,9 +243,6 @@ func (s *s3RescueSource) OpenObject(ctx context.Context, objectKey string) (io.R
 	cleanKey, err := validateRescueObjectKey(objectKey)
 	if err != nil {
 		return nil, false, fmt.Errorf("unsafe object key %q: %w", objectKey, err)
-	}
-	if s.listed && !s.presentKeys[cleanKey] {
-		return nil, false, nil
 	}
 	rc, _, err := s.client.GetObject(ctx, cleanKey)
 	if err != nil {
@@ -278,13 +279,13 @@ func (a *App) cmdRescue(args []string) error {
 	userFlag := fs.String("user", "", "Only restore/verify files belonging to this username")
 	versionsFlag := fs.Bool("versions", false, "Also restore/verify historical file versions under <out>/_versions/")
 
-	// Offline S3 Disaster Recovery flags (fall back to S3_* environment variables).
+	// Offline S3 Disaster Recovery flags (fall back to S3_* and standard AWS_* environment variables).
 	s3Flag := fs.Bool("s3", false, "Rescue directly from an S3-compatible bucket without a running server or database")
 	s3BucketFlag := fs.String("s3-bucket", "", "S3 bucket name (fallback: S3_BUCKET)")
 	s3EndpointFlag := fs.String("s3-endpoint", "", "Custom S3 endpoint URL (fallback: S3_ENDPOINT)")
-	s3RegionFlag := fs.String("s3-region", "", "S3 region (fallback: S3_REGION, default: us-east-1)")
-	s3AccessKeyFlag := fs.String("s3-access-key", "", "S3 access key ID (fallback: S3_ACCESS_KEY)")
-	s3SecretKeyFlag := fs.String("s3-secret-key", "", "S3 secret access key (fallback: S3_SECRET_KEY)")
+	s3RegionFlag := fs.String("s3-region", "", "S3 region (fallback: S3_REGION, AWS_REGION, default: us-east-1)")
+	s3AccessKeyFlag := fs.String("s3-access-key", "", "S3 access key ID (fallback: S3_ACCESS_KEY, AWS_ACCESS_KEY_ID)")
+	s3SecretKeyFlag := fs.String("s3-secret-key", "", "S3 secret access key (fallback: S3_SECRET_KEY, AWS_SECRET_ACCESS_KEY)")
 	s3PrefixFlag := fs.String("s3-prefix", "", "S3 object key prefix (fallback: S3_PREFIX)")
 	s3PathStyleFlag := fs.Bool("s3-path-style", false, "Use path-style S3 addressing (fallback: S3_USE_PATH_STYLE)")
 	jsonFlag := a.registerJSONFlag(fs)
@@ -320,7 +321,13 @@ func (a *App) cmdRescue(args []string) error {
 		return errors.New("--out is required unless --verify-only is set")
 	}
 
-	ctx := context.Background()
+	baseCtx := a.WatchCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, stopSignals := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	var (
 		src      rescueSource
 		s3Bucket string
@@ -329,9 +336,9 @@ func (a *App) cmdRescue(args []string) error {
 	if useS3 {
 		bucket := firstNonEmpty(*s3BucketFlag, a.getenv("S3_BUCKET"))
 		endpoint := firstNonEmpty(*s3EndpointFlag, a.getenv("S3_ENDPOINT"))
-		region := firstNonEmpty(*s3RegionFlag, a.getenv("S3_REGION"), s3DefaultRegion)
-		accessKey := firstNonEmpty(*s3AccessKeyFlag, a.getenv("S3_ACCESS_KEY"))
-		secretKey := firstNonEmpty(*s3SecretKeyFlag, a.getenv("S3_SECRET_KEY"))
+		region := firstNonEmpty(*s3RegionFlag, a.getenv("S3_REGION"), a.getenv("AWS_REGION"), a.getenv("AWS_DEFAULT_REGION"), s3DefaultRegion)
+		accessKey := firstNonEmpty(*s3AccessKeyFlag, a.getenv("S3_ACCESS_KEY"), a.getenv("AWS_ACCESS_KEY_ID"))
+		secretKey := firstNonEmpty(*s3SecretKeyFlag, a.getenv("S3_SECRET_KEY"), a.getenv("AWS_SECRET_ACCESS_KEY"))
 		prefix := firstNonEmpty(*s3PrefixFlag, a.getenv("S3_PREFIX"))
 		pathStyle := *s3PathStyleFlag
 		if !explicitFlags["s3-path-style"] {
@@ -456,6 +463,9 @@ func (a *App) cmdRescue(args []string) error {
 	)
 
 	processEntry := func(prefixSegments []string, username, virtualPath, filename, objectKey, expectedSHA256 string, mtime time.Time) {
+		if ctx.Err() != nil {
+			return
+		}
 		relDisplay, dstPath, pathErr := safeResolveRescueDest(outAbs, prefixSegments, username, virtualPath, filename)
 		if pathErr != nil {
 			failedCount++
@@ -465,6 +475,9 @@ func (a *App) cmdRescue(args []string) error {
 
 		objReader, exists, openErr := src.OpenObject(ctx, objectKey)
 		if openErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			failedCount++
 			fmt.Fprintf(a.Stderr, "FAILED  %s: %v\n", relDisplay, openErr)
 			return
@@ -481,6 +494,18 @@ func (a *App) cmdRescue(args []string) error {
 			tmpFile *os.File
 			tmpPath string
 		)
+		cleanupTemp := func() {
+			if tmpFile != nil {
+				_ = tmpFile.Close()
+				tmpFile = nil
+			}
+			if tmpPath != "" {
+				_ = os.Remove(tmpPath)
+				tmpPath = ""
+			}
+		}
+		defer cleanupTemp()
+
 		if verifyOnly {
 			dst = io.Discard
 		} else {
@@ -499,21 +524,13 @@ func (a *App) cmdRescue(args []string) error {
 			dst = tmpFile
 		}
 
-		cleanupTemp := func() {
-			if tmpFile != nil {
-				_ = tmpFile.Close()
-				tmpFile = nil
-			}
-			if tmpPath != "" {
-				_ = os.Remove(tmpPath)
-				tmpPath = ""
-			}
-		}
-
 		cw := &countingWriter{w: dst}
-		actualSHA, decErr := DecryptV2Stream(keks, priv, objectKey, objReader, cw)
+		actualSHA, decErr := DecryptV2Stream(keks, priv, objectKey, &ctxReader{ctx: ctx, r: objReader}, cw)
 		if decErr != nil {
 			cleanupTemp()
+			if ctx.Err() != nil {
+				return
+			}
 			failedCount++
 			fmt.Fprintf(a.Stderr, "FAILED  %s: decryption failed: %v\n", relDisplay, decErr)
 			return
@@ -554,6 +571,9 @@ func (a *App) cmdRescue(args []string) error {
 	}
 
 	for _, f := range manifest.Files {
+		if ctx.Err() != nil {
+			break
+		}
 		if f.MimeType == "inode/directory" && strings.TrimSpace(f.ObjectKey) == "" {
 			continue
 		}
@@ -568,8 +588,11 @@ func (a *App) cmdRescue(args []string) error {
 		processEntry(nil, uname, f.VirtualPath, f.OriginalName, f.ObjectKey, f.SHA256, mtime)
 	}
 
-	if *versionsFlag {
+	if *versionsFlag && ctx.Err() == nil {
 		for _, v := range manifest.Versions {
+			if ctx.Err() != nil {
+				break
+			}
 			uname := resolveUsername(v.Username, v.UserID)
 			if userFilter != "" && uname != userFilter {
 				continue
@@ -577,6 +600,10 @@ func (a *App) cmdRescue(args []string) error {
 			versionedName := fmt.Sprintf("%s.v%d", v.OriginalName, v.VersionNumber)
 			processEntry([]string{"_versions"}, uname, v.VirtualPath, versionedName, v.ObjectKey, v.SHA256, v.CreatedAt)
 		}
+	}
+
+	if ctx.Err() != nil {
+		return fmt.Errorf("rescue interrupted: %w", ctx.Err())
 	}
 
 	genAt := "-"

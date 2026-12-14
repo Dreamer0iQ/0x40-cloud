@@ -48,10 +48,11 @@ type DatabaseConfig struct {
 }
 
 type RedisConfig struct {
-	Host     string
-	Port     string
-	Password string
-	DB       int
+	Host        string
+	Port        string
+	Password    string
+	DB          int
+	CacheDriver string
 }
 
 type JWTConfig struct {
@@ -109,6 +110,7 @@ type ForwardAuthConfig struct {
 	Header       string
 	EmailHeader  string
 	TrustedCIDRs []string
+	AutoRegister bool
 }
 
 func (c ForwardAuthConfig) Enabled() bool {
@@ -252,10 +254,11 @@ func Load() *Config {
 	rawOrigins := getEnv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,http://localhost")
 	origins := splitCSV(rawOrigins)
 
+	cacheDriver := strings.ToLower(strings.TrimSpace(getEnv("CACHE_DRIVER", "")))
 	redisHost := "localhost"
 	if v, ok := os.LookupEnv("REDIS_HOST"); ok {
 		redisHost = strings.TrimSpace(v)
-	} else if strings.EqualFold(strings.TrimSpace(os.Getenv("CACHE_DRIVER")), "memory") {
+	} else if cacheDriver == "memory" {
 		redisHost = ""
 	}
 
@@ -302,10 +305,11 @@ func Load() *Config {
 			S3:                         s3Cfg,
 		},
 		Redis: RedisConfig{
-			Host:     redisHost,
-			Port:     getEnv("REDIS_PORT", "6379"),
-			Password: getEnv("REDIS_PASSWORD", ""),
-			DB:       getEnvAsInt("REDIS_DB", 0),
+			Host:        redisHost,
+			Port:        getEnv("REDIS_PORT", "6379"),
+			Password:    getEnv("REDIS_PASSWORD", ""),
+			DB:          getEnvAsInt("REDIS_DB", 0),
+			CacheDriver: cacheDriver,
 		},
 		Auth: AuthConfig{
 			DisableRegistration: getEnvAsBool("DISABLE_REGISTRATION", false),
@@ -322,6 +326,7 @@ func Load() *Config {
 			Header:       strings.TrimSpace(getEnv("TRUSTED_PROXY_AUTH_HEADER", "")),
 			EmailHeader:  strings.TrimSpace(getEnv("TRUSTED_PROXY_EMAIL_HEADER", "")),
 			TrustedCIDRs: splitCSV(getEnv("TRUSTED_PROXY_CIDRS", "")),
+			AutoRegister: getEnvAsBool("TRUSTED_PROXY_AUTO_REGISTER", false),
 		},
 		WebAuthn: WebAuthnConfig{
 			RPDisplayName: strings.TrimSpace(getEnv("WEBAUTHN_RP_DISPLAY_NAME", "0x40 Cloud")),

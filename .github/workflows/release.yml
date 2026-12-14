@@ -26,6 +26,7 @@ jobs:
           check-latest: true
           cache-dependency-path: |
             backend/go.sum
+            cli/go.sum
             management/go.sum
 
       - name: Verify backend
@@ -34,7 +35,9 @@ jobs:
           go vet ./...
           go test -race ./...
           go build -trimpath -o /tmp/0x40-server ./cmd/server
+          go build -trimpath -tags embedspa -o /tmp/0x40-server-aio ./cmd/server
           go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
+          GOOS=js GOARCH=wasm go build -trimpath -o /tmp/0x40-crypto.wasm ./cmd/wasm-crypto
 
       - name: Verify 0x40 CLI
         working-directory: ./cli
@@ -61,6 +64,8 @@ jobs:
         working-directory: ./frontend/vite-project
         run: |
           npm ci
+          npx eslint .
+          npm test
           npx tsc -b
           npm run build
 
@@ -73,7 +78,10 @@ jobs:
         run: |
           bash -n install.sh
           sh -n backend/entrypoint.sh
+          sh -n backend/entrypoint-aio.sh
           docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+          docker compose -f docker-compose.aio.yml config -q
 
   docker-release:
     name: Build & Push Multi-Arch Release (${{ matrix.component }})
@@ -98,9 +106,14 @@ jobs:
             description: 0x40 Cloud v2 Management TUI
           - component: frontend
             title: Frontend
-            context: ./frontend/vite-project
+            context: .
             dockerfile: ./frontend/vite-project/Dockerfile
             description: 0x40 Cloud v2 Frontend
+          - component: aio
+            title: All-in-One
+            context: .
+            dockerfile: ./Dockerfile.aio
+            description: 0x40 Cloud v2 Single-Container All-in-One (SQLite WAL + Embedded SPA + PQC WASM)
 
     steps:
       - name: Checkout repository
@@ -152,7 +165,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}
 
   github-release:
-    name: Build CLI & Management Binaries & Publish GitHub Release
+    name: Build CLI, Migrator & Management Binaries & Publish GitHub Release
     needs: [verify, docker-release]
     runs-on: ubuntu-latest
     permissions:
@@ -166,9 +179,12 @@ jobs:
         with:
           go-version: "1.26"
           check-latest: true
-          cache-dependency-path: management/go.sum
+          cache-dependency-path: |
+            backend/go.sum
+            cli/go.sum
+            management/go.sum
 
-      - name: Cross-compile 0x40 CLI & management binaries
+      - name: Cross-compile 0x40 CLI, 0x40-migrate & management binaries
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME}"
@@ -179,6 +195,13 @@ jobs:
             CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-darwin-amd64 .
             CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-darwin-arm64 .
             CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-w -s -X main.Version=${VERSION}" -o ../dist/0x40-windows-amd64.exe .
+          )
+          (
+            cd backend
+            CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-linux-amd64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-linux-arm64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-darwin-amd64 ./cmd/migrate
+            CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-w -s" -o ../dist/0x40-migrate-darwin-arm64 ./cmd/migrate
           )
           (
             cd management
@@ -212,6 +235,10 @@ jobs:
             dist/0x40-darwin-amd64
             dist/0x40-darwin-arm64
             dist/0x40-windows-amd64.exe
+            dist/0x40-migrate-linux-amd64
+            dist/0x40-migrate-linux-arm64
+            dist/0x40-migrate-darwin-amd64
+            dist/0x40-migrate-darwin-arm64
             dist/0x40-cloud-management-linux-amd64
             dist/0x40-cloud-management-linux-arm64
             dist/SHA256SUMS.txt

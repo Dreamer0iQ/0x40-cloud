@@ -397,7 +397,7 @@ func (s *OIDCService) CompleteOIDCCallback(
 	// Optional fallback to userinfo_endpoint when the IdP omits profile/email claims from id_token.
 	if email == "" && doc.UserinfoEndpoint != "" && strings.TrimSpace(tokenResp.AccessToken) != "" {
 		if ui, uiErr := s.fetchUserinfo(ctx, doc.UserinfoEndpoint, tokenResp.AccessToken); uiErr == nil && ui != nil {
-			if ui.Sub == "" || ui.Sub == claims.Subject {
+			if ui.Sub != "" && ui.Sub == claims.Subject {
 				if ui.Email != "" {
 					email = strings.ToLower(strings.TrimSpace(ui.Email))
 					emailVerified = ui.EmailVerified
@@ -485,6 +485,13 @@ func (s *OIDCService) LoginWithForwardAuth(
 		return nil, "", ErrForwardAuthUntrustedProxy
 	}
 
+	idValues := headers.Values(s.forwardCfg.Header)
+	if len(idValues) > 1 {
+		s.recordAudit(0, "", "auth.forward_auth.rejected", s.forwardCfg.Header, remoteAddr, map[string]any{
+			"reason": "duplicate_identity_header",
+		})
+		return nil, "", ErrForwardAuthUntrustedProxy
+	}
 	rawIdentity := strings.TrimSpace(headers.Get(s.forwardCfg.Header))
 	if rawIdentity == "" {
 		return nil, "", ErrForwardAuthMissingUser
@@ -492,6 +499,12 @@ func (s *OIDCService) LoginWithForwardAuth(
 
 	var headerEmail string
 	if s.forwardCfg.EmailHeader != "" {
+		if len(headers.Values(s.forwardCfg.EmailHeader)) > 1 {
+			s.recordAudit(0, "", "auth.forward_auth.rejected", s.forwardCfg.EmailHeader, remoteAddr, map[string]any{
+				"reason": "duplicate_email_header",
+			})
+			return nil, "", ErrForwardAuthUntrustedProxy
+		}
 		headerEmail = strings.ToLower(strings.TrimSpace(headers.Get(s.forwardCfg.EmailHeader)))
 	}
 
@@ -660,8 +673,12 @@ func parseJWKPublicKey(k jwkKey) (any, error) {
 	switch k.Kty {
 	case "RSA":
 		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
-		if err != nil || len(nBytes) < 128 {
-			return nil, errors.New("invalid RSA modulus")
+		if err != nil || len(nBytes) < 256 {
+			return nil, errors.New("invalid RSA modulus: minimum 2048 bits required")
+		}
+		n := new(big.Int).SetBytes(nBytes)
+		if n.BitLen() < 2048 {
+			return nil, errors.New("invalid RSA modulus: minimum 2048 bits required")
 		}
 		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
 		if err != nil || len(eBytes) == 0 || len(eBytes) > 8 {
@@ -675,7 +692,7 @@ func parseJWKPublicKey(k jwkKey) (any, error) {
 			return nil, errors.New("invalid RSA public exponent value")
 		}
 		return &rsa.PublicKey{
-			N: new(big.Int).SetBytes(nBytes),
+			N: n,
 			E: int(e),
 		}, nil
 
@@ -944,13 +961,17 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		return existing, nil
 	}
 
-	// 2. Link an existing local account ONLY when email is verified by the IdP.
+	// 2. Link an existing local account ONLY when email is verified by the IdP and the
+	// local account does NOT have TOTP 2FA enabled (prevents bypassing local 2FA via OIDC).
 	if email != "" && emailVerified {
 		byEmail, err := s.userRepo.FindByEmail(email)
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup user by email: %w", err)
 		}
 		if byEmail != nil {
+			if byEmail.TOTPEnabled {
+				return nil, ErrOIDCIdentityConflict
+			}
 			if byEmail.OIDCSubject != "" && (byEmail.OIDCIssuer != issuer || byEmail.OIDCSubject != subject) {
 				return nil, ErrOIDCIdentityConflict
 			}

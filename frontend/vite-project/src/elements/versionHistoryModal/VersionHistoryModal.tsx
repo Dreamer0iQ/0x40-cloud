@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata, FileVersion, FileVersionsResponse } from '../../types/file';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import styles from './versionHistoryModal.module.scss';
 

@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **0x40 Cloud**!
 
-0x40 Cloud is built around a strict **lightweight `+0` bloat** philosophy: fast, zero-trust, single-command deployable, and easy to audit. Before opening a large pull request, please open an issue or check the roadmap in [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md) to align on design and scope.
+0x40 Cloud is built to stay lightweight, auditable, and easy to self-host. Before opening a large pull request, please open a GitHub issue or review [CHANGELOG.md](CHANGELOG.md) to align on design and scope.
 
 Please note that this project follows our [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you agree to uphold it.
 
@@ -56,7 +56,7 @@ For breaking changes, append `!` after the type/scope (e.g., `feat(api)!: ...`) 
 
 ### Prerequisites
 - **Docker** & **Docker Compose v2**
-- **Go 1.26+** (matching `backend/go.mod`)
+- **Go 1.26+** (matching `backend/go.mod`, `cli/go.mod`, and `management/go.mod`)
 - **Node.js 22+** & `npm`
 
 ### 1. Configure Environment
@@ -80,10 +80,16 @@ echo "ENCRYPTION_KEY=$(openssl rand -hex 32)"
 
 ### 2. Start Local Dependencies & Dev Stack
 
-Use `docker-compose.dev.yml` to expose PostgreSQL (`127.0.0.1:5432`), Redis (`127.0.0.1:6379`), and Backend (`127.0.0.1:8080`) on localhost only:
+Use `docker-compose.dev.yml` to build from local source (including `0x40-crypto.wasm`) and expose PostgreSQL (`127.0.0.1:5432`), Redis (`127.0.0.1:6379`), and Backend (`127.0.0.1:8080`) on localhost only:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
+```
+
+To test the single-container SQLite WAL All-in-One (`Dockerfile.aio`) build locally:
+
+```bash
+docker compose -f docker-compose.aio.yml up --build -d
 ```
 
 To run the Vite frontend with hot reload against the local backend:
@@ -108,44 +114,61 @@ go run ./cmd/server
 
 Run the checks for every component you touch before pushing your branch.
 
-### Backend (`backend/`)
+### Backend, Embedded SPA & WASM (`backend/`)
 ```bash
 cd backend
 go vet ./...
 go test -race -coverprofile=coverage.out ./...
-govulncheck ./...
-go build ./cmd/server
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go build -trimpath -o /tmp/0x40-server ./cmd/server
+go build -trimpath -tags embedspa -o /tmp/0x40-server-aio ./cmd/server
+go build -trimpath -o /tmp/0x40-migrate ./cmd/migrate
+GOOS=js GOARCH=wasm go build -trimpath -o /tmp/0x40-crypto.wasm ./cmd/wasm-crypto
 ```
 
-*(Install `govulncheck` once via `go install golang.org/x/vuln/cmd/govulncheck@latest`.)*
+### CLI (`cli/`)
+```bash
+cd cli
+go vet ./...
+go test -race ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go build -trimpath -o /tmp/0x40 .
+```
 
 ### Management TUI (`management/`)
 ```bash
 cd management
 go vet ./...
 go test -race ./...
-go build ./...
+go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+go build -trimpath ./...
 ```
 
 ### Frontend (`frontend/vite-project/`)
 ```bash
 cd frontend/vite-project
 npm ci
-npm audit --omit=dev
+npm audit --omit=dev --audit-level=high
+npx eslint .
+npm test
 npx tsc -b
-npm run lint
 npm run build
 ```
 
-### Infrastructure & Compose
+### Infrastructure, AIO & Compose
 ```bash
 bash -n install.sh
 sh -n backend/entrypoint.sh
+sh -n backend/entrypoint-aio.sh
 
 DB_PASSWORD=dev_db REDIS_PASSWORD=dev_redis \
 JWT_SECRET=dev_jwt_secret_at_least_32_characters_long \
 ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-docker compose config -q
+sh -c '
+  docker compose config -q
+  docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+  docker compose -f docker-compose.aio.yml config -q
+'
 ```
 
 ---
@@ -156,7 +179,7 @@ Before requesting a review, verify:
 
 - [ ] Branch follows GitHub Flow (`feat/*`, `fix/*`, `security/*`, `chore/*`) and targets `main`.
 - [ ] Commits follow Conventional Commits and history is clean.
-- [ ] All relevant unit/race tests (`go test -race`), type checks (`npx tsc -b`), and builds succeed locally.
+- [ ] All relevant unit/race tests (`go test -race`, `npm test`), linters (`go vet`, `npx eslint .`), type checks (`npx tsc -b`), `govulncheck`, and builds (including `-tags embedspa` and `cmd/wasm-crypto`) succeed locally.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
 - [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, or `CHANGELOG.md` as appropriate.

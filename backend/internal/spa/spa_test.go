@@ -44,7 +44,7 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 		t.Fatalf("expected CSP with 'wasm-unsafe-eval', got %q", w.Header().Get("Content-Security-Policy"))
 	}
 
-	// 2. .wasm gets Content-Type: application/wasm.
+	// 2. .wasm gets Content-Type: application/wasm and must-revalidate cache policy.
 	wWasm := httptest.NewRecorder()
 	r.ServeHTTP(wWasm, httptest.NewRequest(http.MethodGet, "/0x40-crypto.wasm", nil))
 	if wWasm.Code != http.StatusOK {
@@ -53,8 +53,11 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 	if ct := wWasm.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/wasm") {
 		t.Fatalf("Content-Type = %q, want application/wasm", ct)
 	}
+	if cc := wWasm.Header().Get("Cache-Control"); cc != "public, max-age=0, must-revalidate" {
+		t.Fatalf("WASM Cache-Control = %q, want public, max-age=0, must-revalidate", cc)
+	}
 
-	// 3. SPA client-side route falls back to index.html with no-cache and SPA CSP.
+	// 3. SPA client-side route falls back to index.html with no-cache and strict SPA CSP.
 	wRoute := httptest.NewRecorder()
 	r.ServeHTTP(wRoute, httptest.NewRequest(http.MethodGet, "/files/folder/work", nil))
 	if wRoute.Code != http.StatusOK {
@@ -66,8 +69,12 @@ func TestSPA_StaticAssetsWASMAndHistoryFallback(t *testing.T) {
 	if got := wRoute.Header().Get("Cache-Control"); got != "no-cache" {
 		t.Fatalf("index.html Cache-Control = %q, want no-cache", got)
 	}
-	if !strings.Contains(wRoute.Header().Get("Content-Security-Policy"), "'wasm-unsafe-eval'") {
-		t.Fatalf("expected SPA CSP on fallback index.html, got %q", wRoute.Header().Get("Content-Security-Policy"))
+	csp := wRoute.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self' 'wasm-unsafe-eval';") || strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("expected strict SPA script-src CSP without unsafe-inline, got %q", csp)
+	}
+	if !strings.Contains(csp, "object-src 'none'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("expected object-src 'none' and frame-ancestors 'none' in CSP, got %q", csp)
 	}
 
 	// 4. Unknown /api/*, /dav/*, /readyz, /metrics return 404 JSON (never index.html).

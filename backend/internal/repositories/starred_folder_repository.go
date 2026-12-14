@@ -40,14 +40,18 @@ func (r *StarredFolderRepository) GetStarredMap(userID uint, folderPaths []strin
 		return result, nil
 	}
 
-	var starredFolders []models.StarredFolder
-	err := r.db.Where("user_id = ? AND folder_path IN ?", userID, folderPaths).Find(&starredFolders).Error
-	if err != nil {
-		return nil, err
-	}
-
-	for _, sf := range starredFolders {
-		result[sf.FolderPath] = true
+	for start := 0; start < len(folderPaths); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(folderPaths) {
+			end = len(folderPaths)
+		}
+		var starredFolders []models.StarredFolder
+		if err := r.db.Where("user_id = ? AND folder_path IN ?", userID, folderPaths[start:end]).Find(&starredFolders).Error; err != nil {
+			return nil, err
+		}
+		for _, sf := range starredFolders {
+			result[sf.FolderPath] = true
+		}
 	}
 	return result, nil
 }

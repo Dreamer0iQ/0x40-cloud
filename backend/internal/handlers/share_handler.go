@@ -140,8 +140,17 @@ func (h *ShareHandler) CreateZKShare(c *gin.Context) {
 		return
 	}
 
+	// Cap total multipart upload body at 128 MiB + 2 MiB overhead before parsing multipart.
+	const maxZKShareUploadBodyBytes = (128 << 20) + (2 << 20)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxZKShareUploadBodyBytes)
+
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "encrypted file exceeds maximum allowed ZK share size (128 MiB)"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "encrypted file is required"})
 		return
 	}

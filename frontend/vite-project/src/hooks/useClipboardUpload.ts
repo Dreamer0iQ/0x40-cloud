@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { fileService } from '../services/fileService';
 import { shareService } from '../services/shareService';
-import { useToast } from '../contexts/toastContext';
+import { useToast } from '../contexts/useToast';
 
 interface UseClipboardUploadOptions {
     currentPath?: string;

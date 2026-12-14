@@ -455,15 +455,27 @@ func TestJanitorService_SweepsStaleAbandonedUploads(t *testing.T) {
 	_ = os.Chtimes(recentChunk, freshTime, freshTime)
 	_ = os.Chtimes(recentDir, freshTime, freshTime)
 
-	// webdavDir is very old -> MUST NEVER be deleted!
+	// webdavDir is very old -> directory MUST NEVER be deleted, but stale dav-upload-* files inside MUST be swept!
 	veryOld := now.Add(-72 * time.Hour)
+	staleDavFile := filepath.Join(webdavDir, "dav-upload-stale123")
+	staleDavPayload := bytes.Repeat([]byte("D"), 2048)
+	if err := os.WriteFile(staleDavFile, staleDavPayload, 0600); err != nil {
+		t.Fatalf("WriteFile(staleDavFile): %v", err)
+	}
+	_ = os.Chtimes(staleDavFile, oldTime, oldTime)
+
+	freshDavFile := filepath.Join(webdavDir, "dav-upload-fresh456")
+	if err := os.WriteFile(freshDavFile, []byte("fresh-dav"), 0600); err != nil {
+		t.Fatalf("WriteFile(freshDavFile): %v", err)
+	}
+	_ = os.Chtimes(freshDavFile, freshTime, freshTime)
 	_ = os.Chtimes(webdavDir, veryOld, veryOld)
 
 	janitor := NewJanitorServiceWithStores(nil, nil, nil, nil, nil, nil, 24*time.Hour)
 	janitor.nowFunc = func() time.Time { return now }
 	janitor.SetTempUploadDir(uploadRoot)
 
-	// Dry run must NOT remove any directory.
+	// Dry run must NOT remove any directory or WebDAV file.
 	dryReport, err := janitor.Run(ctx, true)
 	if err != nil {
 		t.Fatalf("Run(dryRun=true): %v", err)
@@ -474,22 +486,29 @@ func TestJanitorService_SweepsStaleAbandonedUploads(t *testing.T) {
 	if _, err := os.Stat(staleDir); err != nil {
 		t.Fatalf("expected staleDir to remain after dry-run: %v", err)
 	}
+	if _, err := os.Stat(staleDavFile); err != nil {
+		t.Fatalf("expected staleDavFile to remain after dry-run: %v", err)
+	}
 
-	// Live run sweeps ONLY staleDir and preserves activeDir, recentDir, webdavDir.
+	// Live run sweeps staleDir and staleDavFile while preserving activeDir, recentDir, webdavDir, and freshDavFile.
 	liveReport, err := janitor.Run(ctx, false)
 	if err != nil {
 		t.Fatalf("Run(dryRun=false): %v", err)
 	}
-	if liveReport.StaleUploadsDeleted != 1 {
-		t.Fatalf("expected StaleUploadsDeleted=1, got %d", liveReport.StaleUploadsDeleted)
+	if liveReport.StaleUploadsDeleted != 2 {
+		t.Fatalf("expected StaleUploadsDeleted=2, got %d", liveReport.StaleUploadsDeleted)
 	}
-	if liveReport.BytesReclaimed != int64(len(stalePayload)) {
-		t.Fatalf("expected BytesReclaimed=%d, got %d", len(stalePayload), liveReport.BytesReclaimed)
+	wantBytes := int64(len(stalePayload) + len(staleDavPayload))
+	if liveReport.BytesReclaimed != wantBytes {
+		t.Fatalf("expected BytesReclaimed=%d, got %d", wantBytes, liveReport.BytesReclaimed)
 	}
 	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
 		t.Fatalf("expected staleDir to be removed, stat err=%v", err)
 	}
-	for _, kept := range []string{activeDir, recentDir, webdavDir} {
+	if _, err := os.Stat(staleDavFile); !os.IsNotExist(err) {
+		t.Fatalf("expected staleDavFile to be removed, stat err=%v", err)
+	}
+	for _, kept := range []string{activeDir, recentDir, webdavDir, freshDavFile} {
 		if _, err := os.Stat(kept); err != nil {
 			t.Fatalf("expected %s to be preserved, stat err=%v", kept, err)
 		}

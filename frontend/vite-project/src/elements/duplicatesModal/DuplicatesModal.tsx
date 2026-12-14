@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { fileService } from '../../services/fileService';
 import type { DuplicateGroup, FileMetadata } from '../../types/file';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import styles from './duplicatesModal.module.scss';
 
 export interface DuplicatesModalProps {

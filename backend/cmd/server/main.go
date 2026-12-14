@@ -119,13 +119,16 @@ func main() {
 
 	// Services
 	auditService := services.NewAuditService(auditRepo)
+	auditService.SetChainKey(cfg.Storage.EncryptionKeyBytes)
 	settingsService := services.NewSettingsService(settingsRepo, userRepo, cfg)
 	authService := services.NewAuthService(userRepo, sessionRepo, settingsService, redisClient, cfg)
+	authService.SetAuditRecorder(auditService)
 
 	tokenService, err := services.NewTokenService(tokenRepo, userRepo, cfg.Storage.EncryptionKeyBytes)
 	if err != nil {
 		log.Fatalf("Failed to initialize API token service: %v", err)
 	}
+	tokenService.SetAuditRecorder(auditService)
 
 	cryptoService := services.NewCryptoService(
 		encryptionKeyRepo,
@@ -135,6 +138,7 @@ func main() {
 		fileVersionRepo,
 		storageBackend,
 	)
+	cryptoService.SetAuditRecorder(auditService)
 	keyRing, rewrapped, err := cryptoService.BootstrapKeyRing(
 		ctx,
 		cfg.Storage.EncryptionKeyBytes,
@@ -193,6 +197,7 @@ func main() {
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
 	dropBoxService.SetNotifier(notificationService)
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
+	adminService.SetAuditRecorder(auditService)
 	janitorService := services.NewJanitorService(
 		storageBackend,
 		fileRepo,
@@ -210,9 +215,10 @@ func main() {
 		authService,
 		redisClient,
 		services.PasskeyConfig{
-			RPDisplayName: cfg.WebAuthn.RPDisplayName,
-			RPID:          cfg.WebAuthn.RPID,
-			RPOrigins:     cfg.WebAuthn.RPOrigins,
+			RPDisplayName:  cfg.WebAuthn.RPDisplayName,
+			RPID:           cfg.WebAuthn.RPID,
+			RPOrigins:      cfg.WebAuthn.RPOrigins,
+			AllowedOrigins: cfg.CORS.AllowedOrigins,
 		},
 	)
 	passkeyService.SetAuditRecorder(auditService)
@@ -234,7 +240,7 @@ func main() {
 			Header:       cfg.ForwardAuth.Header,
 			EmailHeader:  cfg.ForwardAuth.EmailHeader,
 			TrustedCIDRs: cfg.ForwardAuth.TrustedCIDRs,
-			AutoRegister: cfg.OIDC.AutoRegister,
+			AutoRegister: cfg.ForwardAuth.AutoRegister,
 		},
 	)
 	oidcService.SetAuditRecorder(auditService)
@@ -321,7 +327,6 @@ func main() {
 			auth.GET("/oidc/login", authLimiter, oidcHandler.BeginOIDCLogin)
 			auth.GET("/oidc/callback", authLimiter, oidcHandler.OIDCCallback)
 			auth.POST("/forward-login", authLimiter, oidcHandler.ForwardAuthLogin)
-			auth.GET("/forward-login", authLimiter, oidcHandler.ForwardAuthLogin)
 			auth.POST("/passkeys/login/begin", authLimiter, passkeyHandler.BeginLogin)
 			auth.POST("/passkeys/login/finish", authLimiter, passkeyHandler.FinishLogin)
 		}
@@ -562,6 +567,11 @@ func main() {
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("Forced server shutdown: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+		if closeErr := sqlDB.Close(); closeErr != nil {
+			log.Printf("Warning: failed to close database cleanly: %v", closeErr)
+		}
 	}
 	log.Println("✓ Server stopped")
 }

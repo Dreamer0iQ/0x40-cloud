@@ -116,6 +116,13 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 	// Offline-key PQ/E2EE files are never decrypted by the server; always stream raw
 	// 0X40V2 ciphertext as an attachment with metadata headers for local `0x40 decrypt`.
 	if file.IsE2EE {
+		prepared, err := h.fileService.PrepareRawObjectStream(c.Request.Context(), file)
+		if err != nil {
+			writeFileServiceError(c, err)
+			return
+		}
+		defer prepared.Close()
+
 		if h.activityService != nil {
 			go func(uid uint, fid uuid.UUID) {
 				if recErr := h.activityService.RecordActivity(context.Background(), uid, fid, services.ActivityDownload); recErr != nil {
@@ -142,7 +149,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		}
 		c.Status(http.StatusOK)
 
-		if err := h.fileService.StreamRawObject(c.Request.Context(), file, c.Writer); err != nil {
+		if err := prepared.StreamTo(c.Writer); err != nil {
 			log.Printf("Warning: stream raw E2EE file %s failed: %v", file.ID, err)
 		}
 		return
@@ -154,6 +161,15 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		c.AbortWithStatus(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
+
+	// Open & authenticate the storage stream BEFORE committing HTTP 200/206 headers so
+	// missing or corrupted storage objects return clean JSON 404/500 errors.
+	prepared, err := h.fileService.PrepareFileStream(c.Request.Context(), file, byteRange)
+	if err != nil {
+		writeFileServiceError(c, err)
+		return
+	}
+	defer prepared.Close()
 
 	inline := c.Query("inline") == "true" || c.Query("preview") == "true"
 
@@ -193,7 +209,7 @@ func (h *FileHandler) DownloadFile(c *gin.Context) {
 		c.Status(http.StatusOK)
 	}
 
-	if err := h.fileService.StreamFile(c.Request.Context(), file, byteRange, c.Writer); err != nil {
+	if err := prepared.StreamTo(c.Writer); err != nil {
 		log.Printf("Warning: stream file %s failed: %v", file.ID, err)
 	}
 }
@@ -812,6 +828,13 @@ func (h *FileHandler) DownloadVersion(c *gin.Context) {
 		return
 	}
 
+	prepared, err := h.fileService.PrepareVersionStream(c.Request.Context(), version)
+	if err != nil {
+		writeVersionServiceError(c, err)
+		return
+	}
+	defer prepared.Close()
+
 	mimeType := version.MimeType
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
@@ -827,7 +850,7 @@ func (h *FileHandler) DownloadVersion(c *gin.Context) {
 	}
 	c.Status(http.StatusOK)
 
-	if err := h.fileService.StreamFileVersion(c.Request.Context(), version, c.Writer); err != nil {
+	if err := prepared.StreamTo(c.Writer); err != nil {
 		log.Printf("Warning: stream file version %s (file %s) failed: %v", version.ID, file.ID, err)
 	}
 }

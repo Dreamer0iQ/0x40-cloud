@@ -348,6 +348,60 @@ func TestDecryptStream_CorruptedCompressedPayloadAndTampering(t *testing.T) {
 			t.Fatalf("expected ErrTrailingData, got %v", err)
 		}
 	})
+
+	t.Run("chunkSize below 4 KiB rejected by ParseHeaderMetadata", func(t *testing.T) {
+		plain := []byte("chunk floor test")
+		var encBuf bytes.Buffer
+		if _, _, err := EncryptStream(kek, objectKey, int64(len(plain)), bytes.NewReader(plain), &encBuf); err != nil {
+			t.Fatalf("EncryptStream: %v", err)
+		}
+		hdrBytes := append([]byte(nil), encBuf.Bytes()[:HeaderSize]...)
+		for _, badCS := range []uint32{0, 1, 512, minChunkSize - 1} {
+			hdrBytes[10] = byte(badCS >> 24)
+			hdrBytes[11] = byte(badCS >> 16)
+			hdrBytes[12] = byte(badCS >> 8)
+			hdrBytes[13] = byte(badCS)
+			if _, err := ParseHeaderMetadata(hdrBytes); !errors.Is(err, ErrInvalidHeader) {
+				t.Fatalf("chunkSize=%d: expected ErrInvalidHeader, got %v", badCS, err)
+			}
+		}
+	})
+
+	t.Run("DecryptChunkRange rejects FlagCompressed with ErrUnsupportedFormat", func(t *testing.T) {
+		h := &StreamHeader{
+			Version:       StreamVersion,
+			ChunkSize:     DefaultChunkSize,
+			Flags:         FlagCompressed,
+			PlaintextSize: 1024,
+		}
+		var out bytes.Buffer
+		err := DecryptChunkRange(h, kek, objectKey, 0, 0, 0, 10, bytes.NewReader(nil), &out)
+		if !errors.Is(err, ErrUnsupportedFormat) {
+			t.Fatalf("expected ErrUnsupportedFormat, got %v", err)
+		}
+	})
+
+	t.Run("zstd decompression bomb returns ErrSizeMismatch", func(t *testing.T) {
+		origFloor := zstdDecompressFloor
+		zstdDecompressFloor = 64 * 1024 // 64 KiB cap for fast deterministic bomb test
+		defer func() { zstdDecompressFloor = origFloor }()
+
+		// 1 MiB of zeros compresses to ~100 bytes; 100 * 100 < 64 KiB floor -> cap is 64 KiB.
+		bombPlain := make([]byte, 1024*1024)
+		compBomb := mustCompressZstd(t, bombPlain)
+		var encBuf bytes.Buffer
+		if _, _, err := encryptStreamInternal(kek, 0, FlagCompressed, nil, objectKey, int64(len(compBomb)), bytes.NewReader(compBomb), &encBuf); err != nil {
+			t.Fatalf("encryptStreamInternal(bomb): %v", err)
+		}
+		var out bytes.Buffer
+		err := DecryptStreamWithKeyRing(kr, objectKey, bytes.NewReader(encBuf.Bytes()), &out)
+		if !errors.Is(err, ErrSizeMismatch) {
+			t.Fatalf("expected ErrSizeMismatch for zstd decompression bomb, got %v (decompressed=%d)", err, out.Len())
+		}
+		if out.Len() > 64*1024 {
+			t.Fatalf("zstd bomb wrote %d bytes exceeding 64 KiB cap", out.Len())
+		}
+	})
 }
 
 func TestHeaderCache_LRUEvictionAndConcurrency(t *testing.T) {

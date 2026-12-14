@@ -33,9 +33,13 @@ jobs:
             dockerfile: ./management/Dockerfile
             description: 0x40 Cloud v2 Management TUI (edge)
           - component: frontend
-            context: ./frontend/vite-project
+            context: .
             dockerfile: ./frontend/vite-project/Dockerfile
             description: 0x40 Cloud v2 Frontend (edge)
+          - component: aio
+            context: .
+            dockerfile: ./Dockerfile.aio
+            description: 0x40 Cloud v2 Single-Container All-in-One (edge)
 
     steps:
       - name: Checkout repository

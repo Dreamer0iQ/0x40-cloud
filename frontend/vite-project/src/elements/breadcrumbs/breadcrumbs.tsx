@@ -3,7 +3,7 @@ import { getPathParts } from '../../utils/pathUtils';
 import styles from './breadcrumbs.module.scss';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 
 interface BreadcrumbsProps {
     currentPath: string;

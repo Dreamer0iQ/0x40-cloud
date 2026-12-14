@@ -1,12 +1,14 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import api from '../../api/axios';
+import { authService } from '../../services/authService';
 import { shareService } from '../../services/shareService';
 import type { SharedFile } from '../../services/shareService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import styles from './shareModal.module.scss';
 import type { FileMetadata } from '../../types/file';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
+import { useAuth } from '../../contexts/useAuth';
 
 interface ShareModalProps {
     isOpen: boolean;
@@ -54,7 +56,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
     const [shareUrl, setShareUrl] = useState<string | null>(null);
     const [copied, setCopied] = useState(false);
+    const titleId = useId();
     const { addToast } = useToast();
+    const { user } = useAuth();
 
     const isFolder = !file && !!folderPath;
     const canUseZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
@@ -76,6 +80,18 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             setCopied(false);
         }
     }, [isOpen, file?.id, folderPath]);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape' && !loading) {
+                e.preventDefault();
+                onClose();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isOpen, loading, onClose]);
 
     if (!isOpen || (!file && !folderPath)) return null;
 
@@ -111,13 +127,14 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             const trimmedNote = senderNote.trim();
 
             if (zeroKnowledge && canUseZK && file) {
+                const activeUser = user ?? (await authService.getMe());
                 setZkStatus('Fetching file for browser encryption...');
                 const dlResp = await api.get<ArrayBuffer>(
                     `/files/${encodeURIComponent(file.id)}/download`,
                     { responseType: 'arraybuffer' }
                 );
                 const plainBytes = new Uint8Array(dlResp.data);
-                const objectKey = `zk/${generateObjectUuid()}.enc`;
+                const objectKey = `users/${activeUser.id}/zk/${generateObjectUuid()}.enc`;
 
                 setZkStatus('Re-encrypting in browser via WebAssembly...');
                 let encResult;
@@ -211,12 +228,24 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const isZkResult = !!(createdShare?.is_zk ?? (zeroKnowledge && canUseZK));
 
     return (
-        <div className={styles.overlay} onClick={onClose}>
-            <div className={styles.modal} onClick={(e) => e.stopPropagation()}>
+        <div
+            className={styles.overlay}
+            role="presentation"
+            onClick={() => {
+                if (!loading) onClose();
+            }}
+        >
+            <div
+                className={styles.modal}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                onClick={(e) => e.stopPropagation()}
+            >
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
                         <span className={styles.typeBadge}>{isFolder ? 'Folder' : 'File'}</span>
-                        <h2 title={targetTitle}>Share &ldquo;{targetTitle}&rdquo;</h2>
+                        <h2 id={titleId} title={targetTitle}>Share &ldquo;{targetTitle}&rdquo;</h2>
                     </div>
                     <button className={styles.closeButton} onClick={onClose} aria-label="Close">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

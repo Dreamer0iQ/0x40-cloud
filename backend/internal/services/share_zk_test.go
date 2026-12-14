@@ -247,7 +247,7 @@ func TestZKShareBurnAfterReadDeletesShareAndBlob(t *testing.T) {
 	shareSvc := newShareServiceWithStores(shareStore, fileRepo, fileSvc, "zk-burn-secret")
 
 	const userID uint = 7
-	objectKey := "zk/" + uuid.New().String() + ".enc"
+	objectKey := "users/7/zk/" + uuid.New().String() + ".enc"
 	plaintext := []byte("top-secret burn-after-read zero-knowledge payload")
 	ciphertext, keyB64, _, err := crypto.EncryptZKBytes(objectKey, plaintext)
 	if err != nil {
@@ -312,8 +312,9 @@ func TestZKShareValidationRejections(t *testing.T) {
 		t.Fatalf("EncryptZKBytes: %v", err)
 	}
 
-	// 1. Cross-user or traversal object_key must be rejected.
+	// 1. Cross-user, unscoped zk/, or traversal object_key must be rejected.
 	for _, badKey := range []string{
+		"zk/" + uuid.New().String() + ".enc",
 		"users/6/zk/" + uuid.New().String() + ".enc",
 		"users/5/" + uuid.New().String() + ".enc",
 		"users/5/zk/../../evil.enc",
@@ -341,5 +342,35 @@ func TestZKShareValidationRejections(t *testing.T) {
 	mismatchFH := makeMultipartFileHeader(t, "mismatch.bin", validCT)
 	if _, err := shareSvc.CreateZKShare(ctx, userID, mismatchFH, "mismatch.bin", "application/octet-stream", int64(len(plaintext))+10, validKey, models.CreateShareRequest{}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for plaintext_size mismatch, got %v", err)
+	}
+
+	// 5. FlagCompressed on untrusted ZK upload must be rejected.
+	compressedCT := append([]byte(nil), validCT...)
+	compressedCT[14] = byte(crypto.FlagCompressed >> 8)
+	compressedCT[15] = byte(crypto.FlagCompressed & 0xff)
+	compressedFH := makeMultipartFileHeader(t, "comp.bin", compressedCT)
+	if _, err := shareSvc.CreateZKShare(ctx, userID, compressedFH, "comp.bin", "application/octet-stream", int64(len(plaintext)), validKey, models.CreateShareRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for FlagCompressed on ZK upload, got %v", err)
+	}
+
+	// 6. Non-DefaultChunkSize (e.g., 4096) on untrusted ZK upload must be rejected.
+	smallChunkCT := append([]byte(nil), validCT...)
+	smallChunkCT[10] = 0
+	smallChunkCT[11] = 0
+	smallChunkCT[12] = 0x10
+	smallChunkCT[13] = 0x00 // 4096 != 65536
+	smallChunkFH := makeMultipartFileHeader(t, "smallchunk.bin", smallChunkCT)
+	if _, err := shareSvc.CreateZKShare(ctx, userID, smallChunkFH, "smallchunk.bin", "application/octet-stream", int64(len(plaintext)), validKey, models.CreateShareRequest{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-DefaultChunkSize on ZK upload, got %v", err)
+	}
+
+	// 7. Share access cookie verification enforces expiry and domain separation.
+	validCookie := shareSvc.SignShareAccess("tok1")
+	if !shareSvc.VerifyShareAccess("tok1", validCookie) {
+		t.Fatalf("expected valid share access cookie to verify")
+	}
+	expiredCookie := shareSvc.signShareAccessAt("tok1", time.Now().UTC().Add(-time.Minute).Unix())
+	if shareSvc.VerifyShareAccess("tok1", expiredCookie) {
+		t.Fatalf("expected expired share access cookie to be rejected")
 	}
 }

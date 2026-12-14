@@ -43,7 +43,6 @@ services:
   # Backend API (internal network only, proxied by Caddy)
   backend:
     image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-latest}
-    build: ./backend
     container_name: 0x40-backend
     restart: unless-stopped
     environment:
@@ -51,6 +50,8 @@ services:
       - ENV=production
       - PORT=8080
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
 
       # Database
       - DB_HOST=postgres
@@ -73,6 +74,28 @@ services:
       - ENCRYPTION_KEY_PREVIOUS=${ENCRYPTION_KEY_PREVIOUS:-}
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost}
       - DISABLE_REGISTRATION=${DISABLE_REGISTRATION:-false}
+
+      # OIDC / SSO (optional — Authelia, Authentik, Keycloak, Pocket ID, Zitadel, Google)
+      - OIDC_ISSUER_URL=${OIDC_ISSUER_URL:-}
+      - OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-}
+      - OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-}
+      - OIDC_REDIRECT_URL=${OIDC_REDIRECT_URL:-}
+      - OIDC_DISPLAY_NAME=${OIDC_DISPLAY_NAME:-SSO}
+      - OIDC_AUTO_REGISTER=${OIDC_AUTO_REGISTER:-false}
+
+      # ForwardAuth (optional — fail-closed unless TRUSTED_PROXY_CIDRS is explicitly set)
+      - TRUSTED_PROXY_AUTH_HEADER=${TRUSTED_PROXY_AUTH_HEADER:-}
+      - TRUSTED_PROXY_EMAIL_HEADER=${TRUSTED_PROXY_EMAIL_HEADER:-}
+      - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
+      - TRUSTED_PROXY_AUTO_REGISTER=${TRUSTED_PROXY_AUTO_REGISTER:-false}
+
+      # WebAuthn / Passkeys (optional — FIDO2 RP overrides; auto-derived from request origin if empty)
+      - WEBAUTHN_RP_DISPLAY_NAME=${WEBAUTHN_RP_DISPLAY_NAME:-0x40 Cloud}
+      - WEBAUTHN_RP_ID=${WEBAUTHN_RP_ID:-}
+      - WEBAUTHN_RP_ORIGINS=${WEBAUTHN_RP_ORIGINS:-}
+
+      # Observability (Prometheus /metrics bearer token; if unset, only loopback/RFC1918 allowed)
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
 
       # Storage, Quotas, Versioning & Janitor
       - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
@@ -111,7 +134,6 @@ services:
   # Frontend SPA (internal network only, unprivileged nginx on port 8080)
   frontend:
     image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-latest}
-    build: ./frontend/vite-project
     container_name: 0x40-frontend
     restart: unless-stopped
     depends_on:

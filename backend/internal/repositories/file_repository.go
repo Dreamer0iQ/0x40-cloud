@@ -22,8 +22,15 @@ type FileRepository struct {
 	db *gorm.DB
 }
 
+const sqlInBatchSize = 500
+
 func NewFileRepository(db *gorm.DB) *FileRepository {
 	return &FileRepository{db: db}
+}
+
+// DB exposes the underlying GORM handle for transactional coordination across repositories.
+func (r *FileRepository) DB() *gorm.DB {
+	return r.db
 }
 
 func normalizeDirPath(p string) string {
@@ -44,6 +51,28 @@ func escapeLikePattern(s string) string {
 	s = strings.ReplaceAll(s, `%`, `\%`)
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
+}
+
+// prefixUpperBound returns the smallest byte string strictly greater than every
+// string starting with prefix (e.g. "/docs/" -> "/docs0"). Combined with
+// `col >= prefix AND col < upper`, this performs an exact case-sensitive,
+// B-tree-indexed prefix scan across both SQLite and PostgreSQL.
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+func wherePathPrefix(db *gorm.DB, column, prefix string) *gorm.DB {
+	if upper, ok := prefixUpperBound(prefix); ok {
+		return db.Where(column+" >= ? AND "+column+" < ?", prefix, upper)
+	}
+	return db.Where(column+" >= ?", prefix)
 }
 
 func (r *FileRepository) Create(file *models.File) error {
@@ -84,18 +113,38 @@ func (r *FileRepository) FindByIDs(fileIDs []uuid.UUID, userID uint) ([]models.F
 	if len(fileIDs) == 0 {
 		return []models.File{}, nil
 	}
-	var files []models.File
-	err := r.db.Where("id IN ? AND user_id = ?", fileIDs, userID).Find(&files).Error
-	return files, err
+	files := make([]models.File, 0, len(fileIDs))
+	for start := 0; start < len(fileIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		var batch []models.File
+		if err := r.db.Where("id IN ? AND user_id = ?", fileIDs[start:end], userID).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		files = append(files, batch...)
+	}
+	return files, nil
 }
 
 func (r *FileRepository) FindByIDsUnscoped(fileIDs []uuid.UUID, userID uint) ([]models.File, error) {
 	if len(fileIDs) == 0 {
 		return []models.File{}, nil
 	}
-	var files []models.File
-	err := r.db.Unscoped().Where("id IN ? AND user_id = ?", fileIDs, userID).Find(&files).Error
-	return files, err
+	files := make([]models.File, 0, len(fileIDs))
+	for start := 0; start < len(fileIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		var batch []models.File
+		if err := r.db.Unscoped().Where("id IN ? AND user_id = ?", fileIDs[start:end], userID).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		files = append(files, batch...)
+	}
+	return files, nil
 }
 
 func (r *FileRepository) FindRecentByUserID(userID uint, limit int) ([]models.File, error) {
@@ -130,18 +179,46 @@ func (r *FileRepository) DeleteBatch(ids []uuid.UUID, userID uint) (int64, error
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	res := r.db.Where("id IN ? AND user_id = ?", ids, userID).Delete(&models.File{})
-	return res.RowsAffected, res.Error
+	var total int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			res := tx.Where("id IN ? AND user_id = ?", ids[start:end], userID).Delete(&models.File{})
+			if res.Error != nil {
+				return res.Error
+			}
+			total += res.RowsAffected
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (r *FileRepository) RestoreBatch(ids []uuid.UUID, userID uint) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	res := r.db.Unscoped().Model(&models.File{}).
-		Where("id IN ? AND user_id = ? AND deleted_at IS NOT NULL", ids, userID).
-		Update("deleted_at", nil)
-	return res.RowsAffected, res.Error
+	var total int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			res := tx.Unscoped().Model(&models.File{}).
+				Where("id IN ? AND user_id = ? AND deleted_at IS NOT NULL", ids[start:end], userID).
+				Update("deleted_at", nil)
+			if res.Error != nil {
+				return res.Error
+			}
+			total += res.RowsAffected
+		}
+		return nil
+	})
+	return total, err
 }
 
 func (r *FileRepository) MoveBatch(ids []uuid.UUID, userID uint, newPath string) (int64, error) {
@@ -149,10 +226,24 @@ func (r *FileRepository) MoveBatch(ids []uuid.UUID, userID uint, newPath string)
 		return 0, nil
 	}
 	newPath = normalizeDirPath(newPath)
-	res := r.db.Model(&models.File{}).
-		Where("id IN ? AND user_id = ? AND mime_type != ?", ids, userID, "inode/directory").
-		Update("virtual_path", newPath)
-	return res.RowsAffected, res.Error
+	var total int64
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			res := tx.Model(&models.File{}).
+				Where("id IN ? AND user_id = ? AND mime_type != ?", ids[start:end], userID, "inode/directory").
+				Update("virtual_path", newPath)
+			if res.Error != nil {
+				return res.Error
+			}
+			total += res.RowsAffected
+		}
+		return nil
+	})
+	return total, err
 }
 
 // FindByUserIDAndPath lists direct files, explicit folder markers, and implicit
@@ -178,11 +269,10 @@ func (r *FileRepository) FindByUserIDAndPath(userID uint, virtualPath string) ([
 	var subPaths []struct {
 		VirtualPath string
 	}
-	searchPattern := escapeLikePattern(virtualPath) + "%"
-	err = r.db.Model(&models.File{}).
+	subQ := r.db.Model(&models.File{}).
 		Select("DISTINCT virtual_path").
-		Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\' AND virtual_path != ?", userID, searchPattern, virtualPath).
-		Find(&subPaths).Error
+		Where("user_id = ? AND virtual_path != ?", userID, virtualPath)
+	err = wherePathPrefix(subQ, "virtual_path", virtualPath).Find(&subPaths).Error
 	if err != nil {
 		return nil, err
 	}
@@ -252,9 +342,7 @@ func (r *FileRepository) FolderExists(userID uint, parentPath, folderName, folde
 	}
 
 	var childCount int64
-	searchPattern := escapeLikePattern(folderPrefix) + "%"
-	if err := r.db.Model(&models.File{}).
-		Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+	if err := wherePathPrefix(r.db.Model(&models.File{}).Where("user_id = ?", userID), "virtual_path", folderPrefix).
 		Count(&childCount).Error; err != nil {
 		return false, err
 	}
@@ -305,14 +393,21 @@ func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 		for i, f := range deleted {
 			ids[i] = f.ID
 		}
-		if err := tx.Where("file_id IN ?", ids).Delete(&models.FileVersion{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("file_id IN ?", ids).Delete(&models.SharedFile{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("file_id IN ?", ids).Delete(&models.StarredFile{}).Error; err != nil {
-			return err
+		for start := 0; start < len(ids); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(ids) {
+				end = len(ids)
+			}
+			chunk := ids[start:end]
+			if err := tx.Where("file_id IN ?", chunk).Delete(&models.FileVersion{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("file_id IN ?", chunk).Delete(&models.SharedFile{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("file_id IN ?", chunk).Delete(&models.StarredFile{}).Error; err != nil {
+				return err
+			}
 		}
 		return tx.Unscoped().
 			Where("user_id = ? AND deleted_at IS NOT NULL", userID).
@@ -400,10 +495,9 @@ func (r *FileRepository) FindDuplicateFiles(userID uint) ([]models.File, error) 
 // virtual_path begins with virtualPathPrefix.
 func (r *FileRepository) FindAllRecursively(userID uint, virtualPathPrefix string) ([]models.File, error) {
 	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
-	searchPattern := escapeLikePattern(virtualPathPrefix) + "%"
 
 	var files []models.File
-	err := r.db.Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+	err := wherePathPrefix(r.db.Where("user_id = ?", userID), "virtual_path", virtualPathPrefix).
 		Order("virtual_path ASC, original_name ASC").
 		Find(&files).Error
 	if err != nil {
@@ -417,11 +511,10 @@ func (r *FileRepository) FindAllRecursively(userID uint, virtualPathPrefix strin
 func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error) {
 	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
 	parentPath = normalizeDirPath(parentPath)
-	searchPattern := escapeLikePattern(virtualPathPrefix) + "%"
 
 	var totalAffected int64
 	err := r.db.Transaction(func(tx *gorm.DB) error {
-		res1 := tx.Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		res1 := wherePathPrefix(tx.Where("user_id = ?", userID), "virtual_path", virtualPathPrefix).
 			Delete(&models.File{})
 		if res1.Error != nil {
 			return res1.Error
@@ -454,7 +547,6 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 	oldPrefix = normalizeDirPath(oldPrefix)
 	newPrefix = normalizeDirPath(newPrefix)
 	parentPath = normalizeDirPath(parentPath)
-	searchPattern := escapeLikePattern(oldPrefix) + "%"
 
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.File{}).
@@ -467,14 +559,12 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 			return err
 		}
 
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		if err := wherePathPrefix(tx.Model(&models.File{}).Where("user_id = ?", userID), "virtual_path", oldPrefix).
 			Update("virtual_path", replacePathPrefixExpr(tx, "virtual_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
-		if err := tx.Model(&models.StarredFolder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		if err := wherePathPrefix(tx.Model(&models.StarredFolder{}).Where("user_id = ?", userID), "folder_path", oldPrefix).
 			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
@@ -488,10 +578,11 @@ func (r *FileRepository) RenameFolderPaths(userID uint, oldPrefix, newPrefix, pa
 			return err
 		}
 
-		if err := tx.Model(&models.SharedFile{}).
-			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\' AND folder_path != ?",
-				userID, models.ShareTypeFolder, searchPattern, oldPrefix).
-			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
+		if err := wherePathPrefix(
+			tx.Model(&models.SharedFile{}).Where("user_id = ? AND share_type = ? AND folder_path != ?", userID, models.ShareTypeFolder, oldPrefix),
+			"folder_path",
+			oldPrefix,
+		).Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
@@ -506,7 +597,6 @@ func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldP
 	newPrefix = normalizeDirPath(newPrefix)
 	oldParentPath = normalizeDirPath(oldParentPath)
 	newParentPath = normalizeDirPath(newParentPath)
-	searchPattern := escapeLikePattern(oldPrefix) + "%"
 
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.File{}).
@@ -516,21 +606,21 @@ func (r *FileRepository) MoveFolderPaths(userID uint, oldPrefix, newPrefix, oldP
 			return err
 		}
 
-		if err := tx.Model(&models.File{}).
-			Where("user_id = ? AND virtual_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		if err := wherePathPrefix(tx.Model(&models.File{}).Where("user_id = ?", userID), "virtual_path", oldPrefix).
 			Update("virtual_path", replacePathPrefixExpr(tx, "virtual_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
-		if err := tx.Model(&models.StarredFolder{}).
-			Where("user_id = ? AND folder_path LIKE ? ESCAPE '\\'", userID, searchPattern).
+		if err := wherePathPrefix(tx.Model(&models.StarredFolder{}).Where("user_id = ?", userID), "folder_path", oldPrefix).
 			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
-		if err := tx.Model(&models.SharedFile{}).
-			Where("user_id = ? AND share_type = ? AND folder_path LIKE ? ESCAPE '\\'", userID, models.ShareTypeFolder, searchPattern).
-			Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
+		if err := wherePathPrefix(
+			tx.Model(&models.SharedFile{}).Where("user_id = ? AND share_type = ?", userID, models.ShareTypeFolder),
+			"folder_path",
+			oldPrefix,
+		).Update("folder_path", replacePathPrefixExpr(tx, "folder_path", newPrefix, oldPrefix)).Error; err != nil {
 			return err
 		}
 
@@ -596,6 +686,21 @@ func (r *FileRepository) GetStorageStats(userID uint) (*models.StorageStats, err
 	}
 	stats.VersionsSize = versionsResult.TotalSize
 
+	var zkResult struct {
+		TotalSize int64 `gorm:"column:total_size"`
+	}
+	err = r.db.Model(&models.SharedFile{}).
+		Select("COALESCE(SUM(zk_size), 0) AS total_size").
+		Where("user_id = ? AND is_zk = ?", userID, true).
+		Scan(&zkResult).Error
+	if err != nil {
+		return nil, err
+	}
+	if zkResult.TotalSize > 0 {
+		stats.TotalUsed += zkResult.TotalSize
+		stats.OtherSize += zkResult.TotalSize
+	}
+
 	return stats, nil
 }
 
@@ -646,8 +751,9 @@ func (r *FileRepository) FindAllActiveForManifest() ([]models.File, error) {
 	return files, err
 }
 
-// ListAllReferencedKeys collects all non-empty object_key and thumbnail_key values
-// referenced by files (including soft-deleted trashed files) and file_versions.
+// ListAllReferencedKeys collects all non-empty object_key, thumbnail_key, and zk_object_key
+// values referenced by files (including soft-deleted trashed files), file_versions, and
+// active zero-knowledge shares.
 func (r *FileRepository) ListAllReferencedKeys() (map[string]struct{}, error) {
 	type keyRow struct {
 		ObjectKey    string
@@ -683,6 +789,21 @@ func (r *FileRepository) ListAllReferencedKeys() (map[string]struct{}, error) {
 		}
 		if row.ThumbnailKey != "" {
 			keys[row.ThumbnailKey] = struct{}{}
+		}
+	}
+
+	var zkRows []struct {
+		ZKObjectKey string `gorm:"column:zk_object_key"`
+	}
+	if err := r.db.Model(&models.SharedFile{}).
+		Select("zk_object_key").
+		Where("is_zk = ? AND zk_object_key != ''", true).
+		Find(&zkRows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range zkRows {
+		if row.ZKObjectKey != "" {
+			keys[row.ZKObjectKey] = struct{}{}
 		}
 	}
 

@@ -122,7 +122,7 @@ func trimTrailingUnescapedSpaces(s string) string {
 
 func isBuiltinIgnoredName(base string) bool {
 	switch base {
-	case BisyncStateFilename, StatCacheFilename, ".DS_Store":
+	case BisyncStateFilename, BisyncLockFilename, StatCacheFilename, ".DS_Store":
 		return true
 	}
 	if strings.HasPrefix(base, ".0x40-bisync-state-") && strings.HasSuffix(base, ".tmp") {

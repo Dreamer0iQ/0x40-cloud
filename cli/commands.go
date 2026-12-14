@@ -489,7 +489,7 @@ func (a *App) cmdPut(args []string) error {
 
 	var res *UploadResult
 	if localSource == "-" {
-		// Stream directly from stdin in memory chunk buffers — zero /tmp file!
+		// Streams <= 5 MiB stay in memory; larger streams spool via a 0600 temp file to maintain O(1) RAM.
 		res, err = client.UploadStream(filename, virtualDir, a.Stdin, nil)
 		if err != nil {
 			return err

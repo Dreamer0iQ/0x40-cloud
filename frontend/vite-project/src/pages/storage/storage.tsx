@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { authService } from '../../services/authService';
 import { normalizePath } from '../../utils/pathUtils';
 import styles from './storage.module.scss';
 import ToolBar from '../../elements/toolBar/toolbar';
@@ -8,15 +7,11 @@ import SearchBar from '../../elements/searchBar/searchbar';
 import ManageFiles, { type ManageFilesHandle } from '../../elements/manageFiles/manageFiles';
 import Breadcrumbs from '../../elements/breadcrumbs/breadcrumbs';
 import FileList from '../../elements/fileList/fileList';
-import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
 import { useClipboardUpload } from '../../hooks/useClipboardUpload';
+import { useAuth } from '../../contexts/useAuth';
 
-interface StorageProps {
-    onLogout: () => void;
-}
-
-export default function Storage({ onLogout }: StorageProps) {
-    const [loading, setLoading] = useState(true);
+export default function Storage() {
+    const { loading: authLoading } = useAuth();
     const [refreshTrigger, setRefreshTrigger] = useState(0);
     const [searchParams, setSearchParams] = useSearchParams();
     const [isDragging, setIsDragging] = useState(false);
@@ -39,23 +34,10 @@ export default function Storage({ onLogout }: StorageProps) {
     }, [setSearchParams]);
 
     useEffect(() => {
-        loadUser();
         return () => {
             document.body.style.overflow = 'unset';
         };
     }, []);
-
-    const loadUser = async () => {
-        try {
-            await authService.getMe();
-        } catch (error) {
-            console.error('Failed to load user:', error);
-            await authService.logout();
-            onLogout();
-        } finally {
-            setLoading(false);
-        }
-    };
 
     const handleFileUploaded = () => {
         setRefreshTrigger(prev => prev + 1);
@@ -64,14 +46,14 @@ export default function Storage({ onLogout }: StorageProps) {
     useClipboardUpload({
         currentPath,
         onUploaded: handleFileUploaded,
-        enabled: !loading,
+        enabled: !authLoading,
     });
 
     const handleDragEnter = (e: React.DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
 
-        if (loading || e.dataTransfer.types.includes('application/json')) {
+        if (authLoading || e.dataTransfer.types.includes('application/json')) {
             return;
         }
 
@@ -85,7 +67,7 @@ export default function Storage({ onLogout }: StorageProps) {
         e.preventDefault();
         e.stopPropagation();
 
-        if (loading || e.dataTransfer.types.includes('application/json')) {
+        if (authLoading || e.dataTransfer.types.includes('application/json')) {
             return;
         }
 
@@ -111,7 +93,7 @@ export default function Storage({ onLogout }: StorageProps) {
         setIsDragging(false);
         dragCounterRef.current = 0;
 
-        if (loading || e.dataTransfer.types.includes('application/json')) {
+        if (authLoading || e.dataTransfer.types.includes('application/json')) {
             return;
         }
 
@@ -145,20 +127,14 @@ export default function Storage({ onLogout }: StorageProps) {
             <ToolBar>
                 <SearchBar />
                 <div className={styles.container}>
-                    {loading ? (
-                        <FullPageLoader />
-                    ) : (
-                        <>
-                            <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
+                    <Breadcrumbs currentPath={currentPath} basePath="/storage" onFileMove={handleFileUploaded} />
 
-                            <FileList
-                                refreshTrigger={refreshTrigger}
-                                currentPath={currentPath}
-                                previewFileId={previewFileId}
-                                onPreviewConsumed={handlePreviewConsumed}
-                            />
-                        </>
-                    )}
+                    <FileList
+                        refreshTrigger={refreshTrigger}
+                        currentPath={currentPath}
+                        previewFileId={previewFileId}
+                        onPreviewConsumed={handlePreviewConsumed}
+                    />
                 </div>
                 <ManageFiles ref={manageFilesRef} onFileUploaded={handleFileUploaded} currentPath={currentPath} />
             </ToolBar>

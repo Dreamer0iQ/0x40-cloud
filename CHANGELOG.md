@@ -11,30 +11,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.6.1] - 2026-12-14
+
+Security, reliability, performance, supply-chain, CI/CD, CLI, Management TUI, and documentation hardening release addressing independent audit findings across backend, frontend, and operations.
+
+### Security
+- **Zero-Knowledge Share Hardening & Janitor Safety (`backend/internal/repositories`, `services`, `handlers`)**:
+  - Included active ZK share blobs (`shared_files.zk_object_key`) in `ListAllReferencedKeys()` so the background Janitor never garbage-collects active `#key=` shares, and accounted `zk_size` in per-user storage quotas.
+  - Scoped ZK object keys strictly to `users/<uid>/zk/<uuid>.enc`, added `http.MaxBytesReader` (`128 MiB + 2 MiB`) before multipart parsing, rejected `FlagCompressed` / non-standard chunk sizes on pre-encrypted uploads, and billed quotas on `max(plaintextSize, ciphertextSize)`.
+  - Upgraded share and Drop-Box unlock cookies to `HKDF-SHA256` domain-separated subkeys (`share-access-v1` / `dropbox-access-v1`) with embedded 24h expiry.
+- **Auth, Passkeys, OIDC, ForwardAuth, CSRF & Audit Log (`backend/internal/services`, `middleware`, `cmd/server`)**:
+  - Enforced WebAuthn `UserVerification=required` (`UV=1`), eliminated email account enumeration in `BeginLogin`, validated dynamic `Origin` against `ALLOWED_ORIGINS`, and checked ceremony cookies in finish flows.
+  - Blocked OIDC email auto-linking onto TOTP-enabled local accounts, enforced RSA modulus `>= 2048` bits in JWKS verification, required non-empty `ui.Sub == claims.Subject`, separated `TRUSTED_PROXY_AUTO_REGISTER` from `OIDC_AUTO_REGISTER`, rejected duplicate ForwardAuth headers, and removed CSRF-exempt `GET /api/auth/forward-login`.
+  - Added per-user 2FA lockout across distinct challenges (5 failures / 15m) plus rate limiting on `Verify2FA`, restricted Bearer CSRF bypass strictly to `0x40_pat_*` tokens, and made `RateLimitMiddleware` fall back fail-closed to a bounded 50k-entry in-memory limiter on Redis errors.
+  - Upgraded the audit log chain to transactional `AppendChained` canonical-JSON `HMAC-SHA256` covering `ID`, `ActorUsername`, and `IPAddress`, and wired audit recorders across auth, 2FA, tokens, admin management, and KEK rotation.
+- **Crypto & Thumbnail Bomb Guards (`backend/internal/crypto`, `services/thumbnail_service.go`)**:
+  - Enforced `minChunkSize = 4096`, guarded `DecryptChunkRange` against `FlagCompressed`, and capped Zstd stream decompression to prevent decompression bombs.
+  - Raised thumbnail header peek budget to `1 MiB`, failed closed on `image.DecodeConfig` errors, and downscaled to `<= 480px` before EXIF orientation rotation to prevent multi-hundred-MB heap spikes.
+- **Eliminated Root Secret Sourcing in AIO (`Dockerfile.aio`, `backend/entrypoint-aio.sh`)**: Removed static `USER appuser` so `entrypoint-aio.sh` initializes `/data` ownership for non-zero `PUID`/`PGID` and immediately drops root via `su-exec` *before* parsing `/data/.0x40-secrets.env` strictly as validated key-value data (`grep`/`cut`, zero shell `.`/`source` execution).
+- **Hardened SPA Content-Security-Policy (`Caddyfile`, `backend/internal/spa/spa.go`, `frontend/`)**: Extracted the theme bootstrap script into `public/theme-init.js`, removed `'unsafe-inline'` and `blob:` from `script-src`, sandboxed DOCX previews inside `<iframe sandbox="" srcDoc={...} />`, tightened `object-src` and `frame-ancestors` to `'none'`, and kept `/metrics` internal-only by default in `Caddyfile`.
+- **Management TUI Dependency Upgrade (`management/`)**: Upgraded `management/go.mod` from Go 1.21 (`golang.org/x/net v0.17.0`) to Go `1.26.0` with patched dependencies (`0` `govulncheck` vulnerabilities), made `.env` updates atomic (`0600` temp file + `Sync` + `os.Rename`) with `$` → `$$` Compose escaping, and preserved `ENCRYPTION_KEY_PREVIOUS` during key rotation for zero-downtime O(1) KEK re-wrap.
+
+### Fixed
+- **Backend Storage, Versioning, Prometheus & Database Reliability (`backend/`)**:
+  - Renamed all Prometheus metrics from invalid `0x40_*` identifiers to grammar-compliant `ox40_*` names (`^[a-zA-Z_:][a-zA-Z0-9_:]*$`), whitelisted HTTP/WebDAV method labels, and cached `DBStats` for 30s.
+  - Serialized CoW version overwrites and restores with per-file locks + DB transactions + `uniqueIndex(file_id, version_number)`, pruning old blobs only post-commit.
+  - Pre-opened storage streams before sending `200`/`206` headers in `DownloadFile` and `DownloadVersion` so missing objects return clean `404`/`500` JSON instead of truncated streams.
+  - Skipped `IsE2EE` files gracefully in ZIP exports and switched already-compressed extensions to `zip.Store`; replaced `LIKE` folder-subtree queries with exact case-sensitive B-tree range bounds and batched `IN` queries in chunks of 500 IDs.
+  - Tuned PostgreSQL connection pool (`MaxOpenConns=25`, `MaxIdleConns=10`, `ConnMaxLifetime=30m`), wired `CACHE_DRIVER` parsing, added clean SQL DB close on shutdown, and added stale WebDAV temp-file cleanup (`dav-upload-*`) to the Janitor.
+- **Frontend Bundle Splitting, WASM Caching, Mobile/A11y & Tests (`frontend/vite-project/`)**:
+  - Reduced initial JS payload by **87%** (from 2.48 MB monolith to 93.8 kB entry + 232.5 kB `react-vendor`, ~108 kB gzip) via `React.lazy` page splitting, `ErrorBoundary`, and dynamic `import()` for `heic2any`, `docx-preview`, and `read-excel-file`.
+  - Served `/0x40-crypto.wasm`, `/wasm_exec.js`, and `/theme-init.js` with `Cache-Control: public, max-age=0, must-revalidate` in both Nginx and embedded SPA server; fixed `wasmCrypto.ts` retry cleanup on script load error and capped browser PQ decryption at 100 MiB.
+  - Deduplicated `/api/auth/me` via shared `AuthContext`, fixed mobile overlay z-index collisions, hardened `ConfirmModal` (Cancel focus & Enter disabled on destructive dialogs, focus trap), added `aria-live` toasts and `aria-sort` column headers, achieved zero ESLint errors/warnings (`--max-warnings 0`), removed dead assets, and added Vitest unit tests (24 passing tests).
+- **CI/CD & Container Supply Chain (`.github/workflows/*`, `frontend/vite-project/Dockerfile`)**:
+  - Added multi-arch (`linux/amd64`, `linux/arm64`) **All-in-One (`ghcr.io/dreamer0iq/0x40-cloud/aio`)** image publishing to `release.yml` and `docker-publish.yml`.
+  - Updated `frontend/vite-project/Dockerfile` to compile `0x40-crypto.wasm` and copy `wasm_exec.js` directly from `backend/cmd/wasm-crypto` source during container builds.
+  - Cross-compiled `0x40-migrate` binaries in `release.yml`, added `cli/go.sum` to `setup-go` cache paths, and added `entrypoint-aio.sh` and `docker-compose.aio.yml` checks to `release.yml`.
+  - Expanded `ci.yml` with `-tags embedspa` & `GOOS=js GOARCH=wasm` builds, `govulncheck ./...` on `cli/` and `management/`, and `npx eslint .` + `npm test` on `frontend/`.
+- **Production Compose, `.env.example` & Installer**:
+  - Removed `build:` directives from production `docker-compose.yml` (moved local source build overrides into `docker-compose.dev.yml`) so `IMAGE_TAG` pinning is honored by default.
+  - Forwarded all v2.5/v2.6 environment variables (`OIDC_*`, `TRUSTED_PROXY_*`, `WEBAUTHN_*`, `METRICS_TOKEN`, `PUID`, `PGID`) in `docker-compose.yml` and documented them in `.env.example`.
+  - Fixed `install.sh` to use strictly lowercase `ghcr.io/dreamer0iq/...`, escape `$` as `$$` when writing `.env`, and include `IMAGE_TAG`, `PUID`/`PGID`, and retention/version defaults.
+- **CLI Hardening (`cli/` `v2.6.1`)**:
+  - **`0x40 put -` O(1) Memory Streaming**: Replaced unbounded in-RAM chunk buffering with a `5 MiB + 1 byte` probe and private `0600` temp-file spooling via a 32 KiB buffer for streams >5 MiB while preserving pre-upload SHA-256 deduplication and zero-disk direct upload for streams ≤5 MiB.
+  - **`0x40 bisync` Safety & Reliability**: Added `RemoteDir` mismatch safety abort (with explicit `--reset-state` opt-in), skipped `IsE2EE` remote files to prevent infinite re-download loops, bounded `makeConflictRelPath` with immediate non-`ErrNotExist` error propagation, added exclusive `.0x40-bisync.lock` concurrency locking with stale-PID cleanup, and added `(size, mtime)` TOCTOU checks before local deletion or overwrite.
+  - **`0x40 rescue --s3`**: Switched to direct `GetObject` manifest and object fetching (0 `ListObjectsV2` calls, O(1) memory, works with least-privilege `s3:GetObject`-only IAM policies), disabled automatic HTTP redirects (`http.ErrUseLastResponse`) to surface clear S3 region/endpoint diagnostics on `301`/`307`, added `SIGINT`/`SIGTERM` temp-file cleanup, and added `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` env var fallbacks.
+- **Documentation (`SECURITY.md`, `CHANGELOG.md`, `CONTRIBUTING.md`)**: Aligned security policy with `v2.6.1` (exact CSP, `FlagCompressed`, honest browser WASM vs. offline CLI threat model, OIDC/ForwardAuth/Passkeys `UV=1`, hash-chained audit log, SSRF-hardened alerts, SQLite WAL AIO), repaired changelog compare links, and updated local contributor verification commands.
+
+---
+
 ## [2.6.0] - 2026-12-13
 
-**Hyper-Fast S3 Engine** (adaptive Zstd compression in `0X40V2`, 1-RTT Range 206 header LRU cache, pre-upload SHA-256 instant dedup, S3 batch `DeleteObjects`, bounded `singleflight` thumbnail pool), **Pro Photos** (pure-Go EXIF parser + portrait auto-rotate + videos + infinite cursor timeline + multi-select curation), **Branded Public Photo Galleries & Alerts** (Telegram / ntfy / HMAC Webhook + dynamic OpenGraph + signed Drop-Box receipts), and **Power-User CLI `v2.6`** (`0x40 bisync --watch`, `.0x40ignore`, stat-cache, zero-`/tmp` streaming `stdin`, `0x40 rescue --s3`, `0x40 share --copy`, shell completions & `--json`).
+**S3 Storage Engine Optimizations** (adaptive Zstd compression in `0X40V2`, 1-RTT Range 206 header LRU cache, pre-upload SHA-256 instant dedup, S3 batch `DeleteObjects`, bounded `singleflight` thumbnail pool), **Photos Timeline** (pure-Go EXIF parser + portrait auto-rotate + videos + infinite cursor timeline + multi-select curation), **Branded Public Photo Galleries & Alerts** (Telegram / ntfy / HMAC Webhook + dynamic OpenGraph + signed Drop-Box receipts), and **CLI `v2.6`** (`0x40 bisync --watch`, `.0x40ignore`, stat-cache, streaming `stdin`, `0x40 rescue --s3`, `0x40 share --copy`, shell completions & `--json`).
 
 ### Added
-- **Hyper-Fast S3 Engine & Adaptive Zstd (`backend/internal/crypto`, `storage`, `services`)**:
+- **S3 Engine & Adaptive Zstd (`backend/internal/crypto`, `storage`, `services`)**:
   - **Adaptive Zstd Compression (`FlagCompressed = 1 << 2` in `0X40V2`)**: automatically compresses compressible uploads (text, Markdown, JSON, SQL, CSV, logs, code, tar, SVG) via `klauspost/compress/zstd` before AES-256-GCM encryption only when shrinking >=10%, skipping already-compressed media & archives for O(1) seek performance; 100% backward-compatible with backend, WASM, and `0x40` CLI.
   - **128B `0X40V2` Header LRU Cache (`HeaderCache`, 2048 entries)**: eliminates redundant S3 header GETs so HTTP `Range 206` streaming & video seeks complete in 1 S3 round-trip.
   - **Pre-Upload SHA-256 Instant Deduplication (`POST /api/files/uploads/init`)**: detects exact user-owned SHA-256 + size matches before chunk transfer and performs instant CoW encrypted object copy (`200 OK`, `deduplicated: true`).
   - **S3 Batch `DeleteObjects` (`storage.DeleteBatch`)**: chunks up to 1,000 keys per S3 `DeleteObjects` API call across Empty Trash, Delete Folder, and Janitor GC; tuned S3 multipart uploader (`8 MiB` parts, concurrency `4`).
   - **Bounded `singleflight` Thumbnail Pool**: caps concurrent image decoding (`max(2, min(8, NumCPU))`) and coalesces duplicate thumbnail requests via `singleflight.Group`.
-- **Pro Photos Timeline & Pure-Go EXIF (`backend/internal/exif`, `frontend/pages/images`)**:
+- **Photos Timeline & Pure-Go EXIF (`backend/internal/exif`, `frontend/pages/images`)**:
   - **Zero-Dependency Pure-Go JPEG EXIF Parser**: parses Little-Endian & Big-Endian TIFF/EXIF/GPS tags (`DateTimeOriginal`, camera Make/Model, dimensions, Orientation 1–8, decimal GPS coordinates) with strict bounds & loop safety.
   - **EXIF Orientation Auto-Rotate**: upright portrait JPEG thumbnails for iPhone/Android shots.
   - **Cursor-Paginated Media Timeline (`GET /api/files/media`)**: combines Photos & Videos sorted by `COALESCE(taken_at, created_at) DESC, id DESC` with infinite scroll (`IntersectionObserver`) and no 200-item ceiling.
-  - **Pro Lightbox & Curation**: inline HTML5 `<video>` playback, full EXIF & GPS metadata drawer (`i`), soft-delete (`Del`) with Undo toast & auto-advance, segmented `All / Photos / Videos` filter pills, and multi-select batch curation (Star, ZIP Download, Delete).
+  - **Media Lightbox & Curation**: inline HTML5 `<video>` playback, full EXIF & GPS metadata drawer (`i`), soft-delete (`Del`) with Undo toast & auto-advance, segmented `All / Photos / Videos` filter pills, and multi-select batch curation (Star, ZIP Download, Delete).
 - **Branded Public Photo Gallery Shares, OpenGraph & Alerts**:
   - **Public Folder Photo Gallery (`GET /api/public/share/:token/thumbnail/:file_id`)**: responsive thumbnail gallery grid with Gallery/List toggle and inline Public Lightbox (`←`/`→`, `Esc`, Download) on shared folders, plus optional **Sender Notes** (`sender_note`, up to 500 chars) and custom **Instance Branding** (`GET /api/public/branding`).
   - **Dynamic OpenGraph Meta Injection (`internal/spa/og.go`)**: injects safe HTML-escaped `og:title`, `og:description`, and Twitter Card tags for public `/share/:token` and `/drop/:token` links without ever leaking locked share filenames or notes.
   - **Cryptographic Drop-Box Delivery Receipts**: HMAC-SHA256 signed receipt (`receipt_id`, UTC timestamp, SHA-256, PQ KEM fingerprint, signature) with 1-click `.txt` download on `DropBoxPage`.
   - **SSRF-Hardened Async Alerts (`NotificationService`)**: dispatches Drop-Box upload & Share download/burn alerts to **Webhook** (with `X-0x40-Signature` HMAC-SHA256), **ntfy**, and **Telegram Bot API**, configurable in Admin with **Send Test Alert** (`POST /api/admin/notifications/test`).
-- **Power-User CLI `v2.6.0` (`cli/`)**:
-  - **`0x40 bisync <local> <remote> [--watch] [--interval 5s] [--conflict keep-both|local|remote]`**: 3-way SHA-256 bidirectional sync with persistent `.0x40-bisync-state.json`, `.0x40ignore` gitignore-style exclusions, local `.0x40-statcache.json` (`mtime+size -> sha256`), and zero-data-loss conflict copies.
-  - **Zero-`/tmp` Streaming `stdin` (`0x40 put -`)**, pre-upload SHA-256 dedup, persistent resumable chunk sessions (`~/.config/0x40/uploads.json`), and HTTP `429 Retry-After` backoff.
+- **CLI `v2.6.0` (`cli/`)**:
+  - **`0x40 bisync <local> <remote> [--watch] [--interval 5s] [--conflict keep-both|local|remote]`**: 3-way SHA-256 bidirectional sync with persistent `.0x40-bisync-state.json`, `.0x40ignore` gitignore-style exclusions, local `.0x40-statcache.json` (`mtime+size -> sha256`), and conflict copies.
+  - **Streaming `stdin` (`0x40 put -`)**, pre-upload SHA-256 dedup, persistent resumable chunk sessions (`~/.config/0x40/uploads.json`), and HTTP `429 Retry-After` backoff.
   - **Offline S3 Disaster Recovery (`0x40 rescue --s3`)**: pure-Go AWS SigV4 `ListObjectsV2` + `GetObject` client rescuing encrypted archives straight from AWS S3, Cloudflare R2, MinIO, Backblaze B2, or Yandex Object Storage with zero running server.
   - **Ergonomics**: `0x40 share --copy` / `0x40 put --share --copy` clipboard support, `0x40 completion bash|zsh|fish`, global `--json` output across all commands, and `FlagCompressed` Zstd decryption.
 
@@ -42,47 +91,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.5.0] - 2026-12-13
 
-15-second **Single-Container All-in-One** deployment (`SQLite WAL` + in-memory cache + `//go:embed` SPA + First-Run Setup Wizard), **True Browser WASM Post-Quantum E2EE** (`X25519 + ML-KEM-768` + 1-click `.0x40enc` browser decrypt + Zero-Knowledge `#key=` share links), **OIDC/SSO + ForwardAuth + Passkeys (WebAuthn)**, **Tamper-Evident Hash-Chained Audit Log**, `/readyz`, and Prometheus `/metrics`.
+**Single-Container All-in-One** deployment (`SQLite WAL` + in-memory cache + `//go:embed` SPA + First-Run Setup Wizard), **Browser WASM Post-Quantum E2EE** (`X25519 + ML-KEM-768` + 1-click `.0x40enc` browser decrypt + Zero-Knowledge `#key=` share links), **OIDC/SSO + ForwardAuth + Passkeys (WebAuthn)**, **Tamper-Evident Hash-Chained Audit Log**, `/readyz`, and Prometheus `/metrics`.
 
 ### Added
 - **Single-Container All-in-One (`Dockerfile.aio`, `docker-compose.aio.yml`, `-tags embedspa`)**:
   - Pure-Go **SQLite WAL** database driver (`DB_DRIVER=sqlite`, `CGO_ENABLED=0`, `PRAGMA journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`) alongside PostgreSQL, with dialect-portable Spotlight search, Storage stats, Duplicates, Folder moves, and Share/Drop-Box atomic counters.
-  - **Zero-Redis In-Memory Cache Mode**: leaving `REDIS_HOST=""` (or `CACHE_DRIVER=memory`) seamlessly activates thread-safe in-memory rate limiting, chunked upload session tracking, 2FA challenges/lockouts, WebDAV auth lockouts, and recent activity.
+  - **Zero-Redis In-Memory Cache Mode**: leaving `REDIS_HOST=""` (or `CACHE_DRIVER=memory`) activates thread-safe in-memory rate limiting, chunked upload session tracking, 2FA challenges/lockouts, WebDAV auth lockouts, and recent activity.
   - **`//go:embed` SPA & Auto-Bootstrapping Secrets (`entrypoint-aio.sh`)**: single binary serves the entire web UI + API + WebDAV on `:8080`, persisting auto-generated `JWT_SECRET` & `ENCRYPTION_KEY` in `/data/.0x40-secrets.env` (`chmod 600`) when unset.
   - **First-Run Web Setup Wizard (`/setup`, `/api/setup/status`, `POST /api/setup/init`)**: atomic first-admin creation & instance configuration that permanently locks with `409 Conflict` once initialized.
-- **True Browser WebAssembly Post-Quantum & Zero-Knowledge E2EE (`0x40-crypto.wasm`)**:
-  - Compiled `backend/internal/crypto` (`0X40V2` AES-256-GCM + `X25519 + ML-KEM-768` NIST FIPS 203) to lazy-loaded WebAssembly (`0x40-crypto.wasm` + `wasm_exec.js`, strict `'wasm-unsafe-eval'` CSP).
+- **Browser WebAssembly Post-Quantum & Zero-Knowledge E2EE (`0x40-crypto.wasm`)**:
+  - Compiled `backend/internal/crypto` (`0X40V2` AES-256-GCM + `X25519 + ML-KEM-768` NIST FIPS 203) to lazy-loaded WebAssembly (`0x40-crypto.wasm` + `wasm_exec.js`, `'wasm-unsafe-eval'` CSP).
   - **Client-Side PQ Drop-Boxes (`POST /api/public/drop/:token/init` + `X-0x40-PreEncrypted: 1`)**: browsers encrypt uploads locally with the recipient's `0x40_pqpub_...` key before uploading; server validates the `0X40V2` header, TLV hybrid KEM, recipient fingerprint, and exact ciphertext length without ever seeing plaintext.
   - **1-Click In-Browser `.0x40enc` Decryptor (`PQDecryptModal`)**: decrypt PQ E2EE files right inside the File Inspector or Explorer using an offline `0x40_pqsec_...` key or `recovery-kit.txt` (held strictly in tab memory), with SHA-256 verification, inline image/PDF/text preview, and local save.
   - **Zero-Knowledge `#key=` Share Links (`POST /api/shares/zk`)**: encrypt files in-browser with a random 256-bit key stored strictly in the URL `#key=` fragment (never transmitted to the server), auto-decrypted client-side in `DownloadPage` with preview, download, password lock, and Burn-After-Read support.
-  - **Local Browser PQ Keygen**: Admin → Crypto & Maintenance now generates `X25519 + ML-KEM-768` recovery keypairs 100% locally in WebAssembly so private keys never touch the server.
+  - **Local Browser PQ Keygen**: Admin → Crypto & Maintenance generates `X25519 + ML-KEM-768` recovery keypairs locally in WebAssembly so private keys never touch the server.
 - **OIDC / SSO, Fail-Closed ForwardAuth & Passkeys (WebAuthn)**:
-  - **Pure-Go OIDC Discovery + PKCE (`S256`) + JWKS (`RS256` / `ES256`)**: works out of the box with Pocket ID, Authentik, Authelia, Keycloak, and Zitadel (`/api/auth/providers`, `/api/auth/oidc/login`, `/api/auth/oidc/callback`).
+  - **Pure-Go OIDC Discovery + PKCE (`S256`) + JWKS (`RS256` / `ES256`)**: works with Pocket ID, Authentik, Authelia, Keycloak, and Zitadel (`/api/auth/providers`, `/api/auth/oidc/login`, `/api/auth/oidc/callback`).
   - **Fail-Closed Reverse-Proxy ForwardAuth (`/api/auth/forward-login`)**: validates direct TCP `RemoteAddr` against `TRUSTED_PROXY_CIDRS` (never trusting spoofable `X-Forwarded-For`) before accepting `TRUSTED_PROXY_AUTH_HEADER`.
   - **FIDO2 / WebAuthn Passkeys (`github.com/go-webauthn/webauthn`)**: register & manage hardware keys / Touch ID / Windows Hello in Settings → Security & 2FA, and sign in passwordlessly (email-scoped or discoverable/usernameless) from `/login`.
 - **Tamper-Evident Hash-Chained Audit Log & Production Observability**:
-  - Append-only `audit_logs` table chaining every security event via `SHA-256(prev_hash || ts || actor || action || target || metadata)` with `GET /api/admin/audit`, `GET /api/admin/audit/verify`, `GET /api/auth/audit`, and a new **Audit Log** tab in Admin with 1-click cryptographic chain verification.
+  - Append-only `audit_logs` table chaining every security event via `SHA-256(prev_hash || ts || actor || action || target || metadata)` with `GET /api/admin/audit`, `GET /api/admin/audit/verify`, `GET /api/auth/audit`, and an **Audit Log** tab in Admin with cryptographic chain verification.
   - Deep readiness probe `GET /readyz` (pings DB, Storage backend, and Redis/memory cache) and zero-dependency Prometheus exposition endpoint `GET /metrics` (guarded by `METRICS_TOKEN` or loopback/RFC1918).
 
 ---
 
 ## [2.4.0] - 2026-12-13
 
-Critical reliability & security fixes, full **Dropbox × Linear** File Explorer UX, Spotlight operator search, SHA-256 Duplicate Inspector, inline CoW Markdown/code editor, and 100% air-gapped self-hosted typography (`Inter` + `JetBrains Mono`).
+Critical reliability & security fixes, upgraded File Explorer UX, Spotlight operator search, SHA-256 Duplicate Inspector, inline CoW Markdown/code editor, and self-hosted typography (`Inter` + `JetBrains Mono`).
 
 ### Added
-- **Full Dropbox × Linear File Explorer (`frontend/`)**:
-  - Clickable sortable columns (`Name`, `Modified`, `Size`, folders always grouped first) and persisted **List / Grid View** toggle with 4-column Vercel × Dropbox cards.
+- **Upgraded File Explorer (`frontend/`)**:
+  - Clickable sortable columns (`Name`, `Modified`, `Size`, folders always grouped first) and persisted **List / Grid View** toggle with 4-column cards.
   - Header **Select All** (with indeterminate state), folder checkboxes, `Shift+Click` range selection, and centered floating batch bar (`Move`, `Copy`, `Download ZIP`, `Delete`).
   - Right-click context menu & keyboard-accessible `⋯` menu (`Preview`, `Download`, `Inspect`, `Move to…`, `Copy to…`, `Version history`, `Share`, `Create Drop-Box`, `Rename`, `Star`, `Delete`).
   - Full keyboard navigation (`↑`/`↓`, `Enter`, `Space`, `F2`, `i`, `Delete`/`Backspace`, `Cmd/Ctrl+A`, `Esc`) and right-hand **File Inspector** slide-over drawer (metadata, SHA-256 copy, E2EE PQ fingerprint & ready-to-run `0x40 decrypt --object-key ...` CLI command).
   - Visual **Move / Copy Modal** (`POST /api/files/copy` with CoW object copy & quota enforcement) and **Inline Text / Markdown / Code Editor** (`PUT /api/files/:id/content`, saves automatic CoW version snapshot on edit, `Cmd/Ctrl+S`, `←`/`→` file stepping in Preview).
-  - Non-blocking **Undo Toast** for single & batch soft-deletes and a unified Vercel-style **`ConfirmDialog`** replacing all native `window.confirm()` / `alert()` popups.
+  - Non-blocking **Undo Toast** for single & batch soft-deletes and a unified **`ConfirmDialog`** replacing all native `window.confirm()` / `alert()` popups.
   - Recursive drag-and-drop folder uploads (`webkitGetAsEntry`) with a bounded 3-worker concurrent upload queue and OS-aware `⌘V`/`Ctrl+V` hints.
 - **Spotlight Operator Search & SHA-256 Duplicate Inspector**:
   - Upgraded `/api/files/search` (`?q=...&limit=50`) with multi-word AND matching, folder results, and Spotlight operators (`type:pdf|image|video|audio|doc|archive|code`, `>10mb`/`<1gb`, `is:e2ee`, `is:starred`, `in:<folder>`), wired to debounced `AbortController` requests and quick filter chips in `⌘K`.
-  - New `GET /api/files/duplicates` endpoint and **Duplicate Files Modal** (accessible from Spotlight and sidebar Storage Widget) identifying exact SHA-256 duplicates, reclaimable bytes, and 1-click safe trashing of extras.
-- **100% Self-Hosted Typography & Privacy**:
+  - New `GET /api/files/duplicates` endpoint and **Duplicate Files Modal** (accessible from Spotlight and sidebar Storage Widget) identifying exact SHA-256 duplicates, reclaimable bytes, and safe trashing of extras.
+- **Self-Hosted Typography & Privacy**:
   - Bundled `@fontsource/inter` and `@fontsource/jetbrains-mono` directly into the SPA build, removing external Google Fonts CDN calls so air-gapped & LAN deployments stay fully private under strict first-party CSP.
 
 ### Fixed
@@ -100,10 +149,10 @@ Critical reliability & security fixes, full **Dropbox × Linear** File Explorer 
 
 ## [2.3.0] - 2026-12-13
 
-Resilience, honest Post-Quantum Cryptography (`X25519 + ML-KEM-768`), Argon2id password hardening, Copy-on-Write file versioning, instant O(1) key rotation, and zero vendor lock-in (`0x40 rescue` & `0x40-migrate`) — still with `+0` extra containers, `+0` extra npm dependencies, and `+0` extra sidebar icons.
+Resilience, Post-Quantum Cryptography (`X25519 + ML-KEM-768`), Argon2id password hardening, Copy-on-Write file versioning, instant O(1) key rotation, and zero vendor lock-in (`0x40 rescue` & `0x40-migrate`).
 
 ### Added
-- **Honest Post-Quantum Hybrid KEM (`X25519 + ML-KEM-768`, Go 1.26 stdlib `crypto/mlkem`)**:
+- **Post-Quantum Hybrid KEM (`X25519 + ML-KEM-768`, Go 1.26 stdlib `crypto/mlkem`)**:
   - Zero third-party crypto dependencies; compact offline key format (`0x40_pqpub_...` / `0x40_pqsec_...`, 106-byte private seed) with RFC 5869 HKDF-SHA256 hybrid combiner.
   - **PQ Disaster Recovery Manifest (`_0x40/manifest.enc`)**: Single ~1.2 KiB hybrid envelope seals the gzip-compressed directory tree and all KEK epochs in S3/local storage (auto-synced every 6 hours and on-demand from Admin → **Crypto & Maintenance**).
   - **Offline `0x40 rescue` Decryptor (`cli/`)**: Reconstructs the entire human-readable directory hierarchy and verifies every file's SHA-256 directly from S3/local ciphertext with **zero PostgreSQL and zero running server**.
@@ -128,7 +177,7 @@ Resilience, honest Post-Quantum Cryptography (`X25519 + ML-KEM-768`), Argon2id p
 
 ## [2.2.0] - 2026-12-13
 
-Native OS drive mounting via WebDAV, scoped Personal Access Tokens, and a zero-dependency standalone Go CLI (`0x40`) — with `+0` extra containers and `+0` extra sidebar icons.
+Native OS drive mounting via WebDAV, scoped Personal Access Tokens, and a standalone Go CLI (`0x40`).
 
 ### Added
 - **Scoped Personal Access Tokens (`0x40_pat_*`)**:
@@ -140,7 +189,7 @@ Native OS drive mounting via WebDAV, scoped Personal Access Tokens, and a zero-d
   - Authenticates strictly via HTTP Basic Auth using a Scoped PAT (`dav:read` / `dav:write` — main account password is never accepted) with per-IP Redis failed-auth rate limiting and per-user isolated lock namespaces.
   - O(1) memory `Seek`/`Read` over `0X40V2` encrypted files via a 256 KiB sliding decrypted range window (supporting HTTP `Range 206` over WebDAV) and transparent on-the-fly encryption on `PUT` directly to Local or S3.
 - **Standalone Static Go CLI (`0x40`)**:
-  - Pure Go standard library (`cli/`, zero external dependencies, ~5.9 MiB static binary), cross-compiled in GitHub Releases for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
+  - Static Go binary (`cli/`), cross-compiled in GitHub Releases for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`.
   - Commands: `login`, `whoami`, `ls`, `mkdir`, `put` (resumable chunked uploads >5 MiB + Unix stdin piping `pg_dump db | 0x40 put - /backups/db.sql --share --ttl 1h --burn`), `get`, `rm`, `share`, and `sync` (SHA-256 delta sync with `--delete` and `--dry-run`).
 
 ### Fixed
@@ -150,7 +199,7 @@ Native OS drive mounting via WebDAV, scoped Personal Access Tokens, and a zero-d
 
 ## [2.1.0] - 2026-12-13
 
-Zero-friction sharing, encrypted write-only file requests, instant clipboard uploads, and a frameless photo timeline & lightbox — with `+0` extra containers and `+0` extra sidebar icons.
+Zero-friction sharing, encrypted write-only file requests, instant clipboard uploads, and a photo timeline & lightbox.
 
 ### Added
 - **Encrypted Write-Only Drop-Boxes (File Requests)**:
@@ -230,6 +279,13 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.1...HEAD
+[2.6.1]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.6.0...v2.6.1
+[2.6.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.5.0...v2.6.0
+[2.5.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.4.0...v2.5.0
+[2.4.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.3.0...v2.4.0
+[2.3.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.2.0...v2.3.0
+[2.2.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.1.0...v2.2.0
+[2.1.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/Dreamer0iQ/0x40-cloud/releases/tag/v1.0.0

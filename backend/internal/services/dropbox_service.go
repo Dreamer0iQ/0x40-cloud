@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -336,19 +337,48 @@ func (s *DropBoxService) DeleteDropBox(userID uint, token string) error {
 	return s.repo.Delete(token)
 }
 
-// SignDropBoxAccess computes an HMAC-SHA256 cookie value proving the caller unlocked token.
-func (s *DropBoxService) SignDropBoxAccess(token string) string {
-	mac := hmac.New(sha256.New, []byte(s.jwtSecret))
-	mac.Write([]byte("dropbox-access:" + token))
-	return hex.EncodeToString(mac.Sum(nil))
+const (
+	dropBoxAccessCookieTTL = 24 * time.Hour
+	dropBoxAccessHKDFSalt  = "0x40-cloud-v2-hkdf-salt"
+	dropBoxAccessHKDFInfo  = "dropbox-access-v1"
+)
+
+func (s *DropBoxService) dropBoxAccessSubkey() []byte {
+	key, err := hkdf.Key(sha256.New, []byte(s.jwtSecret), []byte(dropBoxAccessHKDFSalt), dropBoxAccessHKDFInfo, 32)
+	if err != nil {
+		sum := sha256.Sum256([]byte(dropBoxAccessHKDFInfo + ":" + s.jwtSecret))
+		return sum[:]
+	}
+	return key
 }
 
-// VerifyDropBoxAccess verifies an HMAC-SHA256 drop-box unlock cookie in constant time.
+func (s *DropBoxService) signDropBoxAccessAt(token string, expUnix int64) string {
+	mac := hmac.New(sha256.New, s.dropBoxAccessSubkey())
+	mac.Write([]byte(fmt.Sprintf("%s|%d", token, expUnix)))
+	return fmt.Sprintf("%d.%s", expUnix, hex.EncodeToString(mac.Sum(nil)))
+}
+
+// SignDropBoxAccess computes a domain-separated, time-bounded (24h) HMAC-SHA256 cookie value
+// proving the caller unlocked token.
+func (s *DropBoxService) SignDropBoxAccess(token string) string {
+	return s.signDropBoxAccessAt(token, time.Now().UTC().Add(dropBoxAccessCookieTTL).Unix())
+}
+
+// VerifyDropBoxAccess verifies a domain-separated, time-bounded HMAC-SHA256 drop-box unlock
+// cookie in constant time.
 func (s *DropBoxService) VerifyDropBoxAccess(token, cookieVal string) bool {
 	if token == "" || cookieVal == "" {
 		return false
 	}
-	expected := s.SignDropBoxAccess(token)
+	expStr, sigHex, ok := strings.Cut(cookieVal, ".")
+	if !ok || expStr == "" || sigHex == "" || strings.Contains(sigHex, ".") {
+		return false
+	}
+	expUnix, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().UTC().Unix() > expUnix {
+		return false
+	}
+	expected := s.signDropBoxAccessAt(token, expUnix)
 	return hmac.Equal([]byte(expected), []byte(cookieVal))
 }
 
@@ -585,6 +615,12 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	if hdr.Flags&crypto.FlagE2EE == 0 || hdr.Flags&crypto.FlagExtHeader == 0 {
 		return nil, fmt.Errorf("%w: pre-encrypted upload must set FlagE2EE and FlagExtHeader", ErrInvalidInput)
 	}
+	if hdr.Flags&crypto.FlagCompressed != 0 {
+		return nil, fmt.Errorf("%w: FlagCompressed is not permitted on pre-encrypted drop-box uploads", ErrInvalidInput)
+	}
+	if hdr.ChunkSize != crypto.DefaultChunkSize {
+		return nil, fmt.Errorf("%w: pre-encrypted drop-box upload chunk size must be %d bytes", ErrInvalidInput, crypto.DefaultChunkSize)
+	}
 	if !inspected.HasHybridKEM {
 		return nil, fmt.Errorf("%w: missing hybrid PQ KEM TLV entry in extended header", ErrInvalidInput)
 	}
@@ -598,7 +634,11 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, fmt.Errorf("%w: ciphertext size mismatch (got %d bytes, expected %d bytes)", ErrInvalidInput, fileHeader.Size, expectedCiphertextLen)
 	}
 
-	if box.MaxFileSize > 0 && plaintextSize > box.MaxFileSize {
+	billedSize := plaintextSize
+	if expectedCiphertextLen > billedSize {
+		billedSize = expectedCiphertextLen
+	}
+	if box.MaxFileSize > 0 && billedSize > box.MaxFileSize {
 		return nil, fmt.Errorf("%w: max file size for this drop-box is %d bytes", ErrFileTooLarge, box.MaxFileSize)
 	}
 
@@ -611,12 +651,12 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, err
 	}
 
-	reserved, err := s.repo.TryReserveUpload(token, plaintextSize)
+	reserved, err := s.repo.TryReserveUpload(token, billedSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reserve drop-box upload slot: %w", err)
 	}
 	if !reserved {
-		return nil, s.classifyReservationFailure(token, plaintextSize)
+		return nil, s.classifyReservationFailure(token, billedSize)
 	}
 
 	fullCiphertext := io.MultiReader(
@@ -640,7 +680,7 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		fullCiphertext,
 	)
 	if err != nil {
-		if relErr := s.repo.ReleaseUploadReservation(token, plaintextSize); relErr != nil {
+		if relErr := s.repo.ReleaseUploadReservation(token, billedSize); relErr != nil {
 			log.Printf("Warning: failed to release drop-box %s upload reservation: %v", token, relErr)
 		}
 		return nil, err

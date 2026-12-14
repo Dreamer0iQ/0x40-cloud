@@ -16,8 +16,8 @@ import (
 )
 
 // SPASecurityCSP permits self-hosted SPA assets and the in-browser 0x40-crypto.wasm
-// (X25519 + ML-KEM-768) module via 'wasm-unsafe-eval' without allowing unsafe-eval.
-const SPASecurityCSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'self' blob:; frame-src 'self' blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+// (X25519 + ML-KEM-768) module via 'wasm-unsafe-eval' without allowing unsafe-eval or unsafe-inline scripts.
+const SPASecurityCSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // RegisterRoutes mounts the embedded (when built with -tags embedspa) or directory-backed
 // frontend SPA on r. If neither an embedded bundle with index.html nor a valid spaDir is
@@ -70,10 +70,13 @@ func RegisterRoutesWithFS(r *gin.Engine, spaFS fs.FS) {
 		clean := strings.TrimPrefix(path.Clean("/"+reqPath), "/")
 		if clean != "" && clean != "." && !strings.HasPrefix(clean, "..") && !isHiddenPath(clean) {
 			cacheControl := "public, max-age=3600"
-			if strings.HasPrefix(clean, "assets/") {
+			switch {
+			case strings.HasPrefix(clean, "assets/"):
 				cacheControl = "public, max-age=31536000, immutable"
-			} else if clean == "index.html" {
+			case clean == "index.html":
 				cacheControl = "no-cache"
+			case clean == "0x40-crypto.wasm" || clean == "wasm_exec.js" || clean == "theme-init.js":
+				cacheControl = "public, max-age=0, must-revalidate"
 			}
 			if serveStaticFile(c, spaFS, clean, cacheControl) {
 				return

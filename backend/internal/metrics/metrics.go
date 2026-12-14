@@ -38,6 +38,18 @@ type requestKey struct {
 	status string
 }
 
+const defaultDBStatsCacheTTL = 30 * time.Second
+
+func normalizeHTTPMethod(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+		"PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK":
+		return strings.ToUpper(strings.TrimSpace(raw))
+	default:
+		return "OTHER"
+	}
+}
+
 // Collector tracks zero-dependency Prometheus-compatible HTTP, runtime, and optional DB metrics.
 type Collector struct {
 	reqMu       sync.RWMutex
@@ -48,8 +60,13 @@ type Collector struct {
 	durCount     atomic.Uint64
 	durSumNanos  atomic.Uint64
 
-	statsMu   sync.RWMutex
-	dbStatsFn DBStatsFunc
+	statsMu        sync.RWMutex
+	dbStatsFn      DBStatsFunc
+	statsCacheTTL  time.Duration
+	nowFunc        func() time.Time
+	cachedStats    DBStats
+	cachedStatsAt  time.Time
+	hasCachedStats bool
 }
 
 var defaultCollector = NewCollector(nil)
@@ -64,10 +81,12 @@ func NewCollector(dbStatsFn DBStatsFunc) *Collector {
 	bounds := make([]float64, len(defaultLatencyBuckets))
 	copy(bounds, defaultLatencyBuckets)
 	return &Collector{
-		reqCounters:  make(map[requestKey]*atomic.Uint64),
-		bucketBounds: bounds,
-		bucketCounts: make([]atomic.Uint64, len(bounds)+1),
-		dbStatsFn:    dbStatsFn,
+		reqCounters:   make(map[requestKey]*atomic.Uint64),
+		bucketBounds:  bounds,
+		bucketCounts:  make([]atomic.Uint64, len(bounds)+1),
+		dbStatsFn:     dbStatsFn,
+		statsCacheTTL: defaultDBStatsCacheTTL,
+		nowFunc:       time.Now,
 	}
 }
 
@@ -76,11 +95,58 @@ func SetDBStatsFunc(fn DBStatsFunc) {
 	defaultCollector.SetDBStatsFunc(fn)
 }
 
-// SetDBStatsFunc registers or replaces the optional DB stats callback.
+// SetDBStatsFunc registers or replaces the optional DB stats callback and invalidates any cached snapshot.
 func (col *Collector) SetDBStatsFunc(fn DBStatsFunc) {
 	col.statsMu.Lock()
 	col.dbStatsFn = fn
+	col.hasCachedStats = false
+	col.cachedStatsAt = time.Time{}
 	col.statsMu.Unlock()
+}
+
+func (col *Collector) now() time.Time {
+	if col.nowFunc != nil {
+		return col.nowFunc()
+	}
+	return time.Now()
+}
+
+func (col *Collector) getDBStats() (DBStats, bool) {
+	now := col.now()
+	ttl := col.statsCacheTTL
+	if ttl <= 0 {
+		ttl = defaultDBStatsCacheTTL
+	}
+
+	col.statsMu.RLock()
+	if col.dbStatsFn == nil {
+		col.statsMu.RUnlock()
+		return DBStats{}, false
+	}
+	if col.hasCachedStats && now.Sub(col.cachedStatsAt) < ttl {
+		stats := col.cachedStats
+		col.statsMu.RUnlock()
+		return stats, true
+	}
+	col.statsMu.RUnlock()
+
+	col.statsMu.Lock()
+	defer col.statsMu.Unlock()
+	if col.dbStatsFn == nil {
+		return DBStats{}, false
+	}
+	now = col.now()
+	if col.hasCachedStats && now.Sub(col.cachedStatsAt) < ttl {
+		return col.cachedStats, true
+	}
+	stats, err := col.dbStatsFn()
+	if err != nil {
+		return DBStats{}, false
+	}
+	col.cachedStats = stats
+	col.cachedStatsAt = now
+	col.hasCachedStats = true
+	return stats, true
 }
 
 // Middleware records HTTP request counts and latency buckets on the default collector.
@@ -111,7 +177,7 @@ func (col *Collector) Middleware() gin.HandlerFunc {
 // ObserveRequest records a single HTTP request observation in a thread-safe manner.
 func (col *Collector) ObserveRequest(method, routePath string, status int, duration time.Duration) {
 	key := requestKey{
-		method: strings.ToUpper(strings.TrimSpace(method)),
+		method: normalizeHTTPMethod(method),
 		path:   routePath,
 		status: strconv.Itoa(status),
 	}
@@ -176,9 +242,9 @@ func (col *Collector) Render() string {
 	var b strings.Builder
 	b.Grow(2048)
 
-	b.WriteString("# HELP 0x40_up Whether the 0x40 Cloud server is up.\n")
-	b.WriteString("# TYPE 0x40_up gauge\n")
-	b.WriteString("0x40_up 1\n")
+	b.WriteString("# HELP ox40_up Whether the 0x40 Cloud server is up.\n")
+	b.WriteString("# TYPE ox40_up gauge\n")
+	b.WriteString("ox40_up 1\n")
 
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -213,48 +279,42 @@ func (col *Collector) Render() string {
 		return snaps[i].key.status < snaps[j].key.status
 	})
 
-	b.WriteString("# HELP 0x40_http_requests_total Total number of HTTP requests handled.\n")
-	b.WriteString("# TYPE 0x40_http_requests_total counter\n")
+	b.WriteString("# HELP ox40_http_requests_total Total number of HTTP requests handled.\n")
+	b.WriteString("# TYPE ox40_http_requests_total counter\n")
 	for _, s := range snaps {
-		fmt.Fprintf(&b, "0x40_http_requests_total{method=%q,path=%q,status=%q} %d\n",
+		fmt.Fprintf(&b, "ox40_http_requests_total{method=%q,path=%q,status=%q} %d\n",
 			s.key.method, s.key.path, s.key.status, s.value)
 	}
 
 	// HTTP request latency histogram.
-	b.WriteString("# HELP 0x40_http_request_duration_seconds HTTP request latency in seconds.\n")
-	b.WriteString("# TYPE 0x40_http_request_duration_seconds histogram\n")
+	b.WriteString("# HELP ox40_http_request_duration_seconds HTTP request latency in seconds.\n")
+	b.WriteString("# TYPE ox40_http_request_duration_seconds histogram\n")
 	for i, bound := range col.bucketBounds {
-		fmt.Fprintf(&b, "0x40_http_request_duration_seconds_bucket{le=\"%s\"} %d\n",
+		fmt.Fprintf(&b, "ox40_http_request_duration_seconds_bucket{le=\"%s\"} %d\n",
 			strconv.FormatFloat(bound, 'f', -1, 64),
 			col.bucketCounts[i].Load(),
 		)
 	}
-	fmt.Fprintf(&b, "0x40_http_request_duration_seconds_bucket{le=\"+Inf\"} %d\n",
+	fmt.Fprintf(&b, "ox40_http_request_duration_seconds_bucket{le=\"+Inf\"} %d\n",
 		col.bucketCounts[len(col.bucketBounds)].Load())
-	fmt.Fprintf(&b, "0x40_http_request_duration_seconds_sum %.9f\n",
+	fmt.Fprintf(&b, "ox40_http_request_duration_seconds_sum %.9f\n",
 		float64(col.durSumNanos.Load())/1e9)
-	fmt.Fprintf(&b, "0x40_http_request_duration_seconds_count %d\n",
+	fmt.Fprintf(&b, "ox40_http_request_duration_seconds_count %d\n",
 		col.durCount.Load())
 
-	// Optional DB stats callback.
-	col.statsMu.RLock()
-	statsFn := col.dbStatsFn
-	col.statsMu.RUnlock()
+	// Optional DB stats callback (cached for 30s to prevent scrape storms).
+	if stats, ok := col.getDBStats(); ok {
+		b.WriteString("# HELP ox40_users_total Total number of registered users.\n")
+		b.WriteString("# TYPE ox40_users_total gauge\n")
+		fmt.Fprintf(&b, "ox40_users_total %d\n", stats.UsersTotal)
 
-	if statsFn != nil {
-		if stats, err := statsFn(); err == nil {
-			b.WriteString("# HELP 0x40_users_total Total number of registered users.\n")
-			b.WriteString("# TYPE 0x40_users_total gauge\n")
-			fmt.Fprintf(&b, "0x40_users_total %d\n", stats.UsersTotal)
+		b.WriteString("# HELP ox40_files_total Total number of stored regular files.\n")
+		b.WriteString("# TYPE ox40_files_total gauge\n")
+		fmt.Fprintf(&b, "ox40_files_total %d\n", stats.FilesTotal)
 
-			b.WriteString("# HELP 0x40_files_total Total number of stored regular files.\n")
-			b.WriteString("# TYPE 0x40_files_total gauge\n")
-			fmt.Fprintf(&b, "0x40_files_total %d\n", stats.FilesTotal)
-
-			b.WriteString("# HELP 0x40_storage_used_bytes Total logical storage bytes used across all users.\n")
-			b.WriteString("# TYPE 0x40_storage_used_bytes gauge\n")
-			fmt.Fprintf(&b, "0x40_storage_used_bytes %d\n", stats.StorageUsedBytes)
-		}
+		b.WriteString("# HELP ox40_storage_used_bytes Total logical storage bytes used across all users.\n")
+		b.WriteString("# TYPE ox40_storage_used_bytes gauge\n")
+		fmt.Fprintf(&b, "ox40_storage_used_bytes %d\n", stats.StorageUsedBytes)
 	}
 
 	return b.String()

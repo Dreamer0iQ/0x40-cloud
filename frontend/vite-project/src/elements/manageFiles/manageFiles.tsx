@@ -5,7 +5,7 @@ import { fileService } from '../../services/fileService';
 import { normalizePath } from '../../utils/pathUtils';
 import FolderNameModal from '../folderNameModal/folderNameModal';
 import DataPulseLoader from '../Logo/DataPulseLoader';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 
 export interface ManageFilesHandle {
     handleDroppedFiles: (files: FileList) => void;

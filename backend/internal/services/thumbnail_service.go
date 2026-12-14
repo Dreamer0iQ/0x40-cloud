@@ -30,7 +30,7 @@ const (
 	maxThumbnailDimension   = 480
 	thumbnailJPEGQuality    = 80
 	maxThumbnailSourceBytes = 64 * 1024 * 1024 // 64 MiB source cap
-	maxThumbnailHeaderPeek  = 256 * 1024       // 256 KiB header peek for DecodeConfig & EXIF
+	maxThumbnailHeaderPeek  = 1 << 20          // 1 MiB header peek for large EXIF/ICC blocks
 	maxThumbnailPixels      = 64_000_000       // 64 MP decompression bomb cap
 	maxThumbnailSide        = 20_000
 	minThumbnailWorkers     = 2
@@ -153,13 +153,15 @@ func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID
 		return "", errors.New("thumbnail: empty image input")
 	}
 
-	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(head)); cfgErr == nil {
-		if cfg.Width <= 0 || cfg.Height <= 0 {
-			return "", errors.New("thumbnail: invalid image dimensions")
-		}
-		if cfg.Width > maxThumbnailSide || cfg.Height > maxThumbnailSide || int64(cfg.Width)*int64(cfg.Height) > maxThumbnailPixels {
-			return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
-		}
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(head))
+	if cfgErr != nil {
+		return "", fmt.Errorf("thumbnail: failed to decode image config within header peek budget: %w", cfgErr)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return "", errors.New("thumbnail: invalid image dimensions")
+	}
+	if cfg.Width > maxThumbnailSide || cfg.Height > maxThumbnailSide || int64(cfg.Width)*int64(cfg.Height) > maxThumbnailPixels {
+		return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
 	}
 
 	orientation := 1
@@ -188,37 +190,48 @@ func (s *ThumbnailService) generateThumbnailUnlocked(ctx context.Context, userID
 		return "", fmt.Errorf("thumbnail: image dimensions %dx%d exceed safety limits", rawW, rawH)
 	}
 
-	if orientation > 1 {
-		img = applyEXIFOrientation(img, orientation)
+	// Compute final visual dimensions (orientations 5-8 transpose width & height),
+	// then downscale into a <=480px RGBA buffer BEFORE rotating to avoid allocating
+	// a full-resolution rotated image (~512 MiB for 64 MP portrait photos).
+	swapsAxes := orientation >= 5 && orientation <= 8
+	visSrcW, visSrcH := rawW, rawH
+	if swapsAxes {
+		visSrcW, visSrcH = rawH, rawW
 	}
 
-	srcBounds := img.Bounds()
-	srcW := srcBounds.Dx()
-	srcH := srcBounds.Dy()
-
-	dstW, dstH := srcW, srcH
-	if srcW > maxThumbnailDimension || srcH > maxThumbnailDimension {
-		if srcW >= srcH {
-			dstW = maxThumbnailDimension
-			dstH = int(math.Round(float64(srcH) * float64(maxThumbnailDimension) / float64(srcW)))
+	visDstW, visDstH := visSrcW, visSrcH
+	if visSrcW > maxThumbnailDimension || visSrcH > maxThumbnailDimension {
+		if visSrcW >= visSrcH {
+			visDstW = maxThumbnailDimension
+			visDstH = int(math.Round(float64(visSrcH) * float64(maxThumbnailDimension) / float64(visSrcW)))
 		} else {
-			dstH = maxThumbnailDimension
-			dstW = int(math.Round(float64(srcW) * float64(maxThumbnailDimension) / float64(srcH)))
+			visDstH = maxThumbnailDimension
+			visDstW = int(math.Round(float64(visSrcW) * float64(maxThumbnailDimension) / float64(visSrcH)))
 		}
-		if dstW < 1 {
-			dstW = 1
+		if visDstW < 1 {
+			visDstW = 1
 		}
-		if dstH < 1 {
-			dstH = 1
+		if visDstH < 1 {
+			visDstH = 1
 		}
 	}
 
-	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
-	draw.CatmullRom.Scale(dst, dst.Bounds(), img, srcBounds, draw.Over, nil)
+	scaleW, scaleH := visDstW, visDstH
+	if swapsAxes {
+		scaleW, scaleH = visDstH, visDstW
+	}
+
+	scaled := image.NewRGBA(image.Rect(0, 0, scaleW, scaleH))
+	draw.Draw(scaled, scaled.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
+	draw.CatmullRom.Scale(scaled, scaled.Bounds(), img, rawBounds, draw.Over, nil)
+
+	var finalImg image.Image = scaled
+	if orientation > 1 {
+		finalImg = applyEXIFOrientation(scaled, orientation)
+	}
 
 	var jpegBuf bytes.Buffer
-	if err := jpeg.Encode(&jpegBuf, dst, &jpeg.Options{Quality: thumbnailJPEGQuality}); err != nil {
+	if err := jpeg.Encode(&jpegBuf, finalImg, &jpeg.Options{Quality: thumbnailJPEGQuality}); err != nil {
 		return "", fmt.Errorf("thumbnail: failed to encode jpeg: %w", err)
 	}
 

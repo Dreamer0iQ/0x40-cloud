@@ -2,12 +2,11 @@ import styles from './searchbar.module.scss'
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { fileService } from '../../services/fileService'
-import { authService, USER_UPDATED_EVENT } from '../../services/authService'
-import { useTheme } from '../../contexts/ThemeContext'
+import { useTheme } from '../../contexts/useTheme'
+import { useAuth } from '../../contexts/useAuth'
 import { normalizePath } from '../../utils/pathUtils'
 import DuplicatesModal from '../duplicatesModal/DuplicatesModal'
 import type { FileMetadata } from '../../types/file'
-import type { User } from '../../types/auth'
 
 interface QuickAction {
     id: string;
@@ -43,7 +42,6 @@ export default function SearchBar() {
     const [loading, setLoading] = useState(false)
     const [showDropdown, setShowDropdown] = useState(false)
     const [activeIndex, setActiveIndex] = useState(0)
-    const [user, setUser] = useState<User | null>(() => authService.getCachedUser())
     const [accountMenuOpen, setAccountMenuOpen] = useState(false)
     const [duplicatesOpen, setDuplicatesOpen] = useState(false)
 
@@ -52,15 +50,7 @@ export default function SearchBar() {
     const accountMenuRef = useRef<HTMLDivElement>(null)
     const navigate = useNavigate()
     const { theme, toggleTheme } = useTheme()
-
-    useEffect(() => {
-        const onUserUpdated = (e: Event) => {
-            const customEvent = e as CustomEvent<User | null>;
-            setUser(customEvent.detail ?? authService.getCachedUser());
-        };
-        window.addEventListener(USER_UPDATED_EVENT, onUserUpdated);
-        return () => window.removeEventListener(USER_UPDATED_EVENT, onUserUpdated);
-    }, []);
+    const { user, logout } = useAuth()
 
     const closePalette = useCallback(() => {
         setShowDropdown(false)
@@ -305,8 +295,8 @@ export default function SearchBar() {
 
     const handleLogout = async () => {
         setAccountMenuOpen(false);
-        await authService.logout()
-        window.location.href = '/login'
+        await logout()
+        navigate('/login', { replace: true })
     }
 
     const getFileBadge = (mimeType: string) => {

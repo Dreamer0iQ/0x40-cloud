@@ -27,6 +27,9 @@ end
 return {current, ttl}
 `)
 
+// memRateLimiterMaxEntries caps the in-memory rate limiter map to bound memory under IP-flood DoS.
+var memRateLimiterMaxEntries = 50000
+
 type memRateLimitEntry struct {
 	count     int64
 	expiresAt time.Time
@@ -52,6 +55,11 @@ func (l *memRateLimiter) hit(key string) (count int64, ttlMs int64) {
 	defer l.mu.Unlock()
 
 	now := time.Now()
+	maxEntries := memRateLimiterMaxEntries
+	if maxEntries <= 0 {
+		maxEntries = 50000
+	}
+
 	if len(l.entries) > 1024 && now.Sub(l.lastGC) >= l.window {
 		for k, e := range l.entries {
 			if !now.Before(e.expiresAt) {
@@ -62,7 +70,36 @@ func (l *memRateLimiter) hit(key string) (count int64, ttlMs int64) {
 	}
 
 	entry, ok := l.entries[key]
-	if !ok || !now.Before(entry.expiresAt) {
+	if !ok {
+		if len(l.entries) >= maxEntries {
+			// First sweep expired entries across the entire map.
+			for k, e := range l.entries {
+				if !now.Before(e.expiresAt) {
+					delete(l.entries, k)
+				}
+			}
+			l.lastGC = now
+			// If still at capacity, evict a batch of existing entries to preserve the hard cap.
+			if len(l.entries) >= maxEntries {
+				toEvict := maxEntries / 10
+				if toEvict < 1 {
+					toEvict = 1
+				}
+				evicted := 0
+				for k := range l.entries {
+					delete(l.entries, k)
+					evicted++
+					if evicted >= toEvict || len(l.entries) < maxEntries {
+						break
+					}
+				}
+			}
+		}
+		entry = memRateLimitEntry{
+			count:     1,
+			expiresAt: now.Add(l.window),
+		}
+	} else if !now.Before(entry.expiresAt) {
 		entry = memRateLimitEntry{
 			count:     1,
 			expiresAt: now.Add(l.window),
@@ -86,7 +123,7 @@ func RateLimitMiddleware(redisClient *redis.Client, prefix string, limit int, wi
 	}
 
 	var memLimiter *memRateLimiter
-	if redisClient == nil && limit > 0 && window > 0 {
+	if limit > 0 && window > 0 {
 		memLimiter = newMemRateLimiter(window)
 	}
 
@@ -106,12 +143,12 @@ func RateLimitMiddleware(redisClient *redis.Client, prefix string, limit int, wi
 		if redisClient != nil {
 			vals, err := rateLimitScript.Run(c.Request.Context(), redisClient, []string{key}, windowMs).Int64Slice()
 			if err != nil || len(vals) < 2 {
-				// Fail open gracefully if Redis experiences a transient error.
-				c.Next()
-				return
+				// Fall back to the local in-memory limiter rather than failing open when Redis errors.
+				count, ttlMs = memLimiter.hit(key)
+			} else {
+				count = vals[0]
+				ttlMs = vals[1]
 			}
-			count = vals[0]
-			ttlMs = vals[1]
 		} else {
 			count, ttlMs = memLimiter.hit(key)
 		}

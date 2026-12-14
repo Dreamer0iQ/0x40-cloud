@@ -9,7 +9,7 @@ import Logo from '../../elements/Logo/Logo';
 import FilePreview, { detectPreviewKind } from '../../elements/filePreview/filePreview';
 import styles from './download.module.scss';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
-import { useTheme } from '../../contexts/ThemeContext';
+import { useTheme } from '../../contexts/useTheme';
 
 type ZKPreviewKind = 'image' | 'pdf' | 'text' | 'binary';
 type FolderViewMode = 'gallery' | 'list';
@@ -588,7 +588,7 @@ export default function DownloadPage() {
         triggerDownload(zkPreview.blobUrl, zkPreview.filename);
     };
 
-    const folderFiles = share?.files || [];
+    const folderFiles = useMemo(() => share?.files || [], [share?.files]);
     const folderHasImages = useMemo(
         () => folderFiles.some((f) => isPublicImage(f)),
         [folderFiles]

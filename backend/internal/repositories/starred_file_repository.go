@@ -70,14 +70,18 @@ func (r *StarredFileRepository) GetStarredMap(userID uint, fileIDs []uuid.UUID) 
 		return starredMap, nil
 	}
 
-	var starredFiles []models.StarredFile
-	err := r.db.Where("user_id = ? AND file_id IN ?", userID, fileIDs).Find(&starredFiles).Error
-	if err != nil {
-		return nil, err
-	}
-
-	for _, sf := range starredFiles {
-		starredMap[sf.FileID] = true
+	for start := 0; start < len(fileIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(fileIDs) {
+			end = len(fileIDs)
+		}
+		var starredFiles []models.StarredFile
+		if err := r.db.Where("user_id = ? AND file_id IN ?", userID, fileIDs[start:end]).Find(&starredFiles).Error; err != nil {
+			return nil, err
+		}
+		for _, sf := range starredFiles {
+			starredMap[sf.FileID] = true
+		}
 	}
 	return starredMap, nil
 }

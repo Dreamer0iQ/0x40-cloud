@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
-import heic2any from 'heic2any';
 import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
+import { isVideoMedia } from '../../utils/mediaUtils';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import styles from './photoLightbox.module.scss';
 
@@ -19,19 +19,11 @@ interface PhotoLightboxProps {
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 0.5;
-const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv']);
 
 function isHeicFile(file: FileMetadata): boolean {
     const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
     const mime = (file.mime_type || '').toLowerCase();
     return ext === 'heic' || ext === 'heif' || mime === 'image/heic' || mime === 'image/heif';
-}
-
-export function isVideoMedia(file: FileMetadata): boolean {
-    const mime = (file.mime_type || '').toLowerCase();
-    if (mime.startsWith('video/')) return true;
-    const ext = file.original_name.split('.').pop()?.toLowerCase() || '';
-    return VIDEO_EXTS.has(ext);
 }
 
 function formatCameraLabel(make?: string, model?: string): string {
@@ -157,11 +149,15 @@ export default function PhotoLightbox({
         };
     }, []);
 
-    // Reset zoom/pan and load full-res image or video stream (with heic2any fallback)
+    // Reset zoom/pan and load full-res image or video stream (with lazy heic2any fallback)
+    const photoId = photo?.id;
+    const isHeic = photo ? isHeicFile(photo) : false;
+
     useEffect(() => {
-        if (!photo) return;
+        if (!photoId) return;
         let cancelled = false;
         let objectUrl: string | null = null;
+        const abortController = new AbortController();
 
         setZoom(1);
         setPan({ x: 0, y: 0 });
@@ -169,9 +165,9 @@ export default function PhotoLightbox({
         setMediaLoading(true);
         setCopiedField(null);
 
-        const streamUrl = fileService.getStreamUrl(photo.id);
+        const streamUrl = fileService.getStreamUrl(photoId);
 
-        if (isVideoMedia(photo) || !isHeicFile(photo)) {
+        if (isVideo || !isHeic) {
             setResolvedUrl(streamUrl);
             return;
         }
@@ -179,11 +175,15 @@ export default function PhotoLightbox({
         setResolvedUrl(null);
         const convertHeic = async () => {
             try {
-                const resp = await fetch(streamUrl, { credentials: 'include' });
+                const [resp, { default: heic2any }] = await Promise.all([
+                    fetch(streamUrl, { credentials: 'include', signal: abortController.signal }),
+                    import('heic2any'),
+                ]);
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
                 }
                 const rawBlob = await resp.blob();
+                if (cancelled || abortController.signal.aborted) return;
                 const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
                 const converted = await heic2any({
                     blob: heicBlob,
@@ -195,11 +195,10 @@ export default function PhotoLightbox({
                 objectUrl = URL.createObjectURL(outBlob);
                 setResolvedUrl(objectUrl);
             } catch (err) {
+                if (cancelled || abortController.signal.aborted) return;
                 console.error('Failed to convert HEIC in lightbox:', err);
-                if (!cancelled) {
-                    setMediaError('Unable to decode HEIC image in browser');
-                    setMediaLoading(false);
-                }
+                setMediaError('Unable to decode HEIC image in browser');
+                setMediaLoading(false);
             }
         };
 
@@ -207,11 +206,12 @@ export default function PhotoLightbox({
 
         return () => {
             cancelled = true;
+            abortController.abort();
             if (objectUrl) {
                 URL.revokeObjectURL(objectUrl);
             }
         };
-    }, [photo?.id]);
+    }, [photoId, isVideo, isHeic]);
 
     // Preload immediate neighbor images subtly for instant switching (skip videos & HEIC)
     useEffect(() => {

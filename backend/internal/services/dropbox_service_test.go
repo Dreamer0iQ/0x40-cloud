@@ -970,10 +970,43 @@ func TestDropBoxPreEncryptedPQUpload(t *testing.T) {
 		t.Fatalf("expected ErrFileTooLarge when plaintext exceeds box.MaxFileSize, got %v", err)
 	}
 
-	// Confirm drop-box counters only recorded the single valid upload.
+	// 8. FlagCompressed on pre-encrypted drop-box upload MUST be rejected.
+	initComp, err := svc.InitPreEncryptedUpload(box.Token, true)
+	if err != nil {
+		t.Fatalf("InitPreEncryptedUpload(comp): %v", err)
+	}
+	var compCT bytes.Buffer
+	if _, _, err := crypto.EncryptStreamPQ(pub, initComp.ObjectKey, 64, bytes.NewReader(bytes.Repeat([]byte("C"), 64)), &compCT); err != nil {
+		t.Fatalf("EncryptStreamPQ(comp): %v", err)
+	}
+	compBytes := append([]byte(nil), compCT.Bytes()...)
+	compBytes[15] |= byte(crypto.FlagCompressed)
+	compFH := makeMultipartFileHeader(t, "comp.enc", compBytes)
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initComp.UploadToken, compFH, "comp.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for FlagCompressed pre-encrypted upload, got %v", err)
+	}
+
+	// 9. Non-DefaultChunkSize on pre-encrypted drop-box upload MUST be rejected.
+	smallChunkBytes := append([]byte(nil), compCT.Bytes()...)
+	smallChunkBytes[10] = 0
+	smallChunkBytes[11] = 0
+	smallChunkBytes[12] = 0x10
+	smallChunkBytes[13] = 0x00 // 4096 != DefaultChunkSize
+	smallChunkFH := makeMultipartFileHeader(t, "smallchunk.enc", smallChunkBytes)
+	if _, err := svc.UploadPreEncryptedToDropBox(ctx, box.Token, true, initComp.UploadToken, smallChunkFH, "smallchunk.bin", "application/octet-stream", "", ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for non-DefaultChunkSize pre-encrypted upload, got %v", err)
+	}
+
+	// 10. Expired drop-box access cookie MUST be rejected.
+	expiredCookie := svc.signDropBoxAccessAt(box.Token, time.Now().UTC().Add(-time.Minute).Unix())
+	if svc.VerifyDropBoxAccess(box.Token, expiredCookie) {
+		t.Fatalf("expected expired drop-box access cookie to be rejected")
+	}
+
+	// Confirm drop-box counters only recorded the single valid upload billed against max(plaintext, ciphertext).
 	afterBox, _ := store.GetByToken(box.Token)
-	if afterBox.UploadCount != 1 || afterBox.TotalUploadedBytes != int64(len(plaintext)) {
-		t.Fatalf("unexpected dropbox counters after rejected uploads: count=%d bytes=%d", afterBox.UploadCount, afterBox.TotalUploadedBytes)
+	if afterBox.UploadCount != 1 || afterBox.TotalUploadedBytes != encSize {
+		t.Fatalf("unexpected dropbox counters after rejected uploads: count=%d bytes=%d want=%d", afterBox.UploadCount, afterBox.TotalUploadedBytes, encSize)
 	}
 }
 

@@ -3,7 +3,7 @@ import api from '../../api/axios';
 import { fileService } from '../../services/fileService';
 import type { FileMetadata } from '../../types/file';
 import { wasmCrypto } from '../../utils/wasmCrypto';
-import { useToast } from '../../contexts/toastContext';
+import { useToast } from '../../contexts/useToast';
 import styles from './pqDecryptModal.module.scss';
 
 export interface PQDecryptModalProps {
@@ -27,7 +27,7 @@ interface DecryptedResult {
 
 const PQ_SECRET_REGEX = /0x40_pqsec_[A-Za-z0-9_-]+/;
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MiB text preview limit
-const LARGE_FILE_WARN_BYTES = 100 * 1024 * 1024; // 100 MiB warning threshold
+const MAX_BROWSER_DECRYPT_BYTES = 100 * 1024 * 1024; // 100 MiB hard cap for in-browser WASM decryption
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
 const TEXT_EXTS = new Set([
@@ -101,11 +101,19 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
     const [stage, setStage] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [decrypted, setDecrypted] = useState<DecryptedResult | null>(null);
+    const [copiedCmd, setCopiedCmd] = useState(false);
 
     const keyFileInputRef = useRef<HTMLInputElement>(null);
     const blobUrlRef = useRef<string | null>(null);
 
     const cleanName = stripEncSuffix(file.original_name);
+    const encryptedFilename = file.original_name.endsWith('.0x40enc')
+        ? file.original_name
+        : `${file.original_name}.0x40enc`;
+    const isTooLargeForBrowser = file.size > MAX_BROWSER_DECRYPT_BYTES;
+    const cliDecryptCommand = `0x40 decrypt --key recovery-kit.txt ${
+        file.object_key ? `--object-key ${file.object_key} ` : ''
+    }"${encryptedFilename}"`;
 
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
@@ -128,6 +136,32 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             }
         };
     }, []);
+
+    const handleCopyCliCommand = async () => {
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(cliDecryptCommand);
+            } else {
+                const ta = document.createElement('textarea');
+                ta.value = cliDecryptCommand;
+                ta.style.position = 'fixed';
+                ta.style.left = '-9999px';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                document.body.removeChild(ta);
+            }
+            setCopiedCmd(true);
+            addToast('CLI decrypt command copied', 'success');
+            setTimeout(() => setCopiedCmd(false), 2000);
+        } catch {
+            addToast('Failed to copy command', 'error');
+        }
+    };
+
+    const handleDownloadCiphertext = () => {
+        void fileService.downloadFile(file.id, encryptedFilename);
+    };
 
     const loadKeyFile = async (keyFile: File) => {
         try {
@@ -164,6 +198,13 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
     };
 
     const handleDecrypt = async () => {
+        if (isTooLargeForBrowser) {
+            setError(
+                `Files larger than ${fileService.formatFileSize(MAX_BROWSER_DECRYPT_BYTES)} cannot be decrypted in browser RAM. Use the 0x40 decrypt CLI command instead.`
+            );
+            return;
+        }
+
         const trimmedKey = secretKey.trim();
         const extracted = trimmedKey.match(PQ_SECRET_REGEX)?.[0] || trimmedKey;
         if (!extracted.startsWith('0x40_pqsec_')) {
@@ -179,6 +220,12 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 `/files/${encodeURIComponent(file.id)}/download`,
                 { responseType: 'arraybuffer' }
             );
+
+            if (resp.data.byteLength > MAX_BROWSER_DECRYPT_BYTES) {
+                throw new Error(
+                    `Encrypted payload (${fileService.formatFileSize(resp.data.byteLength)}) exceeds the 100 MiB browser WASM memory cap. Use the 0x40 decrypt CLI instead.`
+                );
+            }
 
             const headerObjKey =
                 typeof resp.headers?.['x-0x40-object-key'] === 'string'
@@ -196,7 +243,8 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
             // Verify SHA-256 against stored plaintext hash if present.
             const expectedSha = (file.sha256 || '').trim().toLowerCase();
             const actualSha = result.sha256.trim().toLowerCase();
-            if (expectedSha && expectedSha !== actualSha) {
+            const shaVerified = Boolean(expectedSha) && expectedSha === actualSha;
+            if (expectedSha && !shaVerified) {
                 throw new Error(
                     `SHA-256 mismatch: expected ${expectedSha.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…`
                 );
@@ -226,7 +274,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 blob,
                 blobUrl,
                 sha256: actualSha,
-                shaVerified: true,
+                shaVerified,
                 filename: cleanName,
                 mimeType,
                 size: plainCopy.byteLength,
@@ -317,142 +365,180 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                     </dl>
 
                     {!decrypted ? (
-                        <>
-                            {file.size > LARGE_FILE_WARN_BYTES && (
-                                <div className={styles.warnBanner}>
-                                    This file is {fileService.formatFileSize(file.size)}. Browser decryption loads ciphertext into RAM — for very large archives, consider <code>0x40 decrypt</code> CLI.
-                                </div>
-                            )}
-
-                            <div
-                                className={`${styles.keyBox} ${isDraggingKey ? styles.keyBoxDragging : ''}`}
-                                onDragOver={(e) => {
-                                    e.preventDefault();
-                                    setIsDraggingKey(true);
-                                }}
-                                onDragLeave={() => setIsDraggingKey(false)}
-                                onDrop={handleKeyDrop}
-                            >
-                                <div className={styles.keyBoxHeader}>
-                                    <label htmlFor="pq-secret-input">
-                                        Offline Private Key <code>0x40_pqsec_...</code>
-                                    </label>
-                                    <div className={styles.keyBoxTools}>
-                                        <button
-                                            type="button"
-                                            className={styles.inlineLinkBtn}
-                                            onClick={() => setShowKey((prev) => !prev)}
-                                        >
-                                            {showKey ? 'Hide' : 'Show'}
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className={styles.pickFileBtn}
-                                            onClick={() => keyFileInputRef.current?.click()}
-                                            disabled={stage !== null}
-                                        >
-                                            Load recovery-kit.txt
-                                        </button>
-                                        <input
-                                            ref={keyFileInputRef}
-                                            type="file"
-                                            accept=".txt,.key,.pem,text/plain"
-                                            className={styles.hiddenInput}
-                                            onChange={handleKeyFileChange}
-                                        />
+                        isTooLargeForBrowser ? (
+                            <>
+                                <div className={styles.warnBanner} role="alert">
+                                    <div>
+                                        <strong>File exceeds the 100 MiB browser WASM limit ({fileService.formatFileSize(file.size)}).</strong>{' '}
+                                        To prevent tab out-of-memory crashes, download the encrypted file and decrypt it locally with the streaming <code>0x40 decrypt</code> CLI:
+                                    </div>
+                                    <div className={styles.cliBlock}>
+                                        <pre className={styles.cliCommand}>{cliDecryptCommand}</pre>
+                                        <div className={styles.cliActions}>
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryBtn}
+                                                onClick={() => void handleCopyCliCommand()}
+                                            >
+                                                {copiedCmd ? 'Copied CLI command' : 'Copy 0x40 decrypt command'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.primaryBtn}
+                                                onClick={handleDownloadCiphertext}
+                                            >
+                                                Download encrypted file
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
 
-                                {showKey ? (
-                                    <textarea
-                                        id="pq-secret-input"
-                                        className={styles.keyTextarea}
-                                        rows={3}
-                                        spellCheck={false}
-                                        autoComplete="off"
-                                        placeholder="Paste 0x40_pqsec_... private key or drop recovery-kit.txt here"
-                                        value={secretKey}
-                                        onChange={(e) => {
-                                            setSecretKey(e.target.value);
-                                            setLoadedFromFile(null);
-                                        }}
-                                        disabled={stage !== null}
-                                        autoFocus
-                                    />
-                                ) : (
-                                    <input
-                                        id="pq-secret-input"
-                                        type="password"
-                                        className={styles.keyInput}
-                                        autoComplete="off"
-                                        spellCheck={false}
-                                        placeholder="Paste 0x40_pqsec_... private key or drop recovery-kit.txt here"
-                                        value={secretKey}
-                                        onChange={(e) => {
-                                            setSecretKey(e.target.value);
-                                            setLoadedFromFile(null);
-                                        }}
-                                        disabled={stage !== null}
-                                        autoFocus
-                                    />
+                                <div className={styles.footer}>
+                                    <button
+                                        type="button"
+                                        className={styles.secondaryBtn}
+                                        onClick={handleCloseAndWipe}
+                                    >
+                                        Close
+                                    </button>
+                                </div>
+                            </>
+                        ) : (
+                            <>
+                                <div
+                                    className={`${styles.keyBox} ${isDraggingKey ? styles.keyBoxDragging : ''}`}
+                                    onDragOver={(e) => {
+                                        e.preventDefault();
+                                        setIsDraggingKey(true);
+                                    }}
+                                    onDragLeave={() => setIsDraggingKey(false)}
+                                    onDrop={handleKeyDrop}
+                                >
+                                    <div className={styles.keyBoxHeader}>
+                                        <label htmlFor="pq-secret-input">
+                                            Offline Private Key <code>0x40_pqsec_...</code>
+                                        </label>
+                                        <div className={styles.keyBoxTools}>
+                                            <button
+                                                type="button"
+                                                className={styles.inlineLinkBtn}
+                                                onClick={() => setShowKey((prev) => !prev)}
+                                            >
+                                                {showKey ? 'Hide' : 'Show'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.pickFileBtn}
+                                                onClick={() => keyFileInputRef.current?.click()}
+                                                disabled={stage !== null}
+                                            >
+                                                Load recovery-kit.txt
+                                            </button>
+                                            <input
+                                                ref={keyFileInputRef}
+                                                type="file"
+                                                accept=".txt,.key,.pem,text/plain"
+                                                className={styles.hiddenInput}
+                                                onChange={handleKeyFileChange}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {showKey ? (
+                                        <textarea
+                                            id="pq-secret-input"
+                                            className={styles.keyTextarea}
+                                            rows={3}
+                                            spellCheck={false}
+                                            autoComplete="off"
+                                            placeholder="Paste 0x40_pqsec_... private key or drop recovery-kit.txt here"
+                                            value={secretKey}
+                                            onChange={(e) => {
+                                                setSecretKey(e.target.value);
+                                                setLoadedFromFile(null);
+                                            }}
+                                            disabled={stage !== null}
+                                            autoFocus
+                                        />
+                                    ) : (
+                                        <input
+                                            id="pq-secret-input"
+                                            type="password"
+                                            className={styles.keyInput}
+                                            autoComplete="off"
+                                            spellCheck={false}
+                                            placeholder="Paste 0x40_pqsec_... private key or drop recovery-kit.txt here"
+                                            value={secretKey}
+                                            onChange={(e) => {
+                                                setSecretKey(e.target.value);
+                                                setLoadedFromFile(null);
+                                            }}
+                                            disabled={stage !== null}
+                                            autoFocus
+                                        />
+                                    )}
+
+                                    <div className={styles.keyHintRow}>
+                                        {loadedFromFile ? (
+                                            <span className={styles.loadedFileNote}>
+                                                <span className={styles.dotSuccess} aria-hidden="true" />
+                                                Extracted private key from <code>{loadedFromFile}</code>
+                                            </span>
+                                        ) : (
+                                            <span>
+                                                Key stays strictly in browser memory and is wiped on close — never sent to the server.
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {error && (
+                                    <div className={styles.errorBanner} role="alert">
+                                        {error}
+                                    </div>
                                 )}
 
-                                <div className={styles.keyHintRow}>
-                                    {loadedFromFile ? (
-                                        <span className={styles.loadedFileNote}>
-                                            <span className={styles.dotSuccess} aria-hidden="true" />
-                                            Extracted private key from <code>{loadedFromFile}</code>
-                                        </span>
-                                    ) : (
-                                        <span>
-                                            Key stays strictly in browser memory and is wiped on close — never sent to the server.
-                                        </span>
-                                    )}
-                                </div>
-                            </div>
+                                {stage && (
+                                    <div className={styles.stageBar}>
+                                        <span className={styles.dotCobalt} aria-hidden="true" />
+                                        <span>{stage}</span>
+                                    </div>
+                                )}
 
-                            {error && (
-                                <div className={styles.errorBanner} role="alert">
-                                    {error}
+                                <div className={styles.footer}>
+                                    <button
+                                        type="button"
+                                        className={styles.secondaryBtn}
+                                        onClick={handleCloseAndWipe}
+                                        disabled={stage !== null}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={styles.primaryBtn}
+                                        onClick={() => void handleDecrypt()}
+                                        disabled={stage !== null || !secretKey.trim()}
+                                    >
+                                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                                            <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+                                        </svg>
+                                        <span>{stage ? 'Decrypting...' : 'Decrypt in browser'}</span>
+                                    </button>
                                 </div>
-                            )}
-
-                            {stage && (
-                                <div className={styles.stageBar}>
-                                    <span className={styles.dotCobalt} aria-hidden="true" />
-                                    <span>{stage}</span>
-                                </div>
-                            )}
-
-                            <div className={styles.footer}>
-                                <button
-                                    type="button"
-                                    className={styles.secondaryBtn}
-                                    onClick={handleCloseAndWipe}
-                                    disabled={stage !== null}
-                                >
-                                    Cancel
-                                </button>
-                                <button
-                                    type="button"
-                                    className={styles.primaryBtn}
-                                    onClick={() => void handleDecrypt()}
-                                    disabled={stage !== null || !secretKey.trim()}
-                                >
-                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                        <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                                        <path d="M7 11V7a5 5 0 0 1 9.9-1" />
-                                    </svg>
-                                    <span>{stage ? 'Decrypting...' : 'Decrypt in browser'}</span>
-                                </button>
-                            </div>
-                        </>
+                            </>
+                        )
                     ) : (
                         <>
                             <div className={styles.verifiedStrip}>
                                 <div className={styles.verifiedLeft}>
                                     <span className={styles.dotSuccess} aria-hidden="true" />
-                                    <span>Decrypted locally · SHA-256 verified</span>
+                                    <span>
+                                        {decrypted.shaVerified
+                                            ? 'Decrypted locally · SHA-256 verified'
+                                            : 'Decrypted locally · AES-GCM authenticated'}
+                                    </span>
                                 </div>
                                 <code className={styles.verifiedSha} title={decrypted.sha256}>
                                     {decrypted.sha256.slice(0, 12)}…{decrypted.sha256.slice(-8)}

@@ -119,7 +119,7 @@ _0x40_completions() {
             ;;
         bisync)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--watch --interval --dry-run --conflict --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--watch --interval --dry-run --conflict --reset-state --json" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -d -- "$cur") )
             fi
@@ -254,6 +254,7 @@ _0x40() {
                         '--interval[Polling interval for --watch (default 5s)]:duration:' \
                         '--dry-run[Preview actions without modifying local or remote files]' \
                         '--conflict[Conflict resolution strategy]:strategy:(keep-both local remote)' \
+                        '--reset-state[Reset saved bisync state when switching remote-dir]' \
                         '--json[Output structured JSON]' \
                         '1:local directory:_files -/' \
                         '2:remote directory:'
@@ -363,6 +364,7 @@ complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l watch -d 'Continuous
 complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l interval -r -d 'Polling interval for --watch (default 5s)'
 complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l dry-run -d 'Preview actions without modifying files'
 complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l conflict -r -f -a 'keep-both local remote' -d 'Conflict resolution strategy'
+complete -c 0x40 -n '__fish_seen_subcommand_from bisync' -l reset-state -d 'Reset saved bisync state when switching remote-dir'
 
 # keygen
 complete -c 0x40 -n '__fish_seen_subcommand_from keygen' -l out -r -F -d 'Write Recovery Kit file (mode 0600)'
