@@ -1,6 +1,6 @@
 import 'virtual:wasm-exec';
 
-const DEFAULT_VERSION = '2.10.0';
+const DEFAULT_VERSION = '2.11.0';
 const INIT_POLL_INTERVAL_MS = 10;
 const INIT_TIMEOUT_MS = 5000;
 const BUILD_WASM_BINARY_SRI: string =

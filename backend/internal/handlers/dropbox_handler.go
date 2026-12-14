@@ -217,7 +217,7 @@ func (h *DropBoxHandler) InitDropBoxUpload(c *gin.Context) {
 	token := c.Param("token")
 	unlocked := h.isDropBoxUnlocked(c, token)
 
-	initResp, err := h.service.InitPreEncryptedUpload(token, unlocked)
+	initResp, err := h.service.InitPreEncryptedUploadWithContext(c.Request.Context(), token, unlocked)
 	if err != nil {
 		writeDropBoxError(c, err)
 		return

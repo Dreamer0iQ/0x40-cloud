@@ -79,17 +79,12 @@ export const authService = {
     deletePasskey: async (id: string | number, stepUp: StepUpCredentials): Promise<void> => {
         const trimmedTotp = stepUp.totp_code?.trim();
         const body = {
-            current_password: stepUp.current_password,
+            ...(stepUp.current_password !== undefined && stepUp.current_password !== ''
+                ? { current_password: stepUp.current_password }
+                : {}),
             ...(trimmedTotp ? { totp_code: trimmedTotp } : {}),
         };
-        const headers: Record<string, string> = {
-            'X-Step-Up-Password': stepUp.current_password,
-            ...(trimmedTotp ? { 'X-Step-Up-TOTP': trimmedTotp } : {}),
-        };
-        await api.delete(`/auth/passkeys/${encodeURIComponent(String(id))}`, {
-            data: body,
-            headers,
-        });
+        await api.post(`/auth/passkeys/${encodeURIComponent(String(id))}/revoke`, body);
     },
 
     registerPasskey: async (
@@ -102,7 +97,9 @@ export const authService = {
 
         const trimmedTotp = stepUp.totp_code?.trim();
         const stepUpBody = {
-            current_password: stepUp.current_password,
+            ...(stepUp.current_password !== undefined && stepUp.current_password !== ''
+                ? { current_password: stepUp.current_password }
+                : {}),
             ...(trimmedTotp ? { totp_code: trimmedTotp } : {}),
         };
 
@@ -243,8 +240,12 @@ export const authService = {
         await api.delete('/auth/sessions');
     },
 
-    setup2FA: async (): Promise<Setup2FAResponse> => {
-        const response = await api.post<Setup2FAResponse>('/auth/2fa/setup');
+    setup2FA: async (stepUp?: { current_password?: string }): Promise<Setup2FAResponse> => {
+        const body =
+            stepUp?.current_password !== undefined && stepUp.current_password !== ''
+                ? { current_password: stepUp.current_password }
+                : {};
+        const response = await api.post<Setup2FAResponse>('/auth/2fa/setup', body);
         return response.data;
     },
 

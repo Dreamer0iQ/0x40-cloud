@@ -14,6 +14,7 @@ import (
 type AdminHandler struct {
 	adminService        *services.AdminService
 	notificationService *services.NotificationService
+	stepUpVerifier      StepUpVerifierFunc
 }
 
 func NewAdminHandler(adminService *services.AdminService) *AdminHandler {
@@ -25,6 +26,13 @@ func NewAdminHandler(adminService *services.AdminService) *AdminHandler {
 // SetNotificationService attaches an optional NotificationService for admin test alerts.
 func (h *AdminHandler) SetNotificationService(ns *services.NotificationService) {
 	h.notificationService = ns
+}
+
+// SetStepUpVerifier attaches a session-aware step-up re-authentication callback
+// (e.g. authService.VerifyStepUpSessionContext) enforced before high-privilege
+// administrative mutations (UpdateUser, DeleteUser, UpdateSettings).
+func (h *AdminHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
+	h.stepUpVerifier = verifier
 }
 
 func (h *AdminHandler) GetStats(c *gin.Context) {
@@ -60,13 +68,25 @@ func (h *AdminHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	var req services.AdminUpdateUserRequest
+	var req struct {
+		services.AdminUpdateUserRequest
+		CurrentPassword string `json:"current_password"`
+		TOTPCode        string `json:"totp_code"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
-	updated, err := h.adminService.UpdateUser(c.Request.Context(), adminID, uint(targetID64), &req)
+	if h.stepUpVerifier != nil {
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
+	}
+
+	updated, err := h.adminService.UpdateUser(c.Request.Context(), adminID, uint(targetID64), &req.AdminUpdateUserRequest)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrUserNotFound):
@@ -97,6 +117,19 @@ func (h *AdminHandler) DeleteUser(c *gin.Context) {
 		return
 	}
 
+	if h.stepUpVerifier != nil {
+		var req stepUpCredentialsRequest
+		if err := bindOptionalStepUpJSON(c, &req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
+	}
+
 	if err := h.adminService.DeleteUser(c.Request.Context(), adminID, uint(targetID64)); err != nil {
 		switch {
 		case errors.Is(err, services.ErrUserNotFound):
@@ -124,13 +157,30 @@ func (h *AdminHandler) GetSettings(c *gin.Context) {
 }
 
 func (h *AdminHandler) UpdateSettings(c *gin.Context) {
-	var req models.UpdateSystemSettingsRequest
+	var req struct {
+		models.UpdateSystemSettingsRequest
+		CurrentPassword string `json:"current_password"`
+		TOTPCode        string `json:"totp_code"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
-	settings, err := h.adminService.UpdateSettingsWithContext(c.Request.Context(), &req)
+	if h.stepUpVerifier != nil {
+		adminID, ok := getContextUserID(c)
+		if !ok {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), adminID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+			writeStepUpError(c, err)
+			return
+		}
+	}
+
+	settings, err := h.adminService.UpdateSettingsWithContext(c.Request.Context(), &req.UpdateSystemSettingsRequest)
 	if err != nil {
 		if errors.Is(err, services.ErrSSRFBlocked) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": services.ErrSSRFBlocked.Error()})

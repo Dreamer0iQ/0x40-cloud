@@ -43,6 +43,8 @@ jobs:
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server" ./cmd/server
           go build -trimpath -buildvcs=false -tags embedspa -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-aio" ./cmd/server
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate" ./cmd/migrate
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-server-arm64" ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-migrate-arm64" ./cmd/migrate
           GOOS=js GOARCH=wasm go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-crypto.wasm" ./cmd/wasm-crypto
           cmp -s "$out_dir/0x40-crypto.wasm" ../frontend/vite-project/public/0x40-crypto.wasm || {
             echo "ERROR: committed frontend/vite-project/public/0x40-crypto.wasm does not match reproducible go1.26.12 build!" >&2
@@ -141,6 +143,16 @@ jobs:
           go vet ./...
           go test -race ./...
           go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40" .
+          for pair in windows/amd64 darwin/arm64 linux/arm64; do
+            goos="${pair%/*}"
+            goarch="${pair#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet ./...
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-${goos}-${goarch}${ext}" .
+          done
 
       - name: Scan CLI dependencies (govulncheck)
         working-directory: ./cli
@@ -149,9 +161,21 @@ jobs:
       - name: Vet, test (race) & build management TUI
         working-directory: ./management
         run: |
+          out_dir="$(mktemp -d)"
+          trap 'rm -rf "$out_dir"' EXIT
           go vet ./...
           go test -race ./...
-          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" ./...
+          go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-cloud-management" .
+          for pair in windows/amd64 darwin/arm64 linux/arm64; do
+            goos="${pair%/*}"
+            goarch="${pair#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go vet ./...
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o "$out_dir/0x40-cloud-management-${goos}-${goarch}${ext}" .
+          done
 
       - name: Scan management dependencies (govulncheck)
         working-directory: ./management
@@ -208,7 +232,7 @@ jobs:
           {
             printf '#!/bin/bash\nset -euo pipefail\n'
             printf 'INSTALL_PATH=/opt/0x40-cloud\n'
-            printf 'DEFAULT_TAG=v2.10.0\n'
+            printf 'DEFAULT_TAG=v2.11.0\n'
             printf 'DOCKER_CMD=(docker)\n'
             awk '/^[[:space:]]*cat <<'\''EOF'\''$/{flag=1;next}/^EOF$/{flag=0}flag' install.sh
           } > /tmp/0x40-cloud-wrapper.sh
@@ -381,7 +405,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
           echo "$readyz_json"
@@ -400,6 +424,7 @@ jobs:
             meta="$(stat -c "%u:%g %a" /data/.0x40-secrets.env)"
             echo "AIO secrets meta=${meta}"
             [ "$meta" = "1000:1000 600" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
           '
 
       - name: Hardened DooD smoke test (management)
@@ -424,7 +449,7 @@ jobs:
             -w /app \
             0x40-cloud-ci/management:ci --version)"
           echo "$ver_out"
-          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.10.0"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.11.0"
 
           # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
           docker run --rm \
@@ -569,11 +594,21 @@ jobs:
           mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082${mjs_url}" | tr -d '\r')"
           echo "$mjs_hdrs"
           printf '%s\n' "$mjs_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$mjs_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
           cc_lines="$(printf '%s\n' "$mjs_hdrs" | grep -i '^cache-control:')"
           printf '%s\n' "$cc_lines" | grep -qi 'public'
           printf '%s\n' "$cc_lines" | grep -qi 'max-age=31536000'
           printf '%s\n' "$cc_lines" | grep -qi 'immutable'
           ! printf '%s\n' "$cc_lines" | grep -qi 'no-cache'
+
+          echo "Testing revalidation cache headers for /0x40-crypto.wasm..."
+          wasm_hdrs="$(curl -fsSI "http://127.0.0.1:18082/0x40-crypto.wasm" | tr -d '\r')"
+          echo "$wasm_hdrs"
+          printf '%s\n' "$wasm_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$wasm_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
+          wasm_cc="$(printf '%s\n' "$wasm_hdrs" | grep -i '^cache-control:')"
+          printf '%s\n' "$wasm_cc" | grep -qi 'max-age=0'
+          printf '%s\n' "$wasm_cc" | grep -qi 'must-revalidate'
 
       - name: Hardened Phase-1 su-exec smoke test (backend)
         if: matrix.component == 'backend'
@@ -638,7 +673,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18081/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
           echo "$readyz_json"
@@ -655,6 +690,7 @@ jobs:
             test -d /tmp/0x40-uploads
             [ "$(stat -c "%u:%g" /app/storage)" = "1000:1000" ]
             [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
           '
 
   compose-stack-smoke:
@@ -743,10 +779,10 @@ jobs:
           ! printf '%s' "$fe_nets" | grep -Fq "0x40-internal"
           ! printf '%s' "$caddy_nets" | grep -Fq "0x40-internal"
 
-          # 4. Verify Caddy -> /health returns 2.10.0.
+          # 4. Verify Caddy -> /health returns 2.11.0.
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "Caddy /health: ${health_json}"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.10.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.11.0"' >/dev/null
 
           # 5. Verify Caddy -> /readyz returns ready (Postgres + Redis + local storage).
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"

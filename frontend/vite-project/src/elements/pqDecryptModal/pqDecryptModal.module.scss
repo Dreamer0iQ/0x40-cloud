@@ -168,6 +168,39 @@
     }
 }
 
+.insecureContextBanner {
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: rgba(217, 119, 6, 0.08);
+    border: 1px solid rgba(217, 119, 6, 0.34);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.5;
+
+    strong {
+        color: #F5C451;
+        font-weight: 600;
+    }
+
+    code {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        color: var(--text-primary);
+    }
+
+    [data-theme="light"] & {
+        color: #92400E;
+
+        strong {
+            color: #92400E;
+        }
+
+        code {
+            color: #92400E;
+        }
+    }
+}
+
 .cliBlock {
     display: flex;
     flex-direction: column;

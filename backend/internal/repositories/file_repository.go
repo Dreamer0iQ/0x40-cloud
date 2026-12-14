@@ -815,7 +815,7 @@ func (r *FileRepository) DeleteTrashedPermanentlyWithVersions(ctx context.Contex
 func (r *FileRepository) EmptyTrash(userID uint) ([]models.File, error) {
 	var deleted []models.File
 	err := r.db.Transaction(func(tx *gorm.DB) error {
-		q := tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID)
+		q := tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID).Order("id ASC")
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -899,7 +899,7 @@ func (r *FileRepository) EmptyTrashWithKeys(ctx context.Context, userID uint) (i
 	var deletedCount int64
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var trashed []models.File
-		q := tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID)
+		q := tx.Unscoped().Where("user_id = ? AND deleted_at IS NOT NULL", userID).Order("id ASC")
 		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
@@ -1735,7 +1735,7 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 
 		matched = matched[:0]
 		if err := db.Unscoped().Model(&models.File{}).
-			Where("thumbnail_key IN ?", remaining).
+			Where("thumbnail_key != '' AND thumbnail_key IN ?", remaining).
 			Pluck("thumbnail_key", &matched).Error; err != nil {
 			return nil, err
 		}
@@ -1768,7 +1768,7 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 
 			matched = matched[:0]
 			if err := db.Model(&models.FileVersion{}).
-				Where("thumbnail_key IN ?", remaining).
+				Where("thumbnail_key != '' AND thumbnail_key IN ?", remaining).
 				Pluck("thumbnail_key", &matched).Error; err != nil {
 				return nil, err
 			}
@@ -1786,7 +1786,7 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 		if hasShares {
 			matched = matched[:0]
 			if err := db.Model(&models.SharedFile{}).
-				Where("is_zk = ? AND zk_object_key IN ?", true, remaining).
+				Where("is_zk = ? AND zk_object_key != '' AND zk_object_key IN ?", true, remaining).
 				Pluck("zk_object_key", &matched).Error; err != nil {
 				return nil, err
 			}

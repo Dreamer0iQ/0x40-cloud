@@ -13,7 +13,20 @@ import type {
     AuditLogEntry,
     AuditLogListResponse,
     AuditVerifyResponse,
+    StepUpCredentials,
 } from '../types/auth';
+
+function buildStepUpBody(stepUp?: StepUpCredentials): Record<string, string> {
+    const body: Record<string, string> = {};
+    if (stepUp?.current_password !== undefined && stepUp.current_password !== '') {
+        body.current_password = stepUp.current_password;
+    }
+    const trimmedTotp = stepUp?.totp_code?.trim();
+    if (trimmedTotp) {
+        body.totp_code = trimmedTotp;
+    }
+    return body;
+}
 
 export const adminService = {
     getStats: async (): Promise<AdminStats> => {
@@ -27,12 +40,17 @@ export const adminService = {
     },
 
     updateUser: async (id: number, data: UpdateAdminUserRequest): Promise<AdminUserInfo> => {
-        const response = await api.patch<AdminUserInfo>(`/admin/users/${id}`, data);
+        const { current_password, totp_code, ...fields } = data;
+        const payload = {
+            ...fields,
+            ...buildStepUpBody({ current_password, totp_code }),
+        };
+        const response = await api.patch<AdminUserInfo>(`/admin/users/${id}`, payload);
         return response.data;
     },
 
-    deleteUser: async (id: number): Promise<void> => {
-        await api.delete(`/admin/users/${id}`);
+    deleteUser: async (id: number, stepUp?: StepUpCredentials): Promise<void> => {
+        await api.post(`/admin/users/${id}/delete`, buildStepUpBody(stepUp));
     },
 
     getSettings: async (): Promise<SystemSettings> => {
@@ -41,7 +59,12 @@ export const adminService = {
     },
 
     updateSettings: async (data: UpdateSystemSettingsRequest): Promise<SystemSettings> => {
-        const response = await api.patch<SystemSettings>('/admin/settings', data);
+        const { current_password, totp_code, ...fields } = data;
+        const payload = {
+            ...fields,
+            ...buildStepUpBody({ current_password, totp_code }),
+        };
+        const response = await api.patch<SystemSettings>('/admin/settings', payload);
         return response.data;
     },
 
@@ -60,20 +83,33 @@ export const adminService = {
         return response.data;
     },
 
-    rotateKEK: async (): Promise<RotateKEKResponse> => {
-        const response = await api.post<RotateKEKResponse>('/admin/crypto/rotate-kek');
+    rotateKEK: async (stepUp?: StepUpCredentials): Promise<RotateKEKResponse> => {
+        const response = await api.post<RotateKEKResponse>(
+            '/admin/crypto/rotate-kek',
+            buildStepUpBody(stepUp)
+        );
         return response.data;
     },
 
-    setPQRecoveryPublicKey: async (publicKey: string): Promise<CryptoStatusResponse> => {
-        const response = await api.put<CryptoStatusResponse>('/admin/crypto/pq-recovery/public-key', {
-            public_key: publicKey,
-        });
+    setPQRecoveryPublicKey: async (
+        publicKey: string,
+        stepUp?: StepUpCredentials
+    ): Promise<CryptoStatusResponse> => {
+        const response = await api.put<CryptoStatusResponse>(
+            '/admin/crypto/pq-recovery/public-key',
+            {
+                public_key: publicKey,
+                ...buildStepUpBody(stepUp),
+            }
+        );
         return response.data;
     },
 
-    syncManifest: async (): Promise<ManifestSyncResponse> => {
-        const response = await api.post<ManifestSyncResponse>('/admin/crypto/manifest/sync');
+    syncManifest: async (stepUp?: StepUpCredentials): Promise<ManifestSyncResponse> => {
+        const response = await api.post<ManifestSyncResponse>(
+            '/admin/crypto/manifest/sync',
+            buildStepUpBody(stepUp)
+        );
         return response.data;
     },
 

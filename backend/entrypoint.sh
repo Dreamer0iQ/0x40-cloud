@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
+umask 077
 
 normalize_id() {
 	name="$1"
@@ -81,8 +82,6 @@ if [ "$(id -u)" = "0" ] || [ "$(id -g)" = "0" ]; then
 	exit 1
 fi
 unset _0X40_DROPPED
-
-umask 077
 
 safe_mkdir "$STORAGE_DIR"
 safe_mkdir "$UPLOAD_DIR"

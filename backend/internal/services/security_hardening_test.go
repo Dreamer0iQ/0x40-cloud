@@ -11,6 +11,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"gorm.io/gorm"
 )
@@ -494,5 +495,152 @@ func TestSecurityHardening_StepUpUnifiedLockoutAndPerAccountLoginBackoff(t *test
 		t.Fatalf("unrelated account login affected by bob backoff: resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestSecurityHardening_VerifyStepUpSessionContext_PasswordlessSSOAndLocalPassword(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:sec_hardening_v211_pwless_stepup?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "sec-hardening-jwt-secret-v211-pwless", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0xD7)},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+
+	pwHash, err := appcrypto.HashPassword("LocalPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+
+	// 1. Password account (HasLocalPassword=true): NEVER skips password even with a brand-new session!
+	localUser := &models.User{
+		Username:         "local_pw_user",
+		Email:            "local_pw_user@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+	}
+	if err := userRepo.Create(localUser); err != nil {
+		t.Fatalf("create localUser: %v", err)
+	}
+	_, localTok, err := authSvc.IssueSessionForUser(localUser, "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(local): %v", err)
+	}
+	localClaims, _ := authSvc.ValidateSessionToken(ctx, localTok)
+
+	if err := authSvc.VerifyStepUpSessionContext(ctx, localUser.ID, localClaims.SessionID, "", ""); !errors.Is(err, ErrInvalidPassword) {
+		t.Fatalf("local password user with empty password + fresh session: expected ErrInvalidPassword, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, localUser.ID, localClaims.SessionID, "LocalPass!2026", ""); err != nil {
+		t.Fatalf("local password user with valid password: %v", err)
+	}
+
+	// 2. Passwordless SSO account (HasLocalPassword=false): accepts fresh active session (<= 10m),
+	// rejects missing, revoked, stale (> 10m), or another user's session with ErrStepUpReauthRequired.
+	ssoUser := &models.User{
+		Username:         "sso_pwless_user",
+		Email:            "sso_pwless_user@example.com",
+		Password:         pwHash,
+		HasLocalPassword: false,
+		Role:             models.RoleUser,
+		IsActive:         true,
+	}
+	if err := userRepo.Create(ssoUser); err != nil {
+		t.Fatalf("create ssoUser: %v", err)
+	}
+	ssoUser.HasLocalPassword = false
+	if err := userRepo.Update(ssoUser); err != nil {
+		t.Fatalf("persist HasLocalPassword=false: %v", err)
+	}
+
+	_, freshTok, err := authSvc.IssueSessionForUser(ssoUser, "SSO-UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(fresh): %v", err)
+	}
+	freshClaims, _ := authSvc.ValidateSessionToken(ctx, freshTok)
+
+	_, staleTok, err := authSvc.IssueSessionForUser(ssoUser, "SSO-Old", "10.0.0.3")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(stale): %v", err)
+	}
+	staleClaims, _ := authSvc.ValidateSessionToken(ctx, staleTok)
+	if err := db.Model(&models.Session{}).Where("id = ?", staleClaims.SessionID).Update("created_at", time.Now().Add(-11*time.Minute)).Error; err != nil {
+		t.Fatalf("age stale session: %v", err)
+	}
+
+	_, revokedTok, err := authSvc.IssueSessionForUser(ssoUser, "SSO-Revoked", "10.0.0.4")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser(revoked): %v", err)
+	}
+	revokedClaims, _ := authSvc.ValidateSessionToken(ctx, revokedTok)
+	if err := authSvc.Logout(ctx, revokedClaims.SessionID); err != nil {
+		t.Fatalf("Logout(revoked): %v", err)
+	}
+
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, uuid.Nil, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("passwordless uuid.Nil session: expected ErrStepUpReauthRequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, localClaims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("passwordless foreign user session: expected ErrStepUpReauthRequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, staleClaims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("passwordless stale session (>10m): expected ErrStepUpReauthRequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, revokedClaims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("passwordless revoked session: expected ErrStepUpReauthRequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, freshClaims.SessionID, "", ""); err != nil {
+		t.Fatalf("passwordless fresh session (2FA off): expected nil, got %v", err)
+	}
+
+	// 3. When 2FA is enabled on a passwordless account, fresh session STILL requires valid TOTP/backup code!
+	secret, _, err := authSvc.Setup2FA(ssoUser.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA(ssoUser): %v", err)
+	}
+	initCode, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	backupCodes, err := authSvc.VerifyAndEnable2FA(ssoUser.ID, initCode)
+	if err != nil || len(backupCodes) < 2 {
+		t.Fatalf("VerifyAndEnable2FA(ssoUser): err=%v codes=%d", err, len(backupCodes))
+	}
+
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, freshClaims.SessionID, "", ""); !errors.Is(err, Err2FARequired) {
+		t.Fatalf("passwordless+2FA without totp_code: expected Err2FARequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, freshClaims.SessionID, "", "000000"); !errors.Is(err, ErrInvalid2FACode) {
+		t.Fatalf("passwordless+2FA wrong totp_code: expected ErrInvalid2FACode, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, staleClaims.SessionID, "", backupCodes[0]); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("passwordless+2FA stale session even with valid backup code: expected ErrStepUpReauthRequired, got %v", err)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, ssoUser.ID, freshClaims.SessionID, "", backupCodes[0]); err != nil {
+		t.Fatalf("passwordless+2FA fresh session + valid backup code: expected nil, got %v", err)
+	}
+
+	// 4. Setting/changing a local password via ChangePasswordWithOptions flips HasLocalPassword=true in DB!
+	if err := authSvc.ChangePasswordWithOptions(ctx, ssoUser.ID, freshClaims.SessionID, &models.ChangePasswordRequest{
+		CurrentPassword: "LocalPass!2026",
+		NewPassword:     "NowHasLocalPW!2026",
+	}, ChangePasswordOptions{TOTPCode: backupCodes[1]}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions: %v", err)
+	}
+	reloaded, err := userRepo.FindByID(ssoUser.ID)
+	if err != nil || reloaded == nil || !reloaded.HasLocalPassword {
+		t.Fatalf("expected HasLocalPassword=true after ChangePasswordWithOptions, got user=%+v err=%v", reloaded, err)
+	}
+}
+
 
 

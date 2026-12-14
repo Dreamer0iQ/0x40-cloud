@@ -813,6 +813,9 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		if len(regularIDs) > 0 {
 			n, err := repo.MoveBatch(regularIDs, userID, cleanPath)
 			if err != nil {
+				if isUniqueConstraintError(err) {
+					return affected, fmt.Errorf("%w: one or more moved files conflict with an existing active path in %q", ErrFolderExists, cleanPath)
+				}
 				return affected, fmt.Errorf("failed to batch move files: %w", err)
 			}
 			affected += n

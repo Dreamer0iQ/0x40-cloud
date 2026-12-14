@@ -274,8 +274,8 @@ func (s *JanitorService) SetAuditRecorder(recorder AuditRecorder) {
 }
 
 // SweepOrphanedMultipartSpills removes regular (non-symlink) Go net/http multipart-*
-// temporary spill files in tempUploadDir whose age is >= maxAge (or all of them when
-// maxAge <= 0, intended for crash-recovery cleanup at server startup).
+// temporary spill files and orphaned S3 chunk_*.part staging files in tempUploadDir whose
+// age is >= maxAge (or all of them when maxAge <= 0, intended for crash-recovery cleanup at server startup).
 func (s *JanitorService) SweepOrphanedMultipartSpills(maxAge time.Duration) (int, int64) {
 	s.mu.Lock()
 	dir := s.tempUploadDir
@@ -482,8 +482,8 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
+	runCtx, runCancel := context.WithCancelCause(ctx)
+	defer runCancel(nil)
 
 	var (
 		leaseLost     atomic.Bool
@@ -491,7 +491,7 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		stopHeartbeat = func() {}
 	)
 	checkLeaseErr := func(err error) error {
-		if leaseLost.Load() {
+		if leaseLost.Load() || errors.Is(context.Cause(runCtx), ErrJanitorLeaseLost) {
 			return ErrJanitorLeaseLost
 		}
 		return err
@@ -500,6 +500,7 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 	if s.redisClient != nil && !dryRun {
 		leaseToken := uuid.NewString()
 		leaseTTL := s.effectiveLeaseTTL()
+		acquireStart := time.Now()
 		acquired, err := s.redisClient.SetNX(runCtx, janitorLeaseKey, leaseToken, leaseTTL).Result()
 		if err != nil {
 			return nil, fmt.Errorf("janitor: acquire distributed lease: %w", err)
@@ -514,48 +515,90 @@ func (s *JanitorService) Run(ctx context.Context, dryRun bool) (*JanitorReport, 
 		if hbInterval < 10*time.Millisecond {
 			hbInterval = 10 * time.Millisecond
 		}
+		preExpiryMargin := hbInterval / 2
+		if preExpiryMargin < time.Millisecond {
+			preExpiryMargin = time.Millisecond
+		}
 		ttlMs := leaseTTL.Milliseconds()
 		if ttlMs < 1 {
 			ttlMs = 1
 		}
 		ttlMsArg := strconv.FormatInt(ttlMs, 10)
+		leaseExpiresAt := acquireStart.Add(leaseTTL)
 		rc := s.redisClient
-		go func() {
+		go func(expiresAt time.Time) {
 			defer close(hbDone)
+			cancelOnLoss := func(msg string) {
+				if hbCtx.Err() != nil {
+					return
+				}
+				log.Printf("%s", msg)
+				leaseLost.Store(true)
+				runCancel(ErrJanitorLeaseLost)
+			}
+			deadlineWait := time.Until(expiresAt) - preExpiryMargin
+			if deadlineWait <= 0 {
+				cancelOnLoss("Warning: janitor distributed lease expired before heartbeat start; cancelling active run")
+				return
+			}
+			deadlineTimer := time.NewTimer(deadlineWait)
+			defer deadlineTimer.Stop()
 			ticker := time.NewTicker(hbInterval)
 			defer ticker.Stop()
-			lastRenewed := time.Now()
 			for {
 				select {
 				case <-hbCtx.Done():
 					return
+				case <-runCtx.Done():
+					return
+				case <-deadlineTimer.C:
+					cancelOnLoss("Warning: janitor distributed lease approaching expiry; cancelling active run")
+					return
 				case <-ticker.C:
-					rCtx, rCancel := context.WithTimeout(hbCtx, 5*time.Second)
+					if hbCtx.Err() != nil {
+						return
+					}
+					rem := time.Until(expiresAt)
+					if rem <= preExpiryMargin {
+						cancelOnLoss("Warning: janitor distributed lease approaching expiry; cancelling active run")
+						return
+					}
+					callTimeout := 5 * time.Second
+					if budget := rem - preExpiryMargin; budget < callTimeout {
+						callTimeout = budget
+					}
+					if callTimeout < time.Millisecond {
+						callTimeout = time.Millisecond
+					}
+					reqStart := time.Now()
+					rCtx, rCancel := context.WithTimeout(hbCtx, callTimeout)
 					renewed, renewErr := janitorLeaseRenewScript.Run(rCtx, rc, []string{janitorLeaseKey}, leaseToken, ttlMsArg).Int64()
 					rCancel()
 					if hbCtx.Err() != nil {
 						return
 					}
-					if renewErr == nil {
-						if renewed == 0 {
-							log.Printf("Warning: janitor distributed lease lost; cancelling active run")
-							leaseLost.Store(true)
-							runCancel()
-							return
-						}
-						lastRenewed = time.Now()
-					} else {
+					if renewErr != nil {
 						log.Printf("Warning: failed to renew janitor distributed lease: %v", renewErr)
-						if time.Since(lastRenewed) >= leaseTTL {
-							log.Printf("Warning: janitor distributed lease renewal deadline exceeded; cancelling active run")
-							leaseLost.Store(true)
-							runCancel()
+						if time.Until(expiresAt) <= preExpiryMargin {
+							cancelOnLoss("Warning: janitor distributed lease approaching expiry during Redis outage; cancelling active run")
 							return
 						}
+						continue
 					}
+					if renewed == 0 {
+						cancelOnLoss("Warning: janitor distributed lease lost; cancelling active run")
+						return
+					}
+					expiresAt = reqStart.Add(leaseTTL)
+					nextWait := time.Until(expiresAt) - preExpiryMargin
+					if nextWait <= 0 {
+						cancelOnLoss("Warning: janitor distributed lease renewal exceeded lease lifetime; cancelling active run")
+						return
+					}
+					deadlineTimer.Reset(nextWait)
 				}
 			}
-		}()
+		}(leaseExpiresAt)
 		stopHeartbeat = func() {
 			stopHBOnce.Do(func() {
 				hbCancel()
@@ -1049,8 +1092,8 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 		}
 		name := entry.Name()
 		if !entry.IsDir() {
-			// Sweep orphaned Go net/http multipart-* spill files older than defaultStaleUploadAge.
-			if strings.HasPrefix(name, "multipart-") {
+			// Sweep orphaned Go net/http multipart-* spill files and S3 chunk_*.part staging files older than defaultStaleUploadAge.
+			if isOrphanedTempUploadFile(name) {
 				if sz, removed := removeMultipartSpillIfEligible(filepath.Join(s.tempUploadDir, name), now, defaultStaleUploadAge); removed {
 					sweptCount++
 					sweptBytes += sz
@@ -1091,6 +1134,11 @@ func (s *JanitorService) sweepStaleUploadDirs(ctx context.Context, now time.Time
 	return sweptCount, sweptBytes, nil
 }
 
+func isOrphanedTempUploadFile(name string) bool {
+	return strings.HasPrefix(name, "multipart-") ||
+		(strings.HasPrefix(name, "chunk_") && strings.HasSuffix(name, ".part"))
+}
+
 func sweepMultipartSpills(ctx context.Context, dir string, now time.Time, maxAge time.Duration) (int, int64, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1112,7 +1160,7 @@ func sweepMultipartSpills(ctx context.Context, dir string, now time.Time, maxAge
 		if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
 			continue
 		}
-		if !strings.HasPrefix(entry.Name(), "multipart-") {
+		if !isOrphanedTempUploadFile(entry.Name()) {
 			continue
 		}
 		if sz, removed := removeMultipartSpillIfEligible(filepath.Join(dir, entry.Name()), now, maxAge); removed {
@@ -1134,7 +1182,7 @@ func removeMultipartSpillIfEligible(filePath string, now time.Time, maxAge time.
 	size := fi.Size()
 	if err := os.Remove(filePath); err != nil {
 		if !os.IsNotExist(err) {
-			log.Printf("Warning: janitor failed to remove orphaned multipart spill file %q: %v", filePath, err)
+			log.Printf("Warning: janitor failed to remove orphaned temp upload file %q: %v", filePath, err)
 		}
 		return 0, false
 	}

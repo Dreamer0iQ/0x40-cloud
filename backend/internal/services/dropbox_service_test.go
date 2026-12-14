@@ -3,11 +3,13 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -1601,5 +1603,137 @@ func TestDropBox_HKDFv2AndLegacyJWTv1ReceiptFallback(t *testing.T) {
 		t.Fatalf("canonical JSON receipt HMAC collided across '|' in OriginalName/SHA256")
 	}
 }
+
+func TestDropBox_LegacyV1PipeDelimitedReceiptsAndContextNonce(t *testing.T) {
+	ctx := context.Background()
+	masterKey := makeTestMasterKey(0xB8)
+	jwtSecret := "legacy-pre-v28-jwt-secret-key-for-pipe-receipts"
+	boxToken := "tok_legacy_pipe_box_0123456789"
+
+	svc := NewDropBoxService(newMemDropBoxStore(), &mockDropBoxUploader{}, nil, jwtSecret)
+	svc.SetReceiptMasterKey(masterKey)
+
+	receivedAt := time.Date(2026, 5, 1, 12, 34, 56, 789000000, time.UTC)
+	fileID := uuid.New()
+	baseReceipt := DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:            fileID,
+			ReceiptID:     "rcpt_" + uuid.New().String(),
+			OriginalName:  "Alice - tax-return.pdf",
+			Size:          4096,
+			ReceivedAt:    receivedAt,
+			SHA256:        strings.Repeat("a", 64),
+			IsPQEncrypted: true,
+			PQFingerprint: "deadbeef01234567",
+		},
+		CiphertextSHA256:        strings.Repeat("b", 64),
+		PlaintextSHA256Asserted: strings.Repeat("a", 64),
+		SHA256Source:            "client_asserted",
+	}
+
+	// Build exact pre-v2.7 (v2.6.0–v2.6.3) 9-field pipe-delimited "dropbox-receipt-v1:" payload.
+	legacyV1Payload := fmt.Sprintf(
+		"%s|%s|%s|%s|%d|%s|%s|%t|%s",
+		baseReceipt.ReceiptID,
+		boxToken,
+		baseReceipt.ID.String(),
+		baseReceipt.OriginalName,
+		baseReceipt.Size,
+		baseReceipt.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		baseReceipt.SHA256,
+		baseReceipt.IsPQEncrypted,
+		baseReceipt.PQFingerprint,
+	)
+
+	// 1. v2.6.2 HKDF-derived JWT_SECRET "dropbox-receipt-v1:" pipe-delimited receipt.
+	hkdfKey := svc.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+	macV262 := hmac.New(sha256.New, hkdfKey)
+	macV262.Write([]byte("dropbox-receipt-v1:" + legacyV1Payload))
+	receiptV262 := baseReceipt
+	receiptV262.ReceiptSignature = hex.EncodeToString(macV262.Sum(nil))
+
+	// 2. v2.6.0 raw JWT_SECRET "dropbox-receipt-v1:" pipe-delimited receipt.
+	macV260 := hmac.New(sha256.New, []byte(jwtSecret))
+	macV260.Write([]byte("dropbox-receipt-v1:" + legacyV1Payload))
+	receiptV260 := baseReceipt
+	receiptV260.ReceiptSignature = hex.EncodeToString(macV260.Sum(nil))
+
+	// 3. v2.7.0 HKDF-derived JWT_SECRET 12-field pipe-delimited "dropbox-receipt-v2:" receipt.
+	legacyV270Payload := fmt.Sprintf(
+		"%s|%s|%s|%s|%d|%s|%s|%s|%s|%s|%t|%s",
+		baseReceipt.ReceiptID,
+		boxToken,
+		baseReceipt.ID.String(),
+		baseReceipt.OriginalName,
+		baseReceipt.Size,
+		baseReceipt.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		baseReceipt.SHA256,
+		baseReceipt.CiphertextSHA256,
+		baseReceipt.PlaintextSHA256Asserted,
+		baseReceipt.SHA256Source,
+		baseReceipt.IsPQEncrypted,
+		baseReceipt.PQFingerprint,
+	)
+	macV270 := hmac.New(sha256.New, hkdfKey)
+	macV270.Write([]byte("dropbox-receipt-v2:" + legacyV270Payload))
+	receiptV270 := baseReceipt
+	receiptV270.ReceiptSignature = hex.EncodeToString(macV270.Sum(nil))
+
+	// Default (SetAllowLegacyV1ReceiptVerify(false)): ALL pre-v2.8 pipe-delimited receipts MUST FAIL!
+	svc.SetAllowLegacyV1ReceiptVerify(false)
+	for name, r := range map[string]*DropBoxReceipt{
+		"v2.6.0-raw-jwt-v1":  &receiptV260,
+		"v2.6.2-hkdf-jwt-v1": &receiptV262,
+		"v2.7.0-pipe-v2":     &receiptV270,
+	} {
+		if svc.VerifyUploadReceipt(boxToken, r) {
+			t.Fatalf("%s: expected legacy pipe-delimited receipt to FAIL when SetAllowLegacyV1ReceiptVerify(false)", name)
+		}
+	}
+
+	// Explicit opt-in (SetAllowLegacyV1ReceiptVerify(true)): ALL three authentic pre-v2.8 receipts SUCCEED!
+	svc.SetAllowLegacyV1ReceiptVerify(true)
+	for name, r := range map[string]*DropBoxReceipt{
+		"v2.6.0-raw-jwt-v1":  &receiptV260,
+		"v2.6.2-hkdf-jwt-v1": &receiptV262,
+		"v2.7.0-pipe-v2":     &receiptV270,
+	} {
+		if !svc.VerifyUploadReceipt(boxToken, r) {
+			t.Fatalf("%s: expected legacy pipe-delimited receipt to SUCCEED when SetAllowLegacyV1ReceiptVerify(true)", name)
+		}
+		tampered := *r
+		tampered.Size++
+		if svc.VerifyUploadReceipt(boxToken, &tampered) {
+			t.Fatalf("%s: expected tampered legacy receipt to FAIL verification", name)
+		}
+	}
+
+	// After rotating JWT_SECRET, legacy v1 receipts MUST fail even with SetAllowLegacyV1ReceiptVerify(true).
+	rotated := NewDropBoxService(newMemDropBoxStore(), &mockDropBoxUploader{}, nil, "different-jwt-secret")
+	rotated.SetReceiptMasterKey(masterKey)
+	rotated.SetAllowLegacyV1ReceiptVerify(true)
+	if rotated.VerifyUploadReceipt(boxToken, &receiptV262) || rotated.VerifyUploadReceipt(boxToken, &receiptV260) || rotated.VerifyUploadReceipt(boxToken, &receiptV270) {
+		t.Fatalf("expected legacy v1/v2.7 receipts to fail after JWT_SECRET rotation")
+	}
+
+	// InitPreEncryptedUploadWithContext propagates request context cleanly.
+	_, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	pqBox, err := svc.CreateDropBox(55, models.CreateDropBoxRequest{
+		Title:       "Ctx Nonce Box",
+		FolderPath:  "/CtxNonce",
+		PQPublicKey: pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+	initResp, err := svc.InitPreEncryptedUploadWithContext(ctx, pqBox.Token, true)
+	if err != nil || initResp == nil || initResp.UploadToken == "" {
+		t.Fatalf("InitPreEncryptedUploadWithContext: resp=%+v err=%v", initResp, err)
+	}
+}
+
 
 

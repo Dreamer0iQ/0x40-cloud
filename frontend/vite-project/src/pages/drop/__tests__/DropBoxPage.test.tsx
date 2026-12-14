@@ -246,4 +246,90 @@ describe('DropBoxPage >100 MiB PQ consent gate, client-side WASM E2EE, AbortCont
     unmount();
     expect(capturedSignal?.aborted).toBe(true);
   });
+
+  it('displays an insecure-context warning banner when window.isSecureContext is false on PQ Drop-Box', async () => {
+    const originalSecureContext = window.isSecureContext;
+    Object.defineProperty(window, 'isSecureContext', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      renderDropBoxRoute();
+      expect(await screen.findByRole('heading', { name: 'Client Tax Intake' })).toBeInTheDocument();
+      const warning = screen.getByRole('alert');
+      expect(warning).toHaveTextContent(/Insecure HTTP connection detected/i);
+      expect(warning).toHaveTextContent(/SHA-384 integrity verification/i);
+    } finally {
+      Object.defineProperty(window, 'isSecureContext', {
+        value: originalSecureContext,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('preserves exact nanosecond received_at and includes ciphertext_sha256, sha256_source, and plaintext_sha256_asserted in downloaded .txt receipt', async () => {
+    const user = userEvent.setup();
+    const exactReceivedAt = '2026-12-14T18:30:12.123456789Z';
+    const ciphertextHash = 'c'.repeat(64);
+    const assertedPlaintextHash = 'p'.repeat(64);
+
+    vi.mocked(dropboxService.uploadPreEncryptedToDropBox).mockResolvedValue({
+      id: 'f-e2ee-2',
+      receipt_id: 'rcpt-e2ee-2',
+      original_name: 'contract.pdf',
+      size: 1234,
+      mime_type: 'application/pdf',
+      sha256: ciphertextHash,
+      ciphertext_sha256: ciphertextHash,
+      sha256_source: 'server_ciphertext_digest',
+      plaintext_sha256_asserted: assertedPlaintextHash,
+      received_at: exactReceivedAt,
+      created_at: '2026-12-14T18:30:12Z',
+      is_pq_encrypted: true,
+      pq_fingerprint: 'fp-pq-987654',
+      receipt_signature: 'sig-hmac-abcdef',
+    });
+
+    let capturedBlob: Blob | null = null;
+    const createObjectUrlSpy = vi.spyOn(window.URL, 'createObjectURL').mockImplementation((obj) => {
+      capturedBlob = obj as Blob;
+      return 'blob:receipt-test';
+    });
+    const revokeObjectUrlSpy = vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      const { container } = renderDropBoxRoute();
+      expect(await screen.findByRole('heading', { name: 'Client Tax Intake' })).toBeInTheDocument();
+
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]');
+      fireEvent.change(fileInput!, {
+        target: { files: [new File(['secret-pdf'], 'contract.pdf', { type: 'application/pdf' })] },
+      });
+
+      const downloadReceiptBtn = await screen.findByRole('button', { name: /Download Receipt/i });
+      await user.click(downloadReceiptBtn);
+
+      expect(capturedBlob).not.toBeNull();
+      const receiptText = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsText(capturedBlob!);
+      });
+
+      expect(receiptText).toContain(`Received At (UTC)          : ${exactReceivedAt}`);
+      expect(receiptText).toContain(`Ciphertext SHA-256         : ${ciphertextHash}`);
+      expect(receiptText).toContain('SHA-256 Source             : server_ciphertext_digest');
+      expect(receiptText).toContain(`Plaintext SHA-256 Asserted : ${assertedPlaintextHash}`);
+      expect(receiptText).toContain('HMAC-SHA256 Sig            : sig-hmac-abcdef');
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
 });

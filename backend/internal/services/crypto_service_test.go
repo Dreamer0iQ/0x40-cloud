@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1038,8 +1040,8 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	if err := json.Unmarshal(rawManifest, &parsed); err != nil {
 		t.Fatalf("Unmarshal(RescueManifest): %v", err)
 	}
-	if parsed.InstanceVersion != "2.10.0" {
-		t.Fatalf("manifest InstanceVersion = %q, want 2.10.0", parsed.InstanceVersion)
+	if parsed.InstanceVersion != "2.11.0" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.11.0", parsed.InstanceVersion)
 	}
 	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
 		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)
@@ -1089,6 +1091,283 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 		t.Fatalf("SyncManifest during Redis outage: got %v, want ErrManifestSyncUnavailable", err)
 	}
 }
+
+type manifestRenewTestHook struct {
+	failRenew       atomic.Bool
+	hangRenew       atomic.Bool
+	observedTimeout atomic.Int64
+}
+
+func (h *manifestRenewTestHook) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return next(ctx, network, addr)
+	}
+}
+
+func (h *manifestRenewTestHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		name := strings.ToLower(cmd.Name())
+		if name == "evalsha" || name == "eval" {
+			args := cmd.Args()
+			if len(args) >= 2 {
+				arg1, _ := args[1].(string)
+				if arg1 == manifestSyncLeaseRenewScript.Hash() || strings.Contains(arg1, "PEXPIRE") {
+					if dl, ok := ctx.Deadline(); ok {
+						h.observedTimeout.Store(int64(time.Until(dl)))
+					}
+					if h.hangRenew.Load() {
+						<-ctx.Done()
+						cmd.SetErr(ctx.Err())
+						return ctx.Err()
+					}
+					if h.failRenew.Load() {
+						err := errors.New("simulated redis manifest lease renewal error")
+						cmd.SetErr(err)
+						return err
+					}
+				}
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *manifestRenewTestHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		return next(ctx, cmds)
+	}
+}
+
+type blockingManifestPutBackend struct {
+	storage.Backend
+	mu        sync.Mutex
+	enteredCh chan struct{}
+	releaseCh chan struct{}
+	cancelAt  atomic.Int64
+	cause     error
+}
+
+func (b *blockingManifestPutBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	b.mu.Lock()
+	entered := b.enteredCh
+	release := b.releaseCh
+	b.mu.Unlock()
+
+	select {
+	case entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-release:
+		return b.Backend.Put(ctx, key, r, size)
+	case <-ctx.Done():
+		b.cancelAt.Store(time.Now().UnixNano())
+		b.mu.Lock()
+		b.cause = context.Cause(ctx)
+		b.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func TestCryptoService_SyncManifest_LeaseHeartbeatRenewalAndPreExpiryCancellation(t *testing.T) {
+	ctx := context.Background()
+
+	newFixture := func(t *testing.T, ttl time.Duration) (*CryptoService, *CryptoService, *miniredis.Miniredis, *redis.Client, *manifestRenewTestHook, *blockingManifestPutBackend) {
+		t.Helper()
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("gorm.Open: %v", err)
+		}
+		sqlDB, _ := db.DB()
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}, &models.User{}, &models.File{}, &models.FileVersion{}); err != nil {
+			t.Fatalf("AutoMigrate: %v", err)
+		}
+
+		local, err := storage.NewLocalBackend(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewLocalBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = local.Close() })
+		blk := &blockingManifestPutBackend{
+			Backend:   local,
+			enteredCh: make(chan struct{}, 1),
+			releaseCh: make(chan struct{}),
+		}
+
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		hook := &manifestRenewTestHook{}
+		rdb.AddHook(hook)
+
+		keyRepo := repositories.NewEncryptionKeyRepository(db)
+		settingsRepo := repositories.NewSettingsRepository(db)
+		userRepo := repositories.NewUserRepository(db)
+		fileRepo := repositories.NewFileRepository(db)
+		versionRepo := repositories.NewFileVersionRepository(db)
+
+		masterKey := makeTestMasterKey(0x77)
+		svcA := NewCryptoService(keyRepo, settingsRepo, userRepo, fileRepo, versionRepo, blk)
+		svcA.SetDB(db)
+		svcA.SetRedisClient(rdb)
+		svcA.SetManifestSyncLeaseTTL(ttl)
+		if _, _, err := svcA.BootstrapKeyRing(ctx, masterKey, nil); err != nil {
+			t.Fatalf("BootstrapKeyRing A: %v", err)
+		}
+		svcB := NewCryptoService(keyRepo, settingsRepo, userRepo, fileRepo, versionRepo, local)
+		svcB.SetDB(db)
+		svcB.SetRedisClient(rdb)
+		svcB.SetManifestSyncLeaseTTL(ttl)
+		if _, _, err := svcB.BootstrapKeyRing(ctx, masterKey, nil); err != nil {
+			t.Fatalf("BootstrapKeyRing B: %v", err)
+		}
+
+		pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+		if err != nil {
+			t.Fatalf("GenerateHybridKeypair: %v", err)
+		}
+		defer pqPriv.Zeroize()
+		if _, err := svcA.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+			t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+		}
+		return svcA, svcB, mr, rdb, hook, blk
+	}
+
+	// 1. Slow S3 manifest upload exceeding 2x leaseTTL stays fenced via heartbeat renewal and completes cleanly.
+	t.Run("heartbeat_renews_past_ttl", func(t *testing.T) {
+		const ttl = 150 * time.Millisecond
+		svcA, svcB, _, rdb, _, blk := newFixture(t, ttl)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := svcA.SyncManifest(ctx)
+			errCh <- err
+		}()
+		select {
+		case <-blk.enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for SyncManifest to reach storage Put")
+		}
+
+		// Wait > 2x TTL while Put is in flight; heartbeat must keep lease alive and block peer replica.
+		time.Sleep(330 * time.Millisecond)
+		if exists, err := rdb.Exists(ctx, manifestSyncLeaseKey).Result(); err != nil || exists == 0 {
+			t.Fatalf("manifest sync lease expired despite heartbeat renewal (exists=%d err=%v)", exists, err)
+		}
+		if _, err := svcB.SyncManifest(ctx); !errors.Is(err, ErrManifestSyncInProgress) {
+			t.Fatalf("peer SyncManifest while renewed lease held = %v, want ErrManifestSyncInProgress", err)
+		}
+
+		close(blk.releaseCh)
+		if err := <-errCh; err != nil {
+			t.Fatalf("SyncManifest failed after heartbeat renewal: %v", err)
+		}
+		if exists, _ := rdb.Exists(ctx, manifestSyncLeaseKey).Result(); exists != 0 {
+			t.Fatalf("expected manifest sync lease released after completion")
+		}
+	})
+
+	// 2. Foreign replica lease theft (renewed == 0) immediately cancels Put and preserves foreign token.
+	t.Run("lease_theft_cancels_put", func(t *testing.T) {
+		const ttl = 180 * time.Millisecond
+		svcA, _, _, rdb, _, blk := newFixture(t, ttl)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := svcA.SyncManifest(ctx)
+			errCh <- err
+		}()
+		select {
+		case <-blk.enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for SyncManifest to reach storage Put")
+		}
+
+		const foreignToken = "foreign-manifest-replica"
+		if err := rdb.Set(ctx, manifestSyncLeaseKey, foreignToken, 5*time.Second).Err(); err != nil {
+			t.Fatalf("Set foreign manifest lease: %v", err)
+		}
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrManifestSyncLeaseLost) || !errors.Is(err, ErrManifestSyncUnavailable) {
+				t.Fatalf("SyncManifest after lease theft = %v, want ErrManifestSyncLeaseLost/ErrManifestSyncUnavailable", err)
+			}
+		case <-time.After(2 * time.Second):
+			close(blk.releaseCh)
+			t.Fatalf("SyncManifest did not abort promptly on lease theft")
+		}
+		if got, err := rdb.Get(ctx, manifestSyncLeaseKey).Result(); err != nil || got != foreignToken {
+			t.Fatalf("foreign manifest lease token clobbered: got=%q err=%v", got, err)
+		}
+	})
+
+	// 3. Renewal failure and hanging renewal RPC both cancel Put strictly before lease expiry.
+	for _, tc := range []struct {
+		name      string
+		hangRenew bool
+	}{
+		{name: "pre_expiry_on_renewal_error", hangRenew: false},
+		{name: "pre_expiry_on_hanging_renewal_rpc", hangRenew: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ttl = 360 * time.Millisecond
+			svcA, _, _, _, hook, blk := newFixture(t, ttl)
+
+			if tc.hangRenew {
+				hook.hangRenew.Store(true)
+			} else {
+				hook.failRenew.Store(true)
+			}
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := svcA.SyncManifest(ctx)
+				errCh <- err
+			}()
+			select {
+			case <-blk.enteredCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for SyncManifest to reach storage Put")
+			}
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, ErrManifestSyncLeaseLost) || !errors.Is(err, ErrManifestSyncUnavailable) {
+					t.Fatalf("SyncManifest on renewal failure = %v, want ErrManifestSyncLeaseLost", err)
+				}
+			case <-time.After(2 * time.Second):
+				close(blk.releaseCh)
+				t.Fatalf("SyncManifest did not cancel before lease expiry")
+			}
+
+			cancelNano := blk.cancelAt.Load()
+			if cancelNano == 0 {
+				t.Fatalf("expected blocking Put workCtx to be canceled")
+			}
+			cancelElapsed := time.Unix(0, cancelNano).Sub(start)
+			if cancelElapsed >= ttl {
+				t.Fatalf("expected strict pre-expiry cancellation (< %v), got %v", ttl, cancelElapsed)
+			}
+			blk.mu.Lock()
+			gotCause := blk.cause
+			blk.mu.Unlock()
+			if !errors.Is(gotCause, ErrManifestSyncLeaseLost) {
+				t.Fatalf("context.Cause(workCtx) = %v, want ErrManifestSyncLeaseLost", gotCause)
+			}
+			if tc.hangRenew {
+				obs := time.Duration(hook.observedTimeout.Load())
+				if obs <= 0 || obs >= ttl {
+					t.Fatalf("expected renewal RPC timeout clamped below leaseTTL (%v), got %v", ttl, obs)
+				}
+			}
+		})
+	}
+}
+
 
 
 

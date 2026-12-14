@@ -6,24 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 )
-
-const maxValidPOSIXID = 2147483647
-
-func parseHostOwnerID(raw string) (int, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.HasPrefix(s, "0") {
-		return 0, false
-	}
-	v, err := strconv.Atoi(s)
-	if err != nil || v < 1 || v > maxValidPOSIXID {
-		return 0, false
-	}
-	return v, true
-}
 
 // resolveTargetOwner determines the desired non-root (uid, gid) ownership for targetPath
 // so that running the Management TUI container as root never hijacks a host user's .env

@@ -458,21 +458,26 @@ func (s *FileService) getLocalReservedQuota(userID uint) int64 {
 // across local and distributed (Redis) uploads so gateways such as WebDAV account for
 // concurrent in-flight uploads before spilling data to temporary disk.
 func (s *FileService) GetReservedQuota(userID uint) int64 {
-	return s.getReservedQuota(userID)
+	reserved, err := s.getReservedQuota(userID)
+	if err != nil {
+		return s.getLocalReservedQuota(userID)
+	}
+	return reserved
 }
 
-func (s *FileService) getReservedQuota(userID uint) int64 {
+func (s *FileService) getReservedQuota(userID uint) (int64, error) {
 	localReserved := s.getLocalReservedQuota(userID)
 	if rc := s.getRedisClient(); rc != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		res, err := quotaSumActiveScript.Run(ctx, rc, []string{quotaReservedKey(userID)}, strconv.FormatInt(time.Now().UnixMilli(), 10)).Int64()
 		cancel()
-		if err == nil {
-			return res + localReserved
+		if err != nil {
+			log.Printf("Warning: failed to read distributed quota reservations for user %d (failing closed): %v", userID, err)
+			return 0, fmt.Errorf("%w: distributed quota reservation read failed", ErrQuotaBusy)
 		}
-		log.Printf("Warning: failed to read distributed quota reservations for user %d: %v", userID, err)
+		return res + localReserved, nil
 	}
-	return localReserved
+	return localReserved, nil
 }
 
 func (s *FileService) addReservedQuota(userID uint, delta int64) {
@@ -492,9 +497,9 @@ func (s *FileService) addReservedQuota(userID uint, delta int64) {
 	}
 }
 
-func (s *FileService) trackQuotaReservation(userID uint, bytes int64) func() {
+func (s *FileService) trackQuotaReservation(userID uint, bytes int64) (func(), error) {
 	if bytes <= 0 {
-		return func() {}
+		return func() {}, nil
 	}
 	if rc := s.getRedisClient(); rc != nil {
 		resID := uuid.NewString()
@@ -508,17 +513,18 @@ func (s *FileService) trackQuotaReservation(userID uint, bytes int64) func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, err := quotaReserveEntryScript.Run(ctx, rc, []string{quotaReservedKey(userID)}, resID, val, strconv.FormatInt(ttlMs, 10)).Result()
 		cancel()
-		if err == nil {
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
-					_ = rc.HDel(relCtx, quotaReservedKey(userID), resID).Err()
-					relCancel()
-				})
-			}
+		if err != nil {
+			log.Printf("Warning: failed to persist distributed quota reservation for user %d (failing closed): %v", userID, err)
+			return func() {}, fmt.Errorf("%w: distributed quota reservation write failed", ErrQuotaBusy)
 		}
-		log.Printf("Warning: failed to persist distributed quota reservation for user %d, using local reservation: %v", userID, err)
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = rc.HDel(relCtx, quotaReservedKey(userID), resID).Err()
+				relCancel()
+			})
+		}, nil
 	}
 
 	s.addReservedQuota(userID, bytes)
@@ -527,7 +533,7 @@ func (s *FileService) trackQuotaReservation(userID uint, bytes int64) func() {
 		once.Do(func() {
 			s.addReservedQuota(userID, -bytes)
 		})
-	}
+	}, nil
 }
 
 // estimatedBilledEncryptedSize returns the upper-bound billed byte size for a standard
@@ -615,7 +621,11 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 		if err != nil {
 			return func() {}, fmt.Errorf("failed to check storage quota: %w", err)
 		}
-		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize + s.getReservedQuota(userID) - reclaimedBytes
+		reserved, err := s.getReservedQuota(userID)
+		if err != nil {
+			return func() {}, err
+		}
+		netUsed := stats.TotalUsed + stats.TrashSize + stats.VersionsSize + reserved - reclaimedBytes
 		if netUsed < 0 {
 			netUsed = 0
 		}
@@ -627,7 +637,7 @@ func (s *FileService) reserveUserQuotaBytes(userID uint, size int64, reclaimedBy
 	if size == 0 {
 		return func() {}, nil
 	}
-	return s.trackQuotaReservation(userID, size), nil
+	return s.trackQuotaReservation(userID, size)
 }
 
 // ReserveUploadQuotaWithPending atomically verifies max upload size (against plaintext size)
@@ -661,7 +671,11 @@ func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pen
 		if pendingBytes < 0 {
 			pendingBytes = 0
 		}
-		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+billedSize > limit {
+		reserved, err := s.getReservedQuota(userID)
+		if err != nil {
+			return func() {}, err
+		}
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+reserved+pendingBytes+billedSize > limit {
 			return func() {}, ErrQuotaExceeded
 		}
 	}
@@ -669,7 +683,7 @@ func (s *FileService) ReserveUploadQuotaWithPending(userID uint, size int64, pen
 	if billedSize == 0 {
 		return func() {}, nil
 	}
-	return s.trackQuotaReservation(userID, billedSize), nil
+	return s.trackQuotaReservation(userID, billedSize)
 }
 
 // CheckUploadQuotaWithPending verifies whether adding the estimated billed encrypted size
@@ -702,7 +716,11 @@ func (s *FileService) CheckUploadQuotaWithPending(userID uint, size int64, pendi
 		if pendingBytes < 0 {
 			pendingBytes = 0
 		}
-		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+s.getReservedQuota(userID)+pendingBytes+billedSize > limit {
+		reserved, err := s.getReservedQuota(userID)
+		if err != nil {
+			return err
+		}
+		if stats.TotalUsed+stats.TrashSize+stats.VersionsSize+reserved+pendingBytes+billedSize > limit {
 			return ErrQuotaExceeded
 		}
 	}

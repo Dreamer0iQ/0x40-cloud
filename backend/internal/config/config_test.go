@@ -362,3 +362,26 @@ func TestLoad_MaxUploadSizeClamp(t *testing.T) {
 	}
 }
 
+func TestLoad_DropBoxAllowLegacyV1Receipts(t *testing.T) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+
+	t.Setenv("JWT_SECRET", "Test-JWT-Secret-High-Entropy-Value-0123456789abcdef")
+	t.Setenv("ENCRYPTION_KEY", hex.EncodeToString(raw))
+	t.Setenv("DROPBOX_ALLOW_LEGACY_V1_RECEIPTS", "")
+
+	cfgDefault := Load()
+	if cfgDefault.DropBox.AllowLegacyV1Receipts {
+		t.Fatalf("expected DropBox.AllowLegacyV1Receipts to default to false")
+	}
+
+	t.Setenv("DROPBOX_ALLOW_LEGACY_V1_RECEIPTS", "true")
+	cfgEnabled := Load()
+	if !cfgEnabled.DropBox.AllowLegacyV1Receipts {
+		t.Fatalf("expected DropBox.AllowLegacyV1Receipts=true when DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true")
+	}
+}
+
+

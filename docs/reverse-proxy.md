@@ -160,7 +160,7 @@ Remove `ports:` from `docker-compose.aio.yml`, attach `0x40-cloud` to your exter
 ```yaml
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.10.0
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.11.0
     # No host ports needed when attached to Traefik's Docker network
     environment:
       - ALLOWED_ORIGINS=https://cloud.example.com

@@ -41,6 +41,8 @@ jobs:
           MGMT_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' management/main.go | head -n1)"
           INSTALL_TAG="$(sed -n 's/^DEFAULT_IMAGE_TAG="\([^"]*\)"/\1/p' install.sh | head -n1)"
           BACKEND_VER="$(sed -n 's/^const AppVersion = "\([^"]*\)"/\1/p' backend/internal/handlers/setup_handler.go | head -n1)"
+          WASM_CRYPTO_VER="$(sed -n 's/^var Version = "\([^"]*\)"/\1/p' backend/cmd/wasm-crypto/main.go | head -n1)"
+          CRYPTO_SVC_VER="$(sed -n 's/^[[:space:]]*cryptoInstanceVersion[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' backend/internal/services/crypto_service.go | head -n1)"
           PKG_VER="$(jq -r '.version' frontend/vite-project/package.json)"
           WASM_VER="$(sed -n "s/^export const WASM_ASSET_VERSION = '\([^']*\)';/\1/p" frontend/vite-project/src/utils/wasmCrypto.ts | head -n1)"
           WASM_WORKER_VER="$(sed -n "s/^const DEFAULT_VERSION = ['\"]\([^'\"]*\)['\"];/\1/p" frontend/vite-project/src/workers/wasm.worker.ts | head -n1)"
@@ -59,6 +61,8 @@ jobs:
           check_eq "management/main.go Version" "$MGMT_VER" "$TAG_VERSION"
           check_eq "install.sh DEFAULT_IMAGE_TAG" "$INSTALL_TAG" "$TAG_NAME"
           check_eq "backend/internal/handlers/setup_handler.go AppVersion" "$BACKEND_VER" "$TAG_VERSION"
+          check_eq "backend/cmd/wasm-crypto/main.go Version" "$WASM_CRYPTO_VER" "$TAG_VERSION"
+          check_eq "backend/internal/services/crypto_service.go cryptoInstanceVersion" "$CRYPTO_SVC_VER" "$TAG_VERSION"
           check_eq "frontend/vite-project/package.json version" "$PKG_VER" "$TAG_VERSION"
           check_eq "frontend/vite-project/src/utils/wasmCrypto.ts WASM_ASSET_VERSION" "$WASM_VER" "$TAG_VERSION"
           check_eq "frontend/vite-project/src/workers/wasm.worker.ts DEFAULT_VERSION" "$WASM_WORKER_VER" "$TAG_VERSION"
@@ -84,7 +88,7 @@ jobs:
 
           check_compose_tags docker-compose.yml 2
           check_compose_tags docker-compose.aio.yml 1
-          echo "All 11 version references match ${TAG_NAME} (${TAG_VERSION})."
+          echo "All 13 version references match ${TAG_NAME} (${TAG_VERSION})."
 
       - name: Verify backend
         working-directory: ./backend
@@ -402,6 +406,7 @@ jobs:
             tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/data/tmp"
             meta="$(stat -c "%u:%g %a" /data/.0x40-secrets.env)"
             [ "$meta" = "1000:1000 600" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
           '
 
       - name: Hardened DooD release smoke test (management)
@@ -507,11 +512,19 @@ jobs:
           test -n "$mjs_file"
           mjs_hdrs="$(curl -fsSI "http://127.0.0.1:18082/assets/$(basename "$mjs_file")" | tr -d '\r')"
           printf '%s\n' "$mjs_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$mjs_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
           cc_lines="$(printf '%s\n' "$mjs_hdrs" | grep -i '^cache-control:')"
           printf '%s\n' "$cc_lines" | grep -qi 'public'
           printf '%s\n' "$cc_lines" | grep -qi 'max-age=31536000'
           printf '%s\n' "$cc_lines" | grep -qi 'immutable'
           ! printf '%s\n' "$cc_lines" | grep -qi 'no-cache'
+
+          wasm_hdrs="$(curl -fsSI "http://127.0.0.1:18082/0x40-crypto.wasm" | tr -d '\r')"
+          printf '%s\n' "$wasm_hdrs" | head -n1 | grep -Eq ' 200 '
+          [ "$(printf '%s\n' "$wasm_hdrs" | grep -iEc '^cache-control:')" -eq 1 ]
+          wasm_cc="$(printf '%s\n' "$wasm_hdrs" | grep -i '^cache-control:')"
+          printf '%s\n' "$wasm_cc" | grep -qi 'max-age=0'
+          printf '%s\n' "$wasm_cc" | grep -qi 'must-revalidate'
 
       - name: Hardened Phase-1 su-exec release smoke test (backend)
         if: matrix.component == 'backend'
@@ -591,6 +604,7 @@ jobs:
             tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/tmp/0x40-uploads"
             [ "$(stat -c "%u:%g" /app/storage)" = "1000:1000" ]
             [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
           '
 
       - name: Build local release image for Trivy scan (linux/arm64)

@@ -86,11 +86,20 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.10.0';
+export const WASM_ASSET_VERSION = '2.11.0';
 export const WASM_EXEC_SRI: string =
   typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
 export const WASM_BINARY_SRI: string =
   typeof __WASM_BINARY_SRI__ === 'string' ? __WASM_BINARY_SRI__ : '';
+
+/**
+ * Returns true when running in a non-secure browser context (plain non-loopback HTTP
+ * where `window.isSecureContext === false`), where browsers disable `SubtleCrypto`
+ * and cannot enforce runtime SHA-384 SRI verification on the WASM crypto module.
+ */
+export function isInsecureWasmContext(): boolean {
+  return typeof window !== 'undefined' && window.isSecureContext === false;
+}
 
 const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
 const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
@@ -156,6 +165,11 @@ async function verifyWasmBinarySri(
     if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
       throw makeSriError(
         `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
+      );
+    }
+    if (isInsecureWasmContext()) {
+      console.warn(
+        `[0x40-crypto] Insecure HTTP context detected: SubtleCrypto is unavailable, so SHA-384 SRI verification for ${url} is disabled. Serve over HTTPS for full integrity protection.`
       );
     }
     return;
@@ -485,6 +499,8 @@ export function loadOx40Crypto(): Promise<RawOx40Crypto> {
 }
 
 export const wasmCrypto = {
+  isInsecureContext: isInsecureWasmContext,
+
   async generatePQKeypair(): Promise<PQKeypairResult> {
     return runWithWorkerFallback(
       (worker) => sendWorkerRpc<PQKeypairResult>(worker, 'pqKeygen', {}),

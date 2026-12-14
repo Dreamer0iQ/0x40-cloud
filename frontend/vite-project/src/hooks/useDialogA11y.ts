@@ -69,6 +69,23 @@ function isElementFocusableVisible(el: HTMLElement, container: HTMLElement): boo
   return true;
 }
 
+const DIALOG_SELECTOR = '[role="dialog"], [role="alertdialog"]';
+
+function isTopMostDialog(container: HTMLElement): boolean {
+  const dialogs = Array.from(document.querySelectorAll<HTMLElement>(DIALOG_SELECTOR));
+  if (dialogs.length === 0) return true;
+  const selfIsDialog = container.matches(DIALOG_SELECTOR);
+  for (const dialog of dialogs) {
+    if (dialog === container) continue;
+    if (dialog.contains(container)) continue;
+    if (!selfIsDialog && container.contains(dialog)) continue;
+    if ((container.compareDocumentPosition(dialog) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
     isElementFocusableVisible(el, container)
@@ -140,6 +157,10 @@ export function useDialogA11y({
     if (!isOpen || disabled) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const container = containerRef.current;
+      if (!container || !isTopMostDialog(container)) return;
+
       if (e.key === 'Escape') {
         if (closeOnEscape && onClose) {
           e.preventDefault();
@@ -149,8 +170,6 @@ export function useDialogA11y({
       }
 
       if (e.key !== 'Tab') return;
-      const container = containerRef.current;
-      if (!container) return;
 
       const focusables = getFocusableElements(container);
       if (focusables.length === 0) {

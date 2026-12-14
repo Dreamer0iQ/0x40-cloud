@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
 
+# Keep umask 077 active before Phase 1 safe_mkdir and through exec so directories,
+# secrets, SQLite DB/WAL/SHM, and uploads are never world-readable.
+umask 077
+
 DATA_DIR="${DATA_DIR:-/data}"
 STORAGE_DIR="${STORAGE_PATH:-${DATA_DIR}/storage}"
 UPLOAD_DIR="${TEMP_UPLOAD_DIR:-${DATA_DIR}/tmp}"
@@ -86,14 +90,14 @@ if [ "$(id -u)" = "0" ]; then
 	safe_mkdir "$DATA_DIR"
 	safe_mkdir "$STORAGE_DIR"
 	safe_mkdir "$UPLOAD_DIR"
-	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ]; then
+	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
 		safe_mkdir "$SQLITE_DIR"
 	fi
 
 	ensure_ownership "$DATA_DIR"
 	ensure_ownership "$STORAGE_DIR"
 	ensure_ownership "$UPLOAD_DIR"
-	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ]; then
+	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
 		ensure_ownership "$SQLITE_DIR"
 	fi
 	ensure_file_ownership "$SECRETS_FILE"
@@ -107,6 +111,9 @@ if [ "$(id -u)" = "0" ]; then
 	safe_chmod_dir 700 "$DATA_DIR"
 	safe_chmod_dir 700 "$STORAGE_DIR"
 	safe_chmod_dir 700 "$UPLOAD_DIR"
+	if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
+		safe_chmod_dir 700 "$SQLITE_DIR"
+	fi
 
 	TMPDIR="$UPLOAD_DIR"
 	export PUID PGID TMPDIR
@@ -120,13 +127,10 @@ if [ "$(id -u)" = "0" ] || [ "$(id -g)" = "0" ]; then
 fi
 unset _0X40_DROPPED
 
-# Keep umask 077 active through exec so SQLite DB/WAL/SHM and uploads are never world-readable.
-umask 077
-
 safe_mkdir "$DATA_DIR"
 safe_mkdir "$STORAGE_DIR"
 safe_mkdir "$UPLOAD_DIR"
-if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ]; then
+if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
 	safe_mkdir "$SQLITE_DIR"
 fi
 
@@ -279,6 +283,9 @@ export JWT_SECRET ENCRYPTION_KEY TMPDIR
 safe_chmod_dir 700 "$DATA_DIR"
 safe_chmod_dir 700 "$STORAGE_DIR"
 safe_chmod_dir 700 "$UPLOAD_DIR"
+if [ -n "$SQLITE_DIR" ] && [ "$SQLITE_DIR" != "." ] && [ "$SQLITE_DIR" != "/" ]; then
+	safe_chmod_dir 700 "$SQLITE_DIR"
+fi
 safe_chmod_file 600 "$SECRETS_FILE"
 safe_chmod_file 600 "$SQLITE_PATH"
 safe_chmod_file 600 "${SQLITE_PATH}-wal"

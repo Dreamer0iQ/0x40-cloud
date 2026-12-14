@@ -37,10 +37,11 @@ function ensureAuthResetListener(): void {
   });
 }
 
-function startFetch(): Promise<StorageStats> {
+function startFetch(restoreDirtyOnError = false): Promise<StorageStats> {
   ensureAuthResetListener();
   const epoch = ++requestEpoch;
   dirty = false;
+  let failed = false;
 
   const promise = fileService
     .getStorageStats()
@@ -55,6 +56,10 @@ function startFetch(): Promise<StorageStats> {
       }
       return data;
     })
+    .catch((err) => {
+      failed = true;
+      throw err;
+    })
     .finally(() => {
       if (inFlightPromise === promise) {
         inFlightPromise = null;
@@ -63,7 +68,11 @@ function startFetch(): Promise<StorageStats> {
       // immediately run a trailing refetch so no update is silently dropped.
       if (dirty && epoch === requestEpoch) {
         dirty = false;
-        void startFetch().catch(() => {});
+        void startFetch(true).catch(() => {});
+      } else if (failed && restoreDirtyOnError && epoch === requestEpoch) {
+        // Mutation-triggered refetch failed: keep cache dirty so subsequent reads
+        // retry instead of serving stale cached stats for the remainder of the 30s TTL.
+        dirty = true;
       }
     });
 
@@ -101,7 +110,7 @@ export function getSharedStorageStats(forceRefresh = false): Promise<StorageStat
     return Promise.resolve(cachedStats);
   }
 
-  return startFetch();
+  return startFetch(forceRefresh || dirty);
 }
 
 /**
@@ -145,7 +154,7 @@ export function emitStorageChanged(): void {
   if (inFlightPromise) {
     dirty = true;
   } else if (statsListeners.size > 0) {
-    void startFetch().catch(() => {});
+    void startFetch(true).catch(() => {});
   } else {
     dirty = true;
   }

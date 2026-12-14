@@ -153,6 +153,8 @@ docker run --rm \
 3. Restore `/data/0x40.db` (removing any stale `0x40.db-wal` and `0x40.db-shm` files so SQLite does not replay old WAL pages onto the restored DB), `/data/.0x40-secrets.env` (from its separate secrets mount), and `/data/storage/`. Replace `<TIMESTAMP>` with your chosen snapshot filename (e.g., `20261214T120000Z`):
    ```bash
    DATA_VOL="$(docker volume ls -q --filter name=0x40_data | head -n 1)"
+   DATA_VOL="${DATA_VOL:-0x40-cloud_0x40_data}"
+   docker volume create "$DATA_VOL" >/dev/null
    docker run --rm \
      -e "PUID=${PUID:-1000}" \
      -e "PGID=${PGID:-1000}" \

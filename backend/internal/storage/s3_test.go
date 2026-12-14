@@ -703,3 +703,96 @@ func TestS3Backend_ProbeSemaphoreRespectsContextCancellation(t *testing.T) {
 		t.Fatalf("expected DeadlineExceeded when probeSem saturated, got %v", err)
 	}
 }
+
+func TestS3Backend_InvalidRangeMappingAndNonSeekableSizeCheck(t *testing.T) {
+	ctx := context.Background()
+
+	var putCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			switch r.URL.Path {
+			case "/mybucket/users/1/xml-invalid-range.enc":
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+					`<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>`)
+			case "/mybucket/users/1/bare-416.enc":
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case http.MethodPut:
+			_, _ = io.ReadAll(r.Body)
+			putCalls.Add(1)
+			w.Header().Set("ETag", `"ok"`)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	b, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     srv.URL,
+		Bucket:       "mybucket",
+		Region:       "us-east-1",
+		AccessKey:    "test-ak",
+		SecretKey:    "test-sk",
+		UsePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+
+	// 1. S3 InvalidRange XML error code maps to storage.ErrInvalidRange.
+	if _, err := b.GetRange(ctx, "users/1/xml-invalid-range.enc", 9999, 10); !errors.Is(err, ErrInvalidRange) {
+		t.Fatalf("GetRange(InvalidRange XML) = %v, want ErrInvalidRange", err)
+	}
+	// Bare HTTP 416 also maps to storage.ErrInvalidRange.
+	if _, err := b.GetRange(ctx, "users/1/bare-416.enc", 9999, 10); !errors.Is(err, ErrInvalidRange) {
+		t.Fatalf("GetRange(bare 416) = %v, want ErrInvalidRange", err)
+	}
+
+	// 2. Non-seekable <= 5 MiB Put with size > 0 rejects truncated payloads without calling PutObject.
+	putCalls.Store(0)
+	truncated := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("A"), 60)))
+	if err := b.Put(ctx, "users/1/truncated.enc", truncated, 100); err == nil {
+		t.Fatalf("expected error for truncated non-seekable payload (60 != 100)")
+	}
+	if got := putCalls.Load(); got != 0 {
+		t.Fatalf("truncated non-seekable Put must not call S3 PutObject, got %d calls", got)
+	}
+
+	// 3. Non-seekable <= 5 MiB Put with size > 0 rejects extra bytes without calling PutObject.
+	extra := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("B"), 150)))
+	if err := b.Put(ctx, "users/1/extra.enc", extra, 100); err == nil {
+		t.Fatalf("expected error for oversized non-seekable payload (150 != 100)")
+	}
+	if got := putCalls.Load(); got != 0 {
+		t.Fatalf("oversized non-seekable Put must not call S3 PutObject, got %d calls", got)
+	}
+
+	// 4. Non-seekable Put with declared size > 0 whose stream exceeds 5 MiB must also fail cleanly.
+	huge := io.NopCloser(bytes.NewReader(make([]byte, s3SingleShotMaxSize+16)))
+	if err := b.Put(ctx, "users/1/huge.enc", huge, 100); err == nil {
+		t.Fatalf("expected error when non-seekable payload exceeds 5 MiB despite declared size=100")
+	}
+	if got := putCalls.Load(); got != 0 {
+		t.Fatalf("huge oversized non-seekable Put must not call S3 PutObject, got %d calls", got)
+	}
+
+	// 5. Exact matching non-seekable payload and unknown-size (-1) payload both succeed cleanly.
+	exact := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("C"), 100)))
+	if err := b.Put(ctx, "users/1/exact.enc", exact, 100); err != nil {
+		t.Fatalf("Put(exact non-seekable): %v", err)
+	}
+	unknown := io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("D"), 150)))
+	if err := b.Put(ctx, "users/1/unknown.enc", unknown, -1); err != nil {
+		t.Fatalf("Put(unknown-size non-seekable): %v", err)
+	}
+	if got := putCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 successful single-shot PutObject calls, got %d", got)
+	}
+}
+

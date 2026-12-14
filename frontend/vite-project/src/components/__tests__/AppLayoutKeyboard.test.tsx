@@ -166,4 +166,75 @@ describe('AppLayout keyboard isolation: SearchBar Account Menu vs FileList', () 
     expect(accountTrigger).toHaveFocus();
     expect(alphaCheckbox).toBeChecked();
   });
+
+  it('suppresses global Cmd/Ctrl+K search shortcut while a modal dialog or alertdialog is open', async () => {
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/storage']}>
+        <SearchBar />
+        <div role="dialog" aria-modal="true" aria-label="Active Modal">
+          <button type="button">Modal Action</button>
+        </div>
+      </MemoryRouter>
+    );
+
+    const searchInput = screen.getByRole('combobox', {
+      name: 'Search files, folders, or quick actions',
+    });
+    const modalBtn = screen.getByRole('button', { name: 'Modal Action' });
+    modalBtn.focus();
+    expect(modalBtn).toHaveFocus();
+
+    const ctrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ctrlK);
+    expect(ctrlK.defaultPrevented).toBe(false);
+    expect(searchInput).toHaveAttribute('aria-expanded', 'false');
+    expect(modalBtn).toHaveFocus();
+
+    // Also suppressed while an alertdialog is open
+    rerender(
+      <MemoryRouter initialEntries={['/storage']}>
+        <SearchBar />
+        <div role="alertdialog" aria-modal="true" aria-label="Confirm Delete">
+          <button type="button">Cancel</button>
+        </div>
+      </MemoryRouter>
+    );
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    cancelBtn.focus();
+
+    const metaK = new KeyboardEvent('keydown', {
+      key: 'k',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(metaK);
+    expect(metaK.defaultPrevented).toBe(false);
+    expect(searchInput).toHaveAttribute('aria-expanded', 'false');
+    expect(cancelBtn).toHaveFocus();
+
+    // Once modal closes, Ctrl+K opens and focuses SearchBar again
+    rerender(
+      <MemoryRouter initialEntries={['/storage']}>
+        <SearchBar />
+      </MemoryRouter>
+    );
+    const openCtrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(openCtrlK);
+    expect(openCtrlK.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(searchInput).toHaveAttribute('aria-expanded', 'true');
+      expect(searchInput).toHaveFocus();
+    });
+  });
 });

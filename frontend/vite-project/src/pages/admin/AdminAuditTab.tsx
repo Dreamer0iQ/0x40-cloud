@@ -220,7 +220,7 @@ export default function AdminAuditTab({ onCopy }: AdminAuditTabProps) {
                 )}
 
                 {auditError ? (
-                    <div className={styles.errorBanner}>
+                    <div className={styles.errorBanner} role="alert">
                         <span>{auditError}</span>
                         <button
                             type="button"

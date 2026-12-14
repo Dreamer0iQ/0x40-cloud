@@ -354,7 +354,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                         disabled={stage !== null}
                         aria-label="Close decryptor"
                     >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
                             <path d="M18 6L6 18M6 6L18 18" strokeLinecap="round" strokeLinejoin="round" />
                         </svg>
                     </button>
@@ -379,6 +379,16 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                             <dd>{fileService.formatFileSize(file.size)}</dd>
                         </div>
                     </dl>
+
+                    {(wasmCrypto.isInsecureContext?.() ??
+                        (typeof window !== 'undefined' && window.isSecureContext === false)) && (
+                        <div className={styles.insecureContextBanner} role="alert">
+                            <strong>Insecure HTTP connection detected:</strong> Browser{' '}
+                            <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
+                            integrity verification (SRI) of the WebAssembly decryption module cannot be
+                            enforced. Switch to HTTPS or use the offline <code>0x40 decrypt</code> CLI.
+                        </div>
+                    )}
 
                     {!decrypted ? (
                         isTooLargeForBrowser ? (
@@ -517,7 +527,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                 )}
 
                                 {stage && (
-                                    <div className={styles.stageBar}>
+                                    <div className={styles.stageBar} role="status" aria-live="polite">
                                         <span className={styles.dotCobalt} aria-hidden="true" />
                                         <span>{stage}</span>
                                     </div>

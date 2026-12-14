@@ -208,7 +208,6 @@ export default function ToolBar({ children }: ToolBarProps) {
                             className={styles.storageMeter}
                             onClick={() => navigate('/dashboard')}
                             title="View storage breakdown"
-                            aria-label="View storage breakdown"
                         >
                             <div className={styles.meterHeader}>
                                 <span className={styles.meterCaption}>
@@ -217,8 +216,9 @@ export default function ToolBar({ children }: ToolBarProps) {
                                     {fileService.formatFileSize(storage.limit || 10 * 1024 * 1024 * 1024)}
                                 </span>
                                 {backendTag && <span className={styles.meterBackend}>{backendTag}</span>}
+                                <span className="srOnly"> — View storage breakdown</span>
                             </div>
-                            <div className={styles.meterTrack}>
+                            <div className={styles.meterTrack} aria-hidden="true">
                                 <div
                                     className={styles.meterFill}
                                     style={{ width: `${Math.max(2, usagePercent)}%` }}
@@ -233,12 +233,12 @@ export default function ToolBar({ children }: ToolBarProps) {
                             className={styles.userBadge}
                             onClick={() => navigate('/settings')}
                             title="Account settings"
-                            aria-label="Account settings"
                         >
-                            <span className={styles.avatar}>
+                            <span className={styles.avatar} aria-hidden="true">
                                 {(user?.username || 'U').slice(0, 1).toUpperCase()}
                             </span>
                             <span className={styles.username}>{user?.username || 'Account'}</span>
+                            <span className="srOnly"> — Account settings</span>
                         </button>
 
                         <div

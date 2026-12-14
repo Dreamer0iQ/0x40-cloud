@@ -131,4 +131,74 @@ describe('WCAG 2.1 AA design token contrast (src/index.css)', () => {
     expect(contrastRatio(lightTokens['--accent-success'], lightSuccessBannerBg)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(lightTokens['--accent-error'], lightErrorBannerBg)).toBeGreaterThanOrEqual(4.5);
   });
+
+  it('meets >= 4.5:1 WCAG 2.1 AA for white-on-accent CTA tokens in both dark and light themes', () => {
+    const whiteOnAccentTokens = [
+      '--accent-primary',
+      '--accent-primary-hover',
+      '--accent-error-solid',
+      '--accent-error-solid-hover',
+    ] as const;
+
+    for (const [themeName, tokens] of [
+      ['dark', darkTokens],
+      ['light', lightTokens],
+    ] as const) {
+      for (const token of whiteOnAccentTokens) {
+        expect(tokens[token], `Missing ${themeName} CTA token ${token}`).toBeDefined();
+        const ratio = contrastRatio('#FFFFFF', tokens[token]);
+        expect(
+          ratio,
+          `${themeName} #FFFFFF on ${token} (${tokens[token]}) = ${ratio.toFixed(2)}:1 (expected >= 4.5:1)`
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+      expect(contrastRatio('#FFFFFF', tokens['--accent-error-solid'])).toBeGreaterThanOrEqual(5.3);
+      expect(contrastRatio('#FFFFFF', tokens['--accent-error-solid-hover'])).toBeGreaterThanOrEqual(5.3);
+    }
+
+    expect(darkTokens['--accent-primary-hover'].toUpperCase()).toBe('#0052D9');
+    expect(darkTokens['--accent-error-solid'].toUpperCase()).toBe('#C82333');
+    expect(darkTokens['--accent-error-solid-hover'].toUpperCase()).toBe('#A71D2A');
+    expect(lightTokens['--accent-error-solid'].toUpperCase()).toBe('#B91C22');
+    expect(lightTokens['--accent-error-solid-hover'].toUpperCase()).toBe('#A71D2A');
+
+    // Confirm destructive dialog CTA uses --accent-error-solid / --accent-error-solid-hover
+    const confirmScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../contexts/confirmDialog.module.scss'),
+      'utf8'
+    );
+    expect(confirmScss).toContain('var(--accent-error-solid)');
+    expect(confirmScss).toContain('var(--accent-error-solid-hover)');
+    expect(confirmScss).not.toContain('filter: brightness(1.08)');
+  });
+
+  it('meets WCAG 2.1 AA for light-theme amber warning badges/banners (#92400E) and starred icons (#C28A10)', () => {
+    const lightAmberText = '#92400E';
+    const lightAmberTintOnPrimary = compositeRgbaOverHex([217, 119, 6], 0.08, lightTokens['--bg-primary']);
+    const lightAmberTintOnSecondary = compositeRgbaOverHex([217, 119, 6], 0.08, lightTokens['--bg-secondary']);
+
+    expect(contrastRatio(lightAmberText, lightTokens['--bg-primary'])).toBeGreaterThanOrEqual(6.5);
+    expect(contrastRatio(lightAmberText, lightAmberTintOnPrimary)).toBeGreaterThanOrEqual(6.5);
+    expect(contrastRatio(lightAmberText, lightAmberTintOnSecondary)).toBeGreaterThanOrEqual(6.0);
+
+    const downloadScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../pages/share/download.module.scss'),
+      'utf8'
+    );
+    const shareModalScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../elements/shareModal/shareModal.module.scss'),
+      'utf8'
+    );
+    const fileListScss = fs.readFileSync(
+      path.resolve(TEST_DIR, '../../elements/fileList/fileList.module.scss'),
+      'utf8'
+    );
+
+    expect(downloadScss).toContain('#92400E');
+    expect(shareModalScss).toContain('#92400E');
+    expect(fileListScss).toContain('#C28A10');
+
+    // Starred icon (#C28A10) on light surface meets >= 3.0:1 non-text AA
+    expect(contrastRatio('#C28A10', lightTokens['--bg-primary'])).toBeGreaterThanOrEqual(3.0);
+  });
 });

@@ -23,6 +23,7 @@ type Config struct {
 	OIDC        OIDCConfig
 	ForwardAuth ForwardAuthConfig
 	WebAuthn    WebAuthnConfig
+	DropBox     DropBoxConfig
 	Metrics     MetricsConfig
 	SPA         SPAConfig
 }
@@ -126,6 +127,10 @@ type WebAuthnConfig struct {
 
 func (c WebAuthnConfig) Enabled() bool {
 	return c.RPID != ""
+}
+
+type DropBoxConfig struct {
+	AllowLegacyV1Receipts bool
 }
 
 type MetricsConfig struct {
@@ -372,6 +377,9 @@ func Load() *Config {
 			RPDisplayName: strings.TrimSpace(getEnv("WEBAUTHN_RP_DISPLAY_NAME", "0x40 Cloud")),
 			RPID:          strings.TrimSpace(getEnv("WEBAUTHN_RP_ID", "")),
 			RPOrigins:     splitCSV(getEnv("WEBAUTHN_RP_ORIGINS", "")),
+		},
+		DropBox: DropBoxConfig{
+			AllowLegacyV1Receipts: getEnvAsBool("DROPBOX_ALLOW_LEGACY_V1_RECEIPTS", false),
 		},
 		Metrics: MetricsConfig{
 			Token: metricsToken,

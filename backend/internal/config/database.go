@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log"
 	"os"
@@ -58,8 +59,9 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	}
 
 	var (
-		db  *gorm.DB
-		err error
+		db    *gorm.DB
+		sqlDB *sql.DB
+		err   error
 	)
 
 	switch driver {
@@ -83,7 +85,8 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
 
-		sqlDB, sqlErr := db.DB()
+		var sqlErr error
+		sqlDB, sqlErr = db.DB()
 		if sqlErr != nil {
 			return nil, fmt.Errorf("failed to acquire sqlite sql.DB: %w", sqlErr)
 		}
@@ -99,7 +102,8 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 			return nil, fmt.Errorf("failed to connect to database: %w", err)
 		}
 
-		sqlDB, sqlErr := db.DB()
+		var sqlErr error
+		sqlDB, sqlErr = db.DB()
 		if sqlErr != nil {
 			return nil, fmt.Errorf("failed to acquire postgres sql.DB: %w", sqlErr)
 		}
@@ -116,6 +120,9 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	}
 
 	if err := RunMigrations(db); err != nil {
+		if sqlDB != nil {
+			_ = sqlDB.Close()
+		}
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
 
@@ -141,7 +148,7 @@ func quotePostgresDSNValue(v string) string {
 
 func buildPostgresDSN(dbCfg DatabaseConfig) string {
 	return fmt.Sprintf(
-		"host=%s user=%s password=%s dbname=%s port=%s sslmode=%s",
+		"host=%s user=%s password=%s dbname=%s port=%s sslmode=%s connect_timeout=10",
 		quotePostgresDSNValue(dbCfg.Host),
 		quotePostgresDSNValue(dbCfg.User),
 		quotePostgresDSNValue(dbCfg.Password),
@@ -228,11 +235,14 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 	}
 
 	dialect := db.Dialector.Name()
-	if err := upgradeLegacyNonUniqueActivePathIndex(db, dialect); err != nil {
+	alreadyUnique, err := upgradeLegacyNonUniqueActivePathIndex(db, dialect)
+	if err != nil {
 		return err
 	}
-	if err := deduplicateLegacyActivePaths(db); err != nil {
-		return fmt.Errorf("deduplicate legacy active file paths: %w", err)
+	if !alreadyUnique {
+		if err := deduplicateLegacyActivePaths(db); err != nil {
+			return fmt.Errorf("deduplicate legacy active file paths: %w", err)
+		}
 	}
 
 	var stmts []string
@@ -280,7 +290,9 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 // upgradeLegacyNonUniqueActivePathIndex drops an existing non-unique
 // idx_files_user_vpath_name_active index from pre-v2.9.0 deployments so
 // CREATE UNIQUE INDEX IF NOT EXISTS can replace it without touching already-unique indexes.
-func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) error {
+// It returns true when idx_files_user_vpath_name_active already exists and is UNIQUE, allowing
+// callers to skip the full-table legacy deduplication scan on subsequent boots.
+func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) (bool, error) {
 	switch dialect {
 	case "postgres":
 		var row struct {
@@ -288,18 +300,21 @@ func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) error {
 			IsUnique bool `gorm:"column:is_unique"`
 		}
 		if err := db.Raw(`
-			SELECT true AS found, ix.indisunique AS is_unique
+			SELECT true AS found, (ix.indisunique AND ix.indisvalid) AS is_unique
 			FROM pg_index ix
 			JOIN pg_class i ON i.oid = ix.indexrelid
 			JOIN pg_namespace n ON n.oid = i.relnamespace
 			WHERE n.nspname = current_schema() AND i.relname = 'idx_files_user_vpath_name_active'
 			LIMIT 1
 		`).Scan(&row).Error; err != nil {
-			return fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+			return false, fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
 		}
-		if row.Found && !row.IsUnique {
+		if row.Found {
+			if row.IsUnique {
+				return true, nil
+			}
 			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
-				return fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+				return false, fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
 			}
 		}
 	case "sqlite":
@@ -307,15 +322,18 @@ func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) error {
 			SQL string `gorm:"column:sql"`
 		}
 		if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_user_vpath_name_active' LIMIT 1`).Scan(&row).Error; err != nil {
-			return fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+			return false, fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
 		}
-		if row.SQL != "" && !strings.Contains(strings.ToUpper(row.SQL), "UNIQUE") {
+		if row.SQL != "" {
+			if strings.Contains(strings.ToUpper(row.SQL), "UNIQUE") {
+				return true, nil
+			}
 			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
-				return fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+				return false, fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
 			}
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // deduplicateLegacyActivePaths disambiguates any pre-v2.9.0 duplicate active

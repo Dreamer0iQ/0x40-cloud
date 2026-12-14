@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.10.0"
+DEFAULT_IMAGE_TAG="v2.11.0"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
@@ -292,7 +292,58 @@ is_valid_s3_bucket() {
     [[ "$raw" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]
 }
 
-# Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults & all-zero keys)
+# Pure-bash entropy helper: returns 0 iff input contains at least $2 distinct characters.
+has_min_distinct_chars() {
+    local s="$1"
+    local min="${2:-4}"
+    local seen="" i len="${#s}" ch count=0
+    for (( i = 0; i < len; i++ )); do
+        ch="${s:i:1}"
+        if [[ "$seen" != *"$ch"* ]]; then
+            seen+="$ch"
+            count=$((count + 1))
+            if (( count >= min )); then
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+# Pure-bash decoded-byte entropy check for a 64-char hex key:
+# rejects all-zero keys and requires >= 4 distinct byte values (matches backend & management).
+has_min_distinct_hex_bytes() {
+    local hex="${1,,}"
+    local seen=":" i byte count=0 non_zero=0
+    if [ "${#hex}" -ne 64 ]; then
+        return 1
+    fi
+    for (( i = 0; i < 64; i += 2 )); do
+        byte="${hex:i:2}"
+        if [ "$byte" != "00" ]; then
+            non_zero=1
+        fi
+        if [[ "$seen" != *":${byte}:"* ]]; then
+            seen+="${byte}:"
+            count=$((count + 1))
+        fi
+    done
+    (( non_zero == 1 && count >= 4 ))
+}
+
+# Validate JWT_SECRET (>= 32 chars, no weak placeholders, >= 4 distinct chars; matches backend & management)
+is_valid_jwt_secret() {
+    local secret="$1"
+    secret="${secret#"${secret%%[![:space:]]*}"}"
+    secret="${secret%"${secret##*[![:space:]]}"}"
+    local lower="${secret,,}"
+    if [ "${#secret}" -lt 32 ] || [[ "$lower" == *change-this* ]] || [[ "$lower" == *must_change* ]] || [ "$lower" = "your-secret-key" ]; then
+        return 1
+    fi
+    has_min_distinct_chars "$secret" 4
+}
+
+# Validate 256-bit ENCRYPTION_KEY (64 hex chars or 32-byte base64, rejecting weak defaults, all-zero, & low-entropy keys)
 is_valid_encryption_key() {
     local key="$1"
     case "$key" in
@@ -301,20 +352,27 @@ is_valid_encryption_key() {
             ;;
     esac
     if [[ "$key" =~ ^[0-9A-Fa-f]{64}$ ]]; then
-        return 0
+        has_min_distinct_hex_bytes "$key"
+        return $?
     fi
     if [[ "$key" =~ ^[A-Za-z0-9+/]{43}=?$ ]]; then
         local padded="$key"
         if [ "${#padded}" -eq 43 ]; then
             padded="${padded}="
         fi
-        if command -v base64 >/dev/null 2>&1; then
-            local decoded_len
-            decoded_len="$(printf '%s' "$padded" | base64 -d 2>/dev/null | wc -c | tr -d '[:space:]')"
-            [ "$decoded_len" = "32" ] && return 0
-            return 1
+        if command -v base64 >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+            local decoded_hex=""
+            decoded_hex="$(printf '%s' "$padded" | base64 -d 2>/dev/null | od -v -An -tx1 | tr -d '[:space:]')" || decoded_hex=""
+            has_min_distinct_hex_bytes "$decoded_hex"
+            return $?
+        elif command -v base64 >/dev/null 2>&1; then
+            local decoded_len=""
+            decoded_len="$(printf '%s' "$padded" | base64 -d 2>/dev/null | wc -c | tr -d '[:space:]')" || decoded_len=""
+            [ "$decoded_len" = "32" ] && has_min_distinct_chars "${key%=}" 4
+            return $?
         fi
-        return 0
+        has_min_distinct_chars "${key%=}" 4
+        return $?
     fi
     return 1
 }
@@ -323,28 +381,55 @@ is_valid_encryption_key() {
 read_env_val() {
     local file="$1"
     local key="$2"
-    local line val
+    local line raw_val val
     line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "$file" 2>/dev/null | tail -n1 || true)"
     [ -n "$line" ] || return 0
-    val="${line#*=}"
-    val="${val//$'\r'/}"
-    case "$val" in
-        \'*\')
-            val="${val#\'}"
-            val="${val%\'}"
-            ;;
-        \"*\")
-            val="${val#\"}"
-            val="${val%\"}"
-            val="${val//\$\$/\$}"
-            val="${val//\\\"/\"}"
-            val="${val//\\\\/\\}"
-            ;;
-        *)
-            val="${val%%[[:space:]]#*}"
-            val="${val//\$\$/\$}"
-            ;;
-    esac
+    raw_val="${line#*=}"
+    raw_val="${raw_val//$'\r'/}"
+    val="${raw_val#"${raw_val%%[![:blank:]]*}"}"
+    if [[ "$val" == \'* ]]; then
+        local rest="${val#\'}"
+        if [[ "$rest" == *\'* ]]; then
+            # Single-quoted values are literal; drop closing quote and any trailing comment/whitespace
+            printf '%s' "${rest%%\'*}"
+            return 0
+        fi
+    elif [[ "$val" == \"* ]]; then
+        # Double-quoted values respect backslash escapes and ignore trailing comments after closing quote
+        local i=1 len="${#val}" out="" ch next closed=0
+        while (( i < len )); do
+            ch="${val:i:1}"
+            if [ "$ch" = '\' ] && (( i + 1 < len )); then
+                next="${val:i+1:1}"
+                case "$next" in
+                    '"'|'\'|'$') out+="$next" ;;
+                    *) out+="\\${next}" ;;
+                esac
+                i=$((i + 2))
+                continue
+            fi
+            if [ "$ch" = '"' ]; then
+                closed=1
+                break
+            fi
+            if [ "$ch" = '$' ] && (( i + 1 < len )) && [ "${val:i+1:1}" = '$' ]; then
+                out+='$'
+                i=$((i + 2))
+                continue
+            fi
+            out+="$ch"
+            i=$((i + 1))
+        done
+        if [ "$closed" -eq 1 ]; then
+            printf '%s' "$out"
+            return 0
+        fi
+    fi
+    # Unquoted value: strip inline comment preceded by horizontal whitespace, then trim surrounding horizontal whitespace
+    val="${raw_val%%[[:blank:]]#*}"
+    val="${val#"${val%%[![:blank:]]*}"}"
+    val="${val%"${val##*[![:blank:]]}"}"
+    val="${val//\$\$/\$}"
     printf '%s' "$val"
 }
 
@@ -362,7 +447,7 @@ generate_encryption_key() {
     if command -v openssl &> /dev/null; then
         openssl rand -hex 32 | tr -d '\n'
     else
-        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+        head -c 32 /dev/urandom | od -v -An -tx1 | tr -d ' \n'
     fi
 }
 
@@ -371,7 +456,7 @@ generate_password() {
     if command -v openssl &> /dev/null; then
         openssl rand -hex 16 | tr -d '\n'
     else
-        head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'
+        head -c 16 /dev/urandom | od -v -An -tx1 | tr -d ' \n'
     fi
 }
 
@@ -564,9 +649,9 @@ if [ ! -f ".env" ]; then
     DB_PASSWORD=$(generate_password)
     REDIS_PASSWORD=$(generate_password)
 
-    # Validate generated encryption key length (must be 64 hex chars = 256-bit)
-    if [ "${#ENCRYPTION_KEY}" -ne 64 ]; then
-        print_error "Failed to generate 64-char hex ENCRYPTION_KEY."
+    # Validate generated encryption key length and entropy (must be 64 hex chars = 256-bit)
+    if ! is_valid_encryption_key "$ENCRYPTION_KEY"; then
+        print_error "Failed to generate valid 64-char hex ENCRYPTION_KEY."
         exit 1
     fi
 
@@ -764,16 +849,16 @@ else
 
     # Security checks on existing .env
     EXISTING_JWT="$(read_env_val "$ENV_FILE" JWT_SECRET)"
-    if [ "${#EXISTING_JWT}" -lt 32 ] || [[ "${EXISTING_JWT,,}" == *change-this* ]] || [[ "${EXISTING_JWT,,}" == *must_change* ]] || [ "${EXISTING_JWT,,}" = "your-secret-key" ]; then
-        print_error "SECURITY WARNING: Weak or missing JWT_SECRET detected!"
+    if ! is_valid_jwt_secret "$EXISTING_JWT"; then
+        print_error "SECURITY WARNING: Weak, low-entropy, or missing JWT_SECRET detected!"
         print_warn "Run '0x40-cloud' -> 'Generate / Rotate Secrets' to fix this."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
     EXISTING_ENC="$(read_env_val "$ENV_FILE" ENCRYPTION_KEY)"
     if ! is_valid_encryption_key "$EXISTING_ENC"; then
-        print_error "SECURITY WARNING: Weak, missing, or non-256-bit ENCRYPTION_KEY detected!"
-        print_warn "v2 requires a 64-char hex (32 raw bytes) or 32-byte base64 key (openssl rand -hex 32)."
+        print_error "SECURITY WARNING: Weak, low-entropy, missing, or non-256-bit ENCRYPTION_KEY detected!"
+        print_warn "v2 requires a high-entropy 64-char hex (32 raw bytes) or 32-byte base64 key (openssl rand -hex 32)."
         ENV_WARNINGS=$((ENV_WARNINGS + 1))
     fi
 
@@ -903,13 +988,24 @@ ENV_FILE="${INSTALL_PATH}/.env"
 if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
     RAW_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n1 || true)"
     if [ -n "$RAW_LINE" ]; then
-        RAW_TAG="${RAW_LINE#*=}"
-        RAW_TAG="${RAW_TAG//$'\r'/}"
-        RAW_TAG="${RAW_TAG%%[[:space:]]#*}"
-        RAW_TAG="${RAW_TAG#\'}"
-        RAW_TAG="${RAW_TAG%\'}"
-        RAW_TAG="${RAW_TAG#\"}"
-        RAW_TAG="${RAW_TAG%\"}"
+        RAW_VAL="${RAW_LINE#*=}"
+        RAW_VAL="${RAW_VAL//$'\r'/}"
+        RAW_TAG="${RAW_VAL#"${RAW_VAL%%[![:blank:]]*}"}"
+        case "$RAW_TAG" in
+            \'*\'*)
+                RAW_TAG="${RAW_TAG#\'}"
+                RAW_TAG="${RAW_TAG%%\'*}"
+                ;;
+            \"*\"*)
+                RAW_TAG="${RAW_TAG#\"}"
+                RAW_TAG="${RAW_TAG%%\"*}"
+                ;;
+            *)
+                RAW_TAG="${RAW_VAL%%[[:blank:]]#*}"
+                RAW_TAG="${RAW_TAG#"${RAW_TAG%%[![:blank:]]*}"}"
+                RAW_TAG="${RAW_TAG%"${RAW_TAG##*[![:blank:]]}"}"
+                ;;
+        esac
         if [[ "$RAW_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
             TAG="$RAW_TAG"
         fi

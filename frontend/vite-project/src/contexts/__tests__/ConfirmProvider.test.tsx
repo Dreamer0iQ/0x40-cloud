@@ -1,9 +1,10 @@
 import '@testing-library/jest-dom/vitest';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ConfirmProvider, useConfirm, type ConfirmOptions } from '../confirmContext';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 
 function ConfirmHarness({ options }: { options: ConfirmOptions }) {
   const confirm = useConfirm();
@@ -131,5 +132,100 @@ describe('ConfirmProvider accessibility & destructive safety', () => {
     await waitFor(() => {
       expect(screen.getByTestId('confirm-result')).toHaveTextContent('confirmed');
     });
+  });
+
+  it('keeps Tab and Shift+Tab trapped inside stacked alertdialog over a useDialogA11y modal without stealing focus', async () => {
+    const user = userEvent.setup();
+    const onUnderlyingClose = vi.fn();
+
+    function StackedModalHarness() {
+      const confirm = useConfirm();
+      const [modalOpen, setModalOpen] = useState(true);
+      const [confirmResult, setConfirmResult] = useState('pending');
+      const modalRef = useRef<HTMLDivElement>(null);
+
+      useDialogA11y({
+        isOpen: modalOpen,
+        containerRef: modalRef,
+        onClose: () => {
+          onUnderlyingClose();
+          setModalOpen(false);
+        },
+      });
+
+      const triggerDeleteVersion = async () => {
+        const ok = await confirm({
+          title: 'Delete Version',
+          message: 'Permanently delete snapshot v1?',
+          confirmLabel: 'Delete Snapshot',
+          danger: true,
+        });
+        setConfirmResult(ok ? 'confirmed' : 'cancelled');
+      };
+
+      return (
+        <div>
+          {modalOpen && (
+            <div ref={modalRef} role="dialog" aria-modal="true" aria-label="Version History">
+              <button type="button">Restore v1</button>
+              <button type="button" onClick={() => void triggerDeleteVersion()}>
+                Delete v1
+              </button>
+              <button type="button" onClick={() => setModalOpen(false)}>
+                Close History
+              </button>
+            </div>
+          )}
+          <span data-testid="stacked-result">{confirmResult}</span>
+        </div>
+      );
+    }
+
+    render(
+      <ConfirmProvider>
+        <StackedModalHarness />
+      </ConfirmProvider>
+    );
+
+    const restoreBtn = screen.getByRole('button', { name: 'Restore v1' });
+    const deleteVersionBtn = screen.getByRole('button', { name: 'Delete v1' });
+    await waitFor(() => expect(restoreBtn).toHaveFocus());
+
+    await user.click(deleteVersionBtn);
+
+    const alertDialog = await screen.findByRole('alertdialog');
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    const confirmBtn = screen.getByRole('button', { name: 'Delete Snapshot' });
+
+    await waitFor(() => expect(cancelBtn).toHaveFocus());
+
+    // Tab moves to Delete Snapshot inside alertdialog — underlying modal must NEVER steal focus!
+    await user.tab();
+    expect(confirmBtn).toHaveFocus();
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    // Tab wraps back to Cancel inside alertdialog
+    await user.tab();
+    expect(cancelBtn).toHaveFocus();
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    // Shift+Tab wraps back to Delete Snapshot inside alertdialog
+    await user.tab({ shift: true });
+    expect(confirmBtn).toHaveFocus();
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    // Shift+Tab moves back to Cancel inside alertdialog
+    await user.tab({ shift: true });
+    expect(cancelBtn).toHaveFocus();
+    expect(alertDialog.contains(document.activeElement)).toBe(true);
+
+    // Escape dismisses ONLY the stacked alertdialog, NOT the underlying Version History modal
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+      expect(screen.getByTestId('stacked-result')).toHaveTextContent('cancelled');
+    });
+    expect(onUnderlyingClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Version History' })).toBeInTheDocument();
   });
 });

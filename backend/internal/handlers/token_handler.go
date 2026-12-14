@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -13,7 +12,7 @@ import (
 
 type TokenHandler struct {
 	tokenService   *services.TokenService
-	stepUpVerifier func(ctx context.Context, userID uint, currentPassword, totpCode string) error
+	stepUpVerifier StepUpVerifierFunc
 }
 
 func NewTokenHandler(tokenService *services.TokenService) *TokenHandler {
@@ -22,9 +21,9 @@ func NewTokenHandler(tokenService *services.TokenService) *TokenHandler {
 	}
 }
 
-// SetStepUpVerifier attaches a step-up re-authentication callback (e.g. authService.VerifyStepUpContext)
-// enforced before minting Personal Access Tokens.
-func (h *TokenHandler) SetStepUpVerifier(verifier func(ctx context.Context, userID uint, currentPassword, totpCode string) error) {
+// SetStepUpVerifier attaches a session-aware step-up re-authentication callback
+// (e.g. authService.VerifyStepUpSessionContext) enforced before minting Personal Access Tokens.
+func (h *TokenHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
 	h.stepUpVerifier = verifier
 }
 
@@ -47,7 +46,8 @@ func (h *TokenHandler) CreateToken(c *gin.Context) {
 	}
 
 	if h.stepUpVerifier != nil {
-		if err := h.stepUpVerifier(c.Request.Context(), userID, req.CurrentPassword, req.TOTPCode); err != nil {
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}

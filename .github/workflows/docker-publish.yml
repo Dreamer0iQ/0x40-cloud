@@ -14,8 +14,21 @@ permissions:
   contents: read
 
 jobs:
+  verify-ref:
+    name: Verify Publish Branch (main only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce refs/heads/main for :edge publishing
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "ERROR: :edge images may only be published from refs/heads/main (got '${GITHUB_REF}')." >&2
+            exit 1
+          fi
+
   publish-edge:
     name: Build & Push Multi-Arch Edge (${{ matrix.component }})
+    needs: [verify-ref]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,13 +74,14 @@ jobs:
           echo "SHORT_SHA=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
 
       - name: Log in to GitHub Container Registry
+        if: github.ref == 'refs/heads/main'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build local edge image for Trivy scan (linux/amd64)
+      - name: Build local edge image for Trivy scan & smoke test (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
@@ -90,6 +104,155 @@ jobs:
           vuln-type: os,library
           scanners: vuln
           severity: CRITICAL,HIGH
+
+      - name: Hardened single-container edge smoke test (aio linux/amd64)
+        if: matrix.component == 'aio'
+        run: |
+          set -euo pipefail
+          img="0x40-cloud-edge-scan/aio:edge-amd64"
+          data_dir="$(mktemp -d)"
+          chmod 700 "$data_dir"
+          cname="edge-aio-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            docker run --rm --entrypoint chown -v "${data_dir}:/data" "$img" -R "$(id -u):$(id -g)" /data >/dev/null 2>&1 || true
+            rm -rf "$data_dir"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name "$cname" \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            -p 127.0.0.1:18080:8080 \
+            -v "${data_dir}:/data" \
+            -e PUID=1000 \
+            -e PGID=1000 \
+            -e TZ=UTC \
+            "$img"
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Edge AIO container failed /health check" >&2
+            exit 1
+          fi
+
+          health_json="$(curl -fsS http://127.0.0.1:18080/health)"
+          echo "$health_json"
+          printf '%s' "$health_json" | jq -e '.status == "ok" and (.version | length > 0)' >/dev/null
+
+          readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
+          echo "$readyz_json"
+          printf '%s' "$readyz_json" | jq -e '.status == "ready"' >/dev/null
+
+          docker exec --user 1000:1000 "$cname" sh -c '
+            set -e
+            uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
+            gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
+            [ "$uid" = "1000" ]
+            [ "$gid" = "1000" ]
+            tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/data/tmp"
+            meta="$(stat -c "%u:%g %a" /data/.0x40-secrets.env)"
+            [ "$meta" = "1000:1000 600" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
+          '
+
+      - name: Hardened single-container edge smoke test (backend linux/amd64)
+        if: matrix.component == 'backend'
+        run: |
+          set -euo pipefail
+          img="0x40-cloud-edge-scan/backend:edge-amd64"
+          storage_dir="$(mktemp -d)"
+          upload_dir="$(mktemp -d)"
+          chmod 700 "$storage_dir" "$upload_dir"
+          cname="edge-backend-smoke-$$"
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker logs "$cname" || true
+            fi
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            docker run --rm --entrypoint chown -v "${storage_dir}:/app/storage" -v "${upload_dir}:/tmp/0x40-uploads" "$img" -R "$(id -u):$(id -g)" /app/storage /tmp/0x40-uploads >/dev/null 2>&1 || true
+            rm -rf "$storage_dir" "$upload_dir"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name "$cname" \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=CHOWN \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=DAC_OVERRIDE \
+            --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            -p 127.0.0.1:18081:8080 \
+            -v "${storage_dir}:/app/storage" \
+            -v "${upload_dir}:/tmp/0x40-uploads" \
+            -e PUID=1000 \
+            -e PGID=1000 \
+            -e ENV=production \
+            -e PORT=8080 \
+            -e DB_DRIVER=sqlite \
+            -e DB_SQLITE_PATH=/app/storage/edge-smoke.db \
+            -e CACHE_DRIVER=memory \
+            -e REDIS_HOST= \
+            -e STORAGE_BACKEND=local \
+            -e STORAGE_PATH=/app/storage \
+            -e TEMP_UPLOAD_DIR=/tmp/0x40-uploads \
+            -e JWT_SECRET=edge_smoke_jwt_secret_high_entropy_0123456789abcdef \
+            -e ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+            -e ALLOWED_ORIGINS=http://127.0.0.1:18081 \
+            "$img"
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "ERROR: Edge backend container failed /health check" >&2
+            exit 1
+          fi
+
+          health_json="$(curl -fsS http://127.0.0.1:18081/health)"
+          echo "$health_json"
+          printf '%s' "$health_json" | jq -e '.status == "ok" and (.version | length > 0)' >/dev/null
+
+          readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
+          echo "$readyz_json"
+          printf '%s' "$readyz_json" | jq -e '.status == "ready"' >/dev/null
+
+          docker exec --user 1000:1000 "$cname" sh -c '
+            set -e
+            uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
+            gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
+            [ "$uid" = "1000" ]
+            [ "$gid" = "1000" ]
+            tr "\0" "\n" < /proc/1/environ | grep -Fx "TMPDIR=/tmp/0x40-uploads"
+            [ "$(stat -c "%u:%g" /app/storage)" = "1000:1000" ]
+            [ "$(stat -c "%u:%g" /tmp/0x40-uploads)" = "1000:1000" ]
+            wget -qO- http://127.0.0.1:8080/readyz >/dev/null
+          '
 
       - name: Build local edge image for Trivy scan (linux/arm64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -118,6 +281,7 @@ jobs:
 
       - name: Build and push multi-arch edge image
         id: build
+        if: github.ref == 'refs/heads/main'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.context }}
@@ -140,6 +304,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Generate container image SLSA Build Provenance Attestation
+        if: github.ref == 'refs/heads/main'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}

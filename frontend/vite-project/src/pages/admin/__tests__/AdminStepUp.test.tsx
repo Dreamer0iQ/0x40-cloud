@@ -1,0 +1,380 @@
+import '@testing-library/jest-dom/vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import StepUpModal from '../../../elements/stepUpModal/StepUpModal';
+import AdminCryptoTab from '../AdminCryptoTab';
+import AdminUsersTab from '../AdminUsersTab';
+import AdminSettingsTab from '../AdminSettingsTab';
+import { adminService } from '../../../services/adminService';
+import api from '../../../api/axios';
+import type { AdminUserInfo, CryptoStatusResponse, SystemSettings, User } from '../../../types/auth';
+import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
+
+const mockAddToast = vi.fn();
+const mockConfirm = vi.fn();
+const mockRefreshUser = vi.fn();
+let mockCurrentUser: User;
+
+vi.mock('../../../contexts/useToast', () => ({
+    useToast: () => ({ addToast: mockAddToast }),
+}));
+
+vi.mock('../../../contexts/confirmContext', () => ({
+    useConfirm: () => mockConfirm,
+}));
+
+vi.mock('../../../contexts/useAuth', () => ({
+    useAuth: () => ({
+        user: mockCurrentUser,
+        loading: false,
+        refreshUser: mockRefreshUser,
+    }),
+}));
+
+vi.mock('../../../utils/wasmCrypto', () => ({
+    wasmCrypto: {
+        generatePQKeypair: vi.fn(),
+    },
+}));
+
+function makeAdminUser(overrides: Partial<User> = {}): User {
+    return {
+        id: 1,
+        username: 'rootadmin',
+        email: 'admin@example.com',
+        role: 'admin',
+        is_active: true,
+        storage_limit: 50 * 1024 * 1024 * 1024,
+        totp_enabled: true,
+        has_local_password: true,
+        created_at: '2026-01-01T00:00:00Z',
+        ...overrides,
+    };
+}
+
+function makeCryptoStatus(overrides: Partial<CryptoStatusResponse> = {}): CryptoStatusResponse {
+    return {
+        at_rest_cipher: 'AES-256-GCM (0X40V2)',
+        tls_pqc_group: 'TLS 1.3 X25519MLKEM768',
+        hybrid_kem: 'X25519 + ML-KEM-768',
+        active_kek_id: 2,
+        total_kek_versions: 2,
+        kek_versions: [
+            {
+                kek_id: 2,
+                is_active: true,
+                created_at: '2026-06-01T00:00:00Z',
+                rotated_at: null,
+            },
+        ],
+        pq_recovery_configured: true,
+        pq_recovery_public_key: '0x40_pqpub_existingkey123',
+        pq_recovery_fingerprint: 'fp-existing-123',
+        manifest_exists: true,
+        manifest_size: 4096,
+        manifest_updated_at: '2026-12-01T00:00:00Z',
+        ...overrides,
+    };
+}
+
+function makeTargetUser(overrides: Partial<AdminUserInfo> = {}): AdminUserInfo {
+    return {
+        id: 42,
+        username: 'bob',
+        email: 'bob@example.com',
+        role: 'user',
+        is_active: true,
+        storage_limit: 0,
+        effective_limit: 10 * 1024 * 1024 * 1024,
+        used_bytes: 1024 * 1024,
+        file_count: 3,
+        totp_enabled: false,
+        created_at: '2026-01-01T00:00:00Z',
+        ...overrides,
+    };
+}
+
+function makeSettings(overrides: Partial<SystemSettings> = {}): SystemSettings {
+    return {
+        disable_registration: false,
+        default_storage_limit: 10 * 1024 * 1024 * 1024,
+        max_upload_size: 5 * 1024 * 1024 * 1024,
+        trash_retention_days: 30,
+        max_versions_per_file: 10,
+        instance_name: '0x40 Cloud',
+        instance_tagline: 'Encrypted storage',
+        webhook_url: '',
+        webhook_secret_configured: false,
+        ntfy_url: '',
+        ntfy_topic: '',
+        telegram_bot_configured: false,
+        telegram_chat_id: '',
+        ...overrides,
+    };
+}
+
+describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
+    beforeEach(() => {
+        mockCurrentUser = makeAdminUser();
+        mockAddToast.mockReset();
+        mockConfirm.mockReset().mockResolvedValue(true);
+        mockRefreshUser.mockReset().mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+        cleanup();
+        vi.restoreAllMocks();
+        vi.clearAllMocks();
+    });
+
+    it('StepUpModal collects password + 2FA, displays inline errors on failure, dynamically prompts 2FA on requires_2fa, and passes axe', async () => {
+        const user = userEvent.setup();
+        const onRequires2FA = vi.fn();
+        const onConfirm = vi
+            .fn()
+            .mockRejectedValueOnce({
+                response: {
+                    status: 403,
+                    data: { error: '2FA code is required', requires_2fa: true },
+                },
+            })
+            .mockResolvedValueOnce(undefined);
+
+        const { container } = render(
+            <main>
+                <StepUpModal
+                    isOpen={true}
+                    title="Confirm Sensitive Action"
+                    description="Re-enter your credentials to proceed."
+                    confirmLabel="Apply"
+                    danger={true}
+                    hasLocalPassword={true}
+                    totpEnabled={false}
+                    onConfirm={onConfirm}
+                    onCancel={vi.fn()}
+                    onRequires2FA={onRequires2FA}
+                />
+            </main>
+        );
+
+        await expectNoAxeViolations(container);
+
+        expect(screen.queryByLabelText('2FA Authenticator or Backup Code')).not.toBeInTheDocument();
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('2FA code is required');
+        expect(onRequires2FA).toHaveBeenCalledTimes(1);
+
+        // Backend signaled requires_2fa: true -> 2FA field must now appear while modal stays open
+        const totpField = screen.getByLabelText('2FA Authenticator or Backup Code');
+        await user.type(totpField, ' 987654 ');
+        await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+        await waitFor(() => {
+            expect(onConfirm).toHaveBeenLastCalledWith({
+                current_password: 'AdminPass!2026',
+                totp_code: '987654',
+            });
+        });
+    });
+
+    it('StepUpModal shows recent SSO sign-in note for passwordless accounts (hasLocalPassword=false) and submits empty password', async () => {
+        const user = userEvent.setup();
+        const onConfirm = vi.fn().mockResolvedValue(undefined);
+
+        render(
+            <StepUpModal
+                isOpen={true}
+                title="Confirm Action"
+                description="SSO step-up verification."
+                confirmLabel="Proceed"
+                hasLocalPassword={false}
+                totpEnabled={false}
+                onConfirm={onConfirm}
+                onCancel={vi.fn()}
+            />
+        );
+
+        expect(screen.queryByLabelText('Current Password')).not.toBeInTheDocument();
+        expect(screen.getByRole('note')).toHaveTextContent(/recent SSO sign-in within the last 10 minutes/i);
+
+        await user.click(screen.getByRole('button', { name: 'Proceed' }));
+
+        await waitFor(() => {
+            expect(onConfirm).toHaveBeenCalledWith({});
+        });
+    });
+
+    it('AdminCryptoTab requires step-up modal for Rotate KEK, Save PQ Key, and Sync Manifest with JSON body credentials', async () => {
+        const user = userEvent.setup();
+        const status = makeCryptoStatus();
+
+        vi.spyOn(adminService, 'getCryptoStatus').mockResolvedValue(status);
+        const rotateSpy = vi
+            .spyOn(adminService, 'rotateKEK')
+            .mockResolvedValue({ active_kek_id: 3, created_at: '2026-12-14T18:00:00Z' });
+        const setKeySpy = vi
+            .spyOn(adminService, 'setPQRecoveryPublicKey')
+            .mockResolvedValue({ ...status, pq_recovery_public_key: '0x40_pqpub_newkey456' });
+        const syncSpy = vi.spyOn(adminService, 'syncManifest').mockResolvedValue({
+            object_key: '_0x40/manifest.enc',
+            size: 5120,
+            files_count: 10,
+            versions_count: 2,
+            keks_count: 3,
+            fingerprint: 'fp-existing-123',
+            synced_at: '2026-12-14T18:00:00Z',
+        });
+
+        render(<AdminCryptoTab onCopy={vi.fn().mockResolvedValue(undefined)} onStatsRefresh={vi.fn()} />);
+
+        // 1. Rotate File KEK
+        await user.click(await screen.findByRole('button', { name: /Rotate File KEK/i }));
+        expect(rotateSpy).not.toHaveBeenCalled();
+
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '111222');
+        await user.click(screen.getByRole('button', { name: 'Rotate KEK' }));
+
+        await waitFor(() => {
+            expect(rotateSpy).toHaveBeenCalledWith({
+                current_password: 'AdminPass!2026',
+                totp_code: '111222',
+            });
+        });
+
+        // 2. Save PQ Public Key
+        const keyInput = screen.getByLabelText(/Offline PQ Public Key/i);
+        await user.clear(keyInput);
+        await user.type(keyInput, '0x40_pqpub_newkey456');
+        await user.click(screen.getByRole('button', { name: 'Save Key' }));
+        expect(setKeySpy).not.toHaveBeenCalled();
+
+        const keyDialog = await screen.findByRole('dialog', { name: 'Save PQ Recovery Public Key' });
+        expect(keyDialog).toBeInTheDocument();
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '333444');
+        const modalButtons = screen.getAllByRole('button', { name: 'Save Key' });
+        await user.click(modalButtons[modalButtons.length - 1]);
+
+        await waitFor(() => {
+            expect(setKeySpy).toHaveBeenCalledWith('0x40_pqpub_newkey456', {
+                current_password: 'AdminPass!2026',
+                totp_code: '333444',
+            });
+        });
+
+        // 3. Sync Manifest
+        await user.click(screen.getByRole('button', { name: 'Sync Manifest' }));
+        expect(syncSpy).not.toHaveBeenCalled();
+
+        expect(await screen.findByRole('dialog', { name: 'Sync Encrypted Recovery Manifest' })).toBeInTheDocument();
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '555666');
+        const syncButtons = screen.getAllByRole('button', { name: 'Sync Manifest' });
+        await user.click(syncButtons[syncButtons.length - 1]);
+
+        await waitFor(() => {
+            expect(syncSpy).toHaveBeenCalledWith({
+                current_password: 'AdminPass!2026',
+                totp_code: '555666',
+            });
+        });
+    });
+
+    it('AdminUsersTab requires step-up modal for role update & user deletion (POST /admin/users/:id/delete)', async () => {
+        const user = userEvent.setup();
+        const bob = makeTargetUser();
+        const onUsersChange = vi.fn();
+        const onStatsRefresh = vi.fn().mockResolvedValue(undefined);
+
+        const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({ data: { ...bob, role: 'admin' } });
+        const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: { message: 'deleted' } });
+
+        render(
+            <AdminUsersTab
+                users={[bob]}
+                currentUserId={1}
+                onUsersChange={onUsersChange}
+                onStatsRefresh={onStatsRefresh}
+            />
+        );
+
+        // 1. Change role -> PATCH /admin/users/42 with step-up body
+        await user.selectOptions(screen.getByLabelText('Role for bob'), 'admin');
+        expect(patchSpy).not.toHaveBeenCalled();
+
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '222333');
+        await user.click(screen.getByRole('button', { name: 'Update Role' }));
+
+        await waitFor(() => {
+            expect(patchSpy).toHaveBeenCalledWith('/admin/users/42', {
+                role: 'admin',
+                current_password: 'AdminPass!2026',
+                totp_code: '222333',
+            });
+        });
+
+        // 2. Delete user -> POST /admin/users/42/delete with step-up JSON body (no DELETE header)
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        expect(postSpy).not.toHaveBeenCalled();
+
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '444555');
+        await user.click(screen.getByRole('button', { name: 'Delete User' }));
+
+        await waitFor(() => {
+            expect(postSpy).toHaveBeenCalledWith('/admin/users/42/delete', {
+                current_password: 'AdminPass!2026',
+                totp_code: '444555',
+            });
+        });
+    });
+
+    it('AdminSettingsTab requires step-up modal before calling PATCH /admin/settings with JSON credentials', async () => {
+        const user = userEvent.setup();
+        const initialSettings = makeSettings();
+        const onSettingsUpdated = vi.fn();
+        const onUsersRefresh = vi.fn().mockResolvedValue(undefined);
+
+        const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({
+            data: { ...initialSettings, instance_name: 'Vault Corp' },
+        });
+
+        render(
+            <AdminSettingsTab
+                settings={initialSettings}
+                onSettingsUpdated={onSettingsUpdated}
+                onUsersRefresh={onUsersRefresh}
+            />
+        );
+
+        const nameInput = screen.getByLabelText('Instance Name');
+        await user.clear(nameInput);
+        await user.type(nameInput, 'Vault Corp');
+        await user.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+        expect(patchSpy).not.toHaveBeenCalled();
+        expect(await screen.findByRole('dialog', { name: 'Save Cloud Settings' })).toBeInTheDocument();
+
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '777888');
+        const saveButtons = screen.getAllByRole('button', { name: 'Save Settings' });
+        await user.click(saveButtons[saveButtons.length - 1]);
+
+        await waitFor(() => {
+            expect(patchSpy).toHaveBeenCalledWith(
+                '/admin/settings',
+                expect.objectContaining({
+                    instance_name: 'Vault Corp',
+                    current_password: 'AdminPass!2026',
+                    totp_code: '777888',
+                })
+            );
+        });
+        expect(onSettingsUpdated).toHaveBeenCalled();
+    });
+});

@@ -427,6 +427,10 @@
     color: #D97706;
     background: rgba(217, 119, 6, 0.08);
     border-color: rgba(217, 119, 6, 0.28);
+
+    [data-theme="light"] & {
+        color: #92400E;
+    }
 }
 
 .linkGroup {

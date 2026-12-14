@@ -914,6 +914,15 @@ func (s *DropBoxService) PreflightUpload(token string, unlocked bool) (*models.D
 // browser WASM post-quantum encryption, returning a single-use HKDF-HMAC-SHA256 upload_token
 // binding (token | fileUUID | objectKey | exp) with a 15-minute TTL (SEC-15, SEC-61).
 func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*models.DropBoxPreEncryptInit, error) {
+	return s.InitPreEncryptedUploadWithContext(context.Background(), token, unlocked)
+}
+
+// InitPreEncryptedUploadWithContext is the context-aware variant of InitPreEncryptedUpload,
+// propagating ctx to Redis/nonce registration.
+func (s *DropBoxService) InitPreEncryptedUploadWithContext(ctx context.Context, token string, unlocked bool) (*models.DropBoxPreEncryptInit, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	box, err := s.PreflightUpload(token, unlocked)
 	if err != nil {
 		return nil, err
@@ -925,7 +934,7 @@ func (s *DropBoxService) InitPreEncryptedUpload(token string, unlocked bool) (*m
 
 	fileUUID := uuid.New()
 	objectKey := fmt.Sprintf("users/%d/%s.enc", box.UserID, fileUUID.String())
-	if err := s.registerPreEncryptNonce(context.Background(), fileUUID.String()); err != nil {
+	if err := s.registerPreEncryptNonce(ctx, fileUUID.String()); err != nil {
 		return nil, err
 	}
 
@@ -1215,7 +1224,10 @@ func (s *DropBoxService) UploadToDropBox(
 	return receipt, nil
 }
 
-const dropBoxReceiptMACPrefix = "dropbox-receipt-v2:"
+const (
+	dropBoxReceiptMACPrefix      = "dropbox-receipt-v2:"
+	dropBoxReceiptLegacyV1Prefix = "dropbox-receipt-v1:"
+)
 
 type canonicalDropBoxReceiptPayload struct {
 	ReceiptID               string `json:"receipt_id"`
@@ -1253,10 +1265,51 @@ func dropBoxReceiptPayload(boxToken string, r *DropBoxReceipt) string {
 	return string(raw)
 }
 
-func computeDropBoxReceiptMAC(key []byte, payload string) string {
+// dropBoxReceiptLegacyV1Payload produces the exact pre-v2.7 (v2.6.0–v2.6.3) 9-field
+// pipe-delimited payload signed with "dropbox-receipt-v1:".
+func dropBoxReceiptLegacyV1Payload(boxToken string, r *DropBoxReceipt) string {
+	return fmt.Sprintf(
+		"%s|%s|%s|%s|%d|%s|%s|%t|%s",
+		r.ReceiptID,
+		boxToken,
+		r.ID.String(),
+		r.OriginalName,
+		r.Size,
+		r.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		r.SHA256,
+		r.IsPQEncrypted,
+		r.PQFingerprint,
+	)
+}
+
+// dropBoxReceiptLegacyPipeV2Payload produces the exact v2.7.0–v2.9.0 12-field
+// pipe-delimited payload signed with "dropbox-receipt-v2:".
+func dropBoxReceiptLegacyPipeV2Payload(boxToken string, r *DropBoxReceipt) string {
+	return fmt.Sprintf(
+		"%s|%s|%s|%s|%d|%s|%s|%s|%s|%s|%t|%s",
+		r.ReceiptID,
+		boxToken,
+		r.ID.String(),
+		r.OriginalName,
+		r.Size,
+		r.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		r.SHA256,
+		r.CiphertextSHA256,
+		r.PlaintextSHA256Asserted,
+		r.SHA256Source,
+		r.IsPQEncrypted,
+		r.PQFingerprint,
+	)
+}
+
+func computeDropBoxReceiptMACWithPrefix(key []byte, prefix, payload string) string {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(dropBoxReceiptMACPrefix + payload))
+	mac.Write([]byte(prefix + payload))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func computeDropBoxReceiptMAC(key []byte, payload string) string {
+	return computeDropBoxReceiptMACWithPrefix(key, dropBoxReceiptMACPrefix, payload)
 }
 
 func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) string {
@@ -1280,8 +1333,10 @@ func (s *DropBoxService) signUploadReceipt(boxToken string, r *DropBoxReceipt) s
 // VerifyUploadReceipt verifies the HMAC-SHA256 cryptographic delivery receipt signature in
 // constant time against the primary receipt key (master-key-derived dropbox-receipt-v2 when
 // SetReceiptMasterKey is configured) and any configured ENCRYPTION_KEY rotation fallback keys.
-// Once SetReceiptMasterKey is configured, the legacy JWT_SECRET-derived dropbox-receipt-v1
-// key is disabled by default unless explicitly opted in via SetAllowLegacyV1ReceiptVerify(true).
+// Once SetReceiptMasterKey is configured, legacy JWT_SECRET-derived keys and pre-v2.10
+// pipe-delimited receipt formats (v2.6.0–v2.6.3 dropbox-receipt-v1 and v2.7.0–v2.9.0
+// pipe-delimited dropbox-receipt-v2) are disabled by default unless explicitly opted in via
+// SetAllowLegacyV1ReceiptVerify(true) (DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true).
 func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxReceipt) bool {
 	if receipt == nil || receipt.ReceiptID == "" || receipt.ReceiptSignature == "" {
 		return false
@@ -1307,24 +1362,25 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 	}
 	s.receiptKeyMu.RUnlock()
 
-	// Use legacy JWT_SECRET-derived dropbox-receipt-v1 key when SetReceiptMasterKey is not
-	// configured, or when explicitly opted in via SetAllowLegacyV1ReceiptVerify(true).
-	if !hasMasterKey || (allowLegacyV1 && strings.TrimSpace(s.jwtSecret) != "") {
-		legacyV1 := s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+	hasJWTSecret := strings.TrimSpace(s.jwtSecret) != ""
+	var legacyV1Subkey []byte
+	if !hasMasterKey || (allowLegacyV1 && hasJWTSecret) {
+		legacyV1Subkey = s.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
 		dup := false
 		for _, existing := range candidates {
-			if bytes.Equal(existing, legacyV1) {
+			if bytes.Equal(existing, legacyV1Subkey) {
 				dup = true
 				break
 			}
 		}
-		if dup {
-			clear(legacyV1)
-		} else {
-			candidates = append(candidates, legacyV1)
+		if !dup {
+			cp := make([]byte, len(legacyV1Subkey))
+			copy(cp, legacyV1Subkey)
+			candidates = append(candidates, cp)
 		}
 	}
 	defer func() {
+		clear(legacyV1Subkey)
 		for _, k := range candidates {
 			clear(k)
 		}
@@ -1337,6 +1393,37 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 			return true
 		}
 	}
+
+	if !allowLegacyV1 {
+		return false
+	}
+
+	// Legacy migration fallback (explicit opt-in via DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true):
+	// 1. v2.7.0–v2.9.0 12-field pipe-delimited "dropbox-receipt-v2:" receipts.
+	legacyPipeV2 := dropBoxReceiptLegacyPipeV2Payload(boxToken, receipt)
+	for _, key := range candidates {
+		expected := computeDropBoxReceiptMACWithPrefix(key, dropBoxReceiptMACPrefix, legacyPipeV2)
+		if hmac.Equal([]byte(expected), got) {
+			return true
+		}
+	}
+
+	// 2. Pre-v2.7 (v2.6.0–v2.6.3) 9-field pipe-delimited "dropbox-receipt-v1:" receipts
+	//    signed under the JWT_SECRET HKDF subkey (v2.6.2+) or raw JWT_SECRET (v2.6.0–v2.6.1).
+	if hasJWTSecret {
+		legacyV1Payload := dropBoxReceiptLegacyV1Payload(boxToken, receipt)
+		if len(legacyV1Subkey) > 0 {
+			expected := computeDropBoxReceiptMACWithPrefix(legacyV1Subkey, dropBoxReceiptLegacyV1Prefix, legacyV1Payload)
+			if hmac.Equal([]byte(expected), got) {
+				return true
+			}
+		}
+		expectedRaw := computeDropBoxReceiptMACWithPrefix([]byte(s.jwtSecret), dropBoxReceiptLegacyV1Prefix, legacyV1Payload)
+		if hmac.Equal([]byte(expectedRaw), got) {
+			return true
+		}
+	}
+
 	return false
 }
 

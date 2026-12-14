@@ -178,6 +178,9 @@ export default function SearchBar() {
     useEffect(() => {
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+                if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+                    return;
+                }
                 e.preventDefault();
                 setAccountMenuOpen(false);
                 setIsExpanded(true);

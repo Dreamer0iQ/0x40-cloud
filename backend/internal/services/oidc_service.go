@@ -128,6 +128,7 @@ type parsedJWK struct {
 	Kid string
 	Kty string
 	Alg string
+	Crv string
 	Key any // *rsa.PublicKey or *ecdsa.PublicKey
 }
 
@@ -711,6 +712,7 @@ func (s *OIDCService) getJWKS(ctx context.Context, jwksURI string, forceRefresh 
 			Kid: k.Kid,
 			Kty: k.Kty,
 			Alg: k.Alg,
+			Crv: k.Crv,
 			Key: pub,
 		})
 	}
@@ -950,20 +952,60 @@ func (s *OIDCService) verifyIDToken(
 	return claims, nil
 }
 
+func ecCurveMatchesAlg(key any, crv, alg string) bool {
+	var (
+		wantCurve elliptic.Curve
+		wantCrv   string
+	)
+	switch alg {
+	case jwt.SigningMethodES256.Alg():
+		wantCurve = elliptic.P256()
+		wantCrv = "P-256"
+	case jwt.SigningMethodES384.Alg():
+		wantCurve = elliptic.P384()
+		wantCrv = "P-384"
+	case jwt.SigningMethodES512.Alg():
+		wantCurve = elliptic.P521()
+		wantCrv = "P-521"
+	default:
+		return false
+	}
+	if ecPub, ok := key.(*ecdsa.PublicKey); ok && ecPub != nil && ecPub.Curve != nil {
+		if ecPub.Curve != wantCurve {
+			return false
+		}
+		return crv == "" || crv == wantCrv
+	}
+	return crv == wantCrv
+}
+
 func selectJWK(keys []parsedJWK, kid, alg string) (any, bool) {
 	wantKty := ""
-	switch {
-	case strings.HasPrefix(alg, "RS"):
+	switch alg {
+	case jwt.SigningMethodRS256.Alg(), jwt.SigningMethodRS384.Alg(), jwt.SigningMethodRS512.Alg():
 		wantKty = "RSA"
-	case strings.HasPrefix(alg, "ES"):
+	case jwt.SigningMethodES256.Alg(), jwt.SigningMethodES384.Alg(), jwt.SigningMethodES512.Alg():
 		wantKty = "EC"
 	default:
 		return nil, false
 	}
 
+	matchesKey := func(k parsedJWK) bool {
+		if k.Kty != wantKty {
+			return false
+		}
+		if k.Alg != "" && k.Alg != alg {
+			return false
+		}
+		if wantKty == "EC" && !ecCurveMatchesAlg(k.Key, k.Crv, alg) {
+			return false
+		}
+		return true
+	}
+
 	if kid != "" {
 		for _, k := range keys {
-			if k.Kid == kid && k.Kty == wantKty && (k.Alg == "" || k.Alg == alg) {
+			if k.Kid == kid && matchesKey(k) {
 				return k.Key, true
 			}
 		}
@@ -974,7 +1016,7 @@ func selectJWK(keys []parsedJWK, kid, alg string) (any, bool) {
 	var matched any
 	matches := 0
 	for _, k := range keys {
-		if k.Kty == wantKty && (k.Alg == "" || k.Alg == alg) {
+		if matchesKey(k) {
 			matched = k.Key
 			matches++
 		}
@@ -1100,17 +1142,23 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 	// P1-6: OIDC auto-provisioning always creates RoleUser only; initial admin
 	// bootstrap happens exclusively via /api/setup/init (CreateFirstAdminIfEmpty).
 	newUser := &models.User{
-		Username:     username,
-		Email:        userEmail,
-		Password:     passwordHash,
-		Role:         models.RoleUser,
-		IsActive:     true,
-		StorageLimit: 0,
-		OIDCIssuer:   issuer,
-		OIDCSubject:  subject,
+		Username:         username,
+		Email:            userEmail,
+		Password:         passwordHash,
+		HasLocalPassword: false,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     0,
+		OIDCIssuer:       issuer,
+		OIDCSubject:      subject,
 	}
 	if err := s.userRepo.Create(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision OIDC user: %w", err)
+	}
+	// Persist HasLocalPassword=false explicitly because GORM skips zero-value bools with `default:true` on INSERT.
+	newUser.HasLocalPassword = false
+	if err := s.userRepo.Update(newUser); err != nil {
+		return nil, fmt.Errorf("failed to finalize OIDC user provisioning: %w", err)
 	}
 	return newUser, nil
 }
@@ -1178,15 +1226,21 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 
 	// P1-6: ForwardAuth auto-provisioning always creates RoleUser only.
 	newUser := &models.User{
-		Username:     username,
-		Email:        email,
-		Password:     passwordHash,
-		Role:         models.RoleUser,
-		IsActive:     true,
-		StorageLimit: 0,
+		Username:         username,
+		Email:            email,
+		Password:         passwordHash,
+		HasLocalPassword: false,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     0,
 	}
 	if err := s.userRepo.Create(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision forward-auth user: %w", err)
+	}
+	// Persist HasLocalPassword=false explicitly because GORM skips zero-value bools with `default:true` on INSERT.
+	newUser.HasLocalPassword = false
+	if err := s.userRepo.Update(newUser); err != nil {
+		return nil, fmt.Errorf("failed to finalize forward-auth user provisioning: %w", err)
 	}
 	return newUser, nil
 }

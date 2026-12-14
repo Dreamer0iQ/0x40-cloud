@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -28,7 +27,7 @@ type PasskeyHandler struct {
 	service          *services.PasskeyService
 	cookieSecureMode string
 	tokenDuration    time.Duration
-	stepUpVerifier   func(ctx context.Context, userID uint, currentPassword, totpCode string) error
+	stepUpVerifier   StepUpVerifierFunc
 }
 
 func NewPasskeyHandler(
@@ -46,9 +45,10 @@ func NewPasskeyHandler(
 	}
 }
 
-// SetStepUpVerifier attaches a step-up re-authentication callback (e.g. authService.VerifyStepUpContext)
-// enforced before starting passkey enrollment or deleting an existing passkey.
-func (h *PasskeyHandler) SetStepUpVerifier(verifier func(ctx context.Context, userID uint, currentPassword, totpCode string) error) {
+// SetStepUpVerifier attaches a session-aware step-up re-authentication callback
+// (e.g. authService.VerifyStepUpSessionContext) enforced before starting passkey
+// enrollment or revoking/deleting an existing passkey.
+func (h *PasskeyHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
 	h.stepUpVerifier = verifier
 }
 
@@ -121,7 +121,8 @@ func (h *PasskeyHandler) setSessionAuthCookie(c *gin.Context, token string) {
 }
 
 // BeginRegistration starts a WebAuthn passkey registration ceremony for the logged-in user
-// after enforcing step-up re-authentication (current_password + totp_code when 2FA is enabled).
+// after enforcing step-up re-authentication (current_password + totp_code when 2FA is enabled,
+// or fresh SSO session for passwordless accounts).
 // POST /api/auth/passkeys/register/begin
 func (h *PasskeyHandler) BeginRegistration(c *gin.Context) {
 	userID, ok := getContextUserID(c)
@@ -131,17 +132,13 @@ func (h *PasskeyHandler) BeginRegistration(c *gin.Context) {
 	}
 
 	if h.stepUpVerifier != nil {
-		var req struct {
-			CurrentPassword string `json:"current_password"`
-			TOTPCode        string `json:"totp_code"`
+		var req stepUpCredentialsRequest
+		if err := bindOptionalStepUpJSON(c, &req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
 		}
-		if c.Request.Body != nil {
-			if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-				return
-			}
-		}
-		if err := h.stepUpVerifier(c.Request.Context(), userID, req.CurrentPassword, req.TOTPCode); err != nil {
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}
@@ -223,9 +220,8 @@ func (h *PasskeyHandler) ListPasskeys(c *gin.Context) {
 }
 
 // DeletePasskey removes a registered passkey owned by the authenticated user after enforcing
-// step-up re-authentication via JSON body ({current_password, totp_code}) or headers
-// (X-Step-Up-Password / X-Step-Up-TOTP).
-// DELETE /api/auth/passkeys/:id
+// step-up re-authentication via JSON request body ({ "current_password": "...", "totp_code": "..." }).
+// Handles both DELETE /api/auth/passkeys/:id and POST /api/auth/passkeys/:id/revoke.
 func (h *PasskeyHandler) DeletePasskey(c *gin.Context) {
 	userID, ok := getContextUserID(c)
 	if !ok {
@@ -240,23 +236,13 @@ func (h *PasskeyHandler) DeletePasskey(c *gin.Context) {
 	}
 
 	if h.stepUpVerifier != nil {
-		var req struct {
-			CurrentPassword string `json:"current_password"`
-			TOTPCode        string `json:"totp_code"`
+		var req stepUpCredentialsRequest
+		if err := bindOptionalStepUpJSON(c, &req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+			return
 		}
-		if c.Request.Body != nil {
-			if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-				return
-			}
-		}
-		if req.CurrentPassword == "" {
-			req.CurrentPassword = c.GetHeader("X-Step-Up-Password")
-		}
-		if strings.TrimSpace(req.TOTPCode) == "" {
-			req.TOTPCode = c.GetHeader("X-Step-Up-TOTP")
-		}
-		if err := h.stepUpVerifier(c.Request.Context(), userID, req.CurrentPassword, req.TOTPCode); err != nil {
+		sessionID, _ := getContextSessionID(c)
+		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}

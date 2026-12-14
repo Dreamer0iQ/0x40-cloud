@@ -7,13 +7,24 @@ import type {
     JanitorReport,
     ManifestSyncResponse,
     PQKeypairGenerateResponse,
+    StepUpCredentials,
 } from '../../types/auth';
+import { useAuth } from '../../contexts/useAuth';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import StepUpModal from '../../elements/stepUpModal/StepUpModal';
 import { extractErrorMessage } from './adminUtils';
 import styles from './admin.module.scss';
 
 const RESCUE_CMD = '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored';
+
+interface PendingCryptoStepUp {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    danger?: boolean;
+    run: (credentials: StepUpCredentials) => Promise<void>;
+}
 
 interface AdminCryptoTabProps {
     onCopy: (text: string, label: string) => Promise<void>;
@@ -21,6 +32,7 @@ interface AdminCryptoTabProps {
 }
 
 export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTabProps) {
+    const { user, refreshUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
 
@@ -35,6 +47,7 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
     const [generatedKeypair, setGeneratedKeypair] = useState<PQKeypairGenerateResponse | null>(null);
     const [syncingManifest, setSyncingManifest] = useState(false);
     const [lastManifestSync, setLastManifestSync] = useState<ManifestSyncResponse | null>(null);
+    const [pendingStepUp, setPendingStepUp] = useState<PendingCryptoStepUp | null>(null);
 
     const [runningJanitor, setRunningJanitor] = useState<'dry' | 'live' | null>(null);
     const [janitorReport, setJanitorReport] = useState<JanitorReport | null>(null);
@@ -96,124 +109,141 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
         addToast('Downloaded recovery-kit.txt', 'success');
     };
 
-    const handleRotateKEK = async () => {
-        const confirmed = await confirm({
+    const handleRotateKEK = () => {
+        setPendingStepUp({
             title: 'Rotate Active File KEK',
-            message:
-                'Rotate the active File KEK now? New uploads will immediately use the new KEK epoch in O(1) time. Historical KEKs remain stored so existing files stay readable.',
+            description:
+                'Confirm your identity to rotate the active File KEK. New uploads will immediately use the new KEK epoch in O(1) time while historical KEKs remain stored so existing files stay readable.',
             confirmLabel: 'Rotate KEK',
+            run: async (credentials) => {
+                try {
+                    setRotatingKek(true);
+                    const res = await adminService.rotateKEK(credentials);
+                    addToast(`Rotated active File KEK to epoch #${res.active_kek_id}`, 'success');
+                    setPendingStepUp(null);
+                    await loadCryptoStatus();
+                } finally {
+                    setRotatingKek(false);
+                }
+            },
         });
-        if (!confirmed) return;
-
-        try {
-            setRotatingKek(true);
-            const res = await adminService.rotateKEK();
-            addToast(`Rotated active File KEK to epoch #${res.active_kek_id}`, 'success');
-            await loadCryptoStatus();
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to rotate File KEK'), 'error');
-        } finally {
-            setRotatingKek(false);
-        }
     };
 
-    const handleSavePQPublicKey = async (e: React.FormEvent) => {
+    const handleSavePQPublicKey = (e: React.FormEvent) => {
         e.preventDefault();
         const trimmed = pqPubKeyInput.trim();
         if (trimmed && !trimmed.startsWith('0x40_pqpub_')) {
             addToast('PQ recovery public key must start with "0x40_pqpub_"', 'warning');
             return;
         }
-        try {
-            setSavingPqKey(true);
-            const updated = await adminService.setPQRecoveryPublicKey(trimmed);
-            setCryptoStatus(updated);
-            setPqPubKeyInput(updated.pq_recovery_public_key || '');
-            setGeneratedKeypair(null);
-            addToast(
-                trimmed ? 'PQ recovery public key saved' : 'PQ recovery public key cleared',
-                'success'
-            );
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to update PQ recovery public key'), 'error');
-        } finally {
-            setSavingPqKey(false);
-        }
+        setPendingStepUp({
+            title: trimmed ? 'Save PQ Recovery Public Key' : 'Clear PQ Recovery Key',
+            description: trimmed
+                ? 'Confirm your identity to update the offline X25519 + ML-KEM-768 disaster recovery public key.'
+                : 'Remove the configured PQ recovery public key? Future manifest syncs will be disabled until a new key is set.',
+            confirmLabel: trimmed ? 'Save Key' : 'Clear Key',
+            danger: !trimmed,
+            run: async (credentials) => {
+                try {
+                    setSavingPqKey(true);
+                    const updated = await adminService.setPQRecoveryPublicKey(trimmed, credentials);
+                    setCryptoStatus(updated);
+                    setPqPubKeyInput(updated.pq_recovery_public_key || '');
+                    setGeneratedKeypair(null);
+                    setPendingStepUp(null);
+                    addToast(
+                        trimmed ? 'PQ recovery public key saved' : 'PQ recovery public key cleared',
+                        'success'
+                    );
+                } finally {
+                    setSavingPqKey(false);
+                }
+            },
+        });
     };
 
-    const handleClearPQPublicKey = async () => {
-        const confirmed = await confirm({
+    const handleClearPQPublicKey = () => {
+        setPendingStepUp({
             title: 'Clear PQ Recovery Key',
-            message:
+            description:
                 'Remove the configured PQ recovery public key? Future manifest syncs will be disabled until a new key is set.',
             confirmLabel: 'Clear Key',
             danger: true,
+            run: async (credentials) => {
+                try {
+                    setSavingPqKey(true);
+                    const updated = await adminService.setPQRecoveryPublicKey('', credentials);
+                    setCryptoStatus(updated);
+                    setPqPubKeyInput('');
+                    setGeneratedKeypair(null);
+                    setPendingStepUp(null);
+                    addToast('PQ recovery public key cleared', 'success');
+                } finally {
+                    setSavingPqKey(false);
+                }
+            },
         });
-        if (!confirmed) return;
-
-        try {
-            setSavingPqKey(true);
-            const updated = await adminService.setPQRecoveryPublicKey('');
-            setCryptoStatus(updated);
-            setPqPubKeyInput('');
-            setGeneratedKeypair(null);
-            addToast('PQ recovery public key cleared', 'success');
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to clear PQ recovery key'), 'error');
-        } finally {
-            setSavingPqKey(false);
-        }
     };
 
-    const handleGeneratePQKeypair = async () => {
-        if (cryptoStatus?.pq_recovery_configured) {
-            const confirmed = await confirm({
-                title: 'Replace PQ Recovery Keypair',
-                message:
-                    'A PQ recovery public key is already configured. Generate a new X25519 + ML-KEM-768 keypair locally in your browser and replace the public key on the server? You should sync the manifest after saving the new recovery secret.',
-                confirmLabel: 'Replace Keypair',
-                danger: true,
-            });
-            if (!confirmed) return;
-        }
-        try {
-            setGeneratingPqKey(true);
-            const localKeypair = await wasmCrypto.generatePQKeypair();
-            const updatedStatus = await adminService.setPQRecoveryPublicKey(localKeypair.publicKey);
-            setCryptoStatus(updatedStatus);
-            setPqPubKeyInput(localKeypair.publicKey);
-            setGeneratedKeypair({
-                public_key: localKeypair.publicKey,
-                private_key: localKeypair.privateKey,
-                fingerprint: localKeypair.fingerprint,
-            });
-            downloadRecoveryKit(localKeypair.privateKey);
-            addToast(
-                'Generated X25519 + ML-KEM-768 keypair locally in browser — only the public key was sent to the server',
-                'success'
-            );
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to generate PQ recovery keypair'), 'error');
-        } finally {
-            setGeneratingPqKey(false);
-        }
+    const handleGeneratePQKeypair = () => {
+        const replacing = Boolean(cryptoStatus?.pq_recovery_configured);
+        setPendingStepUp({
+            title: replacing ? 'Replace PQ Recovery Keypair' : 'Generate PQ Recovery Keypair',
+            description: replacing
+                ? 'A PQ recovery public key is already configured. Confirm your identity to generate a new X25519 + ML-KEM-768 keypair locally in your browser and replace the server public key.'
+                : 'Confirm your identity to generate a new X25519 + ML-KEM-768 keypair locally in your browser and register its public key on the server.',
+            confirmLabel: replacing ? 'Replace Keypair' : 'Generate Keypair',
+            danger: replacing,
+            run: async (credentials) => {
+                try {
+                    setGeneratingPqKey(true);
+                    const localKeypair = await wasmCrypto.generatePQKeypair();
+                    const updatedStatus = await adminService.setPQRecoveryPublicKey(
+                        localKeypair.publicKey,
+                        credentials
+                    );
+                    setCryptoStatus(updatedStatus);
+                    setPqPubKeyInput(localKeypair.publicKey);
+                    setGeneratedKeypair({
+                        public_key: localKeypair.publicKey,
+                        private_key: localKeypair.privateKey,
+                        fingerprint: localKeypair.fingerprint,
+                    });
+                    setPendingStepUp(null);
+                    downloadRecoveryKit(localKeypair.privateKey);
+                    addToast(
+                        'Generated X25519 + ML-KEM-768 keypair locally in browser — only the public key was sent to the server',
+                        'success'
+                    );
+                } finally {
+                    setGeneratingPqKey(false);
+                }
+            },
+        });
     };
 
-    const handleSyncManifest = async () => {
-        try {
-            setSyncingManifest(true);
-            const receipt = await adminService.syncManifest();
-            setLastManifestSync(receipt);
-            addToast(
-                `Synced ${receipt.object_key} (${receipt.files_count} files, ${receipt.versions_count} versions)`,
-                'success'
-            );
-            await loadCryptoStatus();
-        } catch (err: unknown) {
-            addToast(extractErrorMessage(err, 'Failed to sync encrypted manifest'), 'error');
-        } finally {
-            setSyncingManifest(false);
-        }
+    const handleSyncManifest = () => {
+        setPendingStepUp({
+            title: 'Sync Encrypted Recovery Manifest',
+            description:
+                'Confirm your identity to seal and write an updated _0x40/manifest.enc snapshot to storage.',
+            confirmLabel: 'Sync Manifest',
+            run: async (credentials) => {
+                try {
+                    setSyncingManifest(true);
+                    const receipt = await adminService.syncManifest(credentials);
+                    setLastManifestSync(receipt);
+                    setPendingStepUp(null);
+                    addToast(
+                        `Synced ${receipt.object_key} (${receipt.files_count} files, ${receipt.versions_count} versions)`,
+                        'success'
+                    );
+                    await loadCryptoStatus();
+                } finally {
+                    setSyncingManifest(false);
+                }
+            },
+        });
     };
 
     const handleRunJanitor = async (dryRun: boolean) => {
@@ -251,11 +281,13 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
         <div className={styles.stack}>
             {cryptoLoading && !cryptoStatus ? (
                 <section className={styles.card}>
-                    <div className={styles.stateNote}>Loading cryptographic posture...</div>
+                    <div className={styles.stateNote} role="status" aria-live="polite">
+                        Loading cryptographic posture...
+                    </div>
                 </section>
             ) : cryptoError && !cryptoStatus ? (
                 <section className={styles.card}>
-                    <div className={styles.errorBanner}>
+                    <div className={styles.errorBanner} role="alert">
                         <span>{cryptoError}</span>
                         <button
                             type="button"
@@ -669,6 +701,22 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                     </div>
                 )}
             </section>
+
+            <StepUpModal
+                isOpen={Boolean(pendingStepUp)}
+                title={pendingStepUp?.title ?? ''}
+                description={pendingStepUp?.description ?? ''}
+                confirmLabel={pendingStepUp?.confirmLabel ?? 'Confirm'}
+                danger={pendingStepUp?.danger}
+                hasLocalPassword={user?.has_local_password}
+                totpEnabled={user?.totp_enabled}
+                onConfirm={async (credentials) => {
+                    if (!pendingStepUp) return;
+                    await pendingStepUp.run(credentials);
+                }}
+                onCancel={() => setPendingStepUp(null)}
+                onRequires2FA={() => void refreshUser()}
+            />
         </div>
     );
 }

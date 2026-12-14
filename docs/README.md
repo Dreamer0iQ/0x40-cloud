@@ -1,6 +1,6 @@
 # 0x40 Cloud Documentation
 
-Operational runbooks, architecture policies, resource sizing, troubleshooting FAQ, and CLI reference for **0x40 Cloud** (`v2.10.0`).
+Operational runbooks, architecture policies, resource sizing, troubleshooting FAQ, and CLI reference for **0x40 Cloud** (`v2.11.0`).
 
 ---
 
@@ -10,7 +10,7 @@ Operational runbooks, architecture policies, resource sizing, troubleshooting FA
 | --- | --- |
 | [Backup & Restore](backup-and-restore.md) | Secret separation, online SQLite WAL (`.backup` via `su-exec` `PUID:PGID` + `0600` + in-container `integrity_check`) and PostgreSQL (`pg_dump -Fc`) backups, local/S3 ciphertext backup, AIO & multi-container restores, and post-restore verification |
 | [External Reverse Proxy](reverse-proxy.md) | Running Single-Container AIO behind external **Caddy**, **Nginx**, or **Traefik v3** with unbuffered streaming, long upload/WebDAV timeouts, accurate forwarded headers, and `/metrics` + `/metrics/*` lockdown |
-| [SSO (OIDC), ForwardAuth & Passkeys](sso-oidc-passkeys.md) | OIDC Discovery + PKCE (`S256`) + JWKS (`RS256/384/512`, `ES256/384/512`) for **Pocket ID**, **Authentik**, **Authelia**, and **Keycloak**; fail-closed `/32` ForwardAuth; FIDO2/WebAuthn Passkeys (`UV=1`) & step-up re-authentication |
+| [SSO (OIDC), ForwardAuth & Passkeys](sso-oidc-passkeys.md) | OIDC Discovery + PKCE (`S256`) + JWKS (`RS256/384/512`, `ES256/384/512`) for **Pocket ID**, **Authentik**, **Authelia**, and **Keycloak**; fail-closed `/32` ForwardAuth; FIDO2/WebAuthn Passkeys (`UV=1`) & step-up re-authentication (local password and passwordless SSO) |
 | [Disaster Recovery, Key Rotation & Storage Migration](disaster-recovery.md) | Offline Post-Quantum recovery (`0x40 keygen` → `_0x40/manifest.enc` → `0x40 rescue --s3`), zero-downtime O(1) `ENCRYPTION_KEY` rotation (Multi-Container & AIO), File KEK epoch rotation, and `0x40-migrate` `Local ↔ S3` ciphertext migration |
 
 ---
@@ -40,11 +40,11 @@ Operational runbooks, architecture policies, resource sizing, troubleshooting FA
   3. Recreate the container (`docker compose up -d`) so the updated environment variable takes effect.
 
 ### Passkey registration or login fails (`WEBAUTHN_RP_ID`, origin, `UV=1`, or step-up)
-- **Cause**: WebAuthn requires HTTPS (or `localhost`), exact RP ID/origin alignment, authenticator User Verification (`UV=1`), and step-up re-authentication on registration/deletion.
+- **Cause**: WebAuthn requires HTTPS (or `localhost`), exact RP ID/origin alignment, authenticator User Verification (`UV=1`), and step-up re-authentication on registration/revocation.
 - **Fix**:
   1. Set `WEBAUTHN_RP_ID` to the **bare domain only** (`cloud.example.com` — no `https://`, no port, no path) and set `WEBAUTHN_RP_ORIGINS=https://cloud.example.com` matching `ALLOWED_ORIGINS`.
   2. Ensure your security key has a FIDO2 PIN set (or your device has biometrics/PIN enabled); touch-only keys without `UV=1` are rejected fail-closed.
-  3. Registering (`POST /api/auth/passkeys/register/begin`) or deleting (`DELETE /api/auth/passkeys/:id`) a Passkey requires step-up re-authentication (current password + live TOTP or recovery backup code if 2FA is enabled).
+  3. Registering (`POST /api/auth/passkeys/register/begin`) or revoking (`POST /api/auth/passkeys/:id/revoke`, or `DELETE /api/auth/passkeys/:id` with a JSON body) a Passkey requires step-up re-authentication: `current_password` for local-password accounts (`has_local_password=true`), or a fresh SSO sign-in within the last 10 minutes for passwordless OIDC/ForwardAuth accounts (`has_local_password=false`), plus a live TOTP or recovery backup code whenever 2FA is enabled.
 
 ### Container fails to start or backups hit `EACCES` (`PUID:PGID`)
 - **Cause**: `backend/entrypoint.sh` and `backend/entrypoint-aio.sh` enforce canonical non-zero `PUID`/`PGID` values (`1..2147483647`, rejecting `0` and leading zeros), refuse symlinks on data paths, and drop privileges via `su-exec`.

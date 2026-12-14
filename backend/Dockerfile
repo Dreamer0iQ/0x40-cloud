@@ -22,7 +22,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpat
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 RUN apk upgrade --no-cache \
-    && apk --no-cache add ca-certificates tzdata wget su-exec
+    && apk --no-cache add ca-certificates tzdata su-exec
 
 WORKDIR /app
 
@@ -46,6 +46,6 @@ ENV TEMP_UPLOAD_DIR=/tmp/0x40-uploads \
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider "http://127.0.0.1:${PORT:-8080}/readyz" || exit 1
+    CMD wget -qO- "http://127.0.0.1:${PORT:-8080}/readyz" >/dev/null || exit 1
 
 ENTRYPOINT ["/app/entrypoint.sh"]
