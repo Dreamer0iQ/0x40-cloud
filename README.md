@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="frontend/logo/logo.svg" width="56" height="56" alt="0x40 Cloud" />
+  <img src="frontend/logo/logo.svg" width="96" height="96" alt="0x40 Cloud" />
   <h1>0x40 Cloud</h1>
   <p>Self-hosted personal file storage and encrypted S3 gateway written in Go and React.</p>
 
