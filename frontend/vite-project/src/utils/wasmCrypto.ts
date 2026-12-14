@@ -48,6 +48,24 @@ interface RawOx40Crypto {
   ): PQDecryptResult & { error?: string };
 }
 
+interface WorkerResponseMessage {
+  id?: number;
+  ok?: boolean;
+  result?: unknown;
+  error?: string;
+  code?: string;
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface CodedError extends Error {
+  code?: string;
+}
+
 declare global {
   interface Window {
     Go?: new () => {
@@ -58,11 +76,203 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.6.2';
+export const WASM_ASSET_VERSION = '2.6.3';
+export const WASM_EXEC_SRI: string =
+  typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
+
 const WASM_EXEC_URL = `/wasm_exec.js?v=${WASM_ASSET_VERSION}`;
 const WASM_BINARY_URL = `/0x40-crypto.wasm?v=${WASM_ASSET_VERSION}`;
+const WASM_WORKER_URL = `/wasm-worker.js?v=${WASM_ASSET_VERSION}`;
+const WORKER_INIT_TIMEOUT_MS = 15000;
+const WORKER_CALL_TIMEOUT_MS = 120000;
 
 let loadPromise: Promise<RawOx40Crypto> | null = null;
+let workerInstance: Worker | null = null;
+let workerInitPromise: Promise<Worker> | null = null;
+let workerDisabled = false;
+let nextRpcId = 1;
+const pendingRpc = new Map<number, PendingRpc>();
+
+function isSriMismatchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as CodedError).code === 'SRI_MISMATCH';
+}
+
+function zeroizeBytes(view: Uint8Array): void {
+  if (view.byteLength > 0) {
+    try {
+      view.fill(0);
+    } catch {
+      // Buffer may already be detached after Transferable postMessage
+    }
+  }
+}
+
+function copyForTransfer(bytes: Uint8Array): Uint8Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
+
+function ensureUint8Array(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  throw new Error('Invalid binary response from WASM crypto worker');
+}
+
+function teardownWorker(reason?: Error): void {
+  const err = reason ?? new Error('WASM crypto worker terminated');
+  for (const [id, entry] of pendingRpc.entries()) {
+    clearTimeout(entry.timer);
+    pendingRpc.delete(id);
+    entry.reject(err);
+  }
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore terminate errors
+    }
+    workerInstance = null;
+  }
+  workerInitPromise = null;
+}
+
+function sendWorkerRpc<T>(
+  worker: Worker,
+  cmd: string,
+  payload: Record<string, unknown>,
+  transfer: Transferable[] = [],
+  timeoutMs = WORKER_CALL_TIMEOUT_MS
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const id = nextRpcId++;
+    const timer = setTimeout(() => {
+      pendingRpc.delete(id);
+      reject(new Error(`WASM worker timed out during ${cmd}`));
+    }, timeoutMs);
+
+    pendingRpc.set(id, {
+      resolve: (value) => resolve(value as T),
+      reject,
+      timer,
+    });
+
+    try {
+      if (transfer.length > 0) {
+        worker.postMessage({ id, cmd, payload }, transfer);
+      } else {
+        worker.postMessage({ id, cmd, payload });
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      pendingRpc.delete(id);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+function ensureWorker(): Promise<Worker> {
+  if (workerDisabled || typeof Worker === 'undefined') {
+    return Promise.reject(new Error('Web Worker unavailable'));
+  }
+  if (workerInitPromise) {
+    return workerInitPromise;
+  }
+
+  workerInitPromise = (async () => {
+    let worker: Worker;
+    try {
+      worker = new Worker(WASM_WORKER_URL);
+    } catch (err) {
+      workerDisabled = true;
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+
+    workerInstance = worker;
+
+    worker.onmessage = (event: MessageEvent<WorkerResponseMessage>) => {
+      const data = event?.data;
+      if (!data || typeof data.id !== 'number') {
+        return;
+      }
+      const entry = pendingRpc.get(data.id);
+      if (!entry) {
+        return;
+      }
+      clearTimeout(entry.timer);
+      pendingRpc.delete(data.id);
+
+      if (data.ok) {
+        entry.resolve(data.result);
+      } else {
+        const err: CodedError = new Error(data.error || 'WASM crypto worker error');
+        if (data.code) {
+          err.code = data.code;
+        }
+        entry.reject(err);
+      }
+    };
+
+    worker.onerror = (event: ErrorEvent) => {
+      const msg = event?.message || 'WASM crypto worker failed';
+      teardownWorker(new Error(msg));
+    };
+
+    worker.onmessageerror = () => {
+      teardownWorker(new Error('WASM crypto worker message deserialization failed'));
+    };
+
+    await sendWorkerRpc(
+      worker,
+      'init',
+      { version: WASM_ASSET_VERSION, sri: WASM_EXEC_SRI },
+      [],
+      WORKER_INIT_TIMEOUT_MS
+    );
+
+    return worker;
+  })().catch((err) => {
+    teardownWorker(err instanceof Error ? err : new Error(String(err)));
+    if (!isSriMismatchError(err)) {
+      workerDisabled = true;
+    }
+    throw err;
+  });
+
+  return workerInitPromise;
+}
+
+async function runWithWorkerFallback<T>(
+  workerTask: (worker: Worker) => Promise<T>,
+  mainThreadTask: (mod: RawOx40Crypto) => T
+): Promise<T> {
+  if (!workerDisabled && typeof Worker !== 'undefined') {
+    let worker: Worker | null = null;
+    try {
+      worker = await ensureWorker();
+    } catch (err) {
+      if (isSriMismatchError(err)) {
+        throw err;
+      }
+      worker = null;
+    }
+
+    if (worker) {
+      return await workerTask(worker);
+    }
+  }
+
+  const mod = await loadOx40Crypto();
+  return mainThreadTask(mod);
+}
 
 function ensureWasmExecScript(): Promise<void> {
   if (typeof window !== 'undefined' && typeof window.Go === 'function') {
@@ -94,6 +304,10 @@ function ensureWasmExecScript(): Promise<void> {
     const script = document.createElement('script');
     script.src = WASM_EXEC_URL;
     script.async = true;
+    if (WASM_EXEC_SRI) {
+      script.integrity = WASM_EXEC_SRI;
+      script.crossOrigin = 'anonymous';
+    }
     script.dataset.ox40WasmExec = '1';
     script.dataset.ox40WasmState = 'loading';
     script.onload = () => {
@@ -111,7 +325,8 @@ function ensureWasmExecScript(): Promise<void> {
 
 /**
  * Lazily loads and instantiates the 0x40 Cloud Go WebAssembly crypto module
- * (0X40V2 AES-256-GCM + X25519 + ML-KEM-768) once per browser tab.
+ * (0X40V2 AES-256-GCM + X25519 + ML-KEM-768) on the main thread (used as
+ * fallback when Web Workers are unavailable or blocked).
  */
 export function loadOx40Crypto(): Promise<RawOx40Crypto> {
   if (typeof window === 'undefined') {
@@ -171,10 +386,14 @@ export function loadOx40Crypto(): Promise<RawOx40Crypto> {
 
 export const wasmCrypto = {
   async generatePQKeypair(): Promise<PQKeypairResult> {
-    const mod = await loadOx40Crypto();
-    const res = mod.generatePQKeypair();
-    if (res.error) throw new Error(res.error);
-    return res;
+    return runWithWorkerFallback(
+      (worker) => sendWorkerRpc<PQKeypairResult>(worker, 'pqKeygen', {}),
+      (mod) => {
+        const res = mod.generatePQKeypair();
+        if (res.error) throw new Error(res.error);
+        return res;
+      }
+    );
   },
 
   async encryptPQFile(
@@ -182,10 +401,32 @@ export const wasmCrypto = {
     pqPublicKey: string,
     objectKey: string
   ): Promise<PQEncryptResult> {
-    const mod = await loadOx40Crypto();
-    const res = mod.encryptPQFile(plaintext, pqPublicKey, objectKey);
-    if (res.error) throw new Error(res.error);
-    return res;
+    return runWithWorkerFallback(
+      async (worker) => {
+        const transferCopy = copyForTransfer(plaintext);
+        try {
+          const res = await sendWorkerRpc<PQEncryptResult>(
+            worker,
+            'pqEncrypt',
+            { plaintext: transferCopy, pqPublicKey, objectKey },
+            [transferCopy.buffer]
+          );
+          return {
+            ciphertext: ensureUint8Array(res.ciphertext),
+            plaintextSha256: res.plaintextSha256,
+            encryptedSize: res.encryptedSize,
+          };
+        } catch (err) {
+          zeroizeBytes(transferCopy);
+          throw err;
+        }
+      },
+      (mod) => {
+        const res = mod.encryptPQFile(plaintext, pqPublicKey, objectKey);
+        if (res.error) throw new Error(res.error);
+        return res;
+      }
+    );
   },
 
   async decryptPQFile(
@@ -193,17 +434,61 @@ export const wasmCrypto = {
     pqPrivateKey: string,
     objectKey: string
   ): Promise<PQDecryptResult> {
-    const mod = await loadOx40Crypto();
-    const res = mod.decryptPQFile(ciphertext, pqPrivateKey, objectKey);
-    if (res.error) throw new Error(res.error);
-    return res;
+    return runWithWorkerFallback(
+      async (worker) => {
+        const transferCopy = copyForTransfer(ciphertext);
+        try {
+          const res = await sendWorkerRpc<PQDecryptResult>(
+            worker,
+            'pqDecrypt',
+            { ciphertext: transferCopy, pqPrivateKey, objectKey },
+            [transferCopy.buffer]
+          );
+          return {
+            plaintext: ensureUint8Array(res.plaintext),
+            sha256: res.sha256,
+          };
+        } catch (err) {
+          zeroizeBytes(transferCopy);
+          throw err;
+        }
+      },
+      (mod) => {
+        const res = mod.decryptPQFile(ciphertext, pqPrivateKey, objectKey);
+        if (res.error) throw new Error(res.error);
+        return res;
+      }
+    );
   },
 
   async encryptZKFile(plaintext: Uint8Array, objectKey: string): Promise<ZKEncryptResult> {
-    const mod = await loadOx40Crypto();
-    const res = mod.encryptZKFile(plaintext, objectKey);
-    if (res.error) throw new Error(res.error);
-    return res;
+    return runWithWorkerFallback(
+      async (worker) => {
+        const transferCopy = copyForTransfer(plaintext);
+        try {
+          const res = await sendWorkerRpc<ZKEncryptResult>(
+            worker,
+            'zkEncrypt',
+            { plaintext: transferCopy, objectKey },
+            [transferCopy.buffer]
+          );
+          return {
+            ciphertext: ensureUint8Array(res.ciphertext),
+            keyB64: res.keyB64,
+            plaintextSha256: res.plaintextSha256,
+            encryptedSize: res.encryptedSize,
+          };
+        } catch (err) {
+          zeroizeBytes(transferCopy);
+          throw err;
+        }
+      },
+      (mod) => {
+        const res = mod.encryptZKFile(plaintext, objectKey);
+        if (res.error) throw new Error(res.error);
+        return res;
+      }
+    );
   },
 
   async decryptZKFile(
@@ -211,9 +496,30 @@ export const wasmCrypto = {
     keyB64: string,
     objectKey: string
   ): Promise<PQDecryptResult> {
-    const mod = await loadOx40Crypto();
-    const res = mod.decryptZKFile(ciphertext, keyB64, objectKey);
-    if (res.error) throw new Error(res.error);
-    return res;
+    return runWithWorkerFallback(
+      async (worker) => {
+        const transferCopy = copyForTransfer(ciphertext);
+        try {
+          const res = await sendWorkerRpc<PQDecryptResult>(
+            worker,
+            'zkDecrypt',
+            { ciphertext: transferCopy, keyB64, objectKey },
+            [transferCopy.buffer]
+          );
+          return {
+            plaintext: ensureUint8Array(res.plaintext),
+            sha256: res.sha256,
+          };
+        } catch (err) {
+          zeroizeBytes(transferCopy);
+          throw err;
+        }
+      },
+      (mod) => {
+        const res = mod.decryptZKFile(ciphertext, keyB64, objectKey);
+        if (res.error) throw new Error(res.error);
+        return res;
+      }
+    );
   },
 };

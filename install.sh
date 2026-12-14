@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.6.2"
+DEFAULT_IMAGE_TAG="v2.6.3"
 
 # Enhanced Colors
 RED='\033[0;31m'

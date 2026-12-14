@@ -39,6 +39,15 @@
 		}
 	}
 
+	# Social link-preview crawlers on /share/* and /drop/* — route to backend for safe OpenGraph meta tags
+	@og_crawler {
+		path /share/* /drop/*
+		header_regexp User-Agent (?i)(TelegramBot|Twitterbot|facebookexternalhit|Slackbot|Discordbot|WhatsApp|LinkedInBot|vkShare|Applebot|Pinterest|Embedly|SkypeUriPreview)
+	}
+	handle @og_crawler {
+		reverse_proxy backend:8080
+	}
+
 	# Frontend SPA (non-root nginx unprivileged on port 8080)
 	# Scoped here so /api/* keeps backend's stricter API / SVG sandbox CSP.
 	# Self-hosted @fontsource fonts keep style-src and font-src strictly first-party (zero external font origins).

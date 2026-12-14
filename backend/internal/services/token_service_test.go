@@ -188,7 +188,7 @@ func TestNewTokenServiceKeyDerivation(t *testing.T) {
 			appcrypto.PurposeFileKEK,
 			appcrypto.PurposeTOTPSecret,
 			appcrypto.PurposeBackupPepper,
-			appcrypto.PurposeManifest,
+			appcrypto.PurposeKEKWrap,
 		} {
 			otherKey, err := appcrypto.DeriveSubkey(masterKey, otherPurpose)
 			if err != nil {

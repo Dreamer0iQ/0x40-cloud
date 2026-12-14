@@ -1,0 +1,851 @@
+package services
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"mime/multipart"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/exif"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+)
+
+// StoreFromReader validates inputs and quota, sniffs a safe MIME type, streams encryption
+// into storage.Backend using v2 envelope AES-256-GCM with the active KeyRing KEK, persists
+// metadata (creating a CoW version snapshot when overwriting an existing non-E2EE file if
+// versioning is enabled), and triggers thumbnails.
+func (s *FileService) StoreFromReader(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+) (*models.File, error) {
+	return s.storeFromReaderWithOptions(
+		ctx,
+		userID,
+		originalName,
+		virtualPath,
+		folderName,
+		size,
+		clientMime,
+		src,
+		StoreOptions{CreateVersionOnOverwrite: true},
+	)
+}
+
+type cappedBuffer struct {
+	max int
+	buf bytes.Buffer
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	remain := c.max - c.buf.Len()
+	if remain > 0 {
+		toCopy := len(p)
+		if toCopy > remain {
+			toCopy = remain
+		}
+		_, _ = c.buf.Write(p[:toCopy])
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte {
+	if c == nil {
+		return nil
+	}
+	return c.buf.Bytes()
+}
+
+func parseEXIFIfImage(mimeType string, peek []byte) *exif.Metadata {
+	if len(peek) == 0 || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/") {
+		return nil
+	}
+	meta, err := exif.Parse(bytes.NewReader(peek))
+	if err != nil {
+		return nil
+	}
+	return meta
+}
+
+func applyEXIFToFile(file *models.File, meta *exif.Metadata) {
+	if file == nil {
+		return
+	}
+	file.TakenAt = nil
+	file.CameraMake = ""
+	file.CameraModel = ""
+	file.MediaWidth = 0
+	file.MediaHeight = 0
+	file.Orientation = 0
+	file.GPSLat = nil
+	file.GPSLon = nil
+	if meta == nil {
+		return
+	}
+	if meta.TakenAt != nil {
+		t := meta.TakenAt.UTC()
+		file.TakenAt = &t
+	}
+	file.CameraMake = meta.CameraMake
+	file.CameraModel = meta.CameraModel
+	file.MediaWidth = meta.Width
+	file.MediaHeight = meta.Height
+	file.Orientation = meta.Orientation
+	if meta.GPSLat != nil {
+		v := *meta.GPSLat
+		file.GPSLat = &v
+	}
+	if meta.GPSLon != nil {
+		v := *meta.GPSLon
+		file.GPSLon = &v
+	}
+}
+
+func adaptivePutSize(mimeType, filename string, plaintextSize int64) int64 {
+	if crypto.ShouldCompressMIME(mimeType, filename) && plaintextSize >= 1024 && plaintextSize <= 32*1024*1024 {
+		return -1
+	}
+	return crypto.EncryptedSize(plaintextSize, crypto.DefaultChunkSize)
+}
+
+func (s *FileService) storeFromReaderWithOptions(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+	opts StoreOptions,
+) (*models.File, error) {
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanFolderName := strings.TrimSpace(folderName)
+	if cleanFolderName != "" {
+		if sanitizedFolder, fnErr := utils.SanitizeFilename(cleanFolderName); fnErr == nil {
+			cleanFolderName = sanitizedFolder
+		} else {
+			cleanFolderName = ""
+		}
+	}
+
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if !opts.SkipQuotaReservation {
+		releaseQuota, quotaErr := s.reserveUserQuota(userID, size, 0)
+		if quotaErr != nil {
+			return nil, quotaErr
+		}
+		defer releaseQuota()
+	}
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if src == nil {
+			return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		plainReader = io.MultiReader(bytes.NewReader(sample), src)
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, clientMime)
+
+	var exifBuf *cappedBuffer
+	if size > 0 && strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		exifBuf = &cappedBuffer{max: exifUploadPeekBytes}
+		plainReader = io.TeeReader(plainReader, exifBuf)
+	}
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+	putSize := adaptivePutSize(mimeType, cleanName, size)
+	keyRing := s.getKeyRing()
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize    int64
+		sha256     string
+		compressed bool
+		err        error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, objectKey, mimeType, cleanName, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, putSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
+
+	versionRepo := s.getVersionRepo()
+	maxVersions := s.getMaxVersionsPerFile()
+	if opts.CreateVersionOnOverwrite && versionRepo != nil && maxVersions > 0 {
+		existing, findErr := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			s.headerCache.Delete(objectKey)
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			return nil, fmt.Errorf("failed to check existing file for versioning: %w", findErr)
+		}
+		if existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
+			return s.applyVersionedOverwrite(
+				ctx,
+				versionRepo,
+				existing,
+				objectKey,
+				encRes.sha256,
+				mimeType,
+				size,
+				encRes.encSize,
+				encRes.compressed,
+				exifMeta,
+				maxVersions,
+				true,
+			)
+		}
+	}
+
+	fileModel := &models.File{
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String() + filepath.Ext(cleanName),
+		OriginalName:   cleanName,
+		ObjectKey:      objectKey,
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     cleanFolderName,
+		SHA256:         encRes.sha256,
+		MimeType:       mimeType,
+		Size:           size,
+		EncryptedSize:  encRes.encSize,
+		IsCompressed:   encRes.compressed,
+		HasThumbnail:   false,
+		ThumbnailKey:   "",
+	}
+	applyEXIFToFile(fileModel, exifMeta)
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save file metadata: %w", err)
+	}
+
+	s.triggerThumbnailGeneration(ctx, fileModel)
+
+	return fileModel, nil
+}
+
+// StorePQFromReader encrypts a file stream to an offline hybrid post-quantum public key
+// (X25519 + ML-KEM-768) so the server can never decrypt the stored ciphertext.
+// Offline-key files never overwrite existing files and never trigger thumbnail generation.
+func (s *FileService) StorePQFromReader(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+	recipientPub *crypto.HybridPublicKey,
+) (*models.File, error) {
+	if recipientPub == nil || recipientPub.Fingerprint() == "" {
+		return nil, fmt.Errorf("%w: valid post-quantum public key is required", ErrInvalidInput)
+	}
+
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	cleanFolderName := strings.TrimSpace(folderName)
+	if cleanFolderName != "" {
+		if sanitizedFolder, fnErr := utils.SanitizeFilename(cleanFolderName); fnErr == nil {
+			cleanFolderName = sanitizedFolder
+		} else {
+			cleanFolderName = ""
+		}
+	}
+
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
+		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
+	}
+	expectedEncSize := crypto.EncryptedSizeWithExt(size, crypto.DefaultChunkSize, pqStreamExtHeaderLen)
+	billedSize := size
+	if expectedEncSize > billedSize {
+		billedSize = expectedEncSize
+	}
+	releaseQuota, err := s.reserveUserQuotaBytes(userID, billedSize, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseQuota()
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if src == nil {
+			return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		plainReader = io.MultiReader(bytes.NewReader(sample), src)
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, clientMime)
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize int64
+		sha256  string
+		err     error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, encErr := crypto.EncryptStreamPQ(recipientPub, objectKey, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, expectedEncSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store post-quantum encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt post-quantum file: %w", encRes.err)
+	}
+
+	fileModel := &models.File{
+		ID:               fileID,
+		UserID:           userID,
+		Filename:         fileID.String() + filepath.Ext(cleanName),
+		OriginalName:     cleanName,
+		ObjectKey:        objectKey,
+		StorageBackend:   s.storageBackend.Name(),
+		VirtualPath:      cleanPath,
+		FolderName:       cleanFolderName,
+		SHA256:           encRes.sha256,
+		MimeType:         mimeType,
+		Size:             size,
+		EncryptedSize:    encRes.encSize,
+		HasThumbnail:     false,
+		ThumbnailKey:     "",
+		IsE2EE:           true,
+		PQKeyFingerprint: recipientPub.Fingerprint(),
+	}
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save post-quantum file metadata: %w", err)
+	}
+
+	return fileModel, nil
+}
+
+// ReplaceOrUploadStream encrypts and stores a file stream at fullVirtualDir/filename using
+// 0X40V2 envelope AES-256-GCM encryption with the active KeyRing KEK. When CoW versioning is
+// enabled and an existing non-E2EE file is present, the existing file record (and its File.ID,
+// stars, and shares) is updated in-place while snapshotting its previous object into file_versions.
+// When versioning is disabled, the old DB record(s) and encrypted storage object(s) are replaced
+// and cleaned up after the new file is persisted.
+func (s *FileService) ReplaceOrUploadStream(
+	ctx context.Context,
+	userID uint,
+	fullVirtualDir string,
+	filename string,
+	size int64,
+	src io.ReadSeeker,
+) (*models.File, error) {
+	cleanName, err := utils.SanitizeFilename(filename)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
+	cleanPath, err := utils.SanitizePath(fullVirtualDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	if size < 0 {
+		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	if size > 0 && src == nil {
+		return nil, fmt.Errorf("%w: empty upload stream", ErrInvalidInput)
+	}
+
+	entries, err := s.fileRepo.FindByUserIDAndPath(userID, cleanPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing files at %q: %w", cleanPath, err)
+	}
+
+	var existingFiles []models.File
+	for _, entry := range entries {
+		if entry.OriginalName != cleanName {
+			continue
+		}
+		if entry.MimeType == "inode/directory" {
+			return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+		}
+		existingFiles = append(existingFiles, entry)
+	}
+
+	// Ensure existingFiles[0] is deterministically the most recently updated matching file.
+	if len(existingFiles) > 1 {
+		sort.SliceStable(existingFiles, func(i, j int) bool {
+			if !existingFiles[i].UpdatedAt.Equal(existingFiles[j].UpdatedAt) {
+				return existingFiles[i].UpdatedAt.After(existingFiles[j].UpdatedAt)
+			}
+			return existingFiles[i].CreatedAt.After(existingFiles[j].CreatedAt)
+		})
+	}
+
+	versionRepo := s.getVersionRepo()
+	maxVersions := s.getMaxVersionsPerFile()
+	useVersioning := versionRepo != nil && maxVersions > 0 && len(existingFiles) > 0 && !existingFiles[0].IsE2EE && existingFiles[0].ObjectKey != ""
+
+	var reclaimedBytes int64
+	if useVersioning {
+		// existingFiles[0] is snapshotted into file_versions rather than freed; only extra legacy duplicates are reclaimed.
+		for _, dup := range existingFiles[1:] {
+			reclaimedBytes += dup.Size
+		}
+	} else {
+		for _, old := range existingFiles {
+			reclaimedBytes += old.Size
+		}
+	}
+
+	releaseQuota, err := s.reserveUserQuota(userID, size, reclaimedBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseQuota()
+
+	var sample []byte
+	var plainReader io.Reader
+	if size > 0 {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to seek upload stream: %w", err)
+		}
+		sniffSize := int64(512)
+		if size < sniffSize {
+			sniffSize = size
+		}
+		sample = make([]byte, sniffSize)
+		n, readErr := io.ReadFull(src, sample)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("failed to read upload header: %w", readErr)
+		}
+		sample = sample[:n]
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("failed to rewind upload stream: %w", err)
+		}
+		plainReader = src
+	} else {
+		plainReader = bytes.NewReader(nil)
+	}
+
+	mimeType := utils.DetectSafeMimeType(sample, cleanName, "")
+
+	var exifBuf *cappedBuffer
+	if size > 0 && strings.HasPrefix(strings.ToLower(mimeType), "image/") {
+		exifBuf = &cappedBuffer{max: exifUploadPeekBytes}
+		plainReader = io.TeeReader(plainReader, exifBuf)
+	}
+
+	fileID := uuid.New()
+	objectKey := fmt.Sprintf("users/%d/%s.enc", userID, fileID.String())
+	putSize := adaptivePutSize(mimeType, cleanName, size)
+	keyRing := s.getKeyRing()
+
+	pr, pw := io.Pipe()
+	type encryptResult struct {
+		encSize    int64
+		sha256     string
+		compressed bool
+		err        error
+	}
+	resCh := make(chan encryptResult, 1)
+	go func() {
+		encSize, shaHex, compressed, encErr := crypto.EncryptStreamAdaptiveWithKeyRing(keyRing, objectKey, mimeType, cleanName, size, plainReader, pw)
+		_ = pw.CloseWithError(encErr)
+		resCh <- encryptResult{encSize: encSize, sha256: shaHex, compressed: compressed, err: encErr}
+	}()
+
+	putErr := s.storageBackend.Put(ctx, objectKey, pr, putSize)
+	_ = pr.Close()
+	encRes := <-resCh
+
+	if putErr != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to store encrypted file: %w", putErr)
+	}
+	if encRes.err != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to encrypt file: %w", encRes.err)
+	}
+
+	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
+
+	if useVersioning {
+		target := existingFiles[0]
+		updated, err := s.applyVersionedOverwrite(
+			ctx,
+			versionRepo,
+			&target,
+			objectKey,
+			encRes.sha256,
+			mimeType,
+			size,
+			encRes.encSize,
+			encRes.compressed,
+			exifMeta,
+			maxVersions,
+			false,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		// Clean up any extra legacy duplicate rows beyond the primary file.
+		if len(existingFiles) > 1 {
+			s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles[1:])
+		}
+		return updated, nil
+	}
+
+	fileModel := &models.File{
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String() + filepath.Ext(cleanName),
+		OriginalName:   cleanName,
+		ObjectKey:      objectKey,
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     "",
+		SHA256:         encRes.sha256,
+		MimeType:       mimeType,
+		Size:           size,
+		EncryptedSize:  encRes.encSize,
+		IsCompressed:   encRes.compressed,
+		HasThumbnail:   false,
+		ThumbnailKey:   "",
+	}
+	applyEXIFToFile(fileModel, exifMeta)
+
+	if err := s.fileRepo.Create(fileModel); err != nil {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return nil, fmt.Errorf("failed to save file metadata: %w", err)
+	}
+
+	if len(existingFiles) > 0 {
+		s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
+	}
+
+	s.triggerAsyncThumbnailGeneration(fileModel)
+
+	return fileModel, nil
+}
+
+func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files []models.File) {
+	versionRepo := s.getVersionRepo()
+	replaced := make([]models.File, 0, len(files))
+	var replacedVersions []models.FileVersion
+	for _, oldFile := range files {
+		var versions []models.FileVersion
+		if versionRepo != nil {
+			if vers, err := versionRepo.FindByFileID(oldFile.ID); err == nil {
+				versions = vers
+			}
+		}
+		if err := s.fileRepo.DeletePermanently(oldFile.ID); err != nil {
+			log.Printf("Warning: failed to remove replaced file record %s: %v", oldFile.ID, err)
+			continue
+		}
+		replaced = append(replaced, oldFile)
+		replacedVersions = append(replacedVersions, versions...)
+	}
+	if len(replaced) > 0 {
+		s.deletePhysicalObjects(ctx, replaced)
+	}
+	if len(replacedVersions) > 0 {
+		s.deleteVersionPhysicalObjects(ctx, replacedVersions)
+	}
+}
+
+func (s *FileService) UploadFile(ctx context.Context, userID uint, fileHeader *multipart.FileHeader) (*models.File, error) {
+	return s.UploadFileWithPath(ctx, userID, fileHeader, "/", "")
+}
+
+func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.StoreFromReader(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+	)
+}
+
+// UploadDropBoxFileWithPath stores a file uploaded through an anonymous Drop-Box with
+// CreateVersionOnOverwrite explicitly disabled so anonymous uploaders can never overwrite
+// or replace an owner's existing file.
+func (s *FileService) UploadDropBoxFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.storeFromReaderWithOptions(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+		StoreOptions{CreateVersionOnOverwrite: false},
+	)
+}
+
+// UploadPQFileWithPath encrypts an uploaded multipart file to an offline hybrid post-quantum
+// public key (X25519 + ML-KEM-768) without overwriting existing files or generating thumbnails.
+func (s *FileService) UploadPQFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string, recipientPub *crypto.HybridPublicKey) (*models.File, error) {
+	if fileHeader == nil {
+		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to open uploaded file: %w", err)
+	}
+	defer file.Close()
+
+	return s.StorePQFromReader(
+		ctx,
+		userID,
+		fileHeader.Filename,
+		virtualPath,
+		folderName,
+		fileHeader.Size,
+		fileHeader.Header.Get("Content-Type"),
+		file,
+		recipientPub,
+	)
+}
+
+// DeduplicateUploadBySHA256 checks whether userID already owns a non-deleted, non-E2EE
+// regular file matching sha256Hex and size. When found, it performs a fast server-side
+// CoW encrypted stream copy under a brand-new ObjectKey (preserving unique per-object
+// 0X40V2 header & chunk AADs) and returns (file, true, nil), allowing callers to skip
+// all client chunk transfers.
+func (s *FileService) DeduplicateUploadBySHA256(
+	ctx context.Context,
+	userID uint,
+	sha256Hex string,
+	size int64,
+	originalName string,
+	mimeType string,
+	virtualPath string,
+	folderName string,
+) (*models.File, bool, error) {
+	cleanSHA := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if cleanSHA == "" || size <= 0 || len(cleanSHA) != 64 {
+		return nil, false, nil
+	}
+	if _, err := hex.DecodeString(cleanSHA); err != nil {
+		return nil, false, nil
+	}
+
+	cleanName, err := utils.SanitizeFilename(originalName)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	if err := s.CheckUploadQuota(userID, size); err != nil {
+		return nil, false, err
+	}
+
+	existing, err := s.fileRepo.FindExactMatchBySHA256AndSize(userID, cleanSHA, size)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to check deduplication match: %w", err)
+	}
+	if existing == nil || existing.IsE2EE || existing.ObjectKey == "" || existing.Size != size {
+		return nil, false, nil
+	}
+
+	if _, statErr := s.storageBackend.Stat(ctx, existing.ObjectKey); statErr != nil {
+		if errors.Is(statErr, storage.ErrNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to verify deduplication source object: %w", statErr)
+	}
+
+	// Track any pre-existing file at the destination path so rollback never deletes it (SEC-68).
+	preExisting, _ := s.fileRepo.FindExistingRegularFile(userID, cleanPath, cleanName)
+
+	effectiveMime := strings.TrimSpace(mimeType)
+	if effectiveMime == "" {
+		effectiveMime = existing.MimeType
+	}
+
+	copyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	streamErrCh := make(chan error, 1)
+	go func() {
+		streamErr := s.StreamFile(copyCtx, existing, nil, pw)
+		_ = pw.CloseWithError(streamErr)
+		streamErrCh <- streamErr
+	}()
+
+	copied, storeErr := s.storeFromReaderWithOptions(
+		copyCtx,
+		userID,
+		cleanName,
+		cleanPath,
+		folderName,
+		size,
+		effectiveMime,
+		pr,
+		StoreOptions{CreateVersionOnOverwrite: true},
+	)
+	_ = pr.Close()
+	cancel()
+	streamErr := <-streamErrCh
+
+	if storeErr != nil {
+		return nil, false, storeErr
+	}
+	isNewlyCreated := copied.ID != existing.ID && (preExisting == nil || copied.ID != preExisting.ID)
+	if streamErr != nil {
+		if isNewlyCreated {
+			_ = s.fileRepo.DeletePermanently(copied.ID)
+			s.deletePhysicalObjects(context.Background(), []models.File{*copied})
+		}
+		return nil, false, fmt.Errorf("failed to stream deduplication source %s: %w", existing.ID, streamErr)
+	}
+
+	if copied.SHA256 != cleanSHA {
+		if isNewlyCreated {
+			_ = s.fileRepo.DeletePermanently(copied.ID)
+			s.deletePhysicalObjects(context.Background(), []models.File{*copied})
+		}
+		return nil, false, nil
+	}
+
+	return copied, true, nil
+}

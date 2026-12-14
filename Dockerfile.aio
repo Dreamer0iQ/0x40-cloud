@@ -1,8 +1,8 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.6.2
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.6.3
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS wasm-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS wasm-builder
 
 WORKDIR /src/backend
 
@@ -22,7 +22,7 @@ RUN mkdir -p /out \
        fi
 
 # Stage 2: Build Vite React SPA with embedded WASM artifacts in public/
-FROM --platform=$BUILDPLATFORM node:22-alpine AS spa-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS spa-builder
 
 WORKDIR /src/frontend
 
@@ -36,7 +36,7 @@ COPY --from=wasm-builder /out/wasm_exec.js ./public/wasm_exec.js
 RUN npm run build
 
 # Stage 3: Build static Go backend with embedded SPA (-tags embedspa) and storage migrator
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -57,7 +57,7 @@ RUN mkdir -p /out \
     && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-migrate ./cmd/migrate
 
 # Stage 4: Minimal runtime image (entrypoint fixes PUID/PGID ownership on /data then drops root via su-exec)
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 
 RUN apk --no-cache add ca-certificates tzdata wget openssl su-exec
 
