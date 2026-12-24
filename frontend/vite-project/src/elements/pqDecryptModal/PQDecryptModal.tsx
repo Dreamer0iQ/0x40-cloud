@@ -34,6 +34,8 @@ interface DecryptedResult {
     blobUrl: string;
     sha256: string;
     shaVerified: boolean;
+    shaMismatch: boolean;
+    expectedSha256?: string;
     filename: string;
     mimeType: string;
     size: number;
@@ -238,15 +240,12 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 return;
             }
 
-            // Verify SHA-256 against stored plaintext hash if present.
+            // Compare decrypted SHA-256 against server-stored (potentially uploader-asserted) hash.
+            // Never refuse to decrypt/save an AEAD-authenticated payload solely due to an untrusted hash mismatch.
             const expectedSha = (file.sha256 || '').trim().toLowerCase();
             const actualSha = result.sha256.trim().toLowerCase();
             const shaVerified = Boolean(expectedSha) && expectedSha === actualSha;
-            if (expectedSha && !shaVerified) {
-                throw new Error(
-                    `SHA-256 mismatch: expected ${expectedSha.slice(0, 12)}…, got ${actualSha.slice(0, 12)}…`
-                );
-            }
+            const shaMismatch = Boolean(expectedSha) && expectedSha !== actualSha;
 
             const plainSize = decryptedPlain.byteLength;
             const { kind: previewKind, blobMime } = classifyDecryptedPreview(
@@ -280,6 +279,8 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                 blobUrl,
                 sha256: actualSha,
                 shaVerified,
+                shaMismatch,
+                expectedSha256: expectedSha || undefined,
                 filename: cleanName,
                 mimeType: blobMime,
                 size: plainSize,
@@ -449,6 +450,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                                 type="button"
                                                 className={styles.inlineLinkBtn}
                                                 onClick={() => setShowKey((prev) => !prev)}
+                                                aria-pressed={showKey}
                                             >
                                                 {showKey ? 'Hide' : 'Show'}
                                             </button>
@@ -514,7 +516,7 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                             </span>
                                         ) : (
                                             <span>
-                                                Key stays strictly in browser memory and is wiped on close — never sent to the server.
+                                                Key stays in browser memory and is wiped on close — protects against leaked storage/S3/DB dumps and passive server access. Defending against a root-compromised server requires the offline <code>0x40 decrypt</code> CLI.
                                             </span>
                                         )}
                                     </div>
@@ -572,6 +574,18 @@ export default function PQDecryptModal({ file, onClose }: PQDecryptModalProps) {
                                     {decrypted.sha256.slice(0, 12)}…{decrypted.sha256.slice(-8)}
                                 </code>
                             </div>
+
+                            {decrypted.shaMismatch && (
+                                <div className={styles.shaMismatchBanner} role="alert">
+                                    <strong>SHA-256 mismatch:</strong> AEAD integrity verified, but the uploader-asserted SHA-256 does not match the decrypted bytes.
+                                    {decrypted.expectedSha256 && (
+                                        <span className={styles.shaCompare}>
+                                            Asserted <code>{decrypted.expectedSha256.slice(0, 12)}…</code> vs decrypted{' '}
+                                            <code>{decrypted.sha256.slice(0, 12)}…</code>.
+                                        </span>
+                                    )}
+                                </div>
+                            )}
 
                             <div className={styles.previewStage}>
                                 {decrypted.previewKind === 'image' && (

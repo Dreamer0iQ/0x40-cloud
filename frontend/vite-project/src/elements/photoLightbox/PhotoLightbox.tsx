@@ -47,6 +47,15 @@ function isEditableFocused(): boolean {
     return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
 }
 
+function isMediaElementFocused(target?: EventTarget | null): boolean {
+    const isMediaEl = (el: unknown): boolean => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const tag = el.tagName.toLowerCase();
+        return tag === 'video' || tag === 'audio';
+    };
+    return isMediaEl(document.activeElement) || isMediaEl(target);
+}
+
 export default function PhotoLightbox({
     photos,
     currentIndex,
@@ -255,10 +264,17 @@ export default function PhotoLightbox({
     useEffect(() => {
         if (!photo) return;
         const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.defaultPrevented) return;
+            if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
             if (shortcutsDisabled || isEditableFocused()) return;
             if (document.querySelector('[role="menu"]')) return;
             if (dialogRef.current && !isTopMostDialog(dialogRef.current)) return;
+
+            if (
+                isMediaElementFocused(e.target) &&
+                (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ' ')
+            ) {
+                return;
+            }
 
             if (e.key === 'Escape') {
                 e.preventDefault();

@@ -120,7 +120,22 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                 try {
                     setRotatingKek(true);
                     const res = await adminService.rotateKEK(credentials);
-                    addToast(`Rotated active File KEK to epoch #${res.active_kek_id}`, 'success');
+                    if (res.manifest_synced === true) {
+                        addToast(
+                            `Rotated active File KEK to epoch #${res.active_kek_id} and synced PQ recovery manifest`,
+                            'success'
+                        );
+                    } else if (
+                        res.manifest_synced === false &&
+                        cryptoStatus?.pq_recovery_configured
+                    ) {
+                        addToast(
+                            `Rotated active File KEK to epoch #${res.active_kek_id}, but PQ recovery manifest sync failed — click "Sync Manifest" manually`,
+                            'warning'
+                        );
+                    } else {
+                        addToast(`Rotated active File KEK to epoch #${res.active_kek_id}`, 'success');
+                    }
                     setPendingStepUp(null);
                     await loadCryptoStatus();
                 } finally {
@@ -437,7 +452,10 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                             </div>
                             <p>
                                 Seal an encrypted snapshot of file metadata, versions, and KEKs to an
-                                offline X25519 + ML-KEM-768 public key.
+                                offline X25519 + ML-KEM-768 public key. Browser-side WebAssembly key
+                                generation protects against leaked storage/S3/DB dumps and passive
+                                server access; defending against a root-compromised server requires
+                                generating keys offline with <code>0x40 keygen</code>.
                             </p>
                         </div>
                         <button
@@ -523,7 +541,7 @@ export default function AdminCryptoTab({ onCopy, onStatsRefresh }: AdminCryptoTa
                                         <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                                     </svg>
                                     <span>
-                                        Generated locally in your browser via WebAssembly — private key never touches the server.
+                                        Generated in your browser via WebAssembly — protects against leaked storage/S3/DB dumps and passive server access. Defending against a root-compromised server requires generating keys offline with <code>0x40 keygen</code>.
                                     </span>
                                 </div>
                                 <p className={styles.secretWarn}>

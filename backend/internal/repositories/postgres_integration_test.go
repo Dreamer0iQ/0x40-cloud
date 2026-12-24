@@ -1108,3 +1108,142 @@ func TestPostgresIntegration_AuditChainRepeatableReadSnapshot(t *testing.T) {
 		t.Fatalf("post-snapshot audit hash chain broken: %+v", allRows)
 	}
 }
+
+func TestPostgresIntegration_FindExistingReferencedKeys_AtomicSnapshot(t *testing.T) {
+	db := openPostgresIntegrationDB(t)
+	ctx := context.Background()
+
+	tag := "pg-gc-snap-" + uuid.NewString()[:8]
+	user := &models.User{
+		Username: tag,
+		Email:    tag + "@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Unscoped().Where("user_id = ?", user.ID).Delete(&models.FileVersion{}).Error
+		_ = db.Unscoped().Where("user_id = ?", user.ID).Delete(&models.File{}).Error
+		_ = db.Unscoped().Delete(user).Error
+	})
+
+	key1 := fmt.Sprintf("users/%d/%s-k1.enc", user.ID, tag)
+	key2 := fmt.Sprintf("users/%d/%s-k2.enc", user.ID, tag)
+	orphan := fmt.Sprintf("users/%d/%s-orphan.enc", user.ID, tag)
+
+	file := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "snap.bin",
+		OriginalName: "snap.bin",
+		ObjectKey:    key1,
+		VirtualPath:  "/",
+		MimeType:     "application/octet-stream",
+		Size:         128,
+	}
+	if err := db.Create(file).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+	ver := &models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        file.ID,
+		UserID:        user.ID,
+		VersionNumber: 1,
+		ObjectKey:     key2,
+		SHA256:        strings.Repeat("a", 64),
+		MimeType:      "application/octet-stream",
+		Size:          128,
+		EncryptedSize: 272,
+	}
+	if err := db.Create(ver).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+
+	repo := NewFileRepository(db)
+	candidates := []string{key1, key2, orphan}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	stopCh := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(stopCh)
+		seq := 2
+		for i := 0; i < 40; i++ {
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var curFile models.File
+				if err := tx.First(&curFile, "id = ?", file.ID).Error; err != nil {
+					return err
+				}
+				var curVer models.FileVersion
+				if err := tx.Where("file_id = ?", file.ID).Order("version_number DESC").First(&curVer).Error; err != nil {
+					return err
+				}
+				snap := &models.FileVersion{
+					ID:            uuid.New(),
+					FileID:        curFile.ID,
+					UserID:        user.ID,
+					VersionNumber: seq,
+					ObjectKey:     curFile.ObjectKey,
+					SHA256:        strings.Repeat("b", 64),
+					MimeType:      curFile.MimeType,
+					Size:          curFile.Size,
+					EncryptedSize: 272,
+				}
+				seq++
+				if err := tx.Create(snap).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&models.File{}).Where("id = ?", curFile.ID).Update("object_key", curVer.ObjectKey).Error; err != nil {
+					return err
+				}
+				return tx.Delete(&models.FileVersion{}, "id = ?", curVer.ID).Error
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("pg swap %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			found, err := repo.FindExistingReferencedKeys(ctx, candidates)
+			if err != nil {
+				errCh <- fmt.Errorf("FindExistingReferencedKeys: %w", err)
+				return
+			}
+			if _, ok := found[key1]; !ok {
+				errCh <- fmt.Errorf("key1 vanished during concurrent Postgres RestoreFileVersion")
+				return
+			}
+			if _, ok := found[key2]; !ok {
+				errCh <- fmt.Errorf("key2 vanished during concurrent Postgres RestoreFileVersion")
+				return
+			}
+			if _, ok := found[orphan]; ok {
+				errCh <- fmt.Errorf("orphan falsely reported referenced")
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+

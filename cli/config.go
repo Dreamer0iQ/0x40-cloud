@@ -73,6 +73,13 @@ func warnInsecureHTTP(w io.Writer, serverURL string) {
 	fmt.Fprintf(w, "Warning: using plaintext HTTP for non-loopback server %s — your Personal Access Token will be sent unencrypted. Prefer https://.\n", sanitizeTerminalString(serverURL))
 }
 
+func warnInsecureS3HTTP(w io.Writer, endpointURL string) {
+	if w == nil || !isInsecureHTTPURL(endpointURL) {
+		return
+	}
+	fmt.Fprintf(w, "Warning: using plaintext HTTP for non-loopback S3 endpoint %s — S3 SigV4 requests and object traffic will traverse plaintext HTTP without TLS. Prefer https://.\n", sanitizeTerminalString(endpointURL))
+}
+
 func normalizeServerURL(raw string, warnOut io.Writer) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

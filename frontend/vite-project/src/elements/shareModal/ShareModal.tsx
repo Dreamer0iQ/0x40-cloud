@@ -1,4 +1,4 @@
-import { useState, useEffect, useId, useRef } from 'react';
+import { useState, useEffect, useId, useRef, type ChangeEvent } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import api from '../../api/axios';
 import { authService } from '../../services/authService';
@@ -13,12 +13,16 @@ import type { FileMetadata } from '../../types/file';
 import { useToast } from '../../contexts/useToast';
 import { useAuth } from '../../contexts/useAuth';
 
-interface ShareModalProps {
+export interface ShareModalProps {
     isOpen: boolean;
     onClose: () => void;
     file?: FileMetadata | null;
     folderPath?: string | null;
     folderName?: string | null;
+    /** Open directly in local-file Zero-Knowledge (#key=) mode without an existing server file. */
+    initialLocalZK?: boolean;
+    /** Invoked after a share link is successfully created. */
+    onCreated?: (share: SharedFile) => void;
 }
 
 type ExpiryPreset = '1h' | '24h' | '7d' | '30d' | 'never';
@@ -45,7 +49,15 @@ function generateObjectUuid(): string {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-export default function ShareModal({ isOpen, onClose, file, folderPath, folderName }: ShareModalProps) {
+export default function ShareModal({
+    isOpen,
+    onClose,
+    file,
+    folderPath,
+    folderName,
+    initialLocalZK = false,
+    onCreated,
+}: ShareModalProps) {
     const [loading, setLoading] = useState(false);
     const [zkStatus, setZkStatus] = useState<string | null>(null);
     const [password, setPassword] = useState('');
@@ -54,7 +66,9 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const [expiryPreset, setExpiryPreset] = useState<ExpiryPreset>('never');
     const [allowPreview, setAllowPreview] = useState(true);
     const [burnAfterRead, setBurnAfterRead] = useState(false);
-    const [zeroKnowledge, setZeroKnowledge] = useState(false);
+    const [zeroKnowledge, setZeroKnowledge] = useState(initialLocalZK);
+    const [localFile, setLocalFile] = useState<File | null>(null);
+    const [localFileError, setLocalFileError] = useState<string | null>(null);
     const [senderNote, setSenderNote] = useState('');
     const [hadPassword, setHadPassword] = useState(false);
     const [createdShare, setCreatedShare] = useState<SharedFile | null>(null);
@@ -63,15 +77,23 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     const titleId = useId();
     const expiryLabelId = useId();
     const modalRef = useRef<HTMLDivElement>(null);
+    const localFileInputRef = useRef<HTMLInputElement>(null);
     const abortControllerRef = useRef<AbortController | null>(null);
     const mountedRef = useRef(true);
     const { addToast } = useToast();
     const { user } = useAuth();
 
     const isFolder = !file && !!folderPath;
-    const canUseZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
-    const targetTitle = file ? file.original_name : folderName || folderPath || 'Folder';
-    const isDialogOpen = isOpen && Boolean(file || folderPath);
+    const isStandaloneLocalZK = Boolean(!file && !folderPath && initialLocalZK);
+    const canUseServerZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
+    const canUseZK = isStandaloneLocalZK || canUseServerZK;
+    const activeZkEnabled = isStandaloneLocalZK || (zeroKnowledge && canUseServerZK);
+    const targetTitle = localFile
+        ? localFile.name
+        : file
+          ? file.original_name
+          : folderName || folderPath || 'Local File';
+    const isDialogOpen = isOpen && Boolean(file || folderPath || initialLocalZK);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -92,15 +114,17 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
         setShowPassword(false);
         setHadPassword(false);
         setCopied(false);
+        setLocalFile(null);
+        setLocalFileError(null);
         if (isOpen) {
             setDownloadLimit('');
             setExpiryPreset('never');
             setAllowPreview(true);
             setBurnAfterRead(false);
-            setZeroKnowledge(false);
+            setZeroKnowledge(Boolean(initialLocalZK));
             setSenderNote('');
         }
-    }, [isOpen, file?.id, folderPath]);
+    }, [isOpen, file?.id, folderPath, initialLocalZK]);
 
     useDialogA11y({
         isOpen: isDialogOpen,
@@ -122,13 +146,42 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
         }
     };
 
+    const handleLocalFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+        const picked = e.target.files?.[0];
+        e.target.value = '';
+        if (!picked) return;
+        if (picked.size > MAX_ZK_SHARE_BYTES) {
+            setLocalFile(null);
+            setLocalFileError(
+                `Selected file (${fileService.formatFileSize(picked.size)}) exceeds the 100 MiB browser WASM encryption limit.`
+            );
+            return;
+        }
+        setLocalFileError(null);
+        setLocalFile(picked);
+        setZeroKnowledge(true);
+    };
+
     const handleSubmit = async () => {
+        if (isStandaloneLocalZK && !localFile) {
+            setLocalFileError('Select a local file (<= 100 MiB) to encrypt and share.');
+            return;
+        }
+
+        if (activeZkEnabled && localFile && localFile.size > MAX_ZK_SHARE_BYTES) {
+            setLocalFileError(
+                `Selected file (${fileService.formatFileSize(localFile.size)}) exceeds the 100 MiB browser WASM encryption limit.`
+            );
+            return;
+        }
+
         abortControllerRef.current?.abort();
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
         setLoading(true);
         setZkStatus(null);
+        setLocalFileError(null);
         try {
             const parsedLimit = downloadLimit.trim() ? parseInt(downloadLimit, 10) : undefined;
             const limit = burnAfterRead
@@ -147,7 +200,74 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             const trimmedNote = senderNote.trim();
             const trimmedPassword = password.trim();
 
-            if (zeroKnowledge && canUseZK && file) {
+            if (activeZkEnabled && localFile) {
+                const activeUser = user ?? (await authService.getMe());
+                if (!mountedRef.current || controller.signal.aborted) return;
+
+                setZkStatus('Reading local file for browser encryption...');
+                const plainBytes = new Uint8Array(await localFile.arrayBuffer());
+                if (!mountedRef.current || controller.signal.aborted) {
+                    plainBytes.fill(0);
+                    return;
+                }
+
+                const objectKey = `users/${activeUser.id}/zk/${generateObjectUuid()}.enc`;
+
+                setZkStatus('Encrypting local file in browser via WebAssembly...');
+                let encResult;
+                try {
+                    encResult = await wasmCrypto.encryptZKFile(plainBytes, objectKey, {
+                        transferInput: true,
+                    });
+                } finally {
+                    try {
+                        plainBytes.fill(0);
+                    } catch {
+                        // Buffer may be detached after Worker transfer
+                    }
+                }
+                if (!mountedRef.current || controller.signal.aborted) {
+                    encResult.ciphertext.fill(0);
+                    return;
+                }
+
+                setZkStatus('Uploading encrypted ciphertext...');
+                const encryptedBlob = new Blob([encResult.ciphertext], {
+                    type: 'application/octet-stream',
+                });
+                encResult.ciphertext.fill(0);
+
+                const response = await shareService.createZKShare(
+                    encryptedBlob,
+                    {
+                        object_key: objectKey,
+                        original_name: localFile.name,
+                        mime_type: localFile.type || 'application/octet-stream',
+                        size: localFile.size,
+                        ...(trimmedPassword ? { password: trimmedPassword } : {}),
+                        ...(expiresAt ? { expires_at: expiresAt } : {}),
+                        ...(chosenExpiry?.hours ? { expires_in_hours: chosenExpiry.hours } : {}),
+                        ...(limit ? { download_limit: limit } : {}),
+                        allow_preview: burnAfterRead ? false : allowPreview,
+                        burn_after_read: burnAfterRead,
+                        ...(trimmedNote ? { sender_note: trimmedNote } : {}),
+                    },
+                    controller.signal
+                );
+                if (!mountedRef.current || controller.signal.aborted) return;
+
+                const url = `${window.location.origin}/share/${response.token}#key=${encodeURIComponent(encResult.keyB64)}`;
+                setHadPassword(Boolean(trimmedPassword));
+                setPassword('');
+                setShowPassword(false);
+                setCreatedShare(response);
+                setShareUrl(url);
+                onCreated?.(response);
+                addToast('Zero-Knowledge share link created', 'success');
+                return;
+            }
+
+            if (activeZkEnabled && canUseServerZK && file) {
                 const activeUser = user ?? (await authService.getMe());
                 if (!mountedRef.current || controller.signal.aborted) return;
 
@@ -210,6 +330,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 setShowPassword(false);
                 setCreatedShare(response);
                 setShareUrl(url);
+                onCreated?.(response);
                 addToast('Zero-Knowledge share link created', 'success');
                 return;
             }
@@ -234,6 +355,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             setShowPassword(false);
             setCreatedShare(response);
             setShareUrl(url);
+            onCreated?.(response);
             addToast('Share link created', 'success');
         } catch (error: unknown) {
             if (!mountedRef.current || controller.signal.aborted || fileService.isAbortError(error)) {
@@ -272,10 +394,11 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
     };
 
     const isBurnResult = !!(createdShare?.burn_after_read ?? burnAfterRead);
-    const isZkResult = !!(createdShare?.is_zk ?? (zeroKnowledge && canUseZK));
+    const isZkResult = !!(createdShare?.is_zk ?? activeZkEnabled);
     const insecureWasmContext =
         wasmCrypto.isInsecureContext?.() ??
         (typeof window !== 'undefined' && window.isSecureContext === false);
+    const submitDisabled = loading || (isStandaloneLocalZK && !localFile);
 
     return (
         <div
@@ -295,8 +418,14 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
             >
                 <div className={styles.header}>
                     <div className={styles.titleWrap}>
-                        <span className={styles.typeBadge}>{isFolder ? 'Folder' : 'File'}</span>
-                        <h2 id={titleId} title={targetTitle}>Share &ldquo;{targetTitle}&rdquo;</h2>
+                        <span className={styles.typeBadge}>
+                            {isStandaloneLocalZK ? 'Zero-Knowledge' : isFolder ? 'Folder' : 'File'}
+                        </span>
+                        <h2 id={titleId} title={isStandaloneLocalZK ? 'New ZK Share (Local File)' : targetTitle}>
+                            {isStandaloneLocalZK
+                                ? 'New ZK Share (Local File)'
+                                : `Share “${targetTitle}”`}
+                        </h2>
                     </div>
                     <button
                         type="button"
@@ -314,20 +443,26 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                 {!shareUrl ? (
                     <>
                         <div className={styles.content}>
-                            {canUseZK && (
+                            {canUseServerZK && !isStandaloneLocalZK && (
                                 <label className={`${styles.toggleRow} ${zeroKnowledge ? styles.zkRowActive : ''}`}>
                                     <div className={styles.toggleInfo}>
                                         <span className={styles.toggleTitle}>
                                             Zero-Knowledge Link (<code className={styles.inlineCode}>#key=</code>)
                                         </span>
                                         <span className={styles.toggleDesc}>
-                                            Re-encrypts in your browser. The key stays in the URL <code className={styles.inlineCode}>#fragment</code> and is never sent to the server.
+                                            Encrypts in your browser with the key kept in the URL <code className={styles.inlineCode}>#fragment</code>. Protects against leaked storage/S3/DB dumps and passive server access; defending against a root-compromised server requires the offline <code className={styles.inlineCode}>0x40</code> CLI.
                                         </span>
                                     </div>
                                     <input
                                         type="checkbox"
                                         checked={zeroKnowledge}
-                                        onChange={(e) => setZeroKnowledge(e.target.checked)}
+                                        onChange={(e) => {
+                                            setZeroKnowledge(e.target.checked);
+                                            if (!e.target.checked) {
+                                                setLocalFile(null);
+                                                setLocalFileError(null);
+                                            }
+                                        }}
                                         disabled={loading}
                                         className={styles.toggleInput}
                                     />
@@ -335,7 +470,82 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 </label>
                             )}
 
-                            {canUseZK && zeroKnowledge && insecureWasmContext && (
+                            {activeZkEnabled && (
+                                <>
+                                    {!isStandaloneLocalZK && !localFile && (
+                                        <div className={styles.zkInfoNote} role="note">
+                                            Re-encrypts an existing server-stored file for link-only access; for true zero-server-plaintext sharing, pick a local file below.
+                                        </div>
+                                    )}
+
+                                    <div className={styles.localFileBox}>
+                                        <div className={styles.localFileHeader}>
+                                            <span className={styles.localFileTitle}>
+                                                {isStandaloneLocalZK
+                                                    ? 'Local File to Encrypt (<= 100 MiB)'
+                                                    : 'Direct Local File (<= 100 MiB, optional)'}
+                                            </span>
+                                            <div className={styles.localFileActions}>
+                                                <button
+                                                    type="button"
+                                                    className={styles.localFileBtn}
+                                                    onClick={() => localFileInputRef.current?.click()}
+                                                    disabled={loading}
+                                                >
+                                                    {localFile ? 'Change local file' : 'Pick local file'}
+                                                </button>
+                                                {localFile && (
+                                                    <button
+                                                        type="button"
+                                                        className={styles.localFileClearBtn}
+                                                        onClick={() => {
+                                                            setLocalFile(null);
+                                                            setLocalFileError(null);
+                                                        }}
+                                                        disabled={loading}
+                                                    >
+                                                        {isStandaloneLocalZK ? 'Clear' : 'Use server file'}
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <input
+                                                ref={localFileInputRef}
+                                                type="file"
+                                                className={styles.hiddenFileInput}
+                                                tabIndex={-1}
+                                                aria-hidden="true"
+                                                disabled={loading}
+                                                onChange={handleLocalFileChange}
+                                            />
+                                        </div>
+
+                                        {localFile ? (
+                                            <div className={styles.localFileSelected}>
+                                                <span className={styles.localFileName} title={localFile.name}>
+                                                    {localFile.name}
+                                                </span>
+                                                <span className={styles.localFileSize}>
+                                                    {fileService.formatFileSize(localFile.size)}
+                                                </span>
+                                            </div>
+                                        ) : null}
+
+                                        <p className={styles.localFileHint}>
+                                            {isStandaloneLocalZK || localFile
+                                                ? 'Encrypts directly in browser WebAssembly before upload so only ciphertext is sent to the server. Protects against leaked storage/S3/DB dumps and passive server access; defending against a root-compromised server requires the offline 0x40 CLI.'
+                                                : 'Choose a fresh file from disk to encrypt in your browser before upload so the server only stores ciphertext.'}
+                                        </p>
+                                    </div>
+
+                                    {localFileError && (
+                                        <div className={styles.localFileError} role="alert">
+                                            {localFileError}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+
+                            {canUseZK && activeZkEnabled && insecureWasmContext && (
                                 <div className={styles.insecureContextBanner} role="alert">
                                     <strong>Insecure HTTP connection detected:</strong> Browser{' '}
                                     <code>SubtleCrypto</code> is disabled in non-HTTPS contexts, so SHA-384
@@ -416,7 +626,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 />
                             </div>
 
-                            {!zeroKnowledge && (
+                            {!activeZkEnabled && (
                                 <label className={`${styles.toggleRow} ${burnAfterRead ? styles.toggleDisabled : ''}`}>
                                     <div className={styles.toggleInfo}>
                                         <span className={styles.toggleTitle}>Allow Online Preview</span>
@@ -465,9 +675,15 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
                                 type="button"
                                 className={styles.submitButton}
                                 onClick={handleSubmit}
-                                disabled={loading}
+                                disabled={submitDisabled}
                             >
-                                {loading ? (zeroKnowledge ? 'Encrypting...' : 'Creating...') : zeroKnowledge ? 'Encrypt & Create Link' : 'Create Link'}
+                                {loading
+                                    ? activeZkEnabled
+                                        ? 'Encrypting...'
+                                        : 'Creating...'
+                                    : activeZkEnabled
+                                      ? 'Encrypt & Create Link'
+                                      : 'Create Link'}
                             </button>
                         </div>
                     </>
@@ -516,7 +732,7 @@ export default function ShareModal({ isOpen, onClose, file, folderPath, folderNa
 
                         {isZkResult && (
                             <p className={styles.zkNotice}>
-                                Save the full URL including <code>#key=</code>. The decryption key stays in the URL fragment and cannot be recovered by the server.
+                                Save the full URL including <code>#key=</code>. The decryption key stays in the URL fragment and is not stored on the server (protects against leaked storage/S3/DB dumps and passive server access).
                             </p>
                         )}
 

@@ -384,4 +384,36 @@ func TestLoad_DropBoxAllowLegacyV1Receipts(t *testing.T) {
 	}
 }
 
+func TestParseS3ChecksumModeAndLoad(t *testing.T) {
+	if got, err := ParseS3ChecksumMode(""); err != nil || got != "when_required" {
+		t.Fatalf("ParseS3ChecksumMode(\"\") = (%q, %v), want (\"when_required\", nil)", got, err)
+	}
+	if got, err := ParseS3ChecksumMode("  WHEN_REQUIRED "); err != nil || got != "when_required" {
+		t.Fatalf("ParseS3ChecksumMode(WHEN_REQUIRED) = (%q, %v), want (\"when_required\", nil)", got, err)
+	}
+	if got, err := ParseS3ChecksumMode("required"); err != nil || got != "required" {
+		t.Fatalf("ParseS3ChecksumMode(required) = (%q, %v), want (\"required\", nil)", got, err)
+	}
+	if _, err := ParseS3ChecksumMode("invalid"); err == nil {
+		t.Fatalf("expected error for invalid S3_CHECKSUM_MODE")
+	}
 
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	t.Setenv("JWT_SECRET", "Test-JWT-Secret-High-Entropy-Value-0123456789abcdef")
+	t.Setenv("ENCRYPTION_KEY", hex.EncodeToString(raw))
+	t.Setenv("S3_CHECKSUM_MODE", "")
+
+	cfgDefault := Load()
+	if cfgDefault.Storage.S3.ChecksumMode != "when_required" {
+		t.Fatalf("default S3.ChecksumMode = %q, want when_required", cfgDefault.Storage.S3.ChecksumMode)
+	}
+
+	t.Setenv("S3_CHECKSUM_MODE", "required")
+	cfgReq := Load()
+	if cfgReq.Storage.S3.ChecksumMode != "required" {
+		t.Fatalf("S3_CHECKSUM_MODE=required: got %q, want required", cfgReq.Storage.S3.ChecksumMode)
+	}
+}

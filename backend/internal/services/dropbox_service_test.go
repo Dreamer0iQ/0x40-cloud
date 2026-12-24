@@ -536,8 +536,8 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 			t.Fatalf("expected ErrQuotaExceeded, got %v", err)
 		}
 		stored, _ := store.GetByToken(box.Token)
-		if stored.UploadCount != 1 || stored.TotalUploadedBytes != fh.Size {
-			t.Fatalf("reservation was not rolled back after failure: count=%d bytes=%d", stored.UploadCount, stored.TotalUploadedBytes)
+		if stored.UploadCount != 1 || stored.TotalUploadedBytes != dropBoxBilledBytes(fh.Size) {
+			t.Fatalf("reservation was not rolled back after failure: count=%d bytes=%d want=%d", stored.UploadCount, stored.TotalUploadedBytes, dropBoxBilledBytes(fh.Size))
 		}
 
 		// Upload 2nd file fills max_files=2 -> subsequent GetPublicDropBoxInfo returns ErrDropBoxLimitReached
@@ -587,8 +587,8 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 	})
 
 	t.Run("enforces max_file_size and remaining max_total_size", func(t *testing.T) {
-		maxFile := int64(10)
-		maxTotal := int64(15)
+		maxFile := int64(10 * 1024)
+		maxTotal := int64(15 * 1024)
 		box, err := svc.CreateDropBox(2, models.CreateDropBoxRequest{
 			Title:        "Tight Quota Drop",
 			FolderPath:   "/",
@@ -599,28 +599,28 @@ func TestDropBoxCreateValidationAndLifecycle(t *testing.T) {
 			t.Fatalf("CreateDropBox: %v", err)
 		}
 
-		// File exceeding max_file_size (12 > 10)
-		tooBig := makeMultipartFileHeader(t, "big.bin", bytes.Repeat([]byte("a"), 12))
+		// File exceeding max_file_size (12 KiB > 10 KiB)
+		tooBig := makeMultipartFileHeader(t, "big.bin", bytes.Repeat([]byte("a"), 12*1024))
 		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, tooBig, ""); !errors.Is(err, ErrFileTooLarge) {
 			t.Fatalf("expected ErrFileTooLarge for >max_file_size, got %v", err)
 		}
 
-		// First upload of 8 bytes succeeds (remaining = 7)
-		okFile := makeMultipartFileHeader(t, "ok.bin", bytes.Repeat([]byte("b"), 8))
+		// First upload of 8 KiB succeeds (remaining = 7 KiB)
+		okFile := makeMultipartFileHeader(t, "ok.bin", bytes.Repeat([]byte("b"), 8*1024))
 		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, okFile, ""); err != nil {
-			t.Fatalf("expected 8-byte upload to succeed, got %v", err)
+			t.Fatalf("expected 8 KiB upload to succeed, got %v", err)
 		}
 
-		// Second upload of 9 bytes fits max_file_size (<=10) but exceeds remaining max_total_size (8+9=17 > 15)
-		exceedsRemaining := makeMultipartFileHeader(t, "nine.bin", bytes.Repeat([]byte("c"), 9))
+		// Second upload of 9 KiB fits max_file_size (<=10 KiB) but exceeds remaining max_total_size (8+9=17 > 15 KiB)
+		exceedsRemaining := makeMultipartFileHeader(t, "nine.bin", bytes.Repeat([]byte("c"), 9*1024))
 		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, exceedsRemaining, ""); !errors.Is(err, ErrFileTooLarge) {
 			t.Fatalf("expected ErrFileTooLarge when exceeding remaining capacity, got %v", err)
 		}
 
-		// Smaller upload of 7 bytes still fits exactly (8+7=15)
-		exactFit := makeMultipartFileHeader(t, "seven.bin", bytes.Repeat([]byte("d"), 7))
+		// Smaller upload of 7 KiB still fits exactly (8+7=15 KiB)
+		exactFit := makeMultipartFileHeader(t, "seven.bin", bytes.Repeat([]byte("d"), 7*1024))
 		if _, err := svc.UploadToDropBox(context.Background(), box.Token, false, exactFit, ""); err != nil {
-			t.Fatalf("expected 7-byte upload to succeed, got %v", err)
+			t.Fatalf("expected 7 KiB upload to succeed, got %v", err)
 		}
 		if _, err := svc.GetPublicDropBoxInfo(box.Token, false); !errors.Is(err, ErrDropBoxLimitReached) {
 			t.Fatalf("expected ErrDropBoxLimitReached once full, got %v", err)
@@ -896,8 +896,11 @@ func TestDropBoxPreEncryptedPQUpload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fileRepo.FindByID: %v", err)
 	}
-	if !savedFile.IsE2EE || savedFile.PQKeyFingerprint != pub.Fingerprint() || savedFile.ObjectKey != initResp.ObjectKey || savedFile.Size != int64(len(plaintext)) || savedFile.EncryptedSize != encSize || savedFile.SHA256 != plainSHA {
-		t.Fatalf("unexpected stored E2EE file metadata: %+v", savedFile)
+	if !savedFile.IsE2EE || savedFile.PQKeyFingerprint != pub.Fingerprint() || savedFile.ObjectKey != initResp.ObjectKey || savedFile.Size != int64(len(plaintext)) || savedFile.EncryptedSize != encSize || savedFile.SHA256 != "" {
+		t.Fatalf("unexpected stored E2EE file metadata (File.SHA256 must remain empty for client-asserted pre-encrypted upload): %+v", savedFile)
+	}
+	if receipt.PlaintextSHA256Asserted != plainSHA || receipt.SHA256Source != "client_asserted" || receipt.CiphertextSHA256 == "" {
+		t.Fatalf("unexpected pre-encrypted receipt hash provenance: %+v", receipt)
 	}
 
 	// Read raw ciphertext straight from storage and decrypt offline with recipient private key!
@@ -1734,6 +1737,140 @@ func TestDropBox_LegacyV1PipeDelimitedReceiptsAndContextNonce(t *testing.T) {
 		t.Fatalf("InitPreEncryptedUploadWithContext: resp=%+v err=%v", initResp, err)
 	}
 }
+
+func TestDropBoxService_ZeroByteQuotaBypassAndUntrustedPlaintextSHA256(t *testing.T) {
+	ctx := context.Background()
+	fileSvc, backend, _, fileRepo, _, qp := newTestFileServiceWithVersioning(t, 0)
+	store := newMemDropBoxStore()
+	svc := NewDropBoxService(store, fileSvc, qp, "zero-byte-and-sha-test-secret")
+
+	priv, pub, err := crypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	// 1. DefaultDropBoxMaxFiles (1000) is applied automatically when req.MaxFiles == nil.
+	maxTotal := int64(12 * 1024) // 12 KiB = exactly 3 x 4096 B minimum-billed uploads
+	box, err := svc.CreateDropBox(21, models.CreateDropBoxRequest{
+		Title:        "Zero-Byte Hardened Box",
+		FolderPath:   "/ZeroByte",
+		MaxTotalSize: &maxTotal,
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+	if box.MaxFiles == nil || *box.MaxFiles != DefaultDropBoxMaxFiles {
+		t.Fatalf("expected default MaxFiles=%d when omitted, got %v", DefaultDropBoxMaxFiles, box.MaxFiles)
+	}
+
+	// 2. Three 0-byte uploads each bill dropBoxMinBilledBytes (4096 B), exhausting 12 KiB MaxTotalSize.
+	for i := 1; i <= 3; i++ {
+		zeroFH := makeMultipartFileHeader(t, "empty.txt", nil)
+		if _, err := svc.UploadToDropBox(ctx, box.Token, false, zeroFH, ""); err != nil {
+			t.Fatalf("0-byte upload #%d failed unexpectedly: %v", i, err)
+		}
+	}
+	stored, _ := store.GetByToken(box.Token)
+	if stored.UploadCount != 3 || stored.TotalUploadedBytes != 3*dropBoxMinBilledBytes {
+		t.Fatalf("expected 3 uploads / %d billed bytes, got count=%d bytes=%d", 3*dropBoxMinBilledBytes, stored.UploadCount, stored.TotalUploadedBytes)
+	}
+	// 4th 0-byte upload MUST be blocked (cannot bypass MaxTotalSize infinitely!).
+	zeroFH4 := makeMultipartFileHeader(t, "empty4.txt", nil)
+	if _, err := svc.UploadToDropBox(ctx, box.Token, false, zeroFH4, ""); !errors.Is(err, ErrDropBoxLimitReached) && !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("expected 4th 0-byte upload to be rejected by quota, got %v", err)
+	}
+
+	// 3. Pre-encrypted PQ Drop-Box: bogus 64-hex AND malformed non-hex plaintext_sha256
+	// must NOT block upload, must NOT poison File.SHA256, and must still decrypt cleanly!
+	pqMaxTotal := int64(8 * 1024) // 8 KiB = 2 x 4096 B minimum-billed PQ uploads
+	pqBox, err := svc.CreateDropBox(21, models.CreateDropBoxRequest{
+		Title:        "PQ Untrusted SHA Box",
+		FolderPath:   "/PQUntrusted",
+		MaxTotalSize: &pqMaxTotal,
+		PQPublicKey:  pub.String(),
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox(PQ): %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		submittedSHA   string
+		wantAsserted   string
+		wantSource     string
+		plaintextBytes []byte
+	}{
+		{
+			name:           "bogus_64hex_hash_does_not_poison_file_sha256",
+			submittedSHA:   strings.Repeat("0", 64),
+			wantAsserted:   strings.Repeat("0", 64),
+			wantSource:     "client_asserted",
+			plaintextBytes: []byte("real whistleblower payload"),
+		},
+		{
+			name:           "malformed_nonhex_hash_ignored_and_0byte_billed_4096",
+			submittedSHA:   "not-even-valid-hex!!!",
+			wantAsserted:   "",
+			wantSource:     "ciphertext_only",
+			plaintextBytes: []byte{},
+		},
+	}
+
+	for _, tc := range cases {
+		initResp, err := svc.InitPreEncryptedUpload(pqBox.Token, true)
+		if err != nil {
+			t.Fatalf("%s: InitPreEncryptedUpload: %v", tc.name, err)
+		}
+		var ctBuf bytes.Buffer
+		if _, _, err := crypto.EncryptStreamPQ(pub, initResp.ObjectKey, int64(len(tc.plaintextBytes)), bytes.NewReader(tc.plaintextBytes), &ctBuf); err != nil {
+			t.Fatalf("%s: EncryptStreamPQ: %v", tc.name, err)
+		}
+		wantCTSum := sha256.Sum256(ctBuf.Bytes())
+		wantCTHex := hex.EncodeToString(wantCTSum[:])
+
+		fh := makeMultipartFileHeader(t, tc.name+".enc", ctBuf.Bytes())
+		receipt, err := svc.UploadPreEncryptedToDropBox(ctx, pqBox.Token, true, initResp.UploadToken, fh, tc.name+".bin", "application/octet-stream", tc.submittedSHA, "")
+		if err != nil {
+			t.Fatalf("%s: UploadPreEncryptedToDropBox failed unexpectedly: %v", tc.name, err)
+		}
+		if receipt.CiphertextSHA256 != wantCTHex {
+			t.Fatalf("%s: ciphertext_sha256=%q, want %q", tc.name, receipt.CiphertextSHA256, wantCTHex)
+		}
+		if receipt.PlaintextSHA256Asserted != tc.wantAsserted || receipt.SHA256Source != tc.wantSource {
+			t.Fatalf("%s: asserted=%q source=%q, want %q / %q", tc.name, receipt.PlaintextSHA256Asserted, receipt.SHA256Source, tc.wantAsserted, tc.wantSource)
+		}
+		saved, err := fileRepo.FindByID(receipt.ID)
+		if err != nil {
+			t.Fatalf("%s: FindByID: %v", tc.name, err)
+		}
+		if saved.SHA256 != "" {
+			t.Fatalf("%s: File.SHA256 must stay empty for untrusted pre-encrypted upload, got %q", tc.name, saved.SHA256)
+		}
+
+		// Offline PQ decryption succeeds cleanly!
+		rc, _, err := backend.Get(ctx, initResp.ObjectKey)
+		if err != nil {
+			t.Fatalf("%s: backend.Get: %v", tc.name, err)
+		}
+		var dec bytes.Buffer
+		if err := crypto.DecryptStreamPQ(priv, initResp.ObjectKey, rc, &dec); err != nil {
+			_ = rc.Close()
+			t.Fatalf("%s: DecryptStreamPQ: %v", tc.name, err)
+		}
+		_ = rc.Close()
+		if !bytes.Equal(dec.Bytes(), tc.plaintextBytes) {
+			t.Fatalf("%s: decrypted payload mismatch", tc.name)
+		}
+	}
+
+	// Two small/0-byte pre-encrypted uploads exhausted the 8 KiB pqMaxTotal -> 3rd MUST fail!
+	initResp3, err := svc.InitPreEncryptedUpload(pqBox.Token, true)
+	if !errors.Is(err, ErrDropBoxLimitReached) {
+		t.Fatalf("expected ErrDropBoxLimitReached after 2 x 4 KiB billed PQ uploads exhausted 8 KiB MaxTotalSize, got resp=%+v err=%v", initResp3, err)
+	}
+}
+
 
 
 

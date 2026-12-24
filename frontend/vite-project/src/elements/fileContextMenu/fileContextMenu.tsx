@@ -54,6 +54,7 @@ export default function FileContextMenu({
         };
 
         const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.defaultPrevented) return;
             if (event.key === 'Escape' || event.key === 'Tab') {
                 event.preventDefault();
                 event.stopPropagation();

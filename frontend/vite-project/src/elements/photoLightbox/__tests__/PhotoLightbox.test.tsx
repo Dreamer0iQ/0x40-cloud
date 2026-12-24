@@ -175,4 +175,106 @@ describe('PhotoLightbox ARIA pressed/expanded states, Escape/menu isolation & ax
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('never hijacks browser modifier shortcuts (Cmd/Ctrl+L/S/+/-/0, Alt+Arrow) in PhotoLightbox', () => {
+    const photos = [makePhoto('p1', 'one.jpg'), makePhoto('p2', 'two.jpg')];
+    const onClose = vi.fn();
+    const onNavigate = vi.fn();
+    const onToggleStar = vi.fn();
+    const onShare = vi.fn();
+    const onDelete = vi.fn();
+
+    render(
+      <main>
+        <PhotoLightbox
+          photos={photos}
+          currentIndex={0}
+          onClose={onClose}
+          onNavigate={onNavigate}
+          onToggleStar={onToggleStar}
+          onShare={onShare}
+          onDelete={onDelete}
+        />
+      </main>
+    );
+
+    const modifierEvents: Array<KeyboardEventInit> = [
+      { key: 'l', ctrlKey: true },
+      { key: 'l', metaKey: true },
+      { key: 's', ctrlKey: true },
+      { key: 's', metaKey: true },
+      { key: '+', ctrlKey: true },
+      { key: '=', metaKey: true },
+      { key: '-', ctrlKey: true },
+      { key: '0', ctrlKey: true },
+      { key: 'i', ctrlKey: true },
+      { key: 'ArrowRight', altKey: true },
+      { key: 'ArrowLeft', metaKey: true },
+      { key: 'Delete', ctrlKey: true },
+    ];
+
+    for (const init of modifierEvents) {
+      const ev = new KeyboardEvent('keydown', {
+        ...init,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(ev);
+      expect(ev.defaultPrevented, `Expected ${JSON.stringify(init)} not to be prevented`).toBe(false);
+    }
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(onToggleStar).not.toHaveBeenCalled();
+    expect(onShare).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: '100%' })).toBeInTheDocument();
+  });
+
+  it('exempts focused <video> elements from ArrowLeft/ArrowRight/Space navigation while keeping Escape and unfocused navigation working', () => {
+    const photos = [
+      makePhoto('p0', 'before.jpg'),
+      makePhoto('v1', 'clip.mp4', { mime_type: 'video/mp4' }),
+      makePhoto('p2', 'after.jpg'),
+    ];
+    const onClose = vi.fn();
+    const onNavigate = vi.fn();
+
+    const { container } = render(
+      <main>
+        <PhotoLightbox
+          photos={photos}
+          currentIndex={1}
+          onClose={onClose}
+          onNavigate={onNavigate}
+          onToggleStar={vi.fn()}
+          onShare={vi.fn()}
+        />
+      </main>
+    );
+
+    const videoEl = container.querySelector('video') as HTMLVideoElement;
+    expect(videoEl).not.toBeNull();
+    videoEl.tabIndex = 0;
+    videoEl.focus();
+    expect(videoEl).toHaveFocus();
+
+    for (const key of ['ArrowLeft', 'ArrowRight', ' ']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      videoEl.dispatchEvent(ev);
+      expect(ev.defaultPrevented, `Expected ${key} on focused <video> not to be prevented`).toBe(false);
+    }
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // Moving focus off <video> restores lightbox arrow navigation
+    const closeBtn = screen.getByRole('button', { name: 'Close lightbox' });
+    closeBtn.focus();
+    fireEvent.keyDown(closeBtn, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenCalledWith(2);
+
+    // Escape still closes even when <video> is focused
+    videoEl.focus();
+    fireEvent.keyDown(videoEl, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

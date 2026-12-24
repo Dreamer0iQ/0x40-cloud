@@ -500,8 +500,75 @@ func (a *App) runBisyncPass(
 		Actions:          []bisyncActionRecord{},
 	}
 
-	nextFiles := make(map[string]BisyncStateEntry, len(allPaths))
+	const stateBatchFlushThreshold = 50
+
+	stateFiles := make(map[string]BisyncStateEntry, len(prevState.Files)+len(allPaths))
+	for k, v := range prevState.Files {
+		stateFiles[k] = v
+	}
 	keepStatKeys := make(map[string]bool, len(allPaths))
+	stateDirty := false
+	pendingBatchUpdates := 0
+
+	flushBisyncState := func(force bool) error {
+		if dryRun {
+			return nil
+		}
+		if !force && !stateDirty {
+			return nil
+		}
+		if err := saveBisyncStateInRoot(localRoot, BisyncStateFilename, &BisyncState{
+			Version:   bisyncStateVersion,
+			ServerURL: currentServerURL,
+			RemoteDir: remotePrefix,
+			UpdatedAt: a.now().UTC(),
+			Files:     stateFiles,
+		}); err != nil {
+			return err
+		}
+		stateDirty = false
+		pendingBatchUpdates = 0
+		return nil
+	}
+
+	// Persist any completed progress + stat cache on mid-sync error or SIGINT/SIGTERM cancellation.
+	defer func() {
+		if dryRun {
+			return
+		}
+		if stateDirty {
+			_ = flushBisyncState(true)
+		}
+		_ = statCache.Save()
+	}()
+
+	refreshRemoteFiles := func(relPath string) ([]FileItem, error) {
+		relDir, baseName := path.Split(relPath)
+		targetVirtualDir := normalizeDirPath(remotePrefix + relDir)
+		items, err := client.ListByPathContext(ctx, targetVirtualDir)
+		if err != nil {
+			if isAPIStatus(err, http.StatusNotFound) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		var matched []FileItem
+		for _, item := range items {
+			if item.IsDir() {
+				continue
+			}
+			if item.OriginalName == baseName {
+				matched = append(matched, item)
+			}
+		}
+		sort.Slice(matched, func(i, j int) bool {
+			if !matched[i].CreatedAt.Equal(matched[j].CreatedAt) {
+				return matched[i].CreatedAt.After(matched[j].CreatedAt)
+			}
+			return matched[i].UpdatedAt.After(matched[j].UpdatedAt)
+		})
+		return matched, nil
+	}
 
 	uploadLocal := func(lf localSyncFile, existingRemotes []FileItem, prevEntry BisyncStateEntry, inPrev bool) (bool, error) {
 		relDir, baseName := path.Split(lf.relPath)
@@ -529,7 +596,7 @@ func (a *App) runBisyncPass(
 			if errors.Is(err, os.ErrNotExist) {
 				fmt.Fprintf(a.Stderr, "Warning: skipping upload of %s (local file disappeared concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
 				if inPrev {
-					nextFiles[lf.relPath] = prevEntry
+					stateFiles[lf.relPath] = prevEntry
 				}
 				summary.Skipped++
 				return true, nil
@@ -550,7 +617,7 @@ func (a *App) runBisyncPass(
 			fmt.Fprintf(a.Stderr, "Warning: skipping upload of %s (local file modified concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
 			statCache.Delete(lf.relPath)
 			if inPrev {
-				nextFiles[lf.relPath] = prevEntry
+				stateFiles[lf.relPath] = prevEntry
 			}
 			summary.Skipped++
 			return true, nil
@@ -568,11 +635,18 @@ func (a *App) runBisyncPass(
 			progressFn = pb.Update
 		}
 
-		res, upErr := client.UploadFileWithOptionsContext(ctx, f, baseName, targetVirtualDir, lf.size, UploadOptions{
+		uploadOpts := UploadOptions{
 			LocalPath:       lf.absPath,
 			ModTimeUnixNano: lf.modTimeUnixNano,
 			SHA256:          lf.sha256,
-		}, progressFn)
+		}
+		if len(existingRemotes) > 0 && strings.TrimSpace(existingRemotes[0].SHA256) != "" {
+			uploadOpts.ExpectedRemoteSHA256 = strings.TrimSpace(existingRemotes[0].SHA256)
+		} else if len(existingRemotes) == 0 {
+			uploadOpts.RequireNotExists = true
+		}
+
+		res, upErr := client.UploadFileWithOptionsContext(ctx, f, baseName, targetVirtualDir, lf.size, uploadOpts, progressFn)
 		_ = f.Close()
 		if pb != nil {
 			pb.Finish()
@@ -583,7 +657,7 @@ func (a *App) runBisyncPass(
 
 		for _, old := range existingRemotes {
 			if old.ID != "" && old.ID != res.File.ID {
-				if delErr := client.DeleteFileContext(ctx, old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
+				if delErr := client.DeleteFileIfMatchContext(ctx, old.ID, old.SHA256); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
 					fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
 				}
 			}
@@ -607,7 +681,8 @@ func (a *App) runBisyncPass(
 			keepStatKeys[lf.relPath] = true
 		}
 
-		nextFiles[lf.relPath] = BisyncStateEntry{SHA256: savedSHA, Size: savedSize}
+		stateFiles[lf.relPath] = BisyncStateEntry{SHA256: savedSHA, Size: savedSize}
+		stateDirty = true
 		summary.Uploaded++
 		summary.Actions = append(summary.Actions, bisyncActionRecord{
 			Action: "upload",
@@ -617,6 +692,9 @@ func (a *App) runBisyncPass(
 		})
 		if !jsonOut {
 			fmt.Fprintf(a.Stdout, "UPLOAD  %s -> %s%s (%s)\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(targetVirtualDir), sanitizeTerminalString(baseName), humanBytes(savedSize))
+		}
+		if err := flushBisyncState(false); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
@@ -681,7 +759,7 @@ func (a *App) runBisyncPass(
 			if errors.Is(err, errLocalModifiedConcurrently) {
 				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", sanitizeTerminalString(relPath))
 				if inPrev {
-					nextFiles[relPath] = prevEntry
+					stateFiles[relPath] = prevEntry
 				}
 				if expectedLocal != nil {
 					keepStatKeys[relPath] = true
@@ -701,7 +779,7 @@ func (a *App) runBisyncPass(
 			if errors.Is(err, errLocalModifiedConcurrently) {
 				fmt.Fprintf(a.Stderr, "Warning: skipping overwrite of %s (local file changed concurrently during bisync)\n", sanitizeTerminalString(relPath))
 				if inPrev {
-					nextFiles[relPath] = prevEntry
+					stateFiles[relPath] = prevEntry
 				}
 				if expectedLocal != nil {
 					keepStatKeys[relPath] = true
@@ -720,7 +798,8 @@ func (a *App) runBisyncPass(
 			if stateSHA == "" {
 				stateSHA = rf.SHA256
 			}
-			nextFiles[relPath] = BisyncStateEntry{SHA256: stateSHA, Size: written}
+			stateFiles[relPath] = BisyncStateEntry{SHA256: stateSHA, Size: written}
+			stateDirty = true
 		}
 		summary.Downloaded++
 		summary.Actions = append(summary.Actions, bisyncActionRecord{
@@ -732,37 +811,12 @@ func (a *App) runBisyncPass(
 		if !jsonOut {
 			fmt.Fprintf(a.Stdout, "DOWNLOAD %s (%s)\n", sanitizeTerminalString(relPath), humanBytes(written))
 		}
-		return actualSHA, false, nil
-	}
-
-	deleteRemote := func(relPath string, remotes []FileItem) error {
-		for _, rf := range remotes {
-			if dryRun {
-				summary.DeletedRemote++
-				summary.Actions = append(summary.Actions, bisyncActionRecord{
-					Action: "delete_remote",
-					Path:   relPath,
-					FileID: rf.ID,
-				})
-				if !jsonOut {
-					fmt.Fprintf(a.Stdout, "%sDEL-REM %s (id=%s)\n", prefixTag, sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
-				}
-				continue
-			}
-			if err := client.DeleteFileContext(ctx, rf.ID); err != nil && !isAPIStatus(err, http.StatusNotFound) {
-				return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, rf.ID, err)
-			}
-			summary.DeletedRemote++
-			summary.Actions = append(summary.Actions, bisyncActionRecord{
-				Action: "delete_remote",
-				Path:   relPath,
-				FileID: rf.ID,
-			})
-			if !jsonOut {
-				fmt.Fprintf(a.Stdout, "DEL-REM %s (id=%s)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
+		if recordState {
+			if err := flushBisyncState(false); err != nil {
+				return "", false, err
 			}
 		}
-		return nil
+		return actualSHA, false, nil
 	}
 
 	deleteLocal := func(lf localSyncFile, prevEntry BisyncStateEntry, inPrev bool) error {
@@ -788,14 +842,16 @@ func (a *App) runBisyncPass(
 		if stErr != nil {
 			if errors.Is(stErr, os.ErrNotExist) {
 				statCache.Delete(lf.relPath)
-				return nil
+				delete(stateFiles, lf.relPath)
+				stateDirty = true
+				return flushBisyncState(false)
 			}
 			return fmt.Errorf("failed to stat local file %s before delete: %w", lf.relPath, stErr)
 		}
 		if !curSt.Mode().IsRegular() || curSt.Size() != lf.size || curSt.ModTime().UnixNano() != lf.modTimeUnixNano {
 			fmt.Fprintf(a.Stderr, "Warning: skipping local delete of %s (file modified concurrently during bisync)\n", sanitizeTerminalString(lf.relPath))
 			if inPrev {
-				nextFiles[lf.relPath] = prevEntry
+				stateFiles[lf.relPath] = prevEntry
 			}
 			keepStatKeys[lf.relPath] = true
 			summary.Skipped++
@@ -806,6 +862,8 @@ func (a *App) runBisyncPass(
 			return fmt.Errorf("failed to delete local file %s: %w", lf.relPath, err)
 		}
 		statCache.Delete(lf.relPath)
+		delete(stateFiles, lf.relPath)
+		stateDirty = true
 		summary.DeletedLocal++
 		summary.Actions = append(summary.Actions, bisyncActionRecord{
 			Action: "delete_local",
@@ -814,6 +872,234 @@ func (a *App) runBisyncPass(
 		})
 		if !jsonOut {
 			fmt.Fprintf(a.Stdout, "DEL-LOC %s\n", sanitizeTerminalString(lf.relPath))
+		}
+		return flushBisyncState(false)
+	}
+
+	uploadLocalWithConflict := func(lf localSyncFile, existingRemotes []FileItem, prevEntry BisyncStateEntry, inPrev bool, alreadyConflict bool) (bool, error) {
+		skipped, err := uploadLocal(lf, existingRemotes, prevEntry, inPrev)
+		if err == nil || !errors.Is(err, ErrPreconditionFailed) {
+			return skipped, err
+		}
+
+		// HTTP 412 Precondition Failed: remote changed concurrently after snapshot.
+		if !alreadyConflict {
+			summary.Conflicts++
+		}
+		fmt.Fprintf(a.Stderr, "Warning: concurrent remote modification detected while uploading %s (HTTP 412); resolving with --conflict=%s\n", sanitizeTerminalString(lf.relPath), conflictStrategy)
+
+		freshRemotes, refErr := refreshRemoteFiles(lf.relPath)
+		if refErr != nil {
+			return false, fmt.Errorf("concurrent remote modification on %s (HTTP 412), failed to refresh remote state: %w", lf.relPath, refErr)
+		}
+		if len(freshRemotes) == 0 {
+			switch conflictStrategy {
+			case "remote":
+				if err := deleteLocal(lf, prevEntry, inPrev); err != nil {
+					return false, err
+				}
+				return false, nil
+			default:
+				retrySkipped, retryErr := uploadLocal(lf, nil, prevEntry, inPrev)
+				if retryErr != nil && errors.Is(retryErr, ErrPreconditionFailed) {
+					fmt.Fprintf(a.Stderr, "Warning: %s changed concurrently again during conflict retry; deferring to next bisync cycle without clobbering\n", sanitizeTerminalString(lf.relPath))
+					if inPrev {
+						stateFiles[lf.relPath] = prevEntry
+					}
+					keepStatKeys[lf.relPath] = true
+					return true, nil
+				}
+				return retrySkipped, retryErr
+			}
+		}
+
+		if hasE2EEItem(freshRemotes) {
+			if inPrev {
+				stateFiles[lf.relPath] = prevEntry
+			}
+			keepStatKeys[lf.relPath] = true
+			summary.Skipped++
+			fmt.Fprintf(a.Stderr, "Warning: skipping E2EE file %s discovered during conflict resolution\n", sanitizeTerminalString(lf.relPath))
+			return true, nil
+		}
+
+		freshRF := freshRemotes[0]
+		if equalSHA256(lf.sha256, freshRF.SHA256) {
+			stateFiles[lf.relPath] = BisyncStateEntry{SHA256: lf.sha256, Size: lf.size}
+			stateDirty = true
+			keepStatKeys[lf.relPath] = true
+			summary.Skipped++
+			if err := flushBisyncState(false); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+
+		switch conflictStrategy {
+		case "remote":
+			if !jsonOut {
+				fmt.Fprintf(a.Stdout, "CONFLICT %s (concurrent remote edit, strategy=remote: keeping remote)\n", sanitizeTerminalString(lf.relPath))
+			}
+			lfCopy := lf
+			_, dlSkipped, dlErr := downloadRemote(lf.relPath, freshRF, true, &lfCopy, prevEntry, inPrev)
+			return dlSkipped, dlErr
+
+		case "local":
+			if !jsonOut {
+				fmt.Fprintf(a.Stdout, "CONFLICT %s (concurrent remote edit, strategy=local: keeping local)\n", sanitizeTerminalString(lf.relPath))
+			}
+			retrySkipped, retryErr := uploadLocal(lf, freshRemotes, prevEntry, inPrev)
+			if retryErr != nil && errors.Is(retryErr, ErrPreconditionFailed) {
+				fmt.Fprintf(a.Stderr, "Warning: %s changed concurrently again during strategy=local retry; deferring to next bisync cycle without clobbering\n", sanitizeTerminalString(lf.relPath))
+				if inPrev {
+					stateFiles[lf.relPath] = prevEntry
+				}
+				keepStatKeys[lf.relPath] = true
+				return true, nil
+			}
+			return retrySkipped, retryErr
+
+		default: // "keep-both"
+			conflictRel, conflictErr := makeConflictRelPathInRoot(localRoot, lf.relPath, a.now())
+			if conflictErr != nil {
+				return false, fmt.Errorf("failed to allocate conflict path for %s: %w", lf.relPath, conflictErr)
+			}
+			_, skippedConflict, dlErr := downloadRemote(conflictRel, freshRF, false, nil, prevEntry, false)
+			if dlErr != nil {
+				return false, fmt.Errorf("failed to preserve concurrent remote conflict copy %s: %w", conflictRel, dlErr)
+			}
+			if skippedConflict {
+				if inPrev {
+					stateFiles[lf.relPath] = prevEntry
+				}
+				keepStatKeys[lf.relPath] = true
+				return true, nil
+			}
+			retrySkipped, retryErr := uploadLocal(lf, freshRemotes, prevEntry, inPrev)
+			if retryErr != nil && errors.Is(retryErr, ErrPreconditionFailed) {
+				// Concurrent remote copy is already safely preserved at conflictRel and local file is intact.
+				fmt.Fprintf(a.Stderr, "Warning: %s changed concurrently again during keep-both upload; preserved remote at %s and deferring upload to next bisync cycle\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(conflictRel))
+				if inPrev {
+					stateFiles[lf.relPath] = prevEntry
+				}
+				keepStatKeys[lf.relPath] = true
+				summary.Actions = append(summary.Actions, bisyncActionRecord{
+					Action:       "conflict_keep_both",
+					Path:         lf.relPath,
+					ConflictPath: conflictRel,
+					Size:         lf.size,
+					FileID:       freshRF.ID,
+				})
+				return true, nil
+			}
+			if retryErr != nil {
+				return false, retryErr
+			}
+			if !retrySkipped {
+				summary.Actions = append(summary.Actions, bisyncActionRecord{
+					Action:       "conflict_keep_both",
+					Path:         lf.relPath,
+					ConflictPath: conflictRel,
+					Size:         lf.size,
+					FileID:       freshRF.ID,
+				})
+				if !jsonOut {
+					fmt.Fprintf(a.Stdout, "CONFLICT %s -> preserved concurrent remote edit at %s and uploaded local\n", sanitizeTerminalString(lf.relPath), sanitizeTerminalString(conflictRel))
+				}
+			}
+			return retrySkipped, nil
+		}
+	}
+
+	deleteRemote := func(relPath string, remotes []FileItem, prevEntry BisyncStateEntry, inPrev bool) error {
+		for _, rf := range remotes {
+			if dryRun {
+				summary.DeletedRemote++
+				summary.Actions = append(summary.Actions, bisyncActionRecord{
+					Action: "delete_remote",
+					Path:   relPath,
+					FileID: rf.ID,
+				})
+				if !jsonOut {
+					fmt.Fprintf(a.Stdout, "%sDEL-REM %s (id=%s)\n", prefixTag, sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
+				}
+				continue
+			}
+
+			delErr := client.DeleteFileIfMatchContext(ctx, rf.ID, rf.SHA256)
+			if delErr != nil && errors.Is(delErr, ErrPreconditionFailed) {
+				summary.Conflicts++
+				fmt.Fprintf(a.Stderr, "Warning: concurrent remote modification detected while deleting %s (HTTP 412); resolving with --conflict=%s\n", sanitizeTerminalString(relPath), conflictStrategy)
+
+				freshRemotes, refErr := refreshRemoteFiles(relPath)
+				if refErr != nil {
+					return fmt.Errorf("concurrent remote modification on delete %s (HTTP 412), failed to refresh remote state: %w", relPath, refErr)
+				}
+				if len(freshRemotes) == 0 {
+					delete(stateFiles, relPath)
+					stateDirty = true
+					return flushBisyncState(false)
+				}
+				if hasE2EEItem(freshRemotes) {
+					if inPrev {
+						stateFiles[relPath] = prevEntry
+					}
+					summary.Skipped++
+					fmt.Fprintf(a.Stderr, "Warning: skipping E2EE file %s discovered during delete conflict\n", sanitizeTerminalString(relPath))
+					return nil
+				}
+				freshRF := freshRemotes[0]
+				if conflictStrategy == "local" {
+					retryErr := client.DeleteFileIfMatchContext(ctx, freshRF.ID, freshRF.SHA256)
+					if retryErr != nil && !isAPIStatus(retryErr, http.StatusNotFound) {
+						if errors.Is(retryErr, ErrPreconditionFailed) {
+							fmt.Fprintf(a.Stderr, "Warning: %s changed concurrently again during strategy=local delete retry; deferring to next bisync cycle without clobbering\n", sanitizeTerminalString(relPath))
+							if inPrev {
+								stateFiles[relPath] = prevEntry
+							}
+							return nil
+						}
+						return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, freshRF.ID, retryErr)
+					}
+					summary.DeletedRemote++
+					summary.Actions = append(summary.Actions, bisyncActionRecord{
+						Action: "delete_remote",
+						Path:   relPath,
+						FileID: freshRF.ID,
+					})
+					if !jsonOut {
+						fmt.Fprintf(a.Stdout, "CONFLICT %s (concurrent remote edit, strategy=local: deleted remote id=%s)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(freshRF.ID))
+					}
+					delete(stateFiles, relPath)
+					stateDirty = true
+					return flushBisyncState(false)
+				}
+
+				// keep-both / remote: preserve concurrent remote edit by downloading it locally (zero data loss).
+				if !jsonOut {
+					fmt.Fprintf(a.Stdout, "CONFLICT %s (remote modified concurrently after local delete, strategy=%s: preserving remote)\n", sanitizeTerminalString(relPath), conflictStrategy)
+				}
+				_, _, dlErr := downloadRemote(relPath, freshRF, true, nil, prevEntry, inPrev)
+				return dlErr
+			}
+
+			if delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
+				return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, rf.ID, delErr)
+			}
+			summary.DeletedRemote++
+			summary.Actions = append(summary.Actions, bisyncActionRecord{
+				Action: "delete_remote",
+				Path:   relPath,
+				FileID: rf.ID,
+			})
+			if !jsonOut {
+				fmt.Fprintf(a.Stdout, "DEL-REM %s (id=%s)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
+			}
+		}
+		if !dryRun {
+			delete(stateFiles, relPath)
+			stateDirty = true
+			return flushBisyncState(false)
 		}
 		return nil
 	}
@@ -836,7 +1122,7 @@ func (a *App) runBisyncPass(
 		// so comparing plaintext vs ciphertext SHA-256 would cause an endless re-download loop.
 		if inRemote && hasE2EEItem(remotes) {
 			if inPrev {
-				nextFiles[relPath] = prevEntry
+				stateFiles[relPath] = prevEntry
 			}
 			if inLocal {
 				keepStatKeys[relPath] = true
@@ -855,7 +1141,16 @@ func (a *App) runBisyncPass(
 		switch {
 		case inLocal && inRemote:
 			if equalSHA256(lf.sha256, rf.SHA256) {
-				nextFiles[relPath] = BisyncStateEntry{SHA256: lf.sha256, Size: lf.size}
+				if !inPrev || !equalSHA256(prevEntry.SHA256, lf.sha256) || prevEntry.Size != lf.size {
+					stateFiles[relPath] = BisyncStateEntry{SHA256: lf.sha256, Size: lf.size}
+					stateDirty = true
+					pendingBatchUpdates++
+					if pendingBatchUpdates >= stateBatchFlushThreshold {
+						if err := flushBisyncState(false); err != nil {
+							return nil, err
+						}
+					}
+				}
 				keepStatKeys[relPath] = true
 				summary.Skipped++
 				if !jsonOut {
@@ -866,7 +1161,7 @@ func (a *App) runBisyncPass(
 
 			// Local modified only (remote unchanged since prev).
 			if inPrev && equalSHA256(prevEntry.SHA256, rf.SHA256) {
-				if _, err := uploadLocal(lf, remotes, prevEntry, inPrev); err != nil {
+				if _, err := uploadLocalWithConflict(lf, remotes, prevEntry, inPrev, false); err != nil {
 					return nil, err
 				}
 				continue
@@ -888,7 +1183,7 @@ func (a *App) runBisyncPass(
 				if !jsonOut {
 					fmt.Fprintf(a.Stdout, "%sCONFLICT %s (strategy=local: keeping local)\n", prefixTag, sanitizeTerminalString(relPath))
 				}
-				if _, err := uploadLocal(lf, remotes, prevEntry, inPrev); err != nil {
+				if _, err := uploadLocalWithConflict(lf, remotes, prevEntry, inPrev, true); err != nil {
 					return nil, err
 				}
 			case "remote":
@@ -927,13 +1222,13 @@ func (a *App) runBisyncPass(
 				}
 				if skippedConflict {
 					if inPrev {
-						nextFiles[relPath] = prevEntry
+						stateFiles[relPath] = prevEntry
 					}
 					keepStatKeys[relPath] = true
 					continue
 				}
-				// Upload local copy as canonical relPath.
-				skippedUpload, err := uploadLocal(lf, remotes, prevEntry, inPrev)
+				// Upload local copy as canonical relPath (optimistic concurrency guarded by rf.SHA256).
+				skippedUpload, err := uploadLocalWithConflict(lf, remotes, prevEntry, inPrev, true)
 				if err != nil {
 					return nil, err
 				}
@@ -959,16 +1254,16 @@ func (a *App) runBisyncPass(
 					return nil, err
 				}
 			} else {
-				// New locally, or modified locally after remote deletion -> upload (no data loss).
-				if _, err := uploadLocal(lf, nil, prevEntry, inPrev); err != nil {
+				// New locally, or modified locally after remote deletion -> upload with If-None-Match: * (no data loss).
+				if _, err := uploadLocalWithConflict(lf, nil, prevEntry, inPrev, false); err != nil {
 					return nil, err
 				}
 			}
 
 		case !inLocal && inRemote:
 			if inPrev && equalSHA256(prevEntry.SHA256, rf.SHA256) {
-				// Deleted locally only while remote remained unchanged.
-				if err := deleteRemote(relPath, remotes); err != nil {
+				// Deleted locally only while remote remained unchanged -> conditional delete with If-Match.
+				if err := deleteRemote(relPath, remotes, prevEntry, inPrev); err != nil {
 					return nil, err
 				}
 			} else {
@@ -979,7 +1274,17 @@ func (a *App) runBisyncPass(
 			}
 
 		default:
-			// Deleted on both sides; simply omit from nextFiles.
+			// Deleted on both sides; remove from stateFiles.
+			if _, exists := stateFiles[relPath]; exists {
+				delete(stateFiles, relPath)
+				stateDirty = true
+				pendingBatchUpdates++
+				if pendingBatchUpdates >= stateBatchFlushThreshold {
+					if err := flushBisyncState(false); err != nil {
+						return nil, err
+					}
+				}
+			}
 		}
 	}
 
@@ -987,17 +1292,17 @@ func (a *App) runBisyncPass(
 	summary.StatCacheMisses = statCache.Misses
 
 	if !dryRun {
+		// On a complete pass, prune any newly ignored paths from stateFiles and prune stale statCache keys.
+		for rel := range stateFiles {
+			if ignorer.Match(rel, false) {
+				delete(stateFiles, rel)
+			}
+		}
 		statCache.Prune(keepStatKeys)
 		if err := statCache.Save(); err != nil {
 			return nil, err
 		}
-		if err := saveBisyncStateInRoot(localRoot, BisyncStateFilename, &BisyncState{
-			Version:   bisyncStateVersion,
-			ServerURL: currentServerURL,
-			RemoteDir: remotePrefix,
-			UpdatedAt: a.now().UTC(),
-			Files:     nextFiles,
-		}); err != nil {
+		if err := flushBisyncState(true); err != nil {
 			return nil, err
 		}
 	}

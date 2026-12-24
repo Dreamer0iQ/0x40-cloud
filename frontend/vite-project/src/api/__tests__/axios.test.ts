@@ -165,6 +165,14 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
                 `Expected ${url} to preserve session on step-up requirement`
             ).toBe(false);
             expect(
+                shouldClearAuthOn401(url, { requires_2fa: true, error: 'verification required' }),
+                `Expected ${url} to preserve session when requires_2fa is true`
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(url, { requires_2fa: true }),
+                `Expected ${url} to preserve session when requires_2fa is true even without error string`
+            ).toBe(false);
+            expect(
                 shouldClearAuthOn401(url, { error: 'session revoked' }),
                 `Expected ${url} to still clear session on genuine auth 401`
             ).toBe(true);
@@ -178,6 +186,7 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
         expect(
             shouldClearAuthOn401('/admin/users', { error: 'current password is incorrect' })
         ).toBe(true);
+        expect(shouldClearAuthOn401('/files', { requires_2fa: true })).toBe(true);
     });
 
     it('omits password fields on passwordless SSO disable2FA, changePassword, and createToken requests', async () => {

@@ -681,12 +681,18 @@ func TestRedisIntegration_SharedChunkStorageMultiReplicaUpload(t *testing.T) {
 		t.Fatalf("NewUploadService Pod A: %v", err)
 	}
 	uploadPodA.SetChunkStorage(sharedStorage)
+	if err := uploadPodA.SetChunkEncryptionMasterKey(kek); err != nil {
+		t.Fatalf("uploadPodA.SetChunkEncryptionMasterKey: %v", err)
+	}
 
 	uploadPodB, err := services.NewUploadService(rdb, fileSvcB, settingsSvc, t.TempDir())
 	if err != nil {
 		t.Fatalf("NewUploadService Pod B: %v", err)
 	}
 	uploadPodB.SetChunkStorage(sharedStorage)
+	if err := uploadPodB.SetChunkEncryptionMasterKey(kek); err != nil {
+		t.Fatalf("uploadPodB.SetChunkEncryptionMasterKey: %v", err)
+	}
 
 	chunk0 := bytes.Repeat([]byte("X"), int(services.MinUploadChunkSize))
 	chunk1 := bytes.Repeat([]byte("Y"), 128*1024)

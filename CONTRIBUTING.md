@@ -282,7 +282,7 @@ Every pull request and push to `main` runs the following automated gates:
   - **`frontend`**: live HTTP smoke test against unprivileged Nginx verifying `GET /`, CSP and security headers, and `immutable` `Cache-Control` headers on content-hashed `.mjs` worker/module bundles.
   - **`management`**: atomic `0600` `.env` write verification under dropped capabilities and Docker-out-of-Docker (DooD) Compose path-resolution checks.
 - **Full Production `docker-compose.yml` Stack E2E Smoke Test**: boots the full multi-container production stack (PostgreSQL 16 + Redis 7 + Backend + Frontend + Caddy) and verifies end-to-end health, readiness, and proxy routing.
-- **Tagged Release Verification (`.github/workflows/release.yml`)**: enforces **13-point release version synchronization** across Go binaries/WASM/crypto manifest metadata, frontend `package.json`/WASM assets, `install.sh`, `.env.example`, `management/Dockerfile`, and `docker-compose*.yml` before building multi-arch container images and cross-compiled SLSA-attested binaries.
+- **Tagged Release Verification (`.github/workflows/release.yml`)**: enforces **14-point release version synchronization** across Go binaries/WASM/crypto manifest metadata, frontend `package.json`, `package-lock.json`, and WASM assets, `install.sh`, `.env.example`, `management/Dockerfile`, and `docker-compose*.yml` before building multi-arch container images and cross-compiled SLSA-attested binaries.
 
 ---
 
@@ -296,4 +296,4 @@ Before requesting a review, verify:
 - [ ] Live PostgreSQL 16 + Redis 7 integration tests (`TestPostgresIntegration`, `TestPostgresServiceIntegration`, `TestRedisIntegration`, and `./internal/webdav` `TestWebDAV_RedisLockHoldHeartbeatRenewal`) pass when modifying database, audit, cache, lock, WebDAV, or Burn-After-Read code.
 - [ ] New security-sensitive logic includes regression tests and preserves `0X40V2` encrypted object compatibility.
 - [ ] No hardcoded secrets, default passwords, or unnecessary exposed host ports were introduced.
-- [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, `docs/`, or `CHANGELOG.md` as appropriate (and release bumps maintain 13-point version sync).
+- [ ] User-facing changes update `README.md`, `SECURITY.md`, `.env.example`, `docs/`, or `CHANGELOG.md` as appropriate (and release bumps maintain 14-point version sync, including `package-lock.json`).

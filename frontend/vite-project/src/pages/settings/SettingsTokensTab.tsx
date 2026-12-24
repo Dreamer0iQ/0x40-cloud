@@ -7,8 +7,11 @@ import type {
     User,
 } from '../../types/auth';
 import { posixShellQuote } from '../../utils/shellQuote';
+import { extractStepUpReauthError } from '../../utils/stepUpReauth';
+import { useOidcEnabled } from '../../hooks/useOidcEnabled';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
+import StepUpReauthBanner from '../../elements/stepUpModal/StepUpReauthBanner';
 import styles from './settings.module.scss';
 
 type QuickStartTab = 'macos' | 'windows' | 'rclone' | 'cli';
@@ -63,6 +66,7 @@ interface SettingsTokensTabProps {
     refreshUser?: () => Promise<unknown>;
     onCopy: (text: string, label: string) => Promise<void>;
     formatRelativeTime: (dateStr: string) => string;
+    oidcEnabled?: boolean | null;
 }
 
 export default function SettingsTokensTab({
@@ -70,9 +74,11 @@ export default function SettingsTokensTab({
     refreshUser,
     onCopy,
     formatRelativeTime,
+    oidcEnabled,
 }: SettingsTokensTabProps) {
     const { addToast } = useToast();
     const confirm = useConfirm();
+    const resolvedOidcEnabled = useOidcEnabled(oidcEnabled);
     const quickStartTabsId = useId();
     const scopesLabelId = useId();
     const quickStartTabRefs = useRef<Record<QuickStartTab, HTMLButtonElement | null>>({
@@ -96,6 +102,7 @@ export default function SettingsTokensTab({
     const [currentPassword, setCurrentPassword] = useState('');
     const [totpCode, setTotpCode] = useState('');
     const [creatingToken, setCreatingToken] = useState(false);
+    const [createTokenReauthError, setCreateTokenReauthError] = useState<string | null>(null);
     const [createdToken, setCreatedToken] = useState<CreateTokenResponse | null>(null);
     const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
     const [quickStartTab, setQuickStartTab] = useState<QuickStartTab>('macos');
@@ -131,6 +138,7 @@ export default function SettingsTokensTab({
         e: KeyboardEvent<HTMLButtonElement>,
         current: QuickStartTab
     ) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         const idx = QUICK_START_TABS.findIndex((t) => t.key === current);
         let nextIdx = -1;
         if (e.key === 'ArrowRight') {
@@ -174,6 +182,7 @@ export default function SettingsTokensTab({
 
         try {
             setCreatingToken(true);
+            setCreateTokenReauthError(null);
             const res = await authService.createToken({
                 name: trimmedName,
                 scopes: selectedScopes,
@@ -194,6 +203,10 @@ export default function SettingsTokensTab({
             )?.response?.data;
             if (errData?.requires_2fa) {
                 void refreshUser?.();
+            }
+            const reauth = extractStepUpReauthError(err, 'Failed to create token');
+            if (reauth.isReauthRequired) {
+                setCreateTokenReauthError(reauth.message);
             }
             const msg = errData?.error || 'Failed to create token';
             addToast(msg, 'error');
@@ -597,6 +610,13 @@ export default function SettingsTokensTab({
                                     </div>
                                 )}
                             </div>
+                        )}
+
+                        {createTokenReauthError && (
+                            <StepUpReauthBanner
+                                message={createTokenReauthError}
+                                oidcEnabled={resolvedOidcEnabled}
+                            />
                         )}
 
                         <div className={styles.formActions}>

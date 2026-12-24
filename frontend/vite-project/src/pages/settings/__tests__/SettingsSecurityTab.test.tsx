@@ -46,6 +46,7 @@ vi.mock('../../../services/authService', () => ({
     listTokens: vi.fn(),
     createToken: vi.fn(),
     setCachedUser: vi.fn(),
+    getAuthProviders: vi.fn(),
   },
 }));
 
@@ -680,5 +681,231 @@ describe('Settings Change Password 2FA enforcement & SettingsSecurityTab accessi
     expect(mockAddToast).toHaveBeenCalledWith('Local password set successfully', 'success');
 
     await expectNoAxeViolations(container);
+  });
+
+  it('shows OIDC Sign in again via SSO CTA on 403 requires_reauth and hides it with ForwardAuth guidance when oidc_enabled is false across all 6 Settings step-up flows', async () => {
+    const user = userEvent.setup();
+    const { default: SettingsTokensTab } = await import('../SettingsTokensTab');
+    const reauthErr = {
+      response: {
+        status: 403,
+        data: {
+          error: 'fresh SSO sign-in required within the last 10 minutes',
+          requires_reauth: true,
+        },
+      },
+    };
+
+    const originalPKC = window.PublicKeyCredential;
+    const originalCredentials = navigator.credentials;
+    Object.defineProperty(window, 'PublicKeyCredential', {
+      value: function MockPublicKeyCredential() {},
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      value: { create: vi.fn(), get: vi.fn() },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      // 1. Settings -> Set Local Password (oidc_enabled: true)
+      mockCurrentUser = makeUser({ totp_enabled: false, has_local_password: false });
+      vi.mocked(authService.getAuthProviders).mockResolvedValue({
+        passkeys_enabled: true,
+        oidc_enabled: true,
+        forward_auth_enabled: false,
+      });
+      vi.mocked(authService.changePassword).mockRejectedValueOnce(reauthErr);
+
+      const { container: pwOidcContainer, unmount: unmountPwOidc } = render(
+        <main>
+          <Settings />
+        </main>
+      );
+
+      await user.type(screen.getByLabelText('New Password'), 'FirstLocalPass!2026');
+      await user.type(screen.getByLabelText('Confirm New Password'), 'FirstLocalPass!2026');
+      await user.click(screen.getByRole('button', { name: 'Set Local Password' }));
+
+      const pwAlert = await screen.findByRole('alert');
+      expect(pwAlert).toHaveTextContent(/fresh SSO sign-in required within the last 10 minutes/i);
+      const pwLink = await screen.findByRole('link', { name: 'Sign in again via SSO' });
+      expect(pwLink).toHaveAttribute('href', '/api/auth/oidc/login?step_up=1');
+      await expectNoAxeViolations(pwOidcContainer);
+      unmountPwOidc();
+
+      // 1b. Settings -> Set Local Password (oidc_enabled: false -> ForwardAuth guidance, no OIDC link)
+      vi.mocked(authService.getAuthProviders).mockResolvedValue({
+        passkeys_enabled: true,
+        oidc_enabled: false,
+        forward_auth_enabled: true,
+      });
+      vi.mocked(authService.changePassword).mockRejectedValueOnce(reauthErr);
+
+      const { container: pwFaContainer, unmount: unmountPwFa } = render(
+        <main>
+          <Settings />
+        </main>
+      );
+
+      await user.type(screen.getByLabelText('New Password'), 'FirstLocalPass!2026');
+      await user.type(screen.getByLabelText('Confirm New Password'), 'FirstLocalPass!2026');
+      await user.click(screen.getByRole('button', { name: 'Set Local Password' }));
+
+      const pwFaAlert = await screen.findByRole('alert');
+      expect(pwFaAlert).toHaveTextContent(/header-only ForwardAuth/i);
+      expect(screen.queryByRole('link', { name: /Sign in again via SSO/i })).not.toBeInTheDocument();
+      expect(pwFaContainer.querySelector('a[href*="/auth/oidc/login"]')).toBeNull();
+      await expectNoAxeViolations(pwFaContainer);
+      unmountPwFa();
+
+      // 2. SettingsSecurityTab -> Enable 2FA (handleStart2FA, oidc_enabled: true)
+      vi.mocked(authService.getAuthProviders).mockResolvedValue({
+        passkeys_enabled: true,
+        oidc_enabled: true,
+        forward_auth_enabled: false,
+      });
+      vi.mocked(authService.setup2FA).mockRejectedValueOnce(reauthErr);
+
+      const { unmount: unmountStart2fa } = render(
+        <main>
+          <SettingsSecurityTab
+            user={makeUser({ totp_enabled: false, has_local_password: false })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+          />
+        </main>
+      );
+
+      await user.click(await screen.findByRole('button', { name: 'Enable 2FA' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/fresh SSO sign-in required/i);
+      expect(await screen.findByRole('link', { name: 'Sign in again via SSO' })).toHaveAttribute(
+        'href',
+        '/api/auth/oidc/login?step_up=1'
+      );
+      unmountStart2fa();
+
+      // 3, 4, 5. SettingsSecurityTab -> Disable 2FA, Register Passkey, Delete Passkey
+      vi.mocked(authService.listPasskeys).mockResolvedValue([
+        {
+          id: 'pk-stale',
+          name: 'Stale Key',
+          created_at: '2026-01-01T00:00:00Z',
+          last_used_at: null,
+        },
+      ]);
+      vi.mocked(authService.disable2FA).mockRejectedValueOnce(reauthErr);
+      vi.mocked(authService.registerPasskey).mockRejectedValueOnce(reauthErr);
+      vi.mocked(authService.deletePasskey).mockRejectedValueOnce(reauthErr);
+
+      const { unmount: unmountSecOidc } = render(
+        <main>
+          <SettingsSecurityTab
+            user={makeUser({ totp_enabled: true, has_local_password: false })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+            oidcEnabled={true}
+          />
+        </main>
+      );
+
+      // 3. Disable 2FA
+      await user.type(screen.getByLabelText('TOTP or Backup Code'), '123456');
+      await user.click(screen.getByRole('button', { name: 'Disable 2FA' }));
+      await waitFor(() => {
+        expect(screen.getAllByRole('link', { name: 'Sign in again via SSO' })).toHaveLength(1);
+      });
+
+      // 4. Register Passkey
+      await user.type(screen.getByLabelText('Passkey Name'), 'New Passkey');
+      await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '654321');
+      await user.click(screen.getByRole('button', { name: 'Add passkey' }));
+      await waitFor(() => {
+        expect(screen.getAllByRole('link', { name: 'Sign in again via SSO' })).toHaveLength(2);
+      });
+
+      // 5. Delete Passkey modal
+      await user.click(await screen.findByRole('button', { name: 'Revoke' }));
+      const revokeDialog = await screen.findByRole('dialog', { name: 'Revoke Passkey' });
+      const modalTotpInput = revokeDialog.querySelector<HTMLInputElement>('#passkey-revoke-totp')!;
+      await user.type(modalTotpInput, '111222');
+      await user.click(screen.getByRole('button', { name: 'Revoke Passkey' }));
+      await waitFor(() => {
+        expect(
+          revokeDialog.querySelector('a[href="/api/auth/oidc/login?step_up=1"]')
+        ).not.toBeNull();
+      });
+      unmountSecOidc();
+
+      // 6a. SettingsTokensTab -> createToken (oidc_enabled: true)
+      vi.mocked(authService.getAuthProviders).mockResolvedValue({
+        passkeys_enabled: true,
+        oidc_enabled: true,
+        forward_auth_enabled: false,
+      });
+      vi.mocked(authService.createToken).mockRejectedValueOnce(reauthErr);
+
+      const { unmount: unmountTokOidc } = render(
+        <main>
+          <SettingsTokensTab
+            user={makeUser({ totp_enabled: false, has_local_password: false })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+          />
+        </main>
+      );
+
+      await user.type(screen.getByLabelText('Token Name'), 'Stale SSO PAT');
+      await user.click(screen.getByRole('button', { name: 'Generate Token' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/fresh SSO sign-in required/i);
+      expect(await screen.findByRole('link', { name: 'Sign in again via SSO' })).toHaveAttribute(
+        'href',
+        '/api/auth/oidc/login?step_up=1'
+      );
+      unmountTokOidc();
+
+      // 6b. SettingsTokensTab -> createToken (oidc_enabled: false)
+      vi.mocked(authService.getAuthProviders).mockResolvedValue({
+        passkeys_enabled: true,
+        oidc_enabled: false,
+        forward_auth_enabled: true,
+      });
+      vi.mocked(authService.createToken).mockRejectedValueOnce(reauthErr);
+
+      const { container: tokFaContainer } = render(
+        <main>
+          <SettingsTokensTab
+            user={makeUser({ totp_enabled: false, has_local_password: false })}
+            refreshUser={mockRefreshUser}
+            onCopy={vi.fn().mockResolvedValue(undefined)}
+            formatRelativeTime={() => 'Just now'}
+          />
+        </main>
+      );
+
+      await user.type(screen.getByLabelText('Token Name'), 'ForwardAuth PAT');
+      await user.click(screen.getByRole('button', { name: 'Generate Token' }));
+      const tokFaAlert = await screen.findByRole('alert');
+      expect(tokFaAlert).toHaveTextContent(/header-only ForwardAuth/i);
+      expect(screen.queryByRole('link', { name: /Sign in again via SSO/i })).not.toBeInTheDocument();
+      expect(tokFaContainer.querySelector('a[href*="/auth/oidc/login"]')).toBeNull();
+      await expectNoAxeViolations(tokFaContainer);
+    } finally {
+      Object.defineProperty(window, 'PublicKeyCredential', {
+        value: originalPKC,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(navigator, 'credentials', {
+        value: originalCredentials,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

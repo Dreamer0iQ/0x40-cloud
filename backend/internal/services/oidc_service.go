@@ -69,6 +69,23 @@ type OIDCUserStore interface {
 
 var _ OIDCUserStore = (*repositories.UserRepository)(nil)
 
+// StepUpSessionIssuer is an optional extension of SessionIssuer (implemented by *AuthService)
+// that records verified step-up timestamps on newly issued sessions and detects existing
+// active or recently revoked sessions to block silent ForwardAuth step-up refresh loops.
+type StepUpSessionIssuer interface {
+	IssueSessionForUserWithStepUp(user *models.User, userAgent, ipAddress string, stepUpVerifiedAt *time.Time) (*models.AuthResponse, string, error)
+	HasActiveOrRecentSessionForUser(ctx context.Context, userID uint, window time.Duration) (bool, error)
+}
+
+var _ StepUpSessionIssuer = (*AuthService)(nil)
+
+// OIDCLoginOptions configures optional OpenID Connect authorization request parameters.
+type OIDCLoginOptions struct {
+	// StepUp requests fresh interactive re-authentication (prompt=login & max_age=0)
+	// and marks require_fresh_auth in the single-use OIDC state record.
+	StepUp bool
+}
+
 // OIDCConfig configures standard OpenID Connect Authorization Code + PKCE SSO.
 type OIDCConfig struct {
 	DisplayName       string
@@ -103,9 +120,10 @@ type oidcDiscoveryDoc struct {
 }
 
 type oidcStateRecord struct {
-	Nonce        string `json:"nonce"`
-	CodeVerifier string `json:"code_verifier"`
-	RedirectURL  string `json:"redirect_url"`
+	Nonce            string `json:"nonce"`
+	CodeVerifier     string `json:"code_verifier"`
+	RedirectURL      string `json:"redirect_url"`
+	RequireFreshAuth bool   `json:"require_fresh_auth,omitempty"`
 }
 
 type jwkDocument struct {
@@ -142,12 +160,13 @@ type oidcTokenResponse struct {
 }
 
 type oidcIDTokenClaims struct {
-	Nonce             string `json:"nonce"`
-	Email             string `json:"email"`
-	EmailVerified     bool   `json:"email_verified"`
-	PreferredUsername string `json:"preferred_username"`
-	Name              string `json:"name"`
-	AuthorizedParty   string `json:"azp"`
+	Nonce             string           `json:"nonce"`
+	Email             string           `json:"email"`
+	EmailVerified     bool             `json:"email_verified"`
+	PreferredUsername string           `json:"preferred_username"`
+	Name              string           `json:"name"`
+	AuthorizedParty   string           `json:"azp"`
+	AuthTime          *jwt.NumericDate `json:"auth_time,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -305,6 +324,17 @@ func (s *OIDCService) VerifyStateCookie(state, sig string) bool {
 // BeginOIDCLogin generates PKCE (S256), cryptographic state and nonce, persists them in the
 // single-use TTL store, and returns the IdP authorization URL and state value.
 func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL string) (authURL string, state string, err error) {
+	return s.BeginOIDCLoginWithOptions(ctx, fallbackRedirectURL, OIDCLoginOptions{})
+}
+
+// BeginOIDCLoginWithOptions generates PKCE (S256), cryptographic state and nonce, persists them in
+// the single-use TTL store, and returns the IdP authorization URL and state value. When opts.StepUp
+// is true, passes prompt=login & max_age=0 and records require_fresh_auth=true in the state record.
+func (s *OIDCService) BeginOIDCLoginWithOptions(
+	ctx context.Context,
+	fallbackRedirectURL string,
+	opts OIDCLoginOptions,
+) (authURL string, state string, err error) {
 	if !s.IsOIDCEnabled() {
 		return "", "", ErrOIDCDisabled
 	}
@@ -344,9 +374,10 @@ func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL st
 	codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
 
 	rec := oidcStateRecord{
-		Nonce:        nonce,
-		CodeVerifier: codeVerifier,
-		RedirectURL:  redirectURL,
+		Nonce:            nonce,
+		CodeVerifier:     codeVerifier,
+		RedirectURL:      redirectURL,
+		RequireFreshAuth: opts.StepUp,
 	}
 	encodedRec, err := json.Marshal(rec)
 	if err != nil {
@@ -370,9 +401,40 @@ func (s *OIDCService) BeginOIDCLogin(ctx context.Context, fallbackRedirectURL st
 	q.Set("nonce", nonce)
 	q.Set("code_challenge", codeChallenge)
 	q.Set("code_challenge_method", "S256")
+	if opts.StepUp {
+		q.Set("prompt", "login")
+		q.Set("max_age", "0")
+	}
 	parsedAuthURL.RawQuery = q.Encode()
 
 	return parsedAuthURL.String(), state, nil
+}
+
+// resolveOIDCStepUpTime determines whether an OIDC callback proved fresh interactive
+// authentication eligible to stamp Session.StepUpVerifiedAt.
+// Strictly fail-closed:
+//   - The ID token MUST include a non-zero auth_time claim (per OIDC Core 1.0 §3.1.2.1,
+//     compliant IdPs MUST return auth_time whenever max_age=0 is requested). Omitting
+//     auth_time ALWAYS returns nil — even when step_up=1 (prompt=login & max_age=0) was
+//     requested — so non-compliant IdPs that ignore max_age/prompt=login can never mint
+//     step-up privileges silently.
+//   - auth_time MUST be within stepUpFreshSessionWindow (10m) and not blatantly
+//     future-dated (>30s skew).
+func resolveOIDCStepUpTime(authTimeClaim *jwt.NumericDate, _ bool, now time.Time) *time.Time {
+	if authTimeClaim == nil || authTimeClaim.Time.IsZero() {
+		return nil
+	}
+	authTime := authTimeClaim.Time.UTC()
+	if authTime.After(now.Add(stepUpClockSkewTolerance)) {
+		return nil
+	}
+	if now.Sub(authTime) > stepUpFreshSessionWindow {
+		return nil
+	}
+	if authTime.After(now) {
+		authTime = now.UTC()
+	}
+	return &authTime
 }
 
 // CompleteOIDCCallback consumes the single-use OIDC state, exchanges the authorization code
@@ -461,7 +523,17 @@ func (s *OIDCService) CompleteOIDCCallback(
 		return nil, "", ErrAccountDeactivated
 	}
 
-	authResp, token, err := s.sessionIssuer.IssueSessionForUser(user, userAgent, ipAddress)
+	stepUpVerifiedAt := resolveOIDCStepUpTime(claims.AuthTime, rec.RequireFreshAuth, time.Now().UTC())
+
+	var (
+		authResp *models.AuthResponse
+		token    string
+	)
+	if stepUpIssuer, ok := s.sessionIssuer.(StepUpSessionIssuer); ok {
+		authResp, token, err = stepUpIssuer.IssueSessionForUserWithStepUp(user, userAgent, ipAddress, stepUpVerifiedAt)
+	} else {
+		authResp, token, err = s.sessionIssuer.IssueSessionForUser(user, userAgent, ipAddress)
+	}
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to issue OIDC session: %w", err)
 	}
@@ -476,8 +548,9 @@ func (s *OIDCService) CompleteOIDCCallback(
 	}
 
 	s.recordAudit(user.ID, user.Username, "auth.oidc.login", canonicalIssuer, ipAddress, map[string]any{
-		"issuer":  canonicalIssuer,
-		"subject": claims.Subject,
+		"issuer":          canonicalIssuer,
+		"subject":         claims.Subject,
+		"step_up_stamped": stepUpVerifiedAt != nil,
 	})
 
 	return authResp, resolvedToken, nil
@@ -561,7 +634,33 @@ func (s *OIDCService) LoginWithForwardAuth(
 		auditIP = remoteAddr
 	}
 
-	authResp, token, err := s.sessionIssuer.IssueSessionForUser(user, userAgent, auditIP)
+	var (
+		authResp         *models.AuthResponse
+		token            string
+		stepUpVerifiedAt *time.Time
+	)
+	if stepUpIssuer, ok := s.sessionIssuer.(StepUpSessionIssuer); ok {
+		// ForwardAuth proxies cannot enforce interactive prompt=login or emit auth_time.
+		// Strictly restrict StepUpVerifiedAt stamping to the initial 10-minute account
+		// onboarding window when NO other active session exists and NO session was revoked
+		// recently. Once the account is older than stepUpFreshSessionWindow (or has any
+		// active/recent session), bare Remote-User ForwardAuth ALWAYS leaves
+		// StepUpVerifiedAt = nil so logout + wait 10m01s + /forward-login, natural 24h
+		// expiry, or non-Redis restarts can NEVER silently refresh step-up privileges.
+		now := time.Now().UTC()
+		inOnboardingWindow := !user.CreatedAt.IsZero() &&
+			!user.CreatedAt.After(now.Add(stepUpClockSkewTolerance)) &&
+			now.Sub(user.CreatedAt) <= stepUpFreshSessionWindow
+		if inOnboardingWindow {
+			hasActiveOrRecent, checkErr := stepUpIssuer.HasActiveOrRecentSessionForUser(ctx, user.ID, stepUpFreshSessionWindow)
+			if checkErr == nil && !hasActiveOrRecent {
+				stepUpVerifiedAt = &now
+			}
+		}
+		authResp, token, err = stepUpIssuer.IssueSessionForUserWithStepUp(user, userAgent, auditIP, stepUpVerifiedAt)
+	} else {
+		authResp, token, err = s.sessionIssuer.IssueSessionForUser(user, userAgent, auditIP)
+	}
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to issue forward-auth session: %w", err)
 	}
@@ -576,8 +675,9 @@ func (s *OIDCService) LoginWithForwardAuth(
 	}
 
 	s.recordAudit(user.ID, user.Username, "auth.forward_auth.login", s.forwardCfg.Header, auditIP, map[string]any{
-		"peer_addr": remoteAddr,
-		"header":    s.forwardCfg.Header,
+		"peer_addr":       remoteAddr,
+		"header":          s.forwardCfg.Header,
+		"step_up_stamped": stepUpVerifiedAt != nil,
 	})
 
 	return authResp, resolvedToken, nil

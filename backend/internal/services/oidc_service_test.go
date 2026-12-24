@@ -120,9 +120,10 @@ type mockOIDCProvider struct {
 	overrideNonce   string
 	overrideAud     string
 	overrideAZP     string
-	overrideExpPast bool
-	overrideBadKey  bool
-	userinfoPayload map[string]any
+	overrideExpPast  bool
+	overrideBadKey   bool
+	overrideAuthTime *time.Time
+	userinfoPayload  map[string]any
 }
 
 type mockOIDCAuthCode struct {
@@ -216,6 +217,7 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 		overrideAZP := p.overrideAZP
 		overrideExpPast := p.overrideExpPast
 		overrideBadKey := p.overrideBadKey
+		overrideAuthTime := p.overrideAuthTime
 		p.mu.Unlock()
 
 		if !ok {
@@ -245,12 +247,18 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 			exp = time.Now().Add(-5 * time.Minute)
 		}
 
+		var authTimeClaim *jwt.NumericDate
+		if overrideAuthTime != nil {
+			authTimeClaim = jwt.NewNumericDate(*overrideAuthTime)
+		}
+
 		claims := oidcIDTokenClaims{
 			Nonce:             nonce,
 			AuthorizedParty:   overrideAZP,
 			Email:             rec.Email,
 			EmailVerified:     rec.EmailVerified,
 			PreferredUsername: rec.PreferredUser,
+			AuthTime:          authTimeClaim,
 			RegisteredClaims: jwt.RegisteredClaims{
 				Issuer:    p.server.URL,
 				Subject:   rec.Sub,
@@ -1218,5 +1226,275 @@ func TestOIDC_AndForwardAuth_AutoProvisionSetsHasLocalPasswordFalse(t *testing.T
 	}
 }
 
+func TestOIDCService_StepUpHardening_AuthTimeAndForwardAuthAntiLoop(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "oidc_stepup_v213.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
 
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	authCfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "oidc-stepup-hardening-secret-v213", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0xF1)},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, authCfg)
 
+	idp := newMockOIDCProvider(t)
+	svc := NewOIDCService(
+		userRepo,
+		authSvc,
+		nil,
+		"oidc-stepup-state-secret",
+		OIDCConfig{
+			DisplayName:  "StepUpIdP",
+			IssuerURL:    idp.server.URL,
+			ClientID:     "client-stepup",
+			RedirectURL:  "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister: true,
+			HTTPClient:   idp.server.Client(),
+		},
+		ForwardAuthConfig{
+			Header:       "Remote-User",
+			EmailHeader:  "Remote-Email",
+			TrustedCIDRs: []string{"127.0.0.1/32"},
+			AutoRegister: true,
+		},
+	)
+
+	// 1. BeginOIDCLoginWithOptions(StepUp: true) MUST set prompt=login & max_age=0; normal login omits both.
+	normalURL, _, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin: %v", err)
+	}
+	normalParsed, _ := url.Parse(normalURL)
+	if normalParsed.Query().Get("prompt") != "" || normalParsed.Query().Get("max_age") != "" {
+		t.Fatalf("normal OIDC login should not force prompt/max_age: %s", normalURL)
+	}
+
+	stepUpURL, stepUpState, err := svc.BeginOIDCLoginWithOptions(ctx, "", OIDCLoginOptions{StepUp: true})
+	if err != nil {
+		t.Fatalf("BeginOIDCLoginWithOptions(StepUp): %v", err)
+	}
+	stepUpParsed, _ := url.Parse(stepUpURL)
+	if stepUpParsed.Query().Get("prompt") != "login" || stepUpParsed.Query().Get("max_age") != "0" {
+		t.Fatalf("step-up OIDC login missing prompt=login / max_age=0: %s", stepUpURL)
+	}
+
+	// 2. Explicit step_up=1 where IdP omits auth_time MUST fail closed (StepUpVerifiedAt == nil, ErrStepUpReauthRequired)!
+	// Per OIDC Core 1.0 §3.1.2.1, compliant IdPs MUST return auth_time when max_age=0 is requested.
+	idp.mu.Lock()
+	idp.overrideAuthTime = nil
+	idp.mu.Unlock()
+	idp.issueCodeFromAuthURL(t, stepUpURL, "code-stepup-no-authtime", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	respStepUpNoAT, tokStepUpNoAT, err := svc.CompleteOIDCCallback(ctx, stepUpState, "code-stepup-no-authtime", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(step_up no auth_time): %v", err)
+	}
+	claimsStepUpNoAT, err := authSvc.ValidateSessionToken(ctx, tokStepUpNoAT)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken: %v", err)
+	}
+	sessStepUpNoAT, _ := sessionRepo.FindByID(claimsStepUpNoAT.SessionID)
+	if sessStepUpNoAT == nil || sessStepUpNoAT.StepUpVerifiedAt != nil {
+		t.Fatalf("step_up=1 omitting auth_time MUST leave StepUpVerifiedAt=nil, got %+v", sessStepUpNoAT)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsStepUpNoAT.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("step_up=1 omitting auth_time MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	// 2b. Explicit step_up=1 WITH fresh auth_time (-1m) MUST stamp StepUpVerifiedAt and pass step-up!
+	stepUpFreshAT := time.Now().UTC().Add(-1 * time.Minute).Truncate(time.Second)
+	idp.mu.Lock()
+	idp.overrideAuthTime = &stepUpFreshAT
+	idp.mu.Unlock()
+	stepUpFreshURL, stepUpFreshState, err := svc.BeginOIDCLoginWithOptions(ctx, "", OIDCLoginOptions{StepUp: true})
+	if err != nil {
+		t.Fatalf("BeginOIDCLoginWithOptions(step_up fresh auth_time): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, stepUpFreshURL, "code-stepup-fresh-at", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	_, tokStepUpFreshAT, err := svc.CompleteOIDCCallback(ctx, stepUpFreshState, "code-stepup-fresh-at", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(step_up fresh auth_time): %v", err)
+	}
+	claimsStepUpFreshAT, err := authSvc.ValidateSessionToken(ctx, tokStepUpFreshAT)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken(step_up fresh): %v", err)
+	}
+	sessStepUpFreshAT, _ := sessionRepo.FindByID(claimsStepUpFreshAT.SessionID)
+	if sessStepUpFreshAT == nil || sessStepUpFreshAT.StepUpVerifiedAt == nil || !sessStepUpFreshAT.StepUpVerifiedAt.UTC().Equal(stepUpFreshAT) {
+		t.Fatalf("expected step_up=1 with fresh auth_time to stamp StepUpVerifiedAt=%v, got %+v", stepUpFreshAT, sessStepUpFreshAT)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsStepUpFreshAT.SessionID, "", ""); err != nil {
+		t.Fatalf("step_up=1 login WITH fresh auth_time should pass VerifyStepUpSessionContext, got %v", err)
+	}
+
+	// 3. Silent non-step-up OIDC login omitting auth_time -> StepUpVerifiedAt MUST be nil -> ErrStepUpReauthRequired!
+	idp.mu.Lock()
+	idp.overrideAuthTime = nil
+	idp.mu.Unlock()
+	silentURL, silentState, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(silent): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, silentURL, "code-silent-no-authtime", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	_, tokSilentNoAT, err := svc.CompleteOIDCCallback(ctx, silentState, "code-silent-no-authtime", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(silent no auth_time): %v", err)
+	}
+	claimsSilentNoAT, _ := authSvc.ValidateSessionToken(ctx, tokSilentNoAT)
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsSilentNoAT.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("silent OIDC login without auth_time MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	// 4. Stale auth_time (>10m ago) MUST NEVER stamp StepUpVerifiedAt — even when step_up=1 was requested!
+	staleAT := time.Now().UTC().Add(-20 * time.Minute)
+	idp.mu.Lock()
+	idp.overrideAuthTime = &staleAT
+	idp.mu.Unlock()
+	staleReqURL, staleReqState, err := svc.BeginOIDCLoginWithOptions(ctx, "", OIDCLoginOptions{StepUp: true})
+	if err != nil {
+		t.Fatalf("BeginOIDCLoginWithOptions(stale): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, staleReqURL, "code-stale-at", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	_, tokStaleAT, err := svc.CompleteOIDCCallback(ctx, staleReqState, "code-stale-at", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(stale auth_time): %v", err)
+	}
+	claimsStaleAT, _ := authSvc.ValidateSessionToken(ctx, tokStaleAT)
+	sessStaleAT, _ := sessionRepo.FindByID(claimsStaleAT.SessionID)
+	if sessStaleAT == nil || sessStaleAT.StepUpVerifiedAt != nil {
+		t.Fatalf("stale auth_time must leave StepUpVerifiedAt=nil, got %+v", sessStaleAT)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsStaleAT.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("stale auth_time OIDC session MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	// 5. Fresh auth_time (-2m) stamps StepUpVerifiedAt = &authTime -> step-up succeeds!
+	freshAT := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	idp.mu.Lock()
+	idp.overrideAuthTime = &freshAT
+	idp.mu.Unlock()
+	freshURL, freshState, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(fresh auth_time): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, freshURL, "code-fresh-at", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	_, tokFreshAT, err := svc.CompleteOIDCCallback(ctx, freshState, "code-fresh-at", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(fresh auth_time): %v", err)
+	}
+	claimsFreshAT, _ := authSvc.ValidateSessionToken(ctx, tokFreshAT)
+	sessFreshAT, _ := sessionRepo.FindByID(claimsFreshAT.SessionID)
+	if sessFreshAT == nil || sessFreshAT.StepUpVerifiedAt == nil || !sessFreshAT.StepUpVerifiedAt.UTC().Equal(freshAT) {
+		t.Fatalf("expected StepUpVerifiedAt=%v, got %+v", freshAT, sessFreshAT)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsFreshAT.SessionID, "", ""); err != nil {
+		t.Fatalf("fresh auth_time OIDC session should pass VerifyStepUpSessionContext, got %v", err)
+	}
+
+	// 6. Future-dated auth_time (+5m) is rejected (StepUpVerifiedAt=nil).
+	futureAT := time.Now().UTC().Add(5 * time.Minute)
+	idp.mu.Lock()
+	idp.overrideAuthTime = &futureAT
+	idp.mu.Unlock()
+	futureURL, futureState, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(future auth_time): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, futureURL, "code-future-at", "sub-stepup-1", "stepup-alice@example.com", true, "stepup_alice")
+	_, tokFutureAT, err := svc.CompleteOIDCCallback(ctx, futureState, "code-future-at", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback(future auth_time): %v", err)
+	}
+	claimsFutureAT, _ := authSvc.ValidateSessionToken(ctx, tokFutureAT)
+	if err := authSvc.VerifyStepUpSessionContext(ctx, respStepUpNoAT.User.ID, claimsFutureAT.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("future auth_time OIDC session MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	// 7. ForwardAuth hardening:
+	//    (a) Initial onboarding session creation (CreatedAt within 10m, no prior active/recent session) stamps StepUpVerifiedAt -> passes!
+	faHeaders := http.Header{}
+	faHeaders.Set("Remote-User", "fa_stepup_bob")
+	faHeaders.Set("Remote-Email", "fa-stepup-bob@example.com")
+	faResp1, faTok1, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", faHeaders, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth #1: %v", err)
+	}
+	faClaims1, _ := authSvc.ValidateSessionToken(ctx, faTok1)
+	if err := authSvc.VerifyStepUpSessionContext(ctx, faResp1.User.ID, faClaims1.SessionID, "", ""); err != nil {
+		t.Fatalf("initial ForwardAuth onboarding session should pass step-up, got %v", err)
+	}
+
+	//    (b) Silent re-login while session #1 is still active MUST NOT stamp StepUpVerifiedAt!
+	_, faTok2, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", faHeaders, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth #2: %v", err)
+	}
+	faClaims2, _ := authSvc.ValidateSessionToken(ctx, faTok2)
+	if err := authSvc.VerifyStepUpSessionContext(ctx, faResp1.User.ID, faClaims2.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("silent ForwardAuth re-login MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	//    (c) Logout + immediate /forward-login loop MUST NOT bypass the anti-loop guard!
+	if err := authSvc.RevokeAllUserSessions(ctx, faResp1.User.ID); err != nil {
+		t.Fatalf("RevokeAllUserSessions: %v", err)
+	}
+	_, faTok3, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", faHeaders, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth #3: %v", err)
+	}
+	faClaims3, _ := authSvc.ValidateSessionToken(ctx, faTok3)
+	if err := authSvc.VerifyStepUpSessionContext(ctx, faResp1.User.ID, faClaims3.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("logout + immediate ForwardAuth re-login MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+
+	//    (d) Aged account (CreatedAt 20m ago) with 0 active sessions and 0 recent revocations
+	//        MUST leave StepUpVerifiedAt=nil and fail step-up with ErrStepUpReauthRequired!
+	agedCreatedAt := time.Now().UTC().Add(-20 * time.Minute)
+	agedUser := &models.User{
+		Username:         "fa_aged_charlie",
+		Email:            "fa-aged-charlie@example.com",
+		Password:         "disabled-forward-auth-hash",
+		HasLocalPassword: false,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		CreatedAt:        agedCreatedAt,
+	}
+	if err := db.Create(agedUser).Error; err != nil {
+		t.Fatalf("create agedUser: %v", err)
+	}
+	if err := db.Model(&models.User{}).Where("id = ?", agedUser.ID).Updates(map[string]any{
+		"created_at":         agedCreatedAt,
+		"has_local_password": false,
+	}).Error; err != nil {
+		t.Fatalf("backdate agedUser.created_at and has_local_password: %v", err)
+	}
+	agedHeaders := http.Header{}
+	agedHeaders.Set("Remote-User", agedUser.Username)
+	agedHeaders.Set("Remote-Email", agedUser.Email)
+	faAgedResp, faAgedTok, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", agedHeaders, "UA", "10.0.0.3")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth(aged): %v", err)
+	}
+	faAgedClaims, err := authSvc.ValidateSessionToken(ctx, faAgedTok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken(aged): %v", err)
+	}
+	faAgedSess, _ := sessionRepo.FindByID(faAgedClaims.SessionID)
+	if faAgedSess == nil || faAgedSess.StepUpVerifiedAt != nil {
+		t.Fatalf("aged ForwardAuth account MUST leave StepUpVerifiedAt=nil, got %+v", faAgedSess)
+	}
+	if err := authSvc.VerifyStepUpSessionContext(ctx, faAgedResp.User.ID, faAgedClaims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("aged ForwardAuth account MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
+	}
+}

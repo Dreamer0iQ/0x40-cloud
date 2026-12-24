@@ -50,6 +50,10 @@ func main() {
 	_ = godotenv.Load()
 
 	storagePath := getEnv("STORAGE_PATH", "./storage")
+	s3ChecksumMode, err := config.ParseS3ChecksumMode(getEnv("S3_CHECKSUM_MODE", "when_required"))
+	if err != nil {
+		log.Fatalf("CRITICAL: %v", err)
+	}
 	s3Cfg := config.S3Config{
 		Endpoint:     strings.TrimSpace(getEnv("S3_ENDPOINT", "")),
 		Region:       strings.TrimSpace(getEnv("S3_REGION", "us-east-1")),
@@ -58,6 +62,7 @@ func main() {
 		SecretKey:    strings.TrimSpace(getEnv("S3_SECRET_KEY", "")),
 		UsePathStyle: getEnvAsBool("S3_USE_PATH_STYLE", false),
 		Prefix:       strings.Trim(strings.TrimSpace(getEnv("S3_PREFIX", "")), "/"),
+		ChecksumMode: s3ChecksumMode,
 	}
 	if s3Cfg.Bucket == "" {
 		log.Fatal("CRITICAL: S3_BUCKET is required")

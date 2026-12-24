@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=2.12.0
+ARG VERSION=2.13.0
 
 WORKDIR /app
 
@@ -22,7 +22,9 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 WORKDIR /app
 
 # Upgrade base packages and install docker CLI, compose plugin, and CA certificates
-RUN apk upgrade --no-cache \
+ARG APK_UPGRADE_EPOCH=2026-12-24
+RUN : "${APK_UPGRADE_EPOCH}" \
+    && apk upgrade --no-cache \
     && apk add --no-cache docker-cli docker-cli-compose ca-certificates
 
 COPY --from=builder /app/management /usr/local/bin/0x40-management

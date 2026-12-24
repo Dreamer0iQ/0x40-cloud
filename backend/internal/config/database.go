@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -80,7 +81,7 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		}
 
 		sqliteDSN := buildSQLiteDSN(sqlitePath)
-		db, err = gorm.Open(sqlite.Open(sqliteDSN), gormCfg)
+		db, err = gorm.Open(&sqlite.Dialector{DriverName: sqlite.DriverName, DSN: sqliteDSN}, gormCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
@@ -90,7 +91,13 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 		if sqlErr != nil {
 			return nil, fmt.Errorf("failed to acquire sqlite sql.DB: %w", sqlErr)
 		}
-		sqlDB.SetMaxOpenConns(1)
+		if isInMemorySQLitePath(sqlitePath) {
+			sqlDB.SetMaxOpenConns(1)
+		} else {
+			maxOpen := max(4, runtime.NumCPU())
+			sqlDB.SetMaxOpenConns(maxOpen)
+			sqlDB.SetMaxIdleConns(4)
+		}
 
 		log.Printf("✓ SQLite database connected successfully (%s, WAL mode)", sqlitePath)
 
@@ -129,10 +136,21 @@ func InitDatabase(cfg *Config) (*gorm.DB, error) {
 	return db, nil
 }
 
-// buildSQLiteDSN attaches connection-level PRAGMAs directly in the glebarez/modernc SQLite DSN
-// so connection pool recycling never loses foreign_keys, busy_timeout, synchronous, or WAL mode.
+func isInMemorySQLitePath(sqlitePath string) bool {
+	trimmed := strings.TrimSpace(sqlitePath)
+	if trimmed == "" || trimmed == ":memory:" || strings.HasPrefix(trimmed, ":memory:?") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "mode=memory") || strings.HasPrefix(lower, "file::memory:")
+}
+
+// buildSQLiteDSN attaches connection-level PRAGMAs and _txlock=immediate directly in the
+// pure-Go SQLite DSN so connection pool recycling preserves foreign_keys, busy_timeout,
+// synchronous, and WAL mode while write transactions acquire the WAL write lock cleanly
+// and ReadOnly transactions use concurrent WAL readers.
 func buildSQLiteDSN(sqlitePath string) string {
-	const pragmaQuery = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=journal_mode(WAL)"
+	const pragmaQuery = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=journal_mode(WAL)&_txlock=immediate"
 	if strings.Contains(sqlitePath, "?") {
 		return sqlitePath + "&" + pragmaQuery
 	}

@@ -39,6 +39,7 @@ const (
 	totpIssuer               = "0x40 Cloud"
 	maxLocalAuthMapEntries   = 50000
 	stepUpFreshSessionWindow = 10 * time.Minute
+	stepUpClockSkewTolerance = 30 * time.Second
 )
 
 var (
@@ -153,9 +154,10 @@ type AuthService struct {
 	localAttempts        map[string]twoFAAttemptRecord
 	localLoginAttempts   map[string]twoFAAttemptRecord
 	local2FAChallenges   map[string]local2FAChallenge
-	localTOTPUsed        map[string]time.Time
-	localBackupUsed      map[string]time.Time
-	localRevokedSessions map[uuid.UUID]time.Time
+	localTOTPUsed              map[string]time.Time
+	localBackupUsed            map[string]time.Time
+	localRevokedSessions       map[uuid.UUID]time.Time
+	localRecentUserRevocations map[uint]time.Time
 }
 
 // SetAuditRecorder attaches an optional AuditRecorder for authentication & 2FA security events.
@@ -217,20 +219,21 @@ func newAuthServiceWithStore(
 	}
 
 	return &AuthService{
-		userRepo:              userStore,
-		sessionRepo:           sessionRepo,
-		settingsService:       settingsService,
-		redisClient:           redisClient,
-		Config:                cfg,
-		totpKey:               totpKey,
-		backupPepper:          backupPepper,
-		fallbackBackupPeppers: fallbackPeppers,
-		localAttempts:         make(map[string]twoFAAttemptRecord),
-		localLoginAttempts:    make(map[string]twoFAAttemptRecord),
-		local2FAChallenges:    make(map[string]local2FAChallenge),
-		localTOTPUsed:         make(map[string]time.Time),
-		localBackupUsed:       make(map[string]time.Time),
-		localRevokedSessions:  make(map[uuid.UUID]time.Time),
+		userRepo:                   userStore,
+		sessionRepo:                sessionRepo,
+		settingsService:            settingsService,
+		redisClient:                redisClient,
+		Config:                     cfg,
+		totpKey:                    totpKey,
+		backupPepper:               backupPepper,
+		fallbackBackupPeppers:      fallbackPeppers,
+		localAttempts:              make(map[string]twoFAAttemptRecord),
+		localLoginAttempts:         make(map[string]twoFAAttemptRecord),
+		local2FAChallenges:         make(map[string]local2FAChallenge),
+		localTOTPUsed:              make(map[string]time.Time),
+		localBackupUsed:            make(map[string]time.Time),
+		localRevokedSessions:       make(map[uuid.UUID]time.Time),
+		localRecentUserRevocations: make(map[uint]time.Time),
 	}
 }
 
@@ -1281,6 +1284,9 @@ func (s *AuthService) Logout(ctx context.Context, sessionID uuid.UUID) error {
 	expiresAt := time.Now().Add(s.TokenDuration())
 	if session != nil {
 		expiresAt = session.ExpiresAt
+		if session.UserID > 0 {
+			s.recordUserSessionRevocation(ctx, session.UserID, stepUpFreshSessionWindow)
+		}
 	}
 	s.cacheRevokedSession(ctx, sessionID, expiresAt)
 	return nil
@@ -1330,10 +1336,15 @@ func (s *AuthService) RevokeOtherSessions(ctx context.Context, userID uint, curr
 	if err := s.sessionRepo.RevokeAllExcept(userID, currentSessionID); err != nil {
 		return err
 	}
+	revokedAny := false
 	for _, sess := range activeSessions {
 		if sess.ID != currentSessionID {
 			s.cacheRevokedSession(ctx, sess.ID, sess.ExpiresAt)
+			revokedAny = true
 		}
+	}
+	if revokedAny {
+		s.recordUserSessionRevocation(ctx, userID, stepUpFreshSessionWindow)
 	}
 	return nil
 }
@@ -1348,6 +1359,9 @@ func (s *AuthService) RevokeAllUserSessions(ctx context.Context, userID uint) er
 	}
 	for _, sess := range activeSessions {
 		s.cacheRevokedSession(ctx, sess.ID, sess.ExpiresAt)
+	}
+	if len(activeSessions) > 0 {
+		s.recordUserSessionRevocation(ctx, userID, stepUpFreshSessionWindow)
 	}
 	return nil
 }
@@ -1371,8 +1385,10 @@ func (s *AuthService) VerifyStepUpContext(ctx context.Context, userID uint, curr
 //   - Password accounts (user.HasLocalPassword == true) unconditionally require a valid
 //     non-empty currentPassword.
 //   - Passwordless OIDC/ForwardAuth auto-provisioned accounts (user.HasLocalPassword == false)
-//     require an active, unrevoked current session created within the last 10 minutes
-//     (otherwise returns ErrStepUpReauthRequired).
+//     require an active, unrevoked current session with a verified fresh StepUpVerifiedAt
+//     timestamp (and CreatedAt) within the last 10 minutes — silent IdP cookie re-issues
+//     with stale auth_time or silent ForwardAuth re-logins leave StepUpVerifiedAt nil and
+//     fail closed with ErrStepUpReauthRequired.
 //   - Whenever user.TOTPEnabled is true, both account types unconditionally require a valid
 //     live TOTP code or atomic single-use backup code.
 func (s *AuthService) VerifyStepUpSessionContext(
@@ -1438,7 +1454,11 @@ func (s *AuthService) VerifyStepUpSessionContext(
 			session.RevokedAt != nil ||
 			now.After(session.ExpiresAt) ||
 			session.CreatedAt.IsZero() ||
-			now.Sub(session.CreatedAt) > stepUpFreshSessionWindow {
+			now.Sub(session.CreatedAt) > stepUpFreshSessionWindow ||
+			session.StepUpVerifiedAt == nil ||
+			session.StepUpVerifiedAt.IsZero() ||
+			now.Sub(*session.StepUpVerifiedAt) > stepUpFreshSessionWindow ||
+			session.StepUpVerifiedAt.After(now.Add(stepUpClockSkewTolerance)) {
 			return ErrStepUpReauthRequired
 		}
 	}
@@ -1767,9 +1787,22 @@ func (s *AuthService) GetUserByID(id uint) (*models.User, error) {
 	return user, nil
 }
 
-// IssueSessionForUser creates a persistent DB session and signed JWT token for an authenticated user.
-// Used by OIDC, ForwardAuth, Passkeys, and the first-run Setup Wizard.
+// IssueSessionForUser creates a persistent DB session and signed JWT token for an authenticated user,
+// stamping StepUpVerifiedAt = now (used by Passkeys, Setup Wizard, and interactive logins).
 func (s *AuthService) IssueSessionForUser(user *models.User, userAgent, ipAddress string) (*models.AuthResponse, string, error) {
+	now := time.Now().UTC()
+	return s.IssueSessionForUserWithStepUp(user, userAgent, ipAddress, &now)
+}
+
+// IssueSessionForUserWithStepUp creates a persistent DB session and signed JWT token with an
+// explicit StepUpVerifiedAt timestamp (or nil when the authentication event did NOT prove fresh
+// interactive re-authentication, e.g., silent OIDC re-issue with stale auth_time or silent
+// ForwardAuth proxy-header re-login).
+func (s *AuthService) IssueSessionForUserWithStepUp(
+	user *models.User,
+	userAgent, ipAddress string,
+	stepUpVerifiedAt *time.Time,
+) (*models.AuthResponse, string, error) {
 	if user == nil {
 		return nil, "", ErrUserNotFound
 	}
@@ -1777,7 +1810,7 @@ func (s *AuthService) IssueSessionForUser(user *models.User, userAgent, ipAddres
 		return nil, "", ErrAccountDeactivated
 	}
 
-	token, err := s.createSessionAndToken(user, userAgent, ipAddress)
+	token, err := s.createSessionAndTokenWithStepUp(user, userAgent, ipAddress, stepUpVerifiedAt)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1789,18 +1822,50 @@ func (s *AuthService) IssueSessionForUser(user *models.User, userAgent, ipAddres
 	return resp, token, nil
 }
 
+// HasActiveOrRecentSessionForUser reports whether userID currently has any active unrevoked
+// session OR had a session revoked within window. Used by ForwardAuth login to ensure silent
+// proxy-header re-login or logout+re-login loops cannot infinitely refresh StepUpVerifiedAt.
+func (s *AuthService) HasActiveOrRecentSessionForUser(ctx context.Context, userID uint, window time.Duration) (bool, error) {
+	if userID == 0 || s.sessionRepo == nil {
+		return false, nil
+	}
+	active, err := s.sessionRepo.FindActiveByUserID(userID)
+	if err != nil {
+		return true, err // fail closed
+	}
+	if len(active) > 0 {
+		return true, nil
+	}
+	if window > 0 && s.hasRecentUserSessionRevocation(ctx, userID) {
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *AuthService) createSessionAndToken(user *models.User, userAgent, ip string) (string, error) {
+	now := time.Now().UTC()
+	return s.createSessionAndTokenWithStepUp(user, userAgent, ip, &now)
+}
+
+func (s *AuthService) createSessionAndTokenWithStepUp(user *models.User, userAgent, ip string, stepUpVerifiedAt *time.Time) (string, error) {
 	now := time.Now()
 	expiresAt := now.Add(s.TokenDuration())
 	sessionID := uuid.New()
 
+	var stepUpCopy *time.Time
+	if stepUpVerifiedAt != nil && !stepUpVerifiedAt.IsZero() {
+		t := stepUpVerifiedAt.UTC()
+		stepUpCopy = &t
+	}
+
 	session := &models.Session{
-		ID:         sessionID,
-		UserID:     user.ID,
-		UserAgent:  truncateString(userAgent, 512),
-		IPAddress:  truncateString(ip, 64),
-		LastUsedAt: now,
-		ExpiresAt:  expiresAt,
+		ID:               sessionID,
+		UserID:           user.ID,
+		UserAgent:        truncateString(userAgent, 512),
+		IPAddress:        truncateString(ip, 64),
+		LastUsedAt:       now,
+		ExpiresAt:        expiresAt,
+		StepUpVerifiedAt: stepUpCopy,
 	}
 
 	if err := s.sessionRepo.Create(session); err != nil {
@@ -1903,6 +1968,68 @@ func (s *AuthService) cacheRevokedSession(ctx context.Context, sessionID uuid.UU
 		pruneExpiredOrOldestTimeMap(s.localRevokedSessions, now, limit)
 	}
 	s.localRevokedSessions[sessionID] = expiresAt
+}
+
+func recentUserRevocationKey(userID uint) string {
+	return fmt.Sprintf("auth:recent_session_revoked:%d", userID)
+}
+
+func (s *AuthService) recordUserSessionRevocation(ctx context.Context, userID uint, window time.Duration) {
+	if userID == 0 || window <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.redisClient != nil {
+		_ = s.redisClient.Set(ctx, recentUserRevocationKey(userID), "1", window).Err()
+		return
+	}
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localRecentUserRevocations == nil {
+		s.localRecentUserRevocations = make(map[uint]time.Time)
+	}
+	now := time.Now()
+	limit := localAuthMapLimit
+	if limit <= 0 {
+		limit = maxLocalAuthMapEntries
+	}
+	if len(s.localRecentUserRevocations) > 2048 {
+		pruneExpiredOrOldestTimeMap(s.localRecentUserRevocations, now, limit)
+	}
+	s.localRecentUserRevocations[userID] = now.Add(window)
+}
+
+func (s *AuthService) hasRecentUserSessionRevocation(ctx context.Context, userID uint) bool {
+	if userID == 0 {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s.redisClient != nil {
+		exists, redisErr := s.redisClient.Exists(ctx, recentUserRevocationKey(userID)).Result()
+		if redisErr != nil {
+			// Fail closed on Redis errors so ForwardAuth cannot falsely refresh step-up.
+			return true
+		}
+		return exists > 0
+	}
+	s.attemptsMu.Lock()
+	defer s.attemptsMu.Unlock()
+	if s.localRecentUserRevocations == nil {
+		return false
+	}
+	exp, ok := s.localRecentUserRevocations[userID]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(exp) {
+		delete(s.localRecentUserRevocations, userID)
+		return false
+	}
+	return true
 }
 
 // checkTOTPOrBackupCode validates a TOTP code or a backup code against the user.

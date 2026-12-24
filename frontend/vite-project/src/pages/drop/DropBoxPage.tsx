@@ -845,7 +845,7 @@ export default function DropBoxPage() {
                                     <span>Client-Side Post-Quantum E2EE · X25519 + ML-KEM-768</span>
                                 </div>
                                 <p className={styles.pqWasmSub}>
-                                    Files up to 100 MiB are encrypted in your browser via WebAssembly before upload so the server never sees plaintext. Larger files require explicit confirmation to use server-side PQ encapsulation over TLS.
+                                    Files up to 100 MiB are encrypted in your browser via WebAssembly before upload, protecting against leaked storage/S3/DB dumps and passive server access (defending against a root-compromised server requires encrypting offline with the <code>0x40</code> CLI). Larger files require explicit confirmation to use server-side PQ encapsulation over TLS.
                                 </p>
                             </div>
                         )}
@@ -969,9 +969,9 @@ export default function DropBoxPage() {
                                 {quotaExhausted
                                     ? 'This file request has reached its quota and cannot accept additional files.'
                                     : isClientSidePQ
-                                      ? 'Files <=100 MiB are sealed locally in your browser to the recipient’s offline PQ key; larger files prompt before server-side PQ encapsulation.'
+                                      ? 'Files <=100 MiB are sealed locally in your browser to the recipient’s offline PQ key (protects against storage/DB dumps and passive server access); larger files prompt before server-side PQ encapsulation.'
                                       : dropBox.is_pq_encrypted
-                                        ? 'Sealed with the recipient’s offline PQ public key. Neither the server nor uploaders can decrypt them.'
+                                        ? 'Sealed with the recipient’s offline PQ public key; the server does not hold the private key, protecting against leaked storage dumps and passive access.'
                                         : 'Files are encrypted immediately. Other uploaded files remain private.'}
                             </p>
                         </div>

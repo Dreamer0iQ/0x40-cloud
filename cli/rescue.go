@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,13 +23,17 @@ import (
 
 const (
 	RescueManifestFormat       = "0x40-manifest-v1"
+	RescueManifestFormatV2     = "0x40-rescue-manifest-v2"
 	RescueManifestObjectKey    = "_0x40/manifest.enc"
 	RescueManifestContextLabel = "0x40-manifest-v1"
 
+	rescueManifestV2HeaderSize   = 8 + 4             // Magic "0X40RMV2" (8B) + 4B BE uncompressed header/KEK JSON len
 	maxDecompressedManifestBytes = 512 * 1024 * 1024 // 512 MiB gzip bomb guard
 )
 
-// RescueManifest mirrors the frozen v2.3.0 _0x40/manifest.enc JSON schema.
+var rescueManifestV2Magic = [8]byte{'0', 'X', '4', '0', 'R', 'M', 'V', '2'}
+
+// RescueManifest mirrors the full _0x40/manifest.enc disaster-recovery schema.
 type RescueManifest struct {
 	Format          string                  `json:"format"`
 	GeneratedAt     time.Time               `json:"generated_at"`
@@ -38,6 +43,25 @@ type RescueManifest struct {
 	Users           []RescueManifestUser    `json:"users"`
 	Files           []RescueManifestFile    `json:"files"`
 	Versions        []RescueManifestVersion `json:"versions"`
+}
+
+// RescueManifestHeader mirrors backend/internal/services.RescueManifestHeader:
+// the uncompressed JSON prefix in v2 framed manifests (isolating KEKs from gzip
+// compression over attacker-controlled filenames to prevent CRIME/BREACH leaks).
+type RescueManifestHeader struct {
+	Format          string              `json:"format"`
+	GeneratedAt     time.Time           `json:"generated_at"`
+	InstanceVersion string              `json:"instance_version"`
+	StorageBackend  string              `json:"storage_backend"`
+	KEKs            []RescueManifestKEK `json:"keks"`
+}
+
+// RescueManifestCatalog mirrors backend/internal/services.RescueManifestCatalog:
+// the separately gzip-compressed catalog section in v2 framed manifests.
+type RescueManifestCatalog struct {
+	Users    []RescueManifestUser    `json:"users"`
+	Files    []RescueManifestFile    `json:"files"`
+	Versions []RescueManifestVersion `json:"versions"`
 }
 
 // RescueManifestKEK represents an unwrapped 32-byte KEK entry in the encrypted manifest.
@@ -85,9 +109,70 @@ type RescueManifestVersion struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// SealRescueManifest JSON-encodes, gzip-compresses, and hybrid-PQ seals a RescueManifest
-// into the exact _0x40/manifest.enc wire format.
+// SealRescueManifest encodes a RescueManifest into the v2.13.0 CRIME/BREACH-safe wire format:
+// [Magic "0X40RMV2" (8B) | 4B BE uncompressed header/KEK JSON len | uncompressed RescueManifestHeader JSON | gzip(RescueManifestCatalog JSON)],
+// sealed inside a hybrid X25519 + ML-KEM-768 envelope for _0x40/manifest.enc.
 func SealRescueManifest(pub *HybridPublicKey, m *RescueManifest) ([]byte, error) {
+	if m == nil {
+		return nil, errors.New("rescue: manifest is nil")
+	}
+	keks := m.KEKs
+	if keks == nil {
+		keks = []RescueManifestKEK{}
+	}
+	format := m.Format
+	if format == "" || format == RescueManifestFormat {
+		format = RescueManifestFormatV2
+	}
+	hdr := RescueManifestHeader{
+		Format:          format,
+		GeneratedAt:     m.GeneratedAt,
+		InstanceVersion: m.InstanceVersion,
+		StorageBackend:  m.StorageBackend,
+		KEKs:            keks,
+	}
+	hdrJSON, err := json.Marshal(&hdr)
+	if err != nil {
+		return nil, fmt.Errorf("rescue: marshal manifest header: %w", err)
+	}
+	defer clear(hdrJSON)
+
+	catalog := RescueManifestCatalog{
+		Users:    m.Users,
+		Files:    m.Files,
+		Versions: m.Versions,
+	}
+	catJSON, err := json.Marshal(&catalog)
+	if err != nil {
+		return nil, fmt.Errorf("rescue: marshal manifest catalog: %w", err)
+	}
+	defer clear(catJSON)
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(catJSON); err != nil {
+		_ = gz.Close()
+		return nil, fmt.Errorf("rescue: gzip manifest catalog: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("rescue: close manifest catalog gzip: %w", err)
+	}
+	gzCat := gzBuf.Bytes()
+	defer clear(gzCat)
+
+	payload := make([]byte, rescueManifestV2HeaderSize+len(hdrJSON)+len(gzCat))
+	defer clear(payload)
+	copy(payload[0:8], rescueManifestV2Magic[:])
+	binary.BigEndian.PutUint32(payload[8:12], uint32(len(hdrJSON)))
+	copy(payload[12:12+len(hdrJSON)], hdrJSON)
+	copy(payload[12+len(hdrJSON):], gzCat)
+
+	return SealHybrid(pub, RescueManifestContextLabel, []byte(RescueManifestObjectKey), payload)
+}
+
+// SealRescueManifestV1 encodes a RescueManifest using the legacy v1 whole-JSON gzip format
+// (retained for backward-compatibility testing).
+func SealRescueManifestV1(pub *HybridPublicKey, m *RescueManifest) ([]byte, error) {
 	if m == nil {
 		return nil, errors.New("rescue: manifest is nil")
 	}
@@ -112,36 +197,108 @@ func SealRescueManifest(pub *HybridPublicKey, m *RescueManifest) ([]byte, error)
 	return SealHybrid(pub, RescueManifestContextLabel, []byte(RescueManifestObjectKey), compressed)
 }
 
-// OpenRescueManifest decrypts, gunzips, and parses an encrypted _0x40/manifest.enc blob.
-func OpenRescueManifest(priv *HybridPrivateKey, raw []byte) (*RescueManifest, error) {
-	compressed, err := OpenHybrid(priv, RescueManifestContextLabel, []byte(RescueManifestObjectKey), raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt %s: %w", RescueManifestObjectKey, err)
+func parseManifestV2Header(hdrJSON []byte) (RescueManifestHeader, error) {
+	trimmed := bytes.TrimSpace(hdrJSON)
+	if len(trimmed) == 0 {
+		return RescueManifestHeader{KEKs: []RescueManifestKEK{}}, nil
 	}
-	defer clear(compressed)
+	if trimmed[0] == '[' {
+		var keks []RescueManifestKEK
+		if err := json.Unmarshal(trimmed, &keks); err != nil {
+			return RescueManifestHeader{}, fmt.Errorf("failed to parse v2 manifest KEK JSON array: %w", err)
+		}
+		return RescueManifestHeader{KEKs: keks}, nil
+	}
+	var hdr RescueManifestHeader
+	if err := json.Unmarshal(trimmed, &hdr); err != nil {
+		return RescueManifestHeader{}, fmt.Errorf("failed to parse v2 manifest header JSON: %w", err)
+	}
+	return hdr, nil
+}
 
+func gunzipManifestBounded(compressed []byte, maxBytes int64) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decompress %s: %w", RescueManifestObjectKey, err)
 	}
 	defer gz.Close()
 
-	limited := io.LimitReader(gz, maxDecompressedManifestBytes+1)
+	limited := io.LimitReader(gz, maxBytes+1)
 	plainJSON, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read decompressed %s: %w", RescueManifestObjectKey, err)
 	}
-	defer clear(plainJSON)
-	if int64(len(plainJSON)) > maxDecompressedManifestBytes {
-		return nil, fmt.Errorf("decompressed manifest exceeds safety limit of %d bytes", maxDecompressedManifestBytes)
+	if int64(len(plainJSON)) > maxBytes {
+		clear(plainJSON)
+		return nil, fmt.Errorf("decompressed manifest exceeds safety limit of %d bytes", maxBytes)
 	}
+	return plainJSON, nil
+}
+
+// OpenRescueManifest decrypts and parses an encrypted _0x40/manifest.enc blob,
+// seamlessly supporting both v2.13.0 CRIME/BREACH-safe ("0X40RMV2") manifests
+// and legacy v1 gzipped manifests.
+func OpenRescueManifest(priv *HybridPrivateKey, raw []byte) (*RescueManifest, error) {
+	payload, err := OpenHybrid(priv, RescueManifestContextLabel, []byte(RescueManifestObjectKey), raw)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt %s: %w", RescueManifestObjectKey, err)
+	}
+	defer clear(payload)
 
 	var manifest RescueManifest
-	if err := json.Unmarshal(plainJSON, &manifest); err != nil {
-		return nil, fmt.Errorf("failed to parse manifest JSON: %w", err)
+	if bytes.HasPrefix(payload, rescueManifestV2Magic[:]) {
+		if len(payload) < rescueManifestV2HeaderSize {
+			return nil, fmt.Errorf("truncated v2 manifest header (%d bytes)", len(payload))
+		}
+		hdrLen := binary.BigEndian.Uint32(payload[8:12])
+		if hdrLen == 0 || uint64(hdrLen) > uint64(len(payload)-rescueManifestV2HeaderSize) {
+			return nil, fmt.Errorf("invalid v2 manifest header length %d (payload has %d remaining bytes)", hdrLen, len(payload)-rescueManifestV2HeaderSize)
+		}
+		if int64(hdrLen) > maxDecompressedManifestBytes {
+			return nil, fmt.Errorf("v2 manifest header section exceeds safety limit of %d bytes", maxDecompressedManifestBytes)
+		}
+		hdrEnd := rescueManifestV2HeaderSize + int(hdrLen)
+		hdr, err := parseManifestV2Header(payload[rescueManifestV2HeaderSize:hdrEnd])
+		if err != nil {
+			return nil, err
+		}
+
+		plainCatalog, err := gunzipManifestBounded(payload[hdrEnd:], maxDecompressedManifestBytes-int64(hdrLen))
+		if err != nil {
+			return nil, err
+		}
+		defer clear(plainCatalog)
+
+		if err := json.Unmarshal(plainCatalog, &manifest); err != nil {
+			return nil, fmt.Errorf("failed to parse v2 manifest catalog JSON: %w", err)
+		}
+		if hdr.Format != "" {
+			manifest.Format = hdr.Format
+		}
+		if !hdr.GeneratedAt.IsZero() {
+			manifest.GeneratedAt = hdr.GeneratedAt
+		}
+		if hdr.InstanceVersion != "" {
+			manifest.InstanceVersion = hdr.InstanceVersion
+		}
+		if hdr.StorageBackend != "" {
+			manifest.StorageBackend = hdr.StorageBackend
+		}
+		manifest.KEKs = hdr.KEKs
+	} else {
+		plainJSON, err := gunzipManifestBounded(payload, maxDecompressedManifestBytes)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(plainJSON)
+
+		if err := json.Unmarshal(plainJSON, &manifest); err != nil {
+			return nil, fmt.Errorf("failed to parse manifest JSON: %w", err)
+		}
 	}
-	if manifest.Format != "" && manifest.Format != RescueManifestFormat {
-		return nil, fmt.Errorf("unsupported manifest format %q (expected %q)", manifest.Format, RescueManifestFormat)
+
+	if manifest.Format != "" && manifest.Format != RescueManifestFormat && manifest.Format != RescueManifestFormatV2 {
+		return nil, fmt.Errorf("unsupported manifest format %q (expected %q or %q)", manifest.Format, RescueManifestFormat, RescueManifestFormatV2)
 	}
 	return &manifest, nil
 }
@@ -416,7 +573,7 @@ func (a *App) cmdRescue(args []string) error {
 			s3Client.RetryBaseDelay = a.RetryBaseDelay
 		}
 		if s3Client.cfg.Endpoint != "" {
-			warnInsecureHTTP(a.Stderr, s3Client.cfg.Endpoint)
+			warnInsecureS3HTTP(a.Stderr, s3Client.cfg.Endpoint)
 		}
 
 		s3Src, err := newS3RescueSource(ctx, s3Client)
@@ -535,7 +692,7 @@ func (a *App) cmdRescue(args []string) error {
 		totalBytes    int64
 	)
 
-	processEntry := func(prefixSegments []string, username, virtualPath, filename, objectKey, expectedSHA256 string, mtime time.Time) {
+	processEntry := func(prefixSegments []string, username, virtualPath, filename, objectKey, expectedSHA256 string, isE2EE bool, mtime time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -628,10 +785,18 @@ func (a *App) cmdRescue(args []string) error {
 		}
 
 		if expectedSHA256 != "" && !strings.EqualFold(actualSHA, expectedSHA256) {
-			cleanupTemp()
-			failedCount++
-			fmt.Fprintf(a.Stderr, "FAILED  %s: SHA-256 mismatch (got %s, expected %s)\n", sanitizeTerminalString(relDisplay), actualSHA, sanitizeTerminalString(expectedSHA256))
-			return
+			if isE2EE {
+				// For IsE2EE Drop-Box files, f.SHA256 is an untrusted uploader-asserted value
+				// because the server never sees plaintext. Since 0X40V2 AES-256-GCM AEAD
+				// authentication succeeded above, emit a clear warning and still restore the file.
+				fmt.Fprintf(a.Stderr, "Warning: %s: 0X40V2 AEAD decryption succeeded, but decrypted SHA-256 (%s) differs from untrusted uploader-asserted manifest SHA-256 (%s); writing authenticated decrypted file\n",
+					sanitizeTerminalString(relDisplay), actualSHA, sanitizeTerminalString(expectedSHA256))
+			} else {
+				cleanupTemp()
+				failedCount++
+				fmt.Fprintf(a.Stderr, "FAILED  %s: SHA-256 mismatch (got %s, expected %s)\n", sanitizeTerminalString(relDisplay), actualSHA, sanitizeTerminalString(expectedSHA256))
+				return
+			}
 		}
 
 		if !verifyOnly {
@@ -666,7 +831,11 @@ func (a *App) cmdRescue(args []string) error {
 		totalBytes += cw.n
 	}
 
+	e2eeFileIDs := make(map[string]bool)
 	for _, f := range manifest.Files {
+		if f.IsE2EE && f.ID != "" {
+			e2eeFileIDs[f.ID] = true
+		}
 		if ctx.Err() != nil {
 			break
 		}
@@ -681,7 +850,7 @@ func (a *App) cmdRescue(args []string) error {
 		if mtime.IsZero() {
 			mtime = f.CreatedAt
 		}
-		processEntry(nil, uname, f.VirtualPath, f.OriginalName, f.ObjectKey, f.SHA256, mtime)
+		processEntry(nil, uname, f.VirtualPath, f.OriginalName, f.ObjectKey, f.SHA256, f.IsE2EE, mtime)
 	}
 
 	if *versionsFlag && ctx.Err() == nil {
@@ -693,12 +862,29 @@ func (a *App) cmdRescue(args []string) error {
 			if userFilter != "" && uname != userFilter {
 				continue
 			}
-			versionSuffix := fmt.Sprintf(".v%d", v.VersionNumber)
-			versionedName := v.OriginalName + versionSuffix
-			if validateSafePathSegment(v.OriginalName) == nil {
-				versionedName = clampFilenameWithSuffix(v.OriginalName, versionSuffix, "", maxFilenameBytes)
+			targetVirtualPath := v.VirtualPath
+			var versionedName string
+			if strings.TrimSpace(v.OriginalName) == "" {
+				// Legacy manifests omit OriginalName for versions of trashed files.
+				// Fall back cleanly to "_Trash/<shortFileID>_v<VersionNumber>" so two
+				// trashed files with versions never collide on ".v1".
+				targetVirtualPath = "_Trash"
+				shortID, fullID := rescueTrashedVersionIDs(v)
+				vSuffix := "_v" + strconv.Itoa(v.VersionNumber)
+				versionedName = clampFilenameWithSuffix(shortID, vSuffix, "", maxFilenameBytes)
+				if relCheck, _, checkErr := safeResolveRescueDestRel([]string{"_versions"}, uname, targetVirtualPath, versionedName); checkErr == nil {
+					if _, dup := seenDest[strings.ToLower(relCheck)]; dup && fullID != shortID {
+						versionedName = clampFilenameWithSuffix(fullID, vSuffix, "", maxFilenameBytes)
+					}
+				}
+			} else {
+				versionSuffix := fmt.Sprintf(".v%d", v.VersionNumber)
+				versionedName = v.OriginalName + versionSuffix
+				if validateSafePathSegment(v.OriginalName) == nil {
+					versionedName = clampFilenameWithSuffix(v.OriginalName, versionSuffix, "", maxFilenameBytes)
+				}
 			}
-			processEntry([]string{"_versions"}, uname, v.VirtualPath, versionedName, v.ObjectKey, v.SHA256, v.CreatedAt)
+			processEntry([]string{"_versions"}, uname, targetVirtualPath, versionedName, v.ObjectKey, v.SHA256, e2eeFileIDs[v.FileID], v.CreatedAt)
 		}
 	}
 
@@ -871,3 +1057,41 @@ func safeResolveRescueDest(outAbs string, prefixSegments []string, username, vir
 	}
 	return relDisplay, absDest, nil
 }
+
+// rescueTrashedVersionIDs derives sanitized short (8-char prefix when longer) and full
+// path-safe identifiers from a RescueManifestVersion for trashed files missing OriginalName.
+func rescueTrashedVersionIDs(v RescueManifestVersion) (shortID, fullID string) {
+	raw := strings.TrimSpace(v.FileID)
+	if raw == "" {
+		raw = strings.TrimSpace(v.ID)
+	}
+	if raw == "" {
+		raw = strings.TrimSpace(v.ObjectKey)
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	sanitized := strings.Trim(b.String(), "-_")
+	if sanitized == "" {
+		return "unknown", "unknown"
+	}
+	fullID = sanitized
+	if len(sanitized) > 8 && isUUID(sanitized) {
+		shortID = sanitized[:8]
+	} else if len(sanitized) > 16 {
+		shortID = sanitized[:8]
+	} else {
+		shortID = sanitized
+	}
+	if isWindowsReservedName(shortID) {
+		shortID = "f_" + shortID
+	}
+	if isWindowsReservedName(fullID) {
+		fullID = "f_" + fullID
+	}
+	return shortID, fullID
+}
+

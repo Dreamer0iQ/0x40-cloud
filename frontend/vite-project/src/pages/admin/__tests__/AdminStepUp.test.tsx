@@ -7,6 +7,7 @@ import AdminCryptoTab from '../AdminCryptoTab';
 import AdminUsersTab from '../AdminUsersTab';
 import AdminSettingsTab from '../AdminSettingsTab';
 import { adminService } from '../../../services/adminService';
+import { authService } from '../../../services/authService';
 import api from '../../../api/axios';
 import type { AdminUserInfo, CryptoStatusResponse, SystemSettings, User } from '../../../types/auth';
 import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
@@ -205,6 +206,116 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
         await waitFor(() => {
             expect(onConfirm).toHaveBeenCalledWith({});
         });
+    });
+
+    it('StepUpModal renders Sign in again via SSO CTA to /api/auth/oidc/login?step_up=1 when passwordless SSO hits 403 requires_reauth with oidc_enabled=true and keeps focus trap active mid-submit', async () => {
+        const user = userEvent.setup();
+        vi.spyOn(authService, 'getAuthProviders').mockResolvedValue({
+            passkeys_enabled: true,
+            oidc_enabled: true,
+            forward_auth_enabled: false,
+        });
+        let rejectPending!: (err: unknown) => void;
+        const onConfirm = vi.fn().mockImplementationOnce(
+            () =>
+                new Promise<void>((_resolve, reject) => {
+                    rejectPending = reject;
+                })
+        );
+        const onCancel = vi.fn();
+
+        const { container } = render(
+            <main>
+                <button type="button">Outside Background Button</button>
+                <StepUpModal
+                    isOpen={true}
+                    title="Confirm Sensitive Action"
+                    description="SSO step-up verification."
+                    confirmLabel="Proceed"
+                    hasLocalPassword={false}
+                    totpEnabled={false}
+                    onConfirm={onConfirm}
+                    onCancel={onCancel}
+                />
+            </main>
+        );
+
+        const outsideBtn = screen.getByRole('button', { name: 'Outside Background Button' });
+        await user.click(screen.getByRole('button', { name: 'Proceed' }));
+
+        // Mid-submit: Escape must be blocked while Tab focus must stay trapped inside modal
+        await waitFor(() => {
+            expect(screen.getByRole('button', { name: 'Verifying...' })).toBeDisabled();
+        });
+        await user.keyboard('{Escape}');
+        expect(onCancel).not.toHaveBeenCalled();
+        await user.keyboard('{Tab}');
+        expect(outsideBtn).not.toHaveFocus();
+
+        // Reject with 403 requires_reauth: true
+        rejectPending({
+            response: {
+                status: 403,
+                data: {
+                    error: 'Recent SSO sign-in required within the last 10 minutes.',
+                    requires_reauth: true,
+                },
+            },
+        });
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            /Recent SSO sign-in required within the last 10 minutes/i
+        );
+        const reauthLink = await screen.findByRole('link', { name: 'Sign in again via SSO' });
+        expect(reauthLink).toHaveAttribute('href', '/api/auth/oidc/login?step_up=1');
+
+        await expectNoAxeViolations(container);
+    });
+
+    it('StepUpModal hides /api/auth/oidc/login?step_up=1 and renders ForwardAuth guidance when oidc_enabled is false', async () => {
+        const user = userEvent.setup();
+        vi.spyOn(authService, 'getAuthProviders').mockResolvedValue({
+            passkeys_enabled: true,
+            oidc_enabled: false,
+            forward_auth_enabled: true,
+        });
+        const onConfirm = vi.fn().mockRejectedValueOnce({
+            response: {
+                status: 403,
+                data: {
+                    error: 'fresh SSO sign-in required within the last 10 minutes',
+                    requires_reauth: true,
+                },
+            },
+        });
+
+        const { container } = render(
+            <main>
+                <StepUpModal
+                    isOpen={true}
+                    title="Confirm Sensitive Action"
+                    description="ForwardAuth step-up verification."
+                    confirmLabel="Proceed"
+                    hasLocalPassword={false}
+                    totpEnabled={false}
+                    onConfirm={onConfirm}
+                    onCancel={vi.fn()}
+                />
+            </main>
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Proceed' }));
+
+        const alert = await screen.findByRole('alert');
+        expect(alert).toHaveTextContent(/fresh SSO sign-in required within the last 10 minutes/i);
+        await waitFor(() => {
+            expect(alert).toHaveTextContent(/header-only ForwardAuth/i);
+        });
+        expect(alert).toHaveTextContent(/Settings → Profile & Password/i);
+        expect(screen.queryByRole('link', { name: /Sign in again via SSO/i })).not.toBeInTheDocument();
+        expect(container.querySelector('a[href*="/auth/oidc/login"]')).toBeNull();
+
+        await expectNoAxeViolations(container);
     });
 
     it('AdminCryptoTab requires step-up modal for Rotate KEK, Save PQ Key, and Sync Manifest with JSON body credentials', async () => {
@@ -467,5 +578,52 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
                 configurable: true,
             });
         }
+    });
+
+    it('AdminCryptoTab Rotate File KEK toast respects res.manifest_synced true and warns when false with PQ recovery configured', async () => {
+        const user = userEvent.setup();
+        const status = makeCryptoStatus({ pq_recovery_configured: true });
+        vi.spyOn(adminService, 'getCryptoStatus').mockResolvedValue(status);
+        vi.spyOn(adminService, 'rotateKEK')
+            .mockResolvedValueOnce({
+                active_kek_id: 3,
+                created_at: '2026-12-24T18:00:00Z',
+                manifest_synced: true,
+            })
+            .mockResolvedValueOnce({
+                active_kek_id: 4,
+                created_at: '2026-12-24T18:05:00Z',
+                manifest_synced: false,
+            });
+
+        render(
+            <AdminCryptoTab onCopy={vi.fn().mockResolvedValue(undefined)} onStatsRefresh={vi.fn()} />
+        );
+
+        // 1. manifest_synced: true -> success toast mentioning PQ recovery manifest synced
+        await user.click(await screen.findByRole('button', { name: /Rotate File KEK/i }));
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '111222');
+        await user.click(screen.getByRole('button', { name: 'Rotate KEK' }));
+
+        await waitFor(() => {
+            expect(mockAddToast).toHaveBeenCalledWith(
+                expect.stringMatching(/epoch #3.*PQ recovery manifest/i),
+                'success'
+            );
+        });
+
+        // 2. manifest_synced: false with PQ recovery configured -> warning toast mentioning Sync Manifest
+        await user.click(screen.getByRole('button', { name: /Rotate File KEK/i }));
+        await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');
+        await user.type(screen.getByLabelText('2FA Authenticator or Backup Code'), '333444');
+        await user.click(screen.getByRole('button', { name: 'Rotate KEK' }));
+
+        await waitFor(() => {
+            expect(mockAddToast).toHaveBeenCalledWith(
+                expect.stringMatching(/epoch #4.*Sync Manifest/i),
+                'warning'
+            );
+        });
     });
 });

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import FullPageLoader from '../../elements/FullPageLoader/FullPageLoader';
+import StepUpReauthBanner from '../../elements/stepUpModal/StepUpReauthBanner';
 import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
 import type { SessionInfo } from '../../types/auth';
 import { copyTextToClipboard } from '../../utils/clipboard';
+import { extractStepUpReauthError } from '../../utils/stepUpReauth';
+import { useOidcEnabled } from '../../hooks/useOidcEnabled';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import { useAuth } from '../../contexts/useAuth';
@@ -52,6 +55,7 @@ export default function Settings() {
     const { user, loading, refreshUser, setUser } = useAuth();
     const { addToast } = useToast();
     const confirm = useConfirm();
+    const oidcEnabled = useOidcEnabled();
     const tabsId = useId();
     const tabRefs = useRef<Record<SettingsTab, HTMLButtonElement | null>>({
         profile: null,
@@ -68,6 +72,7 @@ export default function Settings() {
     const [totpCode, setTotpCode] = useState('');
     const [revokeOtherDevices, setRevokeOtherDevices] = useState(true);
     const [changingPassword, setChangingPassword] = useState(false);
+    const [passwordReauthError, setPasswordReauthError] = useState<string | null>(null);
 
     // Sessions state
     const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -93,6 +98,7 @@ export default function Settings() {
             setNewPassword('');
             setConfirmPassword('');
             setTotpCode('');
+            setPasswordReauthError(null);
         }
         if (activeTab === 'sessions') {
             void loadSessions();
@@ -112,6 +118,7 @@ export default function Settings() {
     );
 
     const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: SettingsTab) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         const idx = SETTINGS_TABS.indexOf(current);
         let nextIdx = -1;
         if (e.key === 'ArrowRight') {
@@ -152,6 +159,7 @@ export default function Settings() {
 
         try {
             setChangingPassword(true);
+            setPasswordReauthError(null);
             await authService.changePassword(
                 hasLocalPassword ? currentPassword : undefined,
                 newPassword,
@@ -180,9 +188,14 @@ export default function Settings() {
             if (errData?.requires_2fa) {
                 void refreshUser();
             }
-            const msg =
-                errData?.error ||
-                (hasLocalPassword ? 'Failed to change password' : 'Failed to set local password');
+            const fallback = hasLocalPassword
+                ? 'Failed to change password'
+                : 'Failed to set local password';
+            const reauth = extractStepUpReauthError(err, fallback);
+            if (reauth.isReauthRequired) {
+                setPasswordReauthError(reauth.message);
+            }
+            const msg = errData?.error || fallback;
             addToast(msg, 'error');
         } finally {
             setChangingPassword(false);
@@ -443,6 +456,13 @@ export default function Settings() {
                                                 : 'Log out all other devices after setting password'}
                                         </span>
                                     </label>
+
+                                    {passwordReauthError && (
+                                        <StepUpReauthBanner
+                                            message={passwordReauthError}
+                                            oidcEnabled={oidcEnabled}
+                                        />
+                                    )}
                                 </div>
 
                                 <div className={styles.cardFooter}>
@@ -467,6 +487,7 @@ export default function Settings() {
                         refreshUser={refreshUser}
                         onCopy={copyText}
                         formatRelativeTime={formatRelativeTime}
+                        oidcEnabled={oidcEnabled}
                     />
                 )}
 
@@ -549,6 +570,7 @@ export default function Settings() {
                         refreshUser={refreshUser}
                         onCopy={copyText}
                         formatRelativeTime={formatRelativeTime}
+                        oidcEnabled={oidcEnabled}
                     />
                 )}
             </div>

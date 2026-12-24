@@ -3,9 +3,12 @@ import { QRCodeSVG } from 'qrcode.react';
 import { authService } from '../../services/authService';
 import type { PasskeyInfo, Setup2FAResponse, StepUpCredentials, User } from '../../types/auth';
 import { formatWebAuthnError, isWebAuthnSupported } from '../../utils/webauthn';
+import { extractStepUpReauthError } from '../../utils/stepUpReauth';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
+import { useOidcEnabled } from '../../hooks/useOidcEnabled';
 import { useToast } from '../../contexts/useToast';
 import StepUpModal from '../../elements/stepUpModal/StepUpModal';
+import StepUpReauthBanner from '../../elements/stepUpModal/StepUpReauthBanner';
 import styles from './settings.module.scss';
 
 const RESCUE_CMD = '0x40 rescue --source ./backend/storage --key recovery-kit.txt --out ./restored';
@@ -15,6 +18,7 @@ interface SettingsSecurityTabProps {
     refreshUser: () => Promise<unknown>;
     onCopy: (text: string, label: string) => Promise<void>;
     formatRelativeTime: (dateStr: string) => string;
+    oidcEnabled?: boolean | null;
 }
 
 export default function SettingsSecurityTab({
@@ -22,8 +26,10 @@ export default function SettingsSecurityTab({
     refreshUser,
     onCopy,
     formatRelativeTime,
+    oidcEnabled,
 }: SettingsSecurityTabProps) {
     const { addToast } = useToast();
+    const resolvedOidcEnabled = useOidcEnabled(oidcEnabled);
     const revokeTitleId = useId();
     const revokeDescId = useId();
     const revokeModalRef = useRef<HTMLDivElement>(null);
@@ -36,8 +42,10 @@ export default function SettingsSecurityTab({
     const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
     const [twoFaLoading, setTwoFaLoading] = useState(false);
     const [twoFaStepUpOpen, setTwoFaStepUpOpen] = useState(false);
+    const [enable2FAReauthError, setEnable2FAReauthError] = useState<string | null>(null);
     const [disablePassword, setDisablePassword] = useState('');
     const [disableCode, setDisableCode] = useState('');
+    const [disable2FAReauthError, setDisable2FAReauthError] = useState<string | null>(null);
 
     // Passkeys (WebAuthn) state
     const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
@@ -46,25 +54,28 @@ export default function SettingsSecurityTab({
     const [passkeyRegPassword, setPasskeyRegPassword] = useState('');
     const [passkeyRegTotp, setPasskeyRegTotp] = useState('');
     const [addingPasskey, setAddingPasskey] = useState(false);
+    const [registerPasskeyReauthError, setRegisterPasskeyReauthError] = useState<string | null>(null);
 
     // Step-up revoke passkey modal state
     const [revokeTarget, setRevokeTarget] = useState<PasskeyInfo | null>(null);
     const [revokePassword, setRevokePassword] = useState('');
     const [revokeTotp, setRevokeTotp] = useState('');
     const [revokingPasskeyId, setRevokingPasskeyId] = useState<string | number | null>(null);
+    const [revokePasskeyReauthError, setRevokePasskeyReauthError] = useState<string | null>(null);
 
     const closeRevokeModal = useCallback(() => {
         if (revokingPasskeyId !== null) return;
         setRevokeTarget(null);
         setRevokePassword('');
         setRevokeTotp('');
+        setRevokePasskeyReauthError(null);
     }, [revokingPasskeyId]);
 
     useDialogA11y({
         isOpen: Boolean(revokeTarget),
         containerRef: revokeModalRef,
         onClose: closeRevokeModal,
-        disabled: revokingPasskeyId !== null,
+        closeOnEscape: revokingPasskeyId === null,
     });
 
     const loadPasskeys = useCallback(async () => {
@@ -84,6 +95,7 @@ export default function SettingsSecurityTab({
     }, [loadPasskeys]);
 
     const handleStart2FA = async () => {
+        setEnable2FAReauthError(null);
         if (hasLocalPassword) {
             setTwoFaStepUpOpen(true);
             return;
@@ -95,10 +107,11 @@ export default function SettingsSecurityTab({
             setVerifyCode('');
             setBackupCodes(null);
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to initialize 2FA setup';
-            addToast(msg, 'error');
+            const reauth = extractStepUpReauthError(err, 'Failed to initialize 2FA setup');
+            if (reauth.isReauthRequired) {
+                setEnable2FAReauthError(reauth.message);
+            }
+            addToast(reauth.message, 'error');
         } finally {
             setTwoFaLoading(false);
         }
@@ -107,6 +120,7 @@ export default function SettingsSecurityTab({
     const handleConfirmStart2FA = async (creds: StepUpCredentials) => {
         try {
             setTwoFaLoading(true);
+            setEnable2FAReauthError(null);
             const data = await authService.setup2FA(
                 creds.current_password ? { current_password: creds.current_password } : {}
             );
@@ -145,6 +159,7 @@ export default function SettingsSecurityTab({
         if ((hasLocalPassword && !disablePassword) || !disableCode.trim()) return;
         try {
             setTwoFaLoading(true);
+            setDisable2FAReauthError(null);
             await authService.disable2FA(
                 hasLocalPassword ? disablePassword : undefined,
                 disableCode.trim()
@@ -155,10 +170,11 @@ export default function SettingsSecurityTab({
             await refreshUser();
             addToast('Two-factor authentication disabled', 'success');
         } catch (err: unknown) {
-            const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to disable 2FA';
-            addToast(msg, 'error');
+            const reauth = extractStepUpReauthError(err, 'Failed to disable 2FA');
+            if (reauth.isReauthRequired) {
+                setDisable2FAReauthError(reauth.message);
+            }
+            addToast(reauth.message, 'error');
         } finally {
             setTwoFaLoading(false);
         }
@@ -180,6 +196,7 @@ export default function SettingsSecurityTab({
         }
         try {
             setAddingPasskey(true);
+            setRegisterPasskeyReauthError(null);
             await authService.registerPasskey(passkeyName.trim() || 'Passkey', {
                 ...(hasLocalPassword ? { current_password: passkeyRegPassword } : {}),
                 ...(user.totp_enabled ? { totp_code: passkeyRegTotp.trim() } : {}),
@@ -196,6 +213,10 @@ export default function SettingsSecurityTab({
             if (errData?.requires_2fa) {
                 void refreshUser();
             }
+            const reauth = extractStepUpReauthError(err, 'Failed to register passkey');
+            if (reauth.isReauthRequired) {
+                setRegisterPasskeyReauthError(reauth.message);
+            }
             addToast(formatWebAuthnError(err, 'Failed to register passkey'), 'error');
         } finally {
             setAddingPasskey(false);
@@ -206,6 +227,7 @@ export default function SettingsSecurityTab({
         setRevokeTarget(pk);
         setRevokePassword('');
         setRevokeTotp('');
+        setRevokePasskeyReauthError(null);
     };
 
     const handleConfirmDeletePasskey = async (e: React.FormEvent) => {
@@ -223,6 +245,7 @@ export default function SettingsSecurityTab({
         const targetId = revokeTarget.id;
         try {
             setRevokingPasskeyId(targetId);
+            setRevokePasskeyReauthError(null);
             await authService.deletePasskey(targetId, {
                 ...(hasLocalPassword ? { current_password: revokePassword } : {}),
                 ...(user.totp_enabled ? { totp_code: revokeTotp.trim() } : {}),
@@ -238,6 +261,10 @@ export default function SettingsSecurityTab({
             )?.response?.data;
             if (errData?.requires_2fa) {
                 void refreshUser();
+            }
+            const reauth = extractStepUpReauthError(err, 'Failed to revoke passkey');
+            if (reauth.isReauthRequired) {
+                setRevokePasskeyReauthError(reauth.message);
             }
             const msg = errData?.error || 'Failed to revoke passkey';
             addToast(msg, 'error');
@@ -315,11 +342,19 @@ export default function SettingsSecurityTab({
                         )}
                     </div>
 
-                    {!setupData && !hasLocalPassword && (
+                    {!setupData && (!hasLocalPassword || enable2FAReauthError) && (
                         <div className={styles.cardBody}>
-                            <div className={styles.infoNote}>
-                                Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to enable 2FA.
-                            </div>
+                            {!hasLocalPassword && (
+                                <div className={styles.infoNote}>
+                                    Your account signs in via SSO without a local password. A recent SSO sign-in within the last 10 minutes satisfies step-up verification to enable 2FA.
+                                </div>
+                            )}
+                            {enable2FAReauthError && (
+                                <StepUpReauthBanner
+                                    message={enable2FAReauthError}
+                                    oidcEnabled={resolvedOidcEnabled}
+                                />
+                            )}
                         </div>
                     )}
 
@@ -447,6 +482,12 @@ export default function SettingsSecurityTab({
                                     />
                                 </div>
                             </div>
+                            {disable2FAReauthError && (
+                                <StepUpReauthBanner
+                                    message={disable2FAReauthError}
+                                    oidcEnabled={resolvedOidcEnabled}
+                                />
+                            )}
                         </div>
                         <div className={styles.cardFooter}>
                             <button type="submit" className={styles.dangerGhostOutlinedBtn} disabled={twoFaLoading}>
@@ -535,6 +576,13 @@ export default function SettingsSecurityTab({
                                 </div>
                             )}
 
+                            {registerPasskeyReauthError && (
+                                <StepUpReauthBanner
+                                    message={registerPasskeyReauthError}
+                                    oidcEnabled={resolvedOidcEnabled}
+                                />
+                            )}
+
                             <div className={styles.formActions}>
                                 <button
                                     type="submit"
@@ -610,7 +658,7 @@ export default function SettingsSecurityTab({
                             <code className={styles.monoTag}>0X40V2</code>
                         </div>
                         <p className={styles.cardDesc}>
-                            Files are encrypted at rest with per-file AES-256-GCM keys wrapped by versioned server KEKs. Drop-Boxes configured with an offline PQ public key are sealed directly to your key — the server never holds the private key.
+                            Files are encrypted at rest with per-file AES-256-GCM keys wrapped by versioned server KEKs. Browser-side WebAssembly encryption (PQ Drop-Boxes &amp; local-file <code>#key=</code> links) protects against leaked storage/S3/DB dumps and passive server access; defending against a root-compromised server requires the offline <code>0x40</code> CLI.
                         </p>
                     </div>
                 </div>
@@ -741,6 +789,13 @@ export default function SettingsSecurityTab({
                                         />
                                     </div>
                                 )}
+
+                                {revokePasskeyReauthError && (
+                                    <StepUpReauthBanner
+                                        message={revokePasskeyReauthError}
+                                        oidcEnabled={resolvedOidcEnabled}
+                                    />
+                                )}
                             </div>
                             <div className={styles.modalFooter}>
                                 <button
@@ -771,6 +826,7 @@ export default function SettingsSecurityTab({
                 hasLocalPassword={hasLocalPassword}
                 totpEnabled={false}
                 includeTotp={false}
+                oidcEnabled={resolvedOidcEnabled}
                 onConfirm={handleConfirmStart2FA}
                 onCancel={() => setTwoFaStepUpOpen(false)}
             />

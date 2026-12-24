@@ -152,6 +152,7 @@ export interface CryptoStatusResponse {
 export interface RotateKEKResponse {
     active_kek_id: number;
     created_at: string;
+    manifest_synced?: boolean;
 }
 
 export interface PQKeypairGenerateResponse {

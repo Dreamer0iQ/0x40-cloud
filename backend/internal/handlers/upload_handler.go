@@ -23,6 +23,8 @@ func writeUploadError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrUploadNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPreconditionFailed):
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrUploadInProgress),
 		errors.Is(err, services.ErrUploadLockLost):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
@@ -40,6 +42,16 @@ func (h *UploadHandler) InitUpload(c *gin.Context) {
 		return
 	}
 
+	precond, err := parseFilePrecondition(c, true)
+	if err != nil {
+		if errors.Is(err, services.ErrPreconditionFailed) {
+			c.JSON(http.StatusPreconditionFailed, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	var req services.InitUploadRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -50,6 +62,7 @@ func (h *UploadHandler) InitUpload(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "filename and valid metadata are required"})
 		return
 	}
+	req.Precondition = precond
 
 	status, err := h.uploadService.InitUpload(c.Request.Context(), userID, req)
 	if err != nil {
@@ -111,8 +124,18 @@ func (h *UploadHandler) CompleteUpload(c *gin.Context) {
 		return
 	}
 
+	precond, err := parseFilePrecondition(c, true)
+	if err != nil {
+		if errors.Is(err, services.ErrPreconditionFailed) {
+			c.JSON(http.StatusPreconditionFailed, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	uploadID := c.Param("upload_id")
-	file, err := h.uploadService.CompleteUpload(c.Request.Context(), userID, uploadID)
+	file, err := h.uploadService.CompleteUploadWithPrecondition(c.Request.Context(), userID, uploadID, precond)
 	if err != nil {
 		writeUploadError(c, err)
 		return

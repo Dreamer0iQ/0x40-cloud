@@ -71,6 +71,12 @@ type AtomicBurnShareStore interface {
 	DeleteIfBurnAfterReadAtomic(token string) (bool, error)
 }
 
+// AtomicConsumeAndBurnShareStore is an optional extension of ShareStore that validates
+// and deletes a burn-after-read share inside ONE atomic DB transaction.
+type AtomicConsumeAndBurnShareStore interface {
+	AtomicConsumeAndBurnShare(token string) (*models.SharedFile, error)
+}
+
 // ShareFileStore defines file metadata lookup operations required by ShareService.
 type ShareFileStore interface {
 	FindByID(id uuid.UUID) (*models.File, error)
@@ -109,12 +115,13 @@ type ShareThumbnailService interface {
 }
 
 var (
-	_ ShareStore                 = (*repositories.SharedFileRepository)(nil)
-	_ ShareFileStore             = (*repositories.FileRepository)(nil)
-	_ ShareFileService           = (*FileService)(nil)
-	_ SharePreparedStreamService = (*FileService)(nil)
-	_ ShareThumbnailService      = (*FileService)(nil)
-	_ BrandingProvider           = (*SettingsService)(nil)
+	_ ShareStore                     = (*repositories.SharedFileRepository)(nil)
+	_ AtomicConsumeAndBurnShareStore = (*repositories.SharedFileRepository)(nil)
+	_ ShareFileStore                 = (*repositories.FileRepository)(nil)
+	_ ShareFileService               = (*FileService)(nil)
+	_ SharePreparedStreamService     = (*FileService)(nil)
+	_ ShareThumbnailService          = (*FileService)(nil)
+	_ BrandingProvider               = (*SettingsService)(nil)
 )
 
 type ShareService struct {
@@ -1416,6 +1423,142 @@ func (s *ShareService) BurnIfRequired(token string) error {
 	return nil
 }
 
+// AtomicConsumeAndBurnShare validates (exists, burn_after_read, not expired, within limit)
+// and deletes a burn-after-read share inside ONE atomic DB transaction (RowsAffected == 1).
+//
+// It intentionally does NOT delete any Zero-Knowledge storage blob while streaming is still
+// in progress; instead it returns zkObjectKey so the caller deletes the blob in a defer
+// AFTER streaming completes (closing both mid-stream S3 deletion races and replay attacks).
+// "share.download" and "share.burned" notifications fire ONLY after the atomic DB commit succeeds.
+func (s *ShareService) AtomicConsumeAndBurnShare(token string) (zkObjectKey string, err error) {
+	if token == "" {
+		return "", ErrShareNotFound
+	}
+
+	s.burnLeaseMu.Lock()
+	db := s.db
+	s.burnLeaseMu.Unlock()
+
+	var burnedShare *models.SharedFile
+	switch {
+	case db != nil:
+		burnedShare, err = repositories.NewSharedFileRepository(db).AtomicConsumeAndBurnShare(token)
+	case s.repo != nil:
+		if atomicStore, ok := s.repo.(AtomicConsumeAndBurnShareStore); ok {
+			burnedShare, err = atomicStore.AtomicConsumeAndBurnShare(token)
+		} else {
+			// Fallback for in-memory mock ShareStore implementations in unit tests.
+			unlock := s.lockZKObjectKey("burn:" + token)
+			share, lookupErr := s.repo.GetByToken(token)
+			if lookupErr != nil {
+				unlock()
+				if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					return "", ErrShareNotFound
+				}
+				return "", fmt.Errorf("%w: %w", ErrShareBurnUnavailable, lookupErr)
+			}
+			if share == nil {
+				unlock()
+				return "", ErrShareNotFound
+			}
+			if !share.BurnAfterRead {
+				unlock()
+				return "", fmt.Errorf("%w: share is not burn-after-read", ErrInvalidInput)
+			}
+			if share.ExpiresAt != nil && !time.Now().Before(*share.ExpiresAt) {
+				unlock()
+				return "", ErrShareExpired
+			}
+			if share.Limit != nil && share.Downloads >= *share.Limit {
+				unlock()
+				return "", ErrShareLimitReached
+			}
+			okInc, incErr := s.repo.TryIncrementDownloads(token)
+			if incErr != nil {
+				unlock()
+				return "", fmt.Errorf("%w: %w", ErrShareBurnUnavailable, incErr)
+			}
+			if !okInc {
+				unlock()
+				return "", ErrShareLimitReached
+			}
+			if delErr := s.repo.DeleteIfBurnAfterRead(token); delErr != nil {
+				unlock()
+				return "", fmt.Errorf("%w: %w", ErrShareBurnUnavailable, delErr)
+			}
+			burnedShare = share
+			unlock()
+		}
+	default:
+		return "", ErrShareNotFound
+	}
+
+	if err != nil {
+		switch {
+		case errors.Is(err, repositories.ErrShareNotFound), errors.Is(err, gorm.ErrRecordNotFound):
+			return "", ErrShareNotFound
+		case errors.Is(err, repositories.ErrShareExpired):
+			return "", ErrShareExpired
+		case errors.Is(err, repositories.ErrShareLimitReached):
+			return "", ErrShareLimitReached
+		case errors.Is(err, repositories.ErrShareNotBurnAfterRead):
+			return "", fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		default:
+			return "", fmt.Errorf("%w: %w", ErrShareBurnUnavailable, err)
+		}
+	}
+
+	if burnedShare != nil && burnedShare.IsZK {
+		zkObjectKey = strings.TrimSpace(burnedShare.ZKObjectKey)
+	}
+
+	// Fire notifications strictly AFTER the atomic DB commit succeeded.
+	if burnedShare != nil && s.notifier != nil {
+		name := shareDisplayName(burnedShare)
+		downloads := burnedShare.Downloads + 1
+		s.notifier.Notify(
+			"share.download",
+			"Shared link downloaded",
+			fmt.Sprintf("%q was downloaded (%d total downloads).", name, downloads),
+			map[string]any{
+				"share_type":      burnedShare.ShareType,
+				"name":            name,
+				"downloads":       downloads,
+				"burn_after_read": burnedShare.BurnAfterRead,
+				"is_zk":           burnedShare.IsZK,
+			},
+		)
+		s.notifier.Notify(
+			"share.burned",
+			"Burn-after-read share destroyed",
+			fmt.Sprintf("Share %q self-destructed after download.", name),
+			map[string]any{
+				"share_type": burnedShare.ShareType,
+				"name":       name,
+				"is_zk":      burnedShare.IsZK,
+			},
+		)
+	}
+
+	return zkObjectKey, nil
+}
+
+// CleanupBurnedZKObject deletes a burned Zero-Knowledge share's ciphertext blob from
+// storage AFTER streaming has completed (so up-to-128 MiB downloads never fail mid-stream
+// because their object was removed on byte 1).
+func (s *ShareService) CleanupBurnedZKObject(ctx context.Context, zkObjectKey string) {
+	zkObjectKey = strings.TrimSpace(zkObjectKey)
+	if zkObjectKey == "" || s.fileService == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if delErr := s.fileService.DeleteRawObjectKey(ctx, zkObjectKey); delErr != nil {
+		log.Printf("Warning: failed to delete burned ZK object %s after stream completion: %v", zkObjectKey, delErr)
+	}
+}
+
 // PreparePublicShareStream opens and authenticates the underlying storage stream (or validates
 // and pre-opens the first entry of a folder ZIP) BEFORE HTTP 200/206 headers are committed
 // and BEFORE burn-after-read download slots or destructive burn callbacks are armed (P0-2).
@@ -1703,6 +1846,17 @@ func (s *ShareService) StreamPublicShare(
 		}
 	}
 
+	// Defer post-stream ZK blob cleanup BEFORE prepared.Close() so LIFO order guarantees:
+	// 1. prepared.Close() finishes reading & closes the storage stream,
+	// 2. CleanupBurnedZKObject deletes the ZK blob after streaming completes,
+	// 3. releaseBurn() releases the burn lease.
+	var burnedZKObjectKey string
+	defer func() {
+		if burnedZKObjectKey != "" {
+			s.CleanupBurnedZKObject(context.Background(), burnedZKObjectKey)
+		}
+	}()
+
 	prepared, err := s.PreparePublicShareStream(streamCtx, target, byteRange)
 	if err != nil {
 		return err
@@ -1721,19 +1875,12 @@ func (s *ShareService) StreamPublicShare(
 	)
 	burnNow := func() error {
 		burnedOnce.Do(func() {
-			if slotErr := s.ConsumeDownloadSlot(token); slotErr != nil {
-				if errors.Is(slotErr, ErrShareExpired) ||
-					errors.Is(slotErr, ErrShareLimitReached) ||
-					errors.Is(slotErr, ErrShareNotFound) {
-					burnErr = slotErr
-				} else {
-					burnErr = fmt.Errorf("%w: %w", ErrShareBurnUnavailable, slotErr)
-				}
+			zkKey, bErr := s.AtomicConsumeAndBurnShare(token)
+			if bErr != nil {
+				burnErr = bErr
 				return
 			}
-			if bErr := s.BurnIfRequired(token); bErr != nil {
-				burnErr = fmt.Errorf("%w: %w", ErrShareBurnUnavailable, bErr)
-			}
+			burnedZKObjectKey = zkKey
 		})
 		return burnErr
 	}

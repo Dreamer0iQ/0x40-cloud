@@ -2,11 +2,19 @@ package repositories
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+)
+
+var (
+	ErrShareNotFound         = errors.New("share not found")
+	ErrShareExpired          = errors.New("share link has expired")
+	ErrShareLimitReached     = errors.New("download limit reached")
+	ErrShareNotBurnAfterRead = errors.New("share is not configured as burn-after-read")
 )
 
 // DeletedZKBlob pairs a deleted Zero-Knowledge share's storage object key with its recorded byte size.
@@ -127,6 +135,69 @@ func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error)
 // DeleteIfBurnAfterRead permanently deletes a share record if it is configured as burn_after_read.
 func (r *SharedFileRepository) DeleteIfBurnAfterRead(token string) error {
 	return r.db.Where("token = ? AND burn_after_read = true", token).Delete(&models.SharedFile{}).Error
+}
+
+// AtomicConsumeAndBurnShare validates that a burn-after-read share exists, is configured as
+// burn_after_read, has not expired, and has not reached its download limit, and atomically
+// deletes the shared_files row (RowsAffected == 1) inside ONE database transaction.
+// Any DB failure rolls back the entire transaction cleanly, leaving the share intact.
+func (r *SharedFileRepository) AtomicConsumeAndBurnShare(token string) (*models.SharedFile, error) {
+	if token == "" {
+		return nil, ErrShareNotFound
+	}
+	var burned *models.SharedFile
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var share models.SharedFile
+		if err := tx.Preload("File").Where("token = ?", token).First(&share).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrShareNotFound
+			}
+			return err
+		}
+		if !share.BurnAfterRead {
+			return ErrShareNotBurnAfterRead
+		}
+		now := time.Now()
+		if share.ExpiresAt != nil && !now.Before(*share.ExpiresAt) {
+			return ErrShareExpired
+		}
+		if share.Limit != nil && share.Downloads >= *share.Limit {
+			return ErrShareLimitReached
+		}
+
+		res := tx.Where(
+			`token = ? AND burn_after_read = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > ?)`,
+			token, true, now,
+		).Delete(&models.SharedFile{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			var current models.SharedFile
+			if lookupErr := tx.Where("token = ?", token).First(&current).Error; lookupErr != nil {
+				if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					return ErrShareNotFound
+				}
+				return lookupErr
+			}
+			if !current.BurnAfterRead {
+				return ErrShareNotBurnAfterRead
+			}
+			if current.ExpiresAt != nil && !now.Before(*current.ExpiresAt) {
+				return ErrShareExpired
+			}
+			return ErrShareLimitReached
+		}
+
+		share.HasPassword = share.PasswordHash != ""
+		cp := share
+		burned = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return burned, nil
 }
 
 // FindExpiredOrExhaustedShares returns all shares that have passed expires_at or reached their download limit.

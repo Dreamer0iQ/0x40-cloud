@@ -1,4 +1,4 @@
-# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.12.0
+# Single-Container All-in-One (AIO) build for 0x40 Cloud v2.13.0
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
@@ -59,7 +59,9 @@ RUN mkdir -p /out \
 # Stage 4: Minimal runtime image (entrypoint fixes PUID/PGID ownership on /data then drops root via su-exec)
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
-RUN apk upgrade --no-cache \
+ARG APK_UPGRADE_EPOCH=2026-12-24
+RUN : "${APK_UPGRADE_EPOCH}" \
+    && apk upgrade --no-cache \
     && apk --no-cache add ca-certificates tzdata su-exec
 
 WORKDIR /app

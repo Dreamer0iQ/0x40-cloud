@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const AppVersion = "2.12.0"
+const AppVersion = "2.13.0"
 
 type SetupInitRequest struct {
 	Username            string `json:"username" binding:"required,min=3,max=50"`

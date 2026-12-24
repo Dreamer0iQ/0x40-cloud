@@ -196,8 +196,8 @@ func TestHybridKEMEncapDecap(t *testing.T) {
 	if len(ct1) != HybridKEMCiphertextSize {
 		t.Fatalf("kemCT len=%d, want %d", len(ct1), HybridKEMCiphertextSize)
 	}
-	if gotVer := binary.BigEndian.Uint16(ct1[0:2]); gotVer != HybridKEMVersion {
-		t.Fatalf("kemCT version=%d, want %d", gotVer, HybridKEMVersion)
+	if gotVer := binary.BigEndian.Uint16(ct1[0:2]); gotVer != HybridKEMVersionV2 {
+		t.Fatalf("kemCT version=%d, want %d", gotVer, HybridKEMVersionV2)
 	}
 
 	// Second encapsulation must produce distinct ciphertext & shared secret.
@@ -240,7 +240,7 @@ func TestHybridKEMEncapDecap(t *testing.T) {
 		t.Fatal("tampered X25519 pubkey recovered identical shared key")
 	}
 
-	// Tampered ML-KEM ciphertext must alter shared key (implicit rejection + transcript hash).
+	// Tampered ML-KEM ciphertext must alter shared key (implicit rejection + transcript info).
 	tamperedML := append([]byte(nil), ct1...)
 	tamperedML[100] ^= 0x80
 	if ssBad, err := DecapsulateHybrid(priv, tamperedML, PQStreamKEMContext); err == nil && bytes.Equal(ssBad, ss1) {
@@ -249,9 +249,9 @@ func TestHybridKEMEncapDecap(t *testing.T) {
 
 	// Bad version / length rejected.
 	badVer := append([]byte(nil), ct1...)
-	binary.BigEndian.PutUint16(badVer[0:2], 2)
+	binary.BigEndian.PutUint16(badVer[0:2], 3)
 	if _, err := DecapsulateHybrid(priv, badVer, PQStreamKEMContext); !errors.Is(err, ErrUnsupportedFormat) {
-		t.Fatalf("expected ErrUnsupportedFormat for version 2 ciphertext, got %v", err)
+		t.Fatalf("expected ErrUnsupportedFormat for version 3 ciphertext, got %v", err)
 	}
 	if _, err := DecapsulateHybrid(priv, ct1[:HybridKEMCiphertextSize-1], PQStreamKEMContext); !errors.Is(err, ErrInvalidPQCiphertext) {
 		t.Fatalf("expected ErrInvalidPQCiphertext for short ciphertext, got %v", err)
@@ -287,7 +287,7 @@ func TestSealOpenHybrid(t *testing.T) {
 		plaintext []byte
 	}{
 		{name: "empty", plaintext: []byte{}},
-		{name: "small", plaintext: []byte(`{"format":"0x40-manifest-v1"}`)},
+		{name: "small", plaintext: []byte(`{"format":"0x40-rescue-manifest-v2"}`)},
 		{name: "large", plaintext: mustRandomBytes(t, 128*1024+17)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -303,8 +303,8 @@ func TestSealOpenHybrid(t *testing.T) {
 			if string(env[0:8]) != "0X40PQEN" {
 				t.Fatalf("envelope magic=%q, want 0X40PQEN", env[0:8])
 			}
-			if gotVer := binary.BigEndian.Uint16(env[8:10]); gotVer != HybridKEMVersion {
-				t.Fatalf("envelope version=%d, want %d", gotVer, HybridKEMVersion)
+			if gotVer := binary.BigEndian.Uint16(env[8:10]); gotVer != HybridKEMVersionV2 {
+				t.Fatalf("envelope version=%d, want %d", gotVer, HybridKEMVersionV2)
 			}
 
 			got, err := OpenHybrid(priv, PQManifestKEMContext, aad, env)
@@ -364,29 +364,29 @@ func TestHybridWireFormatSpecConformance(t *testing.T) {
 
 	contextLabel := PQManifestKEMContext
 	callerAAD := []byte("_0x40/manifest.enc")
-	plaintext := []byte("v2.3.0 wire-format verification payload")
+	plaintext := []byte("v2.13.0 RFC 5869 wire-format verification payload")
 
 	env, err := SealHybrid(pub, contextLabel, callerAAD, plaintext)
 	if err != nil {
 		t.Fatalf("SealHybrid: %v", err)
 	}
 
-	// Independently parse raw binary keys and envelope per v2.3-spec.md Section 1.1.
+	// Independently parse raw binary keys and v2 envelope.
 	pubRaw := pub.Bytes()
 	privRaw := priv.Bytes()
 	if len(pubRaw) != 1226 || len(privRaw) != 106 {
 		t.Fatalf("unexpected raw key sizes: pub=%d priv=%d", len(pubRaw), len(privRaw))
 	}
-	if string(env[0:8]) != "0X40PQEN" || binary.BigEndian.Uint16(env[8:10]) != 1 {
-		t.Fatal("envelope magic/version mismatch")
+	if string(env[0:8]) != "0X40PQEN" || binary.BigEndian.Uint16(env[8:10]) != 2 {
+		t.Fatal("envelope magic/version mismatch (want v2)")
 	}
 
 	kemCT := env[10:1132]
 	nonce := env[1132:1144]
 	gcmCT := env[1144:]
 
-	if binary.BigEndian.Uint16(kemCT[0:2]) != 1 {
-		t.Fatal("kemCT version mismatch")
+	if binary.BigEndian.Uint16(kemCT[0:2]) != 2 {
+		t.Fatal("kemCT version mismatch (want v2)")
 	}
 	ephXPubBytes := kemCT[2:34]
 	mlCT := kemCT[34:1122]
@@ -413,18 +413,25 @@ func TestHybridWireFormatSpecConformance(t *testing.T) {
 		t.Fatalf("ML-KEM Decapsulate: %v", err)
 	}
 
-	// Independent combiner per spec:
+	// Independent v2 RFC 5869 combiner:
 	// ikm = ssX25519(32B) || ssMLKEM(32B)
-	// saltHash = SHA-256("0x40-hybrid-kem-v1:" || contextLabel || ephX25519Pub(32B) || recipientX25519Pub(32B) || mlkemCT(1088B))
-	// sharedKey = HKDF-SHA256(ikm, saltHash[:], "0x40-x25519-mlkem768-v1", 32)
+	// salt = SHA-256("0x40-hybrid-kem-v2-salt") (fixed constant salt; never attacker-controlled transcript)
+	// info = lp32(contextLabel) || lp32(ephX25519Pub) || lp32(recipientX25519Pub) || lp32(mlkemCT)
 	ikm := append(append([]byte(nil), ssX...), ssML...)
-	saltInput := append([]byte("0x40-hybrid-kem-v1:"), []byte(contextLabel)...)
-	saltInput = append(saltInput, ephXPubBytes...)
-	saltInput = append(saltInput, pubRaw[10:42]...)
-	saltInput = append(saltInput, mlCT...)
-	saltHash := sha256.Sum256(saltInput)
+	fixedSalt := sha256.Sum256([]byte("0x40-hybrid-kem-v2-salt"))
+	var infoBuf bytes.Buffer
+	writeLP := func(b []byte) {
+		var l [4]byte
+		binary.BigEndian.PutUint32(l[:], uint32(len(b)))
+		infoBuf.Write(l[:])
+		infoBuf.Write(b)
+	}
+	writeLP([]byte(contextLabel))
+	writeLP(ephXPubBytes)
+	writeLP(pubRaw[10:42])
+	writeLP(mlCT)
 
-	expectedSharedKey, err := hkdf.Key(sha256.New, ikm, saltHash[:], "0x40-x25519-mlkem768-v1", 32)
+	expectedSharedKey, err := hkdf.Key(sha256.New, ikm, fixedSalt[:], infoBuf.String(), 32)
 	if err != nil {
 		t.Fatalf("HKDF: %v", err)
 	}
@@ -434,7 +441,7 @@ func TestHybridWireFormatSpecConformance(t *testing.T) {
 		t.Fatalf("DecapsulateHybrid: %v", err)
 	}
 	if !bytes.Equal(gotSharedKey, expectedSharedKey) {
-		t.Fatal("DecapsulateHybrid shared key does not match independent v2.3-spec.md derivation")
+		t.Fatal("DecapsulateHybrid shared key does not match independent RFC 5869 v2 derivation")
 	}
 
 	// Independent GCM open with spec AAD:
@@ -453,6 +460,84 @@ func TestHybridWireFormatSpecConformance(t *testing.T) {
 	}
 	if !bytes.Equal(gotPlain, plaintext) {
 		t.Fatalf("independent plaintext=%q, want %q", gotPlain, plaintext)
+	}
+}
+
+func TestHybridKEMV1BackwardCompatibility(t *testing.T) {
+	priv, pub, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	contextLabel := PQManifestKEMContext
+	callerAAD := []byte("_0x40/manifest.enc")
+	plaintext := []byte("legacy v1 hybrid envelope must remain 100% decryptable in v2.13.0")
+
+	// Construct a legacy v1 KEM ciphertext and v1 0X40PQEN envelope explicitly.
+	ephPriv, err := ecdh.X25519().GenerateKey(bytes.NewReader(bytes.Repeat([]byte{0x5A}, 32)))
+	if err != nil {
+		t.Fatalf("generate eph X25519: %v", err)
+	}
+	ssX, err := ephPriv.ECDH(pub.x25519)
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	ssML, mlCT := pub.mlkem.Encapsulate()
+	ephPubBytes := ephPriv.PublicKey().Bytes()
+	recipPubBytes := pub.x25519.Bytes()
+
+	v1SharedKey, err := combineHybridSecretsV1(ssX, ssML, contextLabel, ephPubBytes, recipPubBytes, mlCT)
+	if err != nil {
+		t.Fatalf("combineHybridSecretsV1: %v", err)
+	}
+	v2SharedKey, err := combineHybridSecretsV2(ssX, ssML, contextLabel, ephPubBytes, recipPubBytes, mlCT)
+	if err != nil {
+		t.Fatalf("combineHybridSecretsV2: %v", err)
+	}
+	if bytes.Equal(v1SharedKey, v2SharedKey) {
+		t.Fatal("v1 and v2 combiners must produce domain-separated distinct keys")
+	}
+
+	v1KemCT := make([]byte, HybridKEMCiphertextSize)
+	binary.BigEndian.PutUint16(v1KemCT[0:2], HybridKEMVersion)
+	copy(v1KemCT[2:34], ephPubBytes)
+	copy(v1KemCT[34:], mlCT)
+
+	decappedV1, err := DecapsulateHybrid(priv, v1KemCT, contextLabel)
+	if err != nil {
+		t.Fatalf("DecapsulateHybrid(v1): %v", err)
+	}
+	if !bytes.Equal(decappedV1, v1SharedKey) {
+		t.Fatal("DecapsulateHybrid(v1) shared key mismatch")
+	}
+
+	gcm, err := newAESGCM(v1SharedKey)
+	if err != nil {
+		t.Fatalf("newAESGCM: %v", err)
+	}
+	nonce := bytes.Repeat([]byte{0x12}, nonceSize)
+	v1Env := make([]byte, hybridEnvelopeHeaderSize, hybridEnvelopeHeaderSize+len(plaintext)+GCMTagSize)
+	copy(v1Env[0:8], hybridEnvelopeMagic[:])
+	binary.BigEndian.PutUint16(v1Env[8:10], HybridKEMVersion)
+	copy(v1Env[10:10+HybridKEMCiphertextSize], v1KemCT)
+	copy(v1Env[10+HybridKEMCiphertextSize:hybridEnvelopeHeaderSize], nonce)
+	envAAD := buildHybridEnvelopeAAD(v1Env[:hybridEnvelopeHeaderSize], contextLabel, callerAAD)
+	v1Env = gcm.Seal(v1Env, nonce, plaintext, envAAD)
+
+	gotPlain, err := OpenHybrid(priv, contextLabel, callerAAD, v1Env)
+	if err != nil {
+		t.Fatalf("OpenHybrid(v1): %v", err)
+	}
+	if !bytes.Equal(gotPlain, plaintext) {
+		t.Fatalf("OpenHybrid(v1) plaintext=%q, want %q", gotPlain, plaintext)
+	}
+
+	// Mismatched envelope version (v2) wrapping a v1 KEM ciphertext MUST be rejected.
+	mismatched := append([]byte(nil), v1Env...)
+	binary.BigEndian.PutUint16(mismatched[8:10], HybridKEMVersionV2)
+	if _, err := OpenHybrid(priv, contextLabel, callerAAD, mismatched); !errors.Is(err, ErrInvalidPQEnvelope) {
+		t.Fatalf("expected ErrInvalidPQEnvelope for version mismatch, got %v", err)
 	}
 }
 

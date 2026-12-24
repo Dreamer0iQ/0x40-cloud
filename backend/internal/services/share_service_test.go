@@ -710,12 +710,29 @@ func (w *writeCountingWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
+type inspectDuringStreamWriter struct {
+	buf     bytes.Buffer
+	onWrite func(call int)
+	calls   int
+}
+
+func (w *inspectDuringStreamWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.onWrite != nil {
+		w.onWrite(w.calls)
+	}
+	return w.buf.Write(p)
+}
+
 func TestShareService_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("consume_slot_db_error_writes_zero_bytes", func(t *testing.T) {
+	t.Run("atomic_burn_db_error_writes_zero_bytes_preserves_share_and_skips_notifications", func(t *testing.T) {
 		db, _, fileSvc, shareSvc, user := setupTestShareEnv(t, "share-burn-failclosed-1")
 		shareSvc.SetDB(db)
+		shareRepo := repositories.NewSharedFileRepository(db)
+		notifier := &captureNotifier{}
+		shareSvc.SetNotifier(notifier)
 
 		secret := []byte("top-secret-service-burn-payload-must-not-be-written")
 		uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeMultipartFileHeader(t, "secret.txt", secret))
@@ -729,43 +746,11 @@ func TestShareService_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 			t.Fatalf("CreateShare: %v", err)
 		}
 
-		if err := db.Callback().Update().Before("gorm:update").Register("test:fail_svc_slot_update", func(tx *gorm.DB) {
-			if tx.Statement != nil && tx.Statement.Table == "shared_files" {
-				_ = tx.AddError(errors.New("simulated DB failure in ConsumeDownloadSlot"))
-			}
-		}); err != nil {
-			t.Fatalf("register update callback: %v", err)
-		}
-
-		dst := &writeCountingWriter{}
-		err = shareSvc.StreamPublicShare(ctx, burnShare.Token, nil, true, nil, true, dst)
-		if !errors.Is(err, ErrShareBurnUnavailable) {
-			t.Fatalf("StreamPublicShare = %v, want ErrShareBurnUnavailable", err)
-		}
-		if dst.calls != 0 || dst.buf.Len() != 0 {
-			t.Fatalf("Security P1-1 violation: dst received calls=%d bytes=%d despite ConsumeDownloadSlot DB failure", dst.calls, dst.buf.Len())
-		}
-	})
-
-	t.Run("burn_delete_db_error_writes_zero_bytes", func(t *testing.T) {
-		db, _, fileSvc, shareSvc, user := setupTestShareEnv(t, "share-burn-failclosed-2")
-		shareSvc.SetDB(db)
-
-		secret := []byte("top-secret-service-burn-delete-payload-must-not-leak")
-		uploaded, err := fileSvc.UploadFile(ctx, user.ID, makeMultipartFileHeader(t, "secret2.txt", secret))
-		if err != nil {
-			t.Fatalf("UploadFile: %v", err)
-		}
-		burnShare, err := shareSvc.CreateShareWithContext(ctx, user.ID, uploaded.ID, models.CreateShareRequest{
-			BurnAfterRead: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateShare: %v", err)
-		}
-
-		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_svc_burn_delete", func(tx *gorm.DB) {
-			if tx.Statement != nil && tx.Statement.Table == "shared_files" {
-				_ = tx.AddError(errors.New("simulated DB failure in BurnIfRequired"))
+		var failDelete atomic.Bool
+		failDelete.Store(true)
+		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_svc_atomic_burn_delete", func(tx *gorm.DB) {
+			if failDelete.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure in AtomicConsumeAndBurnShare"))
 			}
 		}); err != nil {
 			t.Fatalf("register delete callback: %v", err)
@@ -777,7 +762,85 @@ func TestShareService_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 			t.Fatalf("StreamPublicShare = %v, want ErrShareBurnUnavailable", err)
 		}
 		if dst.calls != 0 || dst.buf.Len() != 0 {
-			t.Fatalf("Security P1-1 violation: dst received calls=%d bytes=%d despite BurnIfRequired DB failure", dst.calls, dst.buf.Len())
+			t.Fatalf("Security P1-1 violation: dst received calls=%d bytes=%d despite AtomicConsumeAndBurnShare DB failure", dst.calls, dst.buf.Len())
+		}
+		if alerts := notifier.list(); len(alerts) != 0 {
+			t.Fatalf("expected 0 notifications on failed atomic burn tx, got %+v", alerts)
+		}
+
+		// Share MUST remain completely intact with downloads == 0 and succeed once DB recovers!
+		failDelete.Store(false)
+		persisted, err := shareRepo.GetByToken(burnShare.Token)
+		if err != nil || persisted == nil || persisted.Downloads != 0 {
+			t.Fatalf("expected share intact with downloads=0 after failed atomic burn tx, got share=%+v err=%v", persisted, err)
+		}
+
+		var retryBuf bytes.Buffer
+		if err := shareSvc.StreamPublicShare(ctx, burnShare.Token, nil, true, nil, true, &retryBuf); err != nil {
+			t.Fatalf("StreamPublicShare(retry after DB recovery): %v", err)
+		}
+		if !bytes.Equal(retryBuf.Bytes(), secret) {
+			t.Fatalf("retry payload mismatch: got %q want %q", retryBuf.String(), string(secret))
+		}
+		if _, err := shareRepo.GetByToken(burnShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("expected share burned on retry, got err=%v", err)
+		}
+		if alerts := notifier.list(); len(alerts) != 2 || alerts[0].event != "share.download" || alerts[1].event != "share.burned" {
+			t.Fatalf("expected [share.download, share.burned] after successful commit, got %+v", alerts)
+		}
+	})
+
+	t.Run("zk_blob_stays_readable_during_entire_stream_and_deleted_post_stream", func(t *testing.T) {
+		db, faulty, _, shareSvc, user := setupTestShareEnv(t, "share-burn-zk-poststream")
+		shareSvc.SetDB(db)
+		shareRepo := repositories.NewSharedFileRepository(db)
+
+		// Multi-chunk ZK payload (>96 KiB -> multiple io.Copy 32 KiB writes).
+		zkPlain := bytes.Repeat([]byte("LARGE-ZK-BURN-AFTER-READ-STREAM-VERIFY-"), 3000)
+		zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+		zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+		if err != nil {
+			t.Fatalf("EncryptZKBytes: %v", err)
+		}
+		zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, makeMultipartFileHeader(t, "zk-stream.bin", zkCT), "zk-stream.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateZKShare: %v", err)
+		}
+
+		var (
+			dbGoneDuringEveryWrite   = true
+			blobAliveDuringAllWrites = true
+		)
+		spy := &inspectDuringStreamWriter{
+			onWrite: func(_ int) {
+				if _, err := shareRepo.GetByToken(zkShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+					dbGoneDuringEveryWrite = false
+				}
+				if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
+					blobAliveDuringAllWrites = false
+				}
+			},
+		}
+
+		if err := shareSvc.StreamPublicShare(ctx, zkShare.Token, nil, true, nil, true, spy); err != nil {
+			t.Fatalf("StreamPublicShare(ZK burn): %v", err)
+		}
+		if spy.calls < 2 {
+			t.Fatalf("expected multi-chunk streaming (>=2 writes), got %d", spy.calls)
+		}
+		if !bytes.Equal(spy.buf.Bytes(), zkCT) {
+			t.Fatalf("streamed ZK ciphertext mismatch: got %d bytes want %d", spy.buf.Len(), len(zkCT))
+		}
+		if !dbGoneDuringEveryWrite {
+			t.Fatalf("burn-after-read DB row was NOT deleted atomically before byte 1")
+		}
+		if !blobAliveDuringAllWrites {
+			t.Fatalf("ZK blob was prematurely deleted while download stream was still reading it")
+		}
+		if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+			t.Fatalf("expected ZK blob to be deleted immediately after stream completion, got err=%v", statErr)
 		}
 	})
 }

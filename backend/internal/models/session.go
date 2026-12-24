@@ -7,14 +7,15 @@ import (
 )
 
 type Session struct {
-	ID         uuid.UUID  `gorm:"type:uuid;primary_key" json:"id"`
-	UserID     uint       `gorm:"not null;index" json:"user_id"`
-	UserAgent  string     `gorm:"size:512" json:"user_agent"`
-	IPAddress  string     `gorm:"size:64" json:"ip_address"`
-	LastUsedAt time.Time  `gorm:"not null" json:"last_used_at"`
-	ExpiresAt  time.Time  `gorm:"not null;index" json:"expires_at"`
-	RevokedAt  *time.Time `gorm:"index" json:"revoked_at,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
+	ID               uuid.UUID  `gorm:"type:uuid;primary_key" json:"id"`
+	UserID           uint       `gorm:"not null;index" json:"user_id"`
+	UserAgent        string     `gorm:"size:512" json:"user_agent"`
+	IPAddress        string     `gorm:"size:64" json:"ip_address"`
+	LastUsedAt       time.Time  `gorm:"not null" json:"last_used_at"`
+	ExpiresAt        time.Time  `gorm:"not null;index" json:"expires_at"`
+	RevokedAt        *time.Time `gorm:"index" json:"revoked_at,omitempty"`
+	StepUpVerifiedAt *time.Time `json:"-"`
+	CreatedAt        time.Time  `json:"created_at"`
 }
 
 type SessionResponse struct {

@@ -228,3 +228,141 @@ func TestInitDatabase_ClosesSQLDBOnMigrationFailure(t *testing.T) {
 		t.Fatalf("remove db after InitDatabase failure: %v", err)
 	}
 }
+
+func TestSQLiteWAL_ConcurrentReadsAndWrites(t *testing.T) {
+	// Verify DSN construction and memory-mode detection.
+	dsn := buildSQLiteDSN("/tmp/test.db")
+	if !strings.Contains(dsn, "_txlock=immediate") {
+		t.Fatalf("expected _txlock=immediate in SQLite DSN, got %q", dsn)
+	}
+	if !isInMemorySQLitePath(":memory:") || !isInMemorySQLitePath("file:memdb1?mode=memory&cache=shared") {
+		t.Fatalf("expected memory SQLite paths to be detected")
+	}
+	if isInMemorySQLitePath("/var/lib/0x40/0x40.db") {
+		t.Fatalf("file-backed SQLite path must not be treated as in-memory")
+	}
+
+	// Verify :memory: keeps MaxOpenConns(1).
+	memDB, err := InitDatabase(&Config{
+		Server: ServerConfig{Env: "test"},
+		Database: DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: ":memory:",
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase(:memory:): %v", err)
+	}
+	memSQL, _ := memDB.DB()
+	defer memSQL.Close()
+	if got := memSQL.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("expected :memory: MaxOpenConnections=1, got %d", got)
+	}
+
+	// Verify file-backed SQLite uses modern pure-Go SQLite (>= 3.49) and concurrent WAL pool.
+	dbPath := filepath.Join(t.TempDir(), "wal-concurrent.db")
+	db, err := InitDatabase(&Config{
+		Server: ServerConfig{Env: "test"},
+		Database: DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase(file): %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	if got := sqlDB.Stats().MaxOpenConnections; got < 4 {
+		t.Fatalf("expected file-backed SQLite MaxOpenConnections >= 4, got %d", got)
+	}
+
+	var sqliteVer string
+	if err := db.Raw("SELECT sqlite_version()").Scan(&sqliteVer).Error; err != nil {
+		t.Fatalf("SELECT sqlite_version(): %v", err)
+	}
+	parts := strings.Split(sqliteVer, ".")
+	if len(parts) < 2 {
+		t.Fatalf("unexpected sqlite_version %q", sqliteVer)
+	}
+	if parts[0] == "3" && len(parts[1]) == 2 && parts[1] < "49" {
+		t.Fatalf("expected modern SQLite >= 3.49, got %q", sqliteVer)
+	}
+
+	user := &models.User{
+		Username: "wal_user",
+		Email:    "wal@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// Hammer the WAL-backed SQLite pool concurrently with writers (BEGIN IMMEDIATE)
+	// and readers (concurrent read queries + ReadOnly snapshot transactions) under -race.
+	const (
+		numWriters = 4
+		writesEach = 20
+		numReaders = 8
+		readsEach  = 30
+	)
+	errCh := make(chan error, numWriters+numReaders)
+
+	for w := 0; w < numWriters; w++ {
+		go func(workerID int) {
+			for i := 0; i < writesEach; i++ {
+				if err := db.Transaction(func(tx *gorm.DB) error {
+					f := &models.File{
+						ID:           uuid.New(),
+						UserID:       user.ID,
+						Filename:     "w.txt",
+						OriginalName: "w-" + uuid.NewString() + ".txt",
+						ObjectKey:    "users/1/" + uuid.NewString() + ".enc",
+						VirtualPath:  "/wal/",
+						MimeType:     "text/plain",
+						Size:         int64(workerID*100 + i),
+					}
+					return tx.Create(f).Error
+				}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+
+	for r := 0; r < numReaders; r++ {
+		go func() {
+			for i := 0; i < readsEach; i++ {
+				var count int64
+				if err := db.Model(&models.File{}).Where("user_id = ?", user.ID).Count(&count).Error; err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}()
+	}
+
+	for i := 0; i < numWriters+numReaders; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent WAL read/write error: %v", err)
+		}
+	}
+
+	var finalCount int64
+	if err := db.Model(&models.File{}).Where("user_id = ?", user.ID).Count(&finalCount).Error; err != nil {
+		t.Fatalf("final count: %v", err)
+	}
+	if finalCount != numWriters*writesEach {
+		t.Fatalf("final file count = %d, want %d", finalCount, numWriters*writesEach)
+	}
+}
+

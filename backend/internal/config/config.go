@@ -73,6 +73,7 @@ type S3Config struct {
 	SecretKey    string
 	UsePathStyle bool
 	Prefix       string
+	ChecksumMode string // "when_required" (default) | "required"
 }
 
 type StorageConfig struct {
@@ -223,6 +224,22 @@ func ParseTrustedProxies(raw string) []string {
 	return filtered
 }
 
+// ParseS3ChecksumMode validates S3_CHECKSUM_MODE ("when_required" | "required").
+// Empty values default to "when_required" for broad compatibility with non-AWS S3
+// endpoints (Cloudflare R2, Backblaze B2, Yandex Cloud, Selectel, Ceph, MinIO).
+func ParseS3ChecksumMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return "when_required", nil
+	}
+	switch mode {
+	case "when_required", "required":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("S3_CHECKSUM_MODE must be 'when_required' or 'required', got %q", raw)
+	}
+}
+
 func Load() *Config {
 	if err := godotenv.Load(); err != nil {
 		log.Println("Info: .env file not found, using environment variables")
@@ -262,6 +279,11 @@ func Load() *Config {
 		log.Fatalf("CRITICAL: STORAGE_BACKEND must be 'local' or 's3', got %q", backendType)
 	}
 
+	s3ChecksumMode, err := ParseS3ChecksumMode(getEnv("S3_CHECKSUM_MODE", "when_required"))
+	if err != nil {
+		log.Fatalf("CRITICAL: %v", err)
+	}
+
 	s3Cfg := S3Config{
 		Endpoint:     strings.TrimSpace(getEnv("S3_ENDPOINT", "")),
 		Region:       strings.TrimSpace(getEnv("S3_REGION", "us-east-1")),
@@ -270,6 +292,7 @@ func Load() *Config {
 		SecretKey:    strings.TrimSpace(getEnv("S3_SECRET_KEY", "")),
 		UsePathStyle: getEnvAsBool("S3_USE_PATH_STYLE", false),
 		Prefix:       strings.Trim(strings.TrimSpace(getEnv("S3_PREFIX", "")), "/"),
+		ChecksumMode: s3ChecksumMode,
 	}
 
 	if backendType == "s3" {

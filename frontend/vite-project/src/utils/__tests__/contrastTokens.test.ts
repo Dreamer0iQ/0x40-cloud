@@ -172,7 +172,7 @@ describe('WCAG 2.1 AA design token contrast (src/index.css)', () => {
     expect(confirmScss).not.toContain('filter: brightness(1.08)');
   });
 
-  it('meets WCAG 2.1 AA for light-theme amber warning badges/banners (#92400E) and starred icons (#C28A10)', () => {
+  it('meets WCAG 2.1 AA for light-theme amber warning badges/banners (#92400E) and starred icons (#9A6B00 >= 3.9:1)', () => {
     const lightAmberText = '#92400E';
     const lightAmberTintOnPrimary = compositeRgbaOverHex([217, 119, 6], 0.08, lightTokens['--bg-primary']);
     const lightAmberTintOnSecondary = compositeRgbaOverHex([217, 119, 6], 0.08, lightTokens['--bg-secondary']);
@@ -196,10 +196,19 @@ describe('WCAG 2.1 AA design token contrast (src/index.css)', () => {
 
     expect(downloadScss).toContain('#92400E');
     expect(shareModalScss).toContain('#92400E');
-    expect(fileListScss).toContain('#C28A10');
+    expect(fileListScss).toContain('#9A6B00');
+    expect(fileListScss).not.toContain('#C28A10');
 
-    // Starred icon (#C28A10) on light surface meets >= 3.0:1 non-text AA
-    expect(contrastRatio('#C28A10', lightTokens['--bg-primary'])).toBeGreaterThanOrEqual(3.0);
+    // Starred icon (#9A6B00) meets >= 3.9:1 across all light surfaces including hover tint
+    for (const bg of SURFACE_TOKENS) {
+      const ratio = contrastRatio('#9A6B00', lightTokens[bg]);
+      expect(
+        ratio,
+        `Light starred #9A6B00 on ${bg} (${lightTokens[bg]}) = ${ratio.toFixed(2)}:1 (expected >= 3.9:1)`
+      ).toBeGreaterThanOrEqual(3.9);
+    }
+    const starredHoverBg = compositeRgbaOverHex([154, 107, 0], 0.12, lightTokens['--bg-hover']);
+    expect(contrastRatio('#9A6B00', starredHoverBg)).toBeGreaterThanOrEqual(3.6);
 
     // Light toast warning icon (#B45309) meets >= 4.5:1 on light toast background (--bg-secondary #F7F7F8)
     const toastScss = fs.readFileSync(

@@ -36,13 +36,14 @@ var (
 
 // S3Backend stores objects in Amazon S3 or any S3-compatible object store (MinIO, R2, B2, etc.).
 type S3Backend struct {
-	client   *s3.Client
-	uploader *manager.Uploader
-	bucket   string
-	region   string
-	endpoint string
-	prefix   string
-	probeSem chan struct{}
+	client       *s3.Client
+	uploader     *manager.Uploader
+	bucket       string
+	region       string
+	endpoint     string
+	prefix       string
+	checksumMode string
+	probeSem     chan struct{}
 }
 
 // NewS3Backend initializes an S3Backend using static credentials when configured, or the
@@ -61,6 +62,11 @@ func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) 
 
 	endpoint := strings.TrimSpace(cfg.Endpoint)
 	prefix := strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
+
+	checksumMode, err := config.ParseS3ChecksumMode(cfg.ChecksumMode)
+	if err != nil {
+		return nil, fmt.Errorf("storage: %w", err)
+	}
 
 	accessKey := strings.TrimSpace(cfg.AccessKey)
 	secretKey := strings.TrimSpace(cfg.SecretKey)
@@ -82,26 +88,37 @@ func NewS3Backend(ctx context.Context, cfg config.S3Config) (*S3Backend, error) 
 		return nil, fmt.Errorf("storage: load S3 config: %w", err)
 	}
 
+	reqChecksumCalc := aws.RequestChecksumCalculationWhenRequired
+	respChecksumVal := aws.ResponseChecksumValidationWhenRequired
+	if checksumMode == "required" {
+		reqChecksumCalc = aws.RequestChecksumCalculationWhenSupported
+		respChecksumVal = aws.ResponseChecksumValidationWhenSupported
+	}
+
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if endpoint != "" {
 			o.BaseEndpoint = aws.String(endpoint)
 		}
 		o.UsePathStyle = cfg.UsePathStyle
+		o.RequestChecksumCalculation = reqChecksumCalc
+		o.ResponseChecksumValidation = respChecksumVal
 	})
 
 	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
 		u.PartSize = 8 * 1024 * 1024 // 8 MiB multipart chunks
 		u.Concurrency = 4
+		u.RequestChecksumCalculation = reqChecksumCalc
 	})
 
 	return &S3Backend{
-		client:   client,
-		uploader: uploader,
-		bucket:   bucket,
-		region:   region,
-		endpoint: endpoint,
-		prefix:   prefix,
-		probeSem: make(chan struct{}, maxS3ProbeBuffers),
+		client:       client,
+		uploader:     uploader,
+		bucket:       bucket,
+		region:       region,
+		endpoint:     endpoint,
+		prefix:       prefix,
+		checksumMode: checksumMode,
+		probeSem:     make(chan struct{}, maxS3ProbeBuffers),
 	}, nil
 }
 
@@ -111,10 +128,11 @@ func (b *S3Backend) Name() string {
 
 func (b *S3Backend) Info() map[string]any {
 	return map[string]any{
-		"backend":  "s3",
-		"bucket":   b.bucket,
-		"region":   b.region,
-		"endpoint": b.endpoint,
+		"backend":       "s3",
+		"bucket":        b.bucket,
+		"region":        b.region,
+		"endpoint":      b.endpoint,
+		"checksum_mode": b.checksumMode,
 	}
 }
 
@@ -168,6 +186,13 @@ func s3MetadataForContext(ctx context.Context) map[string]string {
 	return nil
 }
 
+func (b *S3Backend) putChecksumAlgorithm() s3types.ChecksumAlgorithm {
+	if b.checksumMode == "required" {
+		return s3types.ChecksumAlgorithmSha256
+	}
+	return ""
+}
+
 func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
 	if r == nil {
 		return errors.New("storage: reader is nil")
@@ -179,6 +204,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 	}
 
 	metadata := s3MetadataForContext(ctx)
+	checksumAlg := b.putChecksumAlgorithm()
 
 	// Single-shot PutObject fast path for small objects (<= 5 MiB) and unknown-size
 	// streams (size < 0, e.g. Zstd-compressed payloads) that fit within 5 MiB avoids
@@ -190,7 +216,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				Key:               aws.String(fullKey),
 				Body:              bytes.NewReader(nil),
 				ContentLength:     aws.Int64(0),
-				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+				ChecksumAlgorithm: checksumAlg,
 				Metadata:          metadata,
 			})
 			if err != nil {
@@ -205,7 +231,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 					Key:               aws.String(fullKey),
 					Body:              rs,
 					ContentLength:     aws.Int64(size),
-					ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+					ChecksumAlgorithm: checksumAlg,
 					Metadata:          metadata,
 				})
 				if err != nil {
@@ -215,8 +241,8 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 			}
 		}
 		// Non-seekable or unknown-size stream: probe up to 5 MiB under bounded concurrency
-		// so small streams use single-shot PutObject (with SigV4 + SHA-256 checksum) across
-		// S3/R2/MinIO/B2 while capping concurrent probe memory to maxS3ProbeBuffers * 5 MiB.
+		// so small streams use single-shot PutObject across S3/R2/MinIO/B2 while capping
+		// concurrent probe memory to maxS3ProbeBuffers * 5 MiB.
 		releaseProbe := func() {}
 		if b.probeSem != nil {
 			select {
@@ -246,7 +272,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 				Key:               aws.String(fullKey),
 				Body:              bytes.NewReader(buf),
 				ContentLength:     aws.Int64(int64(len(buf))),
-				ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+				ChecksumAlgorithm: checksumAlg,
 				Metadata:          metadata,
 			})
 			if err != nil {
@@ -268,7 +294,7 @@ func (b *S3Backend) Put(ctx context.Context, key string, r io.Reader, size int64
 		Bucket:            aws.String(b.bucket),
 		Key:               aws.String(fullKey),
 		Body:              r,
-		ChecksumAlgorithm: s3types.ChecksumAlgorithmSha256,
+		ChecksumAlgorithm: checksumAlg,
 		Metadata:          metadata,
 	})
 	if err != nil {
@@ -353,10 +379,21 @@ func (b *S3Backend) Stat(ctx context.Context, key string) (int64, error) {
 }
 
 // StatSHA256 issues a HeadObject request with ChecksumMode=ENABLED to retrieve the
-// stored whole-object SHA-256 digest without downloading the object payload (P1-5).
-// Composite multipart checksums (e.g. "<b64>-<partCount>") are ignored so callers
-// safely fall back to full stream hashing when whole-object SHA-256 is unavailable.
+// authoritative, server-computed whole-object SHA-256 digest without downloading the
+// object payload. Composite multipart checksums (e.g. "<b64>-<partCount>") and
+// self-asserted user metadata (x-amz-meta-ox40-sha256) are NEVER treated as verified
+// digests so storage.Migrate always reads back and genuinely hashes destination bytes
+// before confirming integrity or deleting source objects.
 func (b *S3Backend) StatSHA256(ctx context.Context, key string) (int64, string, bool, error) {
+	return b.StatVerifiedSHA256(ctx, key)
+}
+
+// StatVerifiedSHA256 returns the object's size and authoritative S3 server-computed
+// whole-object SHA-256 hex digest (x-amz-checksum-sha256 when non-composite).
+// Returns (length, "", false, nil) whenever S3 does not provide an authoritative
+// whole-object SHA-256 (including multipart uploads with COMPOSITE checksums or
+// objects carrying only self-asserted x-amz-meta-ox40-sha256 metadata).
+func (b *S3Backend) StatVerifiedSHA256(ctx context.Context, key string) (int64, string, bool, error) {
 	fullKey, err := b.objectKey(key)
 	if err != nil {
 		return 0, "", false, err
@@ -382,12 +419,6 @@ func (b *S3Backend) StatSHA256(ctx context.Context, key string) (int64, string, 
 			if decoded, decErr := base64.StdEncoding.DecodeString(raw); decErr == nil && len(decoded) == 32 {
 				return length, hex.EncodeToString(decoded), true, nil
 			}
-		}
-	}
-
-	if metaHex := strings.ToLower(strings.TrimSpace(out.Metadata["ox40-sha256"])); len(metaHex) == 64 {
-		if _, decErr := hex.DecodeString(metaHex); decErr == nil {
-			return length, metaHex, true, nil
 		}
 	}
 

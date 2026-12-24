@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path"
 	"sort"
@@ -172,6 +173,42 @@ func (r *FileRepository) FindByUserID(userID uint) ([]models.File, error) {
 	var files []models.File
 	err := r.db.Where("user_id = ?", userID).Order("created_at DESC").Find(&files).Error
 	return files, err
+}
+
+// FindByUserIDPaginated returns a deterministic page of active files owned by userID
+// ordered by (virtual_path ASC, original_name ASC, id ASC) along with the total active count,
+// executed inside a single read-only snapshot transaction so total and page rows stay consistent.
+func (r *FileRepository) FindByUserIDPaginated(userID uint, limit, offset int) ([]models.File, int64, error) {
+	var (
+		total int64
+		files []models.File
+	)
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if r.db != nil && r.db.Dialector != nil && r.db.Dialector.Name() == "postgres" {
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+	if err := r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.File{}).
+			Where("user_id = ?", userID).
+			Count(&total).Error; err != nil {
+			return err
+		}
+		if total == 0 || int64(offset) >= total {
+			files = []models.File{}
+			return nil
+		}
+		return tx.Where("user_id = ?", userID).
+			Order("virtual_path ASC, original_name ASC, id ASC").
+			Limit(limit).
+			Offset(offset).
+			Find(&files).Error
+	}, txOpts); err != nil {
+		return nil, 0, err
+	}
+	if files == nil {
+		files = []models.File{}
+	}
+	return files, total, nil
 }
 
 func (r *FileRepository) FindAllByUserIDUnscoped(userID uint) ([]models.File, error) {
@@ -1669,7 +1706,10 @@ func (r *FileRepository) FindAllActiveForManifest() ([]models.File, error) {
 // FindExistingReferencedKeys checks which keys in candidateKeys are currently referenced by
 // files (including soft-deleted trashed files, object_key or thumbnail_key), file_versions
 // (object_key or thumbnail_key), or active zero-knowledge shares (zk_object_key), querying in
-// bounded chunks of 500 to eliminate O(N) full-table RAM usage during orphan GC (P1-4).
+// bounded chunks of 500 inside a single read-only snapshot transaction (REPEATABLE READ READ ONLY
+// on PostgreSQL; read snapshot transaction on SQLite) using a single atomic UNION ALL query per
+// batch so keys swapped concurrently between file_versions and files (e.g. RestoreFileVersion)
+// can never vanish between separate table scans.
 func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candidateKeys []string) (map[string]struct{}, error) {
 	found := make(map[string]struct{})
 	if len(candidateKeys) == 0 {
@@ -1699,96 +1739,47 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 		return found, nil
 	}
 
-	filterRemaining := func(keys []string) []string {
-		out := keys[:0]
-		for _, k := range keys {
-			if _, ok := found[k]; !ok {
-				out = append(out, k)
-			}
-		}
-		return out
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if db != nil && db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		txOpts.Isolation = sql.LevelRepeatableRead
 	}
 
-	for start := 0; start < len(unique); start += sqlInBatchSize {
-		end := start + sqlInBatchSize
-		if end > len(unique) {
-			end = len(unique)
-		}
-		remaining := make([]string, end-start)
-		copy(remaining, unique[start:end])
+	err := db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(unique); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(unique) {
+				end = len(unique)
+			}
+			batch := unique[start:end]
 
-		var matched []string
-		if err := db.Unscoped().Model(&models.File{}).
-			Where("object_key IN ?", remaining).
-			Pluck("object_key", &matched).Error; err != nil {
-			return nil, err
-		}
-		for _, k := range matched {
-			if k != "" {
-				found[k] = struct{}{}
-			}
-		}
-		remaining = filterRemaining(remaining)
-		if len(remaining) == 0 {
-			continue
-		}
+			branches := make([]string, 0, 5)
+			args := make([]any, 0, 6)
 
-		matched = matched[:0]
-		if err := db.Unscoped().Model(&models.File{}).
-			Where("thumbnail_key != '' AND thumbnail_key IN ?", remaining).
-			Pluck("thumbnail_key", &matched).Error; err != nil {
-			return nil, err
-		}
-		for _, k := range matched {
-			if k != "" {
-				found[k] = struct{}{}
-			}
-		}
-		remaining = filterRemaining(remaining)
-		if len(remaining) == 0 {
-			continue
-		}
+			branches = append(branches,
+				"SELECT object_key AS ref_key FROM files WHERE object_key IN ?",
+				"SELECT thumbnail_key AS ref_key FROM files WHERE thumbnail_key != '' AND thumbnail_key IN ?",
+			)
+			args = append(args, batch, batch)
 
-		if hasVersions {
-			matched = matched[:0]
-			if err := db.Model(&models.FileVersion{}).
-				Where("object_key IN ?", remaining).
-				Pluck("object_key", &matched).Error; err != nil {
-				return nil, err
-			}
-			for _, k := range matched {
-				if k != "" {
-					found[k] = struct{}{}
-				}
-			}
-			remaining = filterRemaining(remaining)
-			if len(remaining) == 0 {
-				continue
+			if hasVersions {
+				branches = append(branches,
+					"SELECT object_key AS ref_key FROM file_versions WHERE object_key IN ?",
+					"SELECT thumbnail_key AS ref_key FROM file_versions WHERE thumbnail_key != '' AND thumbnail_key IN ?",
+				)
+				args = append(args, batch, batch)
 			}
 
-			matched = matched[:0]
-			if err := db.Model(&models.FileVersion{}).
-				Where("thumbnail_key != '' AND thumbnail_key IN ?", remaining).
-				Pluck("thumbnail_key", &matched).Error; err != nil {
-				return nil, err
+			if hasShares {
+				branches = append(branches,
+					"SELECT zk_object_key AS ref_key FROM shared_files WHERE is_zk = ? AND zk_object_key != '' AND zk_object_key IN ?",
+				)
+				args = append(args, true, batch)
 			}
-			for _, k := range matched {
-				if k != "" {
-					found[k] = struct{}{}
-				}
-			}
-			remaining = filterRemaining(remaining)
-			if len(remaining) == 0 {
-				continue
-			}
-		}
 
-		if hasShares {
-			matched = matched[:0]
-			if err := db.Model(&models.SharedFile{}).
-				Where("is_zk = ? AND zk_object_key != '' AND zk_object_key IN ?", true, remaining).
-				Pluck("zk_object_key", &matched).Error; err != nil {
-				return nil, err
+			query := strings.Join(branches, " UNION ALL ")
+			var matched []string
+			if err := tx.Raw(query, args...).Scan(&matched).Error; err != nil {
+				return err
 			}
 			for _, k := range matched {
 				if k != "" {
@@ -1796,6 +1787,10 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 				}
 			}
 		}
+		return nil
+	}, txOpts)
+	if err != nil {
+		return nil, err
 	}
 
 	return found, nil
@@ -1803,58 +1798,78 @@ func (r *FileRepository) FindExistingReferencedKeys(ctx context.Context, candida
 
 // ListAllReferencedKeys collects all non-empty object_key, thumbnail_key, and zk_object_key
 // values referenced by files (including soft-deleted trashed files), file_versions, and
-// active zero-knowledge shares.
+// active zero-knowledge shares inside a single read-only snapshot transaction
+// (REPEATABLE READ READ ONLY on PostgreSQL; read snapshot transaction on SQLite) so keys
+// moved concurrently across tables cannot vanish between queries.
 func (r *FileRepository) ListAllReferencedKeys() (map[string]struct{}, error) {
 	type keyRow struct {
 		ObjectKey    string
 		ThumbnailKey string
 	}
 
+	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
+	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if r.db != nil && r.db.Dialector != nil && r.db.Dialector.Name() == "postgres" {
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+
 	keys := make(map[string]struct{})
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var fileRows []keyRow
+		if err := tx.Unscoped().Model(&models.File{}).
+			Select("object_key, thumbnail_key").
+			Find(&fileRows).Error; err != nil {
+			return err
+		}
+		for _, row := range fileRows {
+			if row.ObjectKey != "" {
+				keys[row.ObjectKey] = struct{}{}
+			}
+			if row.ThumbnailKey != "" {
+				keys[row.ThumbnailKey] = struct{}{}
+			}
+		}
 
-	var fileRows []keyRow
-	if err := r.db.Unscoped().Model(&models.File{}).
-		Select("object_key, thumbnail_key").
-		Find(&fileRows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range fileRows {
-		if row.ObjectKey != "" {
-			keys[row.ObjectKey] = struct{}{}
+		if hasVersions {
+			var versionRows []keyRow
+			if err := tx.Model(&models.FileVersion{}).
+				Select("object_key, thumbnail_key").
+				Find(&versionRows).Error; err != nil {
+				return err
+			}
+			for _, row := range versionRows {
+				if row.ObjectKey != "" {
+					keys[row.ObjectKey] = struct{}{}
+				}
+				if row.ThumbnailKey != "" {
+					keys[row.ThumbnailKey] = struct{}{}
+				}
+			}
 		}
-		if row.ThumbnailKey != "" {
-			keys[row.ThumbnailKey] = struct{}{}
-		}
-	}
 
-	var versionRows []keyRow
-	if err := r.db.Model(&models.FileVersion{}).
-		Select("object_key, thumbnail_key").
-		Find(&versionRows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range versionRows {
-		if row.ObjectKey != "" {
-			keys[row.ObjectKey] = struct{}{}
+		if hasShares {
+			var zkRows []struct {
+				ZKObjectKey string `gorm:"column:zk_object_key"`
+			}
+			if err := tx.Model(&models.SharedFile{}).
+				Select("zk_object_key").
+				Where("is_zk = ? AND zk_object_key != ''", true).
+				Find(&zkRows).Error; err != nil {
+				return err
+			}
+			for _, row := range zkRows {
+				if row.ZKObjectKey != "" {
+					keys[row.ZKObjectKey] = struct{}{}
+				}
+			}
 		}
-		if row.ThumbnailKey != "" {
-			keys[row.ThumbnailKey] = struct{}{}
-		}
-	}
 
-	var zkRows []struct {
-		ZKObjectKey string `gorm:"column:zk_object_key"`
-	}
-	if err := r.db.Model(&models.SharedFile{}).
-		Select("zk_object_key").
-		Where("is_zk = ? AND zk_object_key != ''", true).
-		Find(&zkRows).Error; err != nil {
+		return nil
+	}, txOpts)
+	if err != nil {
 		return nil, err
-	}
-	for _, row := range zkRows {
-		if row.ZKObjectKey != "" {
-			keys[row.ZKObjectKey] = struct{}{}
-		}
 	}
 
 	return keys, nil

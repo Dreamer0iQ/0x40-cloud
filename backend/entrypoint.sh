@@ -24,14 +24,22 @@ normalize_id() {
 	printf '%s' "$val"
 }
 
+strip_trailing_slashes() {
+	p="$1"
+	while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
+		p="${p%/}"
+	done
+	printf '%s' "$p"
+}
+
 PUID="$(normalize_id "PUID" "${PUID:-1000}")"
 PGID="$(normalize_id "PGID" "${PGID:-1000}")"
 
-STORAGE_DIR="${STORAGE_PATH:-/app/storage}"
-UPLOAD_DIR="${TEMP_UPLOAD_DIR:-/tmp/0x40-uploads}"
+STORAGE_DIR="$(strip_trailing_slashes "${STORAGE_PATH:-/app/storage}")"
+UPLOAD_DIR="$(strip_trailing_slashes "${TEMP_UPLOAD_DIR:-/tmp/0x40-uploads}")"
 
 safe_mkdir() {
-	dir="$1"
+	dir="$(strip_trailing_slashes "$1")"
 	[ -n "$dir" ] && [ "$dir" != "." ] || return 0
 	if [ -L "$dir" ]; then
 		echo "ERROR: refusing to use symlink directory: ${dir}" >&2
@@ -41,7 +49,7 @@ safe_mkdir() {
 }
 
 ensure_ownership() {
-	dir="$1"
+	dir="$(strip_trailing_slashes "$1")"
 	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	current_owner="$(stat -c '%u:%g' "$dir" 2>/dev/null || echo '')"
 	if [ "$current_owner" != "${PUID}:${PGID}" ]; then
@@ -51,7 +59,7 @@ ensure_ownership() {
 
 safe_chmod_dir() {
 	mode="$1"
-	dir="$2"
+	dir="$(strip_trailing_slashes "$2")"
 	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	chmod "$mode" "$dir" 2>/dev/null || true
 }

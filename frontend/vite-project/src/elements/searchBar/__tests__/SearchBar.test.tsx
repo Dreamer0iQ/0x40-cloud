@@ -267,4 +267,45 @@ describe('SearchBar ARIA combobox/listbox, stale loading guard, account menu key
     expect(combobox).toHaveAttribute('aria-expanded', 'false');
     expect(combobox).toHaveFocus();
   });
+
+  it('suppresses Cmd/Ctrl+K when a role="menu" is open and marks decorative kbd keycaps aria-hidden', async () => {
+    const user = userEvent.setup();
+
+    const { container } = render(
+      <MemoryRouter>
+        <SearchBar />
+      </MemoryRouter>
+    );
+
+    const kbdClosed = container.querySelector('kbd');
+    expect(kbdClosed).not.toBeNull();
+    expect(kbdClosed).toHaveAttribute('aria-hidden', 'true');
+
+    // Open Account menu (role="menu")
+    await user.click(screen.getByRole('button', { name: 'alice' }));
+    expect(await screen.findByRole('menu', { name: 'Account menu' })).toBeInTheDocument();
+
+    // Pressing Ctrl+K while a menu is open must NOT open Spotlight or call preventDefault
+    const ctrlK = new KeyboardEvent('keydown', {
+      key: 'k',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(ctrlK);
+    expect(ctrlK.defaultPrevented).toBe(false);
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+    // Close menu and verify Ctrl+K opens Spotlight with aria-hidden ESC keycap
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('menu', { name: 'Account menu' })).not.toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(await screen.findByRole('listbox')).toBeInTheDocument();
+    const kbdOpen = container.querySelector('kbd');
+    expect(kbdOpen).toHaveTextContent('ESC');
+    expect(kbdOpen).toHaveAttribute('aria-hidden', 'true');
+  });
 });
