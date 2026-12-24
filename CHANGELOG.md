@@ -11,19 +11,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [2.12.0] - 2026-12-14
+## [2.13.0] - 2026-12-24
 
-End-to-end passwordless SSO (`has_local_password=false`) step-up support across both API and Web UI (`Settings → Security & 2FA`, `Settings → API & WebDAV`, `Settings → Password`, and `Admin` tabs), live destructive Janitor step-up + `authLimiter` and test-notification rate limiting, Burn-After-Read pre-first-byte fail-closed DB error handling with strict `deadlineTimer` Redis lease fencing, tightened SPA CSP (`frame-src 'self'`), accurate `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` pre-`v2.10.0` dual-format documentation, Compose-labeled fresh-host AIO restore volumes, and full CI/runbook parity.
+Encrypted S3 staging chunks (`upload-chunk-staging-v1`, zero plaintext ever touching S3), atomic `REPEATABLE READ` + `UNION ALL` orphan GC snapshots & immediate `MultipartForm.RemoveAll()` cleanup, atomic single-transaction Burn-After-Read consume+delete with post-stream ZK blob deletion, `S3_CHECKSUM_MODE=when_required` compatibility & honest `0x40-migrate` multipart SHA-256 stream-back verification, CRIME/BREACH-safe `0X40RMV2` rescue manifests & RFC 5869 `info`-bound PQ hybrid combiner `v2` (with `v1` decrypt compatibility), auto-KEK rotation (`KEKID++`) + immediate `SyncManifest` after `RotateActiveKEK`, OIDC `prompt=login&max_age=0` + `auth_time` step-up (`StepUpVerifiedAt`), PAT scope enforcement (`shares:write` + `files:read`/`files:write`), honest direct local-file `#key=` ZK share uploads, Drop-Box 4096-byte minimum billing / default `MaxFiles=1000` / non-blocking `client_asserted` hash verification, real `actor_id` in crypto admin audit logs, `bisync` `If-Match` `412` conflict handling + incremental state + paginated `GET /api/files`, SQLite WAL concurrent readers on modern `modernc.org/sqlite`, and `0x40-cloud` TUI `system_settings` precedence notices.
 
 > **Upgrading / Breaking Notes**
-> - **Passwordless SSO (`has_local_password=false`) end-to-end across API & Web UI**: Passwordless OIDC/ForwardAuth accounts now complete step-up re-authentication across both the API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Password**, and **Admin** tabs) using a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled) to enable/disable 2FA, set a first local password, enroll/revoke Passkeys, mint PATs, and execute admin/crypto control-plane actions. `POST /api/auth/2fa/disable` accepts `{ password, code }` (or `{ current_password, totp_code }`), omitting the password field for `has_local_password=false`.
+> - **S3 checksum compatibility (`S3_CHECKSUM_MODE=when_required`)**: Defaults to `when_required` for Cloudflare R2, Backblaze B2, Yandex Cloud, Selectel, Ceph, and MinIO compatibility (set `S3_CHECKSUM_MODE=required` to enforce AWS SDK v2 request checksums unconditionally).
+> - **Zero plaintext on S3 (encrypted staging chunks)**: Shared-storage chunked uploads (`> 5 MiB` in S3+Redis mode) are now encrypted per chunk (`AES-256-GCM`, HKDF subkey `upload-chunk-staging-v1`, AAD-bound to the staging object key) before writing to S3.
+> - **Least-privilege combined PAT scopes (`files:read`/`files:write` + `shares:write`)**: Creating/listing file & folder shares requires **`files:read` + `shares:write`** (`0x40 share`); creating `#key=` ZK shares and creating/listing/toggling Drop-Boxes requires **`files:write` + `shares:write`** (`files:write` implies `files:read`, so `0x40 put --share` works with `files:write` + `shares:write`); `shares:write` alone permits only revoking known share/Drop-Box tokens (`DELETE`).
+> - **Fail-closed OIDC & ForwardAuth step-up (`StepUpVerifiedAt`)**: Passwordless OIDC accounts (`has_local_password=false`) now send `prompt=login&max_age=0` and **strictly require** a fresh ID-token `auth_time` claim (≤ 10m; failing closed if omitted or stale). Header-only ForwardAuth stamps `StepUpVerifiedAt` only during initial 10-minute account onboarding (failing closed on repeat `/forward-login` or aged accounts — set a local password in **Settings → Profile & Password** or use OIDC with `auth_time` for recurring step-up).
+> - **Drop-Box quota & file-count safeguards**: Drop-Boxes enforce `4096`-byte minimum billing per upload and default to `MaxFiles=1000` when no explicit cap is set.
+> - **Rescue manifest `0X40RMV2` & PQ hybrid combiner `v2`**: `_0x40/manifest.enc` upgrades to CRIME/BREACH-safe `0X40RMV2` (uncompressed KEK header + streaming keyset-paginated gzipped metadata) and new PQ encapsulations use the RFC 5869 `info`-bound `v2` combiner; upgrade your offline `0x40` CLI to `v2.13.0` before running `0x40 rescue` or `0x40 decrypt` against newly generated manifests or Drop-Box objects (`v2.13.0` remains backward compatible with legacy `v1` manifests and `v1` ciphertexts).
+> - **Auto-KEK rotation & immediate manifest sync**: Rotating `ENCRYPTION_KEY` via `ENCRYPTION_KEY_PREVIOUS` automatically generates and activates a new storage KEK (`KEKID++`) and triggers an immediate startup `SyncManifest`; `RotateActiveKEK` (`POST /api/admin/crypto/rotate-kek`) likewise triggers immediate `SyncManifest` when PQ recovery is configured.
+
+### Security
+- **Encrypted S3 Staging Chunks (`backend/`)**:
+  - Encrypted shared-storage chunked upload staging chunks (`> 5 MiB` in S3+Redis mode, `_0x40/upload-chunks/...`) with per-chunk `AES-256-GCM` under dedicated `HKDF-SHA256` subkey `upload-chunk-staging-v1` (AAD-bound to the staging object key) before writing to S3 — guaranteeing zero plaintext bytes ever touch S3.
+- **Cryptography & Rescue Manifest `v2` (`backend/`, `cli/`)**:
+  - Upgraded the PQ disaster recovery manifest inside `_0x40/manifest.enc` to CRIME/BREACH-safe `0X40RMV2` (separating an uncompressed KEK header from streaming keyset-paginated gzip-compressed metadata without loading the entire database into RAM), with safe normalized trashed version paths (`/_Trash/<id8>_<name>`).
+  - Upgraded hybrid `X25519 + ML-KEM-768` encapsulation to the RFC 5869 `info`-bound PQ hybrid combiner `v2` while preserving full `v1` decrypt backward compatibility across backend, WASM, and `0x40` CLI.
+  - Added automatic active KEK rotation (`KEKID++`) + immediate startup `SyncManifest` upon `ENCRYPTION_KEY` rotation, plus immediate `SyncManifest` execution after `RotateActiveKEK` so `_0x40/manifest.enc` captures new KEK epochs right away.
+  - Recorded client-submitted plaintext digests on client-encrypted PQ Drop-Box uploads with non-blocking `client_asserted` hash verification status (keeping `File.SHA256` empty so anonymous uploaders cannot poison integrity checks).
+- **Atomic GC, Immediate Multipart Cleanup & Single-Transaction Burn-After-Read (`backend/`)**:
+  - Wrapped `FindExistingReferencedKeys` in an atomic `REPEATABLE READ` read-only transaction using a single `UNION ALL` snapshot across `files`, `file_versions`, and `shared_files` to eliminate version-restore deletion races during orphan garbage collection.
+  - Added immediate `MultipartForm.RemoveAll()` cleanup across all upload handlers so multipart spill files do not linger in `TEMP_UPLOAD_DIR` between Janitor sweeps.
+  - Hardened Burn-After-Read to perform atomic single-transaction consume+delete prior to byte 1 with post-stream ZK ciphertext blob deletion.
+- **Auth, PAT Scopes, Step-Up, Drop-Box Limits, Audit `actor_id` & Honest Browser E2EE (`backend/`, `frontend/`)**:
+  - Enforced least-privilege combined PAT scopes: `files:read` + `shares:write` for creating/listing file & folder shares, `files:write` + `shares:write` for ZK shares and creating/listing/toggling Drop-Boxes, and `shares:write` for revoking known tokens.
+  - Upgraded passwordless OIDC step-up to send `prompt=login&max_age=0`, strictly require a fresh ID-token `auth_time` (failing closed when omitted or stale), and persist `StepUpVerifiedAt`; restricted header-only ForwardAuth `StepUpVerifiedAt` strictly to initial 10-minute account onboarding (blocking repeat `/forward-login` and logout+re-login bypasses) and wired OIDC-aware step-up recovery banners across Admin and all Settings flows.
+  - Enforced Drop-Box `4096`-byte minimum billing per upload and default `MaxFiles=1000`.
+  - Recorded the authenticated administrator's real `actor_id` and IP in crypto admin audit log entries (`RotateKEK`, `SetPQRecoveryPublicKey`, `SyncManifest`, `RunJanitor`).
+  - Implemented direct local-file `#key=` Zero-Knowledge share uploads in the browser via `0x40-crypto.wasm` and aligned all Web UI cryptography copy honestly to the browser-WASM vs. offline CLI threat boundary.
+
+### Added & Changed
+- **S3 Compatibility & Honest Migration Verification (`backend/`, `.env.example`)**:
+  - Added `S3_CHECKSUM_MODE=when_required` default (compatible with Cloudflare R2, Backblaze B2, Yandex Cloud, Selectel, Ceph, and MinIO; optional `required`) across backend S3 config, `0x40-migrate`, `.env.example`, and `backend/.env.example`.
+  - Hardened `0x40-migrate` to stream back and SHA-256-verify multipart S3 objects before `--delete-source` removes any source object.
+- **CLI `bisync`, SQLite WAL Concurrency & Management TUI (`cli/`, `backend/`, `management/`)**:
+  - Upgraded `0x40 bisync` and backend direct + chunked (`> 5 MiB`) upload, text-edit, and delete endpoints with `If-Match` / `If-None-Match: *` `412 Precondition Failed` conflict handling, incremental state persistence, and paginated `GET /api/files` enumeration.
+  - Enabled SQLite WAL concurrent readers on modern `modernc.org/sqlite` with `ReadOnly` snapshot transactions for single-container AIO deployments.
+  - Added a `system_settings` precedence notice in the `0x40-cloud` host management TUI when viewing or editing `.env` registration/quota defaults, and guarded `ENCRYPTION_KEY_PREVIOUS` rotation so malformed keys are never copied.
+- **Documentation, Runbooks & Release Hygiene**:
+  - Aligned the Settings password tab label to the exact UI tab name **`Settings → Profile & Password`** across `README.md`, `SECURITY.md`, `docs/sso-oidc-passkeys.md`, and `CHANGELOG.md`.
+  - Clarified in `SECURITY.md` and `docs/sso-oidc-passkeys.md` that **ALL** mutating/action `/api/admin/*` routes (including `POST /api/admin/maintenance/janitor` regardless of `dry_run` and `POST /api/admin/notifications/test`) are guarded by `authLimiter`, and all step-up-protected admin routes share `twoFAUserScope` (only step-up verification is bypassed for `dry_run: true`).
+  - Clarified in `docs/backup-and-restore.md` that `users/` and `thumbs/` hold immutable `0X40V2` blobs while `_0x40/manifest.enc` is an atomically replaced `0X40PQEN` hybrid-encrypted snapshot.
+  - Fixed `.github/PULL_REQUEST_TEMPLATE.md` backend build target scoping (native builds include `-tags embedspa`; `linux/arm64` cross-builds `./cmd/server` & `./cmd/migrate`), updated `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md` to 14-point `.github/workflows/release.yml` version sync (adding `package-lock.json`), aligned `CHANGELOG.md` `v2.10.0` `### Security` legacy receipt wording with the pre-`v2.10.0` dual-format specification, and bumped release tags/templates to `v2.13.0`.
+
+---
+
+## [2.12.0] - 2026-12-14
+
+End-to-end passwordless SSO (`has_local_password=false`) step-up support across both API and Web UI (`Settings → Security & 2FA`, `Settings → API & WebDAV`, `Settings → Profile & Password`, and `Admin` tabs), live destructive Janitor step-up + `authLimiter` and test-notification rate limiting, Burn-After-Read pre-first-byte fail-closed DB error handling with strict `deadlineTimer` Redis lease fencing, tightened SPA CSP (`frame-src 'self'`), accurate `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` pre-`v2.10.0` dual-format documentation, Compose-labeled fresh-host AIO restore volumes, and full CI/runbook parity.
+
+> **Upgrading / Breaking Notes**
+> - **Passwordless SSO (`has_local_password=false`) end-to-end across API & Web UI**: Passwordless OIDC/ForwardAuth accounts now complete step-up re-authentication across both the API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Profile & Password**, and **Admin** tabs) using a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled) to enable/disable 2FA, set a first local password, enroll/revoke Passkeys, mint PATs, and execute admin/crypto control-plane actions. `POST /api/auth/2fa/disable` accepts `{ password, code }` (or `{ current_password, totp_code }`), omitting the password field for `has_local_password=false`.
 > - **Live destructive Janitor step-up & admin rate limiting**: `POST /api/admin/maintenance/janitor` with `dry_run: false` now enforces step-up re-authentication and `authLimiter` (read-only `dry_run: true` remains instant). `POST /api/admin/notifications/test` is also guarded by `authLimiter`.
 > - **Tightened SPA CSP (`frame-src 'self'`)**: Removed unneeded `blob:` from `frame-src` across `Caddyfile`, `frontend/vite-project/nginx.conf`, and `backend/internal/spa/spa.go`.
 > - **`DROPBOX_ALLOW_LEGACY_V1_RECEIPTS` accurate scope (pre-`v2.10.0`)**: Disabled by default (`false`). Enabling `DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true` opts into verifying **both** legacy pipe-delimited formats issued before `v2.10.0`: (1) `v2.7.0–v2.9.0` 12-field pipe-delimited `dropbox-receipt-v2:` receipts AND (2) pre-`v2.7` (`v2.6.0–v2.6.3`) 9-field pipe-delimited `dropbox-receipt-v1:` receipts.
 
 ### Security
 - **Passwordless SSO (`has_local_password=false`) End-to-End API & Web UI Step-Up (`backend/`, `frontend/`)**:
-  - Completed end-to-end step-up support for passwordless OIDC/ForwardAuth accounts (`has_local_password=false`) across both API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Password**, and **Admin** tabs), allowing SSO-only users to enable and disable 2FA, set a first local password, enroll and revoke Passkeys, mint PATs, and run admin/crypto control-plane actions via a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled).
+  - Completed end-to-end step-up support for passwordless OIDC/ForwardAuth accounts (`has_local_password=false`) across both API and Web UI (**Settings → Security & 2FA**, **Settings → API & WebDAV**, **Settings → Profile & Password**, and **Admin** tabs), allowing SSO-only users to enable and disable 2FA, set a first local password, enroll and revoke Passkeys, mint PATs, and run admin/crypto control-plane actions via a fresh 10-minute SSO sign-in (+ live TOTP/backup code when 2FA is enabled).
   - Updated `POST /api/auth/2fa/disable` to accept `{ password, code }` (or `{ current_password, totp_code }`), with password omitted for `has_local_password=false` accounts.
 - **Admin Operational Endpoint Hardening (`backend/`)**:
   - Enforced mandatory step-up re-authentication and `authLimiter` on live destructive `POST /api/admin/maintenance/janitor` (`dry_run: false`) while keeping read-only `dry_run: true` instant.
@@ -96,7 +144,7 @@ Step-up re-authentication across Passkeys and PAT creation, IPv6 `/64` rate-limi
   - Upgraded Burn-After-Read shares to atomic pre-first-byte burn with Redis lease fencing-loss stream cancellation and fail-closed `503 Service Unavailable` on Redis outages.
 - **Redis `noeviction`, Canonical JSON Receipts & Clamped Upload Limits (`docker-compose.yml`, `backend/`)**:
   - Configured Redis 7 with `maxmemory-policy noeviction` and configurable `REDIS_MAXMEMORY=256mb` to protect live locks, TOTP replay guards, and auth lockouts.
-  - Hardened `dropbox-receipt-v2` to canonical JSON HMAC framing with opt-in legacy `v1` fallback disabled by default, clamped `MAX_UPLOAD_SIZE <= 0` back to the default `5 GiB`, and added upgrade-safe legacy duplicate path deduplication.
+  - Hardened `dropbox-receipt-v2` to canonical JSON HMAC framing with opt-in legacy pipe-delimited verification fallback (covering both `v2.7.0–v2.9.0` 12-field `dropbox-receipt-v2:` and pre-`v2.7` `v2.6.0–v2.6.3` 9-field `dropbox-receipt-v1:` receipts) disabled by default, clamped `MAX_UPLOAD_SIZE <= 0` back to the default `5 GiB`, and added upgrade-safe legacy duplicate path deduplication.
 
 ### Changed & Fixed
 - **Database Pool Configuration & CI Parity (`.env.example`, `.github/workflows/ci.yml`)**:
@@ -535,7 +583,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.12.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.13.0...HEAD
+[2.13.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.9.0...v2.10.0

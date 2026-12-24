@@ -111,7 +111,7 @@ docker compose exec -T postgres pg_restore --list < "$LATEST" | head -n 20
 
 ## 3. Backing Up Encrypted Object Storage
 
-Every object written by 0x40 Cloud is an immutable, opaque `0X40V2` ciphertext blob under `users/`, `thumbs/`, or `_0x40/`. Because blobs are never modified in place (overwrites allocate new UUID keys via Copy-on-Write versioning), incremental sync tools work cleanly while the server is online.
+Objects under `users/` and `thumbs/` are immutable, opaque `0X40V2` ciphertext blobs (overwrites allocate new UUID keys via Copy-on-Write versioning, so file and thumbnail blobs are never modified in place), while `_0x40/manifest.enc` is an atomically replaced `0X40PQEN` hybrid-encrypted disaster-recovery snapshot (and transient shared-storage S3 upload chunks under `_0x40/upload-chunks/` are per-chunk `AES-256-GCM` encrypted and removed on upload completion or GC). Because data blobs are never mutated in place, incremental sync tools work cleanly while the server is online.
 
 ### Local Storage (`STORAGE_BACKEND=local`)
 - **Multi-container**: objects live in `./backend/storage` on the host.

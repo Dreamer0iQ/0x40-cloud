@@ -9,7 +9,12 @@ This runbook covers three critical lifecycle operations:
 
 ## 1. Offline Post-Quantum Disaster Recovery (`0x40 rescue`)
 
-When configured, 0x40 Cloud periodically (every 6 hours, plus on demand) writes `_0x40/manifest.enc` to your storage backend. This ~1.2 KiB+ hybrid post-quantum envelope (`X25519 + ML-KEM-768` + `AES-256-GCM`) seals the gzip-compressed directory catalog (users, files, CoW versions) and all KEK epochs under an offline public key (`0x40_pqpub_...`). The corresponding private key (`0x40_pqsec_...`) never touches the server.
+When configured, 0x40 Cloud periodically (every 6 hours, plus on demand and immediately after `RotateActiveKEK`) writes `_0x40/manifest.enc` to your storage backend. This hybrid post-quantum envelope (`0X40PQEN`, using `X25519 + ML-KEM-768` with the **RFC 5869 `info`-bound PQ hybrid combiner `v2`** + `AES-256-GCM`) seals the **CRIME/BREACH-safe `v2` rescue manifest (`0X40RMV2`)** under an offline public key (`0x40_pqpub_...`). The corresponding private key (`0x40_pqsec_...`) never touches the server.
+
+Key properties of the `0X40RMV2` rescue manifest and `v2` hybrid combiner:
+- **CRIME/BREACH-safe layout (`0X40RMV2`)**: KEK epochs are serialized in an **uncompressed KEK header** followed by a separate **gzip-compressed metadata section** (users, files, and Copy-on-Write versions), preventing compression-oracle cross-talk between high-entropy KEK material and user-controlled filenames/paths.
+- **Paginated DB reads & safe trashed version paths**: Manifest snapshots stream metadata from PostgreSQL/SQLite using paginated queries (avoiding O(N) single-query memory spikes) and normalize trashed file/version paths safely so offline restores never collide or escape the output root.
+- **Backward compatibility**: `0x40 rescue` and `0x40 decrypt` continue to decrypt legacy `v1` rescue manifests and `v1` PQ hybrid combiner envelopes seamlessly alongside `0X40RMV2` and `v2` envelopes.
 
 ### Step 1: Generate an Offline Recovery Keypair (On a Trusted Local Machine)
 
@@ -30,7 +35,7 @@ This creates `recovery-kit.txt` with mode `0600` containing:
 1. Sign in to 0x40 Cloud as an administrator and open **Admin → Crypto & Maintenance**.
 2. Paste your `0x40_pqpub_...` public key and save (`PUT /api/admin/crypto/pq-recovery/public-key`).
 3. Click **Sync Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
-   *(Both actions require admin step-up re-authentication: `current_password` for local-password accounts or a fresh SSO sign-in within the last 10 minutes for passwordless OIDC/ForwardAuth accounts, plus a live TOTP/backup code when 2FA is enabled.)*
+   *(Both actions are guarded by `authLimiter` and require admin step-up re-authentication sharing `twoFAUserScope`: `current_password` for local-password accounts or a fresh 10-minute SSO step-up `StepUpVerifiedAt` — via OIDC `prompt=login&max_age=0` + `auth_time` or ForwardAuth — for passwordless accounts, plus a live TOTP/backup code when 2FA is enabled. All crypto admin actions record the authenticated admin's real `actor_id` in the audit log.)*
 
 ### Step 3: Verify Offline Recovery (Dry Check, Zero Plaintext Written)
 
@@ -73,16 +78,16 @@ S3_SECRET_KEY="your-read-only-secret" \
 
 Useful optional flags:
 - `--user <username>` — restore only a specific user's files.
-- `--versions` — also restore historical Copy-on-Write file versions.
+- `--versions` — also restore historical Copy-on-Write file versions (using safe normalized paths, including trashed versions).
 - `--json` — emit machine-readable verification/restore summary.
 
-Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypair are decrypted automatically during `rescue` (or individually via `0x40 decrypt --key recovery-kit.txt --object-key <users/uid/uuid.enc> file.0x40enc ./file`).
+Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypair (`v2` or legacy `v1` PQ hybrid combiner) are decrypted automatically during `rescue` (or individually via `0x40 decrypt --key recovery-kit.txt --object-key <users/uid/uuid.enc> file.0x40enc ./file`).
 
 ---
 
 ## 2. Zero-Downtime O(1) `ENCRYPTION_KEY` Rotation
 
-0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds while preserving historical `pat-pepper`, `backup-pepper`, `audit-chain-v1`, and `dropbox-receipt-v2` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
+0x40 Cloud uses a two-tier key hierarchy: per-file DEKs are wrapped by versioned storage KEKs stored in `encryption_keys`, which are themselves wrapped by `HKDF-SHA256(ENCRYPTION_KEY, "kek-wrap")`. Rotating `ENCRYPTION_KEY` re-wraps all existing KEK rows, user TOTP secrets, and encrypted notification secrets on startup in milliseconds, **automatically rotates the active storage KEK (`KEKID++`)** so newly uploaded files use a fresh KEK epoch, and preserves historical `pat-pepper`, `backup-pepper`, `audit-chain-v1`, and `dropbox-receipt-v2` HMAC keys — **zero stored files or S3 objects are re-encrypted or re-uploaded**.
 
 > **Never rotate a second time while `ENCRYPTION_KEY_PREVIOUS` is still set.** Complete cleanup (clearing `ENCRYPTION_KEY_PREVIOUS` and restarting) before performing another rotation.
 
@@ -141,23 +146,24 @@ Offline-key PQ Drop-Box files (`FlagE2EE`) encrypted to the same recovery keypai
      ```
    - **Switching back to `/data/.0x40-secrets.env`:** If you want to unset `ENCRYPTION_KEY` from `.env`, you **must** first update `ENCRYPTION_KEY='<new-64-hex-key>'` inside `/data/.0x40-secrets.env` (keeping mode `0600` and owner `PUID:PGID`, preserving `JWT_SECRET`), and only then remove `ENCRYPTION_KEY` and `ENCRYPTION_KEY_PREVIOUS` from `.env` and recreate the container. Unsetting `ENCRYPTION_KEY` from `.env` while `/data/.0x40-secrets.env` still holds the old key will cause startup to fail unwrapping the newly re-wrapped KEKs.
 
-> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate File KEK** (`POST /api/admin/crypto/rotate-kek`, requires admin step-up re-authentication) in **Admin → Crypto & Maintenance**, then click **Sync Manifest** so `_0x40/manifest.enc` includes the new KEK epoch.
+> **Rotating active file KEK epochs (`KEKID++`)**: To rotate the symmetric KEK used for *newly* uploaded files without changing `ENCRYPTION_KEY`, click **Rotate File KEK** (`POST /api/admin/crypto/rotate-kek`, guarded by `authLimiter` and requiring admin step-up re-authentication sharing `twoFAUserScope`) in **Admin → Crypto & Maintenance**. When PQ disaster recovery is configured, `RotateActiveKEK` automatically triggers an **immediate `SyncManifest`** so `_0x40/manifest.enc` captures the new KEK epoch right away (you can also click **Sync Manifest** on demand at any time).
 
 ---
 
 ## 3. Raw-Ciphertext Storage Migration (`Local ↔ S3` via `0x40-migrate`)
 
-The bundled `/app/0x40-migrate` binary streams raw `0X40V2` ciphertext objects directly between Local Disk and any S3-compatible bucket without ever reading `ENCRYPTION_KEY` or decrypting any file.
+The bundled `/app/0x40-migrate` binary streams raw `0X40V2` ciphertext objects (and `_0x40/manifest.enc`) directly between Local Disk and any S3-compatible bucket without ever reading `ENCRYPTION_KEY` or decrypting any file.
 
 Safety guarantees built into `0x40-migrate`:
-- Verifies end-to-end **SHA-256 digests** on both newly copied objects and already-present destination objects (safe, idempotent resume).
+- **Honest end-to-end SHA-256 verification (including multipart objects)**: Verifies exact **SHA-256 digests** on both newly copied and already-present destination objects (safe, idempotent resume). For S3 multipart objects where ETag/metadata alone cannot prove byte-level integrity, `0x40-migrate` **streams the destination object back and computes its full SHA-256** before confirming verification or allowing `--delete-source` to remove any source object.
+- **S3 checksum compatibility (`S3_CHECKSUM_MODE`)**: Defaults to `S3_CHECKSUM_MODE=when_required` for broad compatibility with Cloudflare R2, Backblaze B2, Yandex Cloud, Selectel, Ceph, and MinIO (set `S3_CHECKSUM_MODE=required` if you intentionally want AWS SDK v2 to send request checksum headers unconditionally).
 - Restricts empty-prefix scans strictly to `users/`, `thumbs/`, and `_0x40/` (never copies SQLite DBs or stray files).
 - Executes `--delete-source` in a **second pass only if Pass 1 completes with zero failures**.
 - Always execute as unprivileged UID/GID `--user "${PUID:-1000}:${PGID:-1000}"`.
 
 ### Migrating Local Disk → S3 (`local-to-s3`)
 
-1. **Add your S3 credentials to `.env`** (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_PATH_STYLE`, `S3_PREFIX`), keeping `STORAGE_BACKEND=local` for now, and recreate `backend` so the container sees the S3 variables:
+1. **Add your S3 credentials to `.env`** (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_USE_PATH_STYLE`, `S3_CHECKSUM_MODE=when_required`, `S3_PREFIX`), keeping `STORAGE_BACKEND=local` for now, and recreate `backend` so the container sees the S3 variables:
    ```bash
    docker compose up -d backend
    ```
@@ -181,7 +187,7 @@ Safety guarantees built into `0x40-migrate`:
    docker compose up -d backend
    ```
    Verify `/readyz`, test downloading existing files and uploading a new file, and trigger **Sync Manifest** in **Admin → Crypto & Maintenance** so `_0x40/manifest.enc` is up to date on S3.
-6. **Optional: Delete verified local source ciphertext** once you have confirmed everything works on S3:
+6. **Optional: Delete verified local source ciphertext** once you have confirmed everything works on S3 (verifies destination SHA-256, streaming back multipart objects, before deleting any source file):
    ```bash
    docker compose exec --user "${PUID:-1000}:${PGID:-1000}" backend \
      ./0x40-migrate --direction local-to-s3 --delete-source
