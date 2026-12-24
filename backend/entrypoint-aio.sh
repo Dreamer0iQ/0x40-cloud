@@ -5,12 +5,20 @@ set -e
 # secrets, SQLite DB/WAL/SHM, and uploads are never world-readable.
 umask 077
 
-DATA_DIR="${DATA_DIR:-/data}"
-STORAGE_DIR="${STORAGE_PATH:-${DATA_DIR}/storage}"
-UPLOAD_DIR="${TEMP_UPLOAD_DIR:-${DATA_DIR}/tmp}"
-SQLITE_PATH="${DB_SQLITE_PATH:-${DATA_DIR}/0x40.db}"
-SQLITE_DIR="$(dirname "$SQLITE_PATH")"
-SECRETS_FILE="${DATA_DIR}/.0x40-secrets.env"
+strip_trailing_slashes() {
+	p="$1"
+	while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
+		p="${p%/}"
+	done
+	printf '%s' "$p"
+}
+
+DATA_DIR="$(strip_trailing_slashes "${DATA_DIR:-/data}")"
+STORAGE_DIR="$(strip_trailing_slashes "${STORAGE_PATH:-${DATA_DIR}/storage}")"
+UPLOAD_DIR="$(strip_trailing_slashes "${TEMP_UPLOAD_DIR:-${DATA_DIR}/tmp}")"
+SQLITE_PATH="$(strip_trailing_slashes "${DB_SQLITE_PATH:-${DATA_DIR}/0x40.db}")"
+SQLITE_DIR="$(strip_trailing_slashes "$(dirname "$SQLITE_PATH")")"
+SECRETS_FILE="$(strip_trailing_slashes "${DATA_DIR}/.0x40-secrets.env")"
 
 normalize_id() {
 	name="$1"
@@ -38,7 +46,7 @@ PUID="$(normalize_id "PUID" "${PUID:-1000}")"
 PGID="$(normalize_id "PGID" "${PGID:-1000}")"
 
 safe_mkdir() {
-	dir="$1"
+	dir="$(strip_trailing_slashes "$1")"
 	[ -n "$dir" ] && [ "$dir" != "." ] || return 0
 	if [ -L "$dir" ]; then
 		echo "ERROR: refusing to use symlink directory: ${dir}" >&2
@@ -48,7 +56,7 @@ safe_mkdir() {
 }
 
 ensure_ownership() {
-	dir="$1"
+	dir="$(strip_trailing_slashes "$1")"
 	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	current_owner="$(stat -c '%u:%g' "$dir" 2>/dev/null || echo '')"
 	if [ "$current_owner" != "${PUID}:${PGID}" ]; then
@@ -57,7 +65,7 @@ ensure_ownership() {
 }
 
 ensure_file_ownership() {
-	file="$1"
+	file="$(strip_trailing_slashes "$1")"
 	[ -f "$file" ] && [ ! -L "$file" ] || return 0
 	current_owner="$(stat -c '%u:%g' "$file" 2>/dev/null || echo '')"
 	if [ "$current_owner" != "${PUID}:${PGID}" ]; then
@@ -67,14 +75,14 @@ ensure_file_ownership() {
 
 safe_chmod_dir() {
 	mode="$1"
-	dir="$2"
+	dir="$(strip_trailing_slashes "$2")"
 	[ -d "$dir" ] && [ ! -L "$dir" ] || return 0
 	chmod "$mode" "$dir" 2>/dev/null || true
 }
 
 safe_chmod_file() {
 	mode="$1"
-	file="$2"
+	file="$(strip_trailing_slashes "$2")"
 	[ -f "$file" ] && [ ! -L "$file" ] || return 0
 	chmod "$mode" "$file" 2>/dev/null || true
 }
@@ -209,7 +217,7 @@ is_valid_encryption_key() {
 
 # Strict non-executing KEY=VALUE reader (last-wins matching install.sh & Compose; never uses shell `.` / `source` / `eval`).
 read_secret_kv() {
-	file="$1"
+	file="$(strip_trailing_slashes "$1")"
 	key="$2"
 	[ -f "$file" ] && [ ! -L "$file" ] || return 0
 	line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 || true)"

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.12.0"
+DEFAULT_IMAGE_TAG="v2.13.0"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors

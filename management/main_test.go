@@ -488,11 +488,11 @@ func TestSEC58_UpdateEnvReturnsErrorOnFailure(t *testing.T) {
 	}
 }
 
-// --- v2.12.0 Hardening Tests ---
+// --- v2.13.0 Hardening Tests ---
 
-func TestVersionIs2120(t *testing.T) {
-	if Version != "2.12.0" {
-		t.Fatalf("Version = %q, want 2.12.0", Version)
+func TestVersionIs2130(t *testing.T) {
+	if Version != "2.13.0" {
+		t.Fatalf("Version = %q, want 2.13.0", Version)
 	}
 }
 
@@ -945,3 +945,88 @@ func TestHasRunningStackContainerChecksAllServices(t *testing.T) {
 		}
 	}
 }
+
+func TestV213_RotateSecretsSkipsInvalidPreviousEncryptionKey(t *testing.T) {
+	weakKeys := []struct {
+		name string
+		val  string
+	}{
+		{name: "known weak default", val: "12345678901234567890123456789012"},
+		{name: "all-zero 256-bit hex", val: strings.Repeat("0", 64)},
+		{name: "malformed non-hex", val: "not-a-valid-256-bit-encryption-key"},
+		{name: "low entropy hex", val: strings.Repeat("aabb", 16)},
+	}
+
+	fixedNow := time.Date(2026, 12, 24, 17, 30, 0, 0, time.UTC)
+
+	for _, tc := range weakKeys {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			envPath := filepath.Join(dir, ".env")
+
+			newKey, err := generateEncryptionKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			newJWT, err := generateJWTSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := updateEnvVars(envPath, map[string]string{
+				"ENCRYPTION_KEY": tc.val,
+				"JWT_SECRET":     "old-jwt-secret-value-0123456789abcdef",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			backupPath, err := rotateSecretsInEnv(envPath, tc.val, newKey, newJWT, fixedNow)
+			if err != nil {
+				t.Fatalf("rotateSecretsInEnv(%s) failed: %v", tc.name, err)
+			}
+			if backupPath == "" {
+				t.Fatal("expected atomic backup .env.bak.<ts> to be created")
+			}
+
+			// Prior .env MUST still be preserved in .env.bak.<ts>.
+			bakParsed, err := parseEnvFile(backupPath)
+			if err != nil {
+				t.Fatalf("parse backup %s: %v", backupPath, err)
+			}
+			if bakParsed["ENCRYPTION_KEY"] != tc.val {
+				t.Fatalf("backup ENCRYPTION_KEY = %q, want %q", bakParsed["ENCRYPTION_KEY"], tc.val)
+			}
+
+			// New .env MUST contain the new valid key and MUST NOT copy the invalid old key into ENCRYPTION_KEY_PREVIOUS.
+			after, err := parseEnvFile(envPath)
+			if err != nil {
+				t.Fatalf("parse rotated .env: %v", err)
+			}
+			if after["ENCRYPTION_KEY"] != newKey {
+				t.Fatalf("rotated ENCRYPTION_KEY = %q, want %q", after["ENCRYPTION_KEY"], newKey)
+			}
+			if after["JWT_SECRET"] != newJWT {
+				t.Fatalf("rotated JWT_SECRET = %q, want %q", after["JWT_SECRET"], newJWT)
+			}
+			if prev, exists := after["ENCRYPTION_KEY_PREVIOUS"]; exists && strings.TrimSpace(prev) != "" {
+				t.Fatalf("expected ENCRYPTION_KEY_PREVIOUS to be omitted for invalid old key %q, got %q", tc.val, prev)
+			}
+		})
+	}
+}
+
+func TestV213_DBOverriddenSettingsNoticeMentionsAllKeysAndAdminPath(t *testing.T) {
+	for _, want := range []string{
+		"MAX_UPLOAD_SIZE",
+		"TRASH_RETENTION_DAYS",
+		"MAX_VERSIONS_PER_FILE",
+		"DISABLE_REGISTRATION",
+		"DEFAULT_STORAGE_LIMIT",
+		"Admin → Overview & Users → Cloud Settings",
+	} {
+		if !strings.Contains(dbOverriddenSettingsNotice, want) {
+			t.Errorf("dbOverriddenSettingsNotice missing %q: %q", want, dbOverriddenSettingsNotice)
+		}
+	}
+}
+

@@ -25,8 +25,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.12.0" .
-var Version = "2.12.0"
+// go build -ldflags "-X main.Version=2.13.0" .
+var Version = "2.13.0"
 
 const (
 	composeProjectName = "0x40-cloud"
@@ -36,6 +36,10 @@ const (
 	dockerStatusTimeout  = 30 * time.Second
 	composeActionTimeout = 2 * time.Minute
 	composePullTimeout   = 5 * time.Minute
+
+	// dbOverriddenSettingsNotice explains which .env values act only as first-boot
+	// defaults once PostgreSQL system_settings is initialized.
+	dbOverriddenSettingsNotice = "PostgreSQL system_settings overrides .env defaults after first boot for MAX_UPLOAD_SIZE, TRASH_RETENTION_DAYS, MAX_VERSIONS_PER_FILE, DISABLE_REGISTRATION, and DEFAULT_STORAGE_LIMIT (STORAGE_LIMIT_BYTES). Manage live values in Admin → Overview & Users → Cloud Settings."
 )
 
 var offlineMode bool
@@ -203,14 +207,14 @@ func main() {
 			huh.NewGroup(
 				huh.NewSelect[string]().
 					Title(fmt.Sprintf("0x40 Cloud v%s Management", Version)).
-					Description("Use ↑/↓ and Enter to select.").
+					Description("Use ↑/↓ and Enter to select. Live Cloud Settings live in Admin → Overview & Users → Cloud Settings.").
 					Options(
 						huh.NewOption("Status & Info", "status"),
 						huh.NewOption("Configure Storage (Local / S3)", "storage"),
 						huh.NewOption("Configure Domain & HTTPS", "domain"),
-						huh.NewOption("Toggle Registration", "registration"),
+						huh.NewOption("Toggle Registration (.env first-boot default; live: Admin → Overview & Users → Cloud Settings)", "registration"),
 						huh.NewOption("Generate / Rotate Secrets", "secrets"),
-						huh.NewOption("Edit Quotas", "quotas"),
+						huh.NewOption("Edit Quotas (.env first-boot defaults; live: Admin → Overview & Users → Cloud Settings)", "quotas"),
 						huh.NewOption("Start / Stop Cloud", "toggle_cloud"),
 						huh.NewOption("Pull Latest Images", "pull_images"),
 						huh.NewOption("Exit", "exit"),
@@ -853,6 +857,8 @@ func showStatus() {
 	regDisabled := strings.ToLower(getEnvOr("DISABLE_REGISTRATION", "true"))
 	diskLimit := getEnv("STORAGE_LIMIT_BYTES")
 	maxUpload := getEnv("MAX_UPLOAD_SIZE")
+	trashRetention := getEnvOr("TRASH_RETENTION_DAYS", "30")
+	maxVersions := getEnvOr("MAX_VERSIONS_PER_FILE", "10")
 
 	fmt.Println("\n=== CONTAINERS ===")
 	for _, c := range managedContainers {
@@ -889,15 +895,17 @@ func showStatus() {
 		fmt.Printf("  Backend:         local (./backend/storage, AES-256-GCM encrypted)\n")
 	}
 
-	fmt.Println("\n=== REGISTRATION & QUOTAS (.env defaults) ===")
+	fmt.Println("\n=== REGISTRATION, QUOTAS & RETENTION (.env first-boot defaults — overridden by PostgreSQL system_settings after first boot) ===")
 	if regDisabled == "true" {
-		fmt.Printf("  Registration:    Disabled (private instance)\n")
+		fmt.Printf("  DISABLE_REGISTRATION:  true (Disabled — private instance; overridden by DB after first boot)\n")
 	} else {
-		fmt.Printf("  Registration:    Enabled\n")
+		fmt.Printf("  DISABLE_REGISTRATION:  false (Enabled; overridden by DB after first boot)\n")
 	}
-	fmt.Printf("  Storage Limit:   %s\n", formatBytes(diskLimit, 10*1024*1024*1024))
-	fmt.Printf("  Max Upload Size: %s\n", formatBytes(maxUpload, 5*1024*1024*1024))
-	fmt.Printf("  Note:            DB system_settings (Setup Wizard / Admin UI) takes precedence over .env defaults once initialized.\n")
+	fmt.Printf("  DEFAULT_STORAGE_LIMIT: %s (STORAGE_LIMIT_BYTES; overridden by DB after first boot)\n", formatBytes(diskLimit, 10*1024*1024*1024))
+	fmt.Printf("  MAX_UPLOAD_SIZE:       %s (overridden by DB after first boot)\n", formatBytes(maxUpload, 5*1024*1024*1024))
+	fmt.Printf("  TRASH_RETENTION_DAYS:  %s days (overridden by DB after first boot)\n", trashRetention)
+	fmt.Printf("  MAX_VERSIONS_PER_FILE: %s versions (overridden by DB after first boot)\n", maxVersions)
+	fmt.Printf("  Note:                  %s\n", dbOverriddenSettingsNotice)
 
 	fmt.Println("\n=== SECRETS HEALTH ===")
 	encKey := strings.TrimSpace(getEnv("ENCRYPTION_KEY"))
@@ -1286,14 +1294,14 @@ func toggleRegistration() {
 		newVal = "false"
 		actionDesc = "ENABLE public registration (anyone can sign up)"
 	}
-	fmt.Println("ℹ️  Note: .env DISABLE_REGISTRATION controls the startup default. Once the Setup Wizard has run, DB system_settings (Admin UI -> System Settings) takes precedence over .env.")
+	fmt.Printf("ℹ️  Note: %s\n", dbOverriddenSettingsNotice)
 
 	confirm := false
 	err := huh.NewForm(
 		huh.NewGroup(
 			huh.NewConfirm().
 				Title(fmt.Sprintf("Set DISABLE_REGISTRATION=%s to %s?", newVal, actionDesc)).
-				Description("Updates .env and restarts the backend container if running.").
+				Description("Updates .env first-boot default and restarts backend. After first boot, change live registration in Admin → Overview & Users → Cloud Settings.").
 				Affirmative("Yes, apply change").
 				Negative("No, cancel").
 				Value(&confirm),
@@ -1308,7 +1316,7 @@ func toggleRegistration() {
 		fmt.Printf("❌ Failed to update DISABLE_REGISTRATION in .env: %v\n", err)
 		return
 	}
-	fmt.Printf("DISABLE_REGISTRATION set to %s in .env. Restarting backend...\n", newVal)
+	fmt.Printf("DISABLE_REGISTRATION set to %s in .env (note: after first boot, manage live setting in Admin → Overview & Users → Cloud Settings). Restarting backend...\n", newVal)
 	if err := restartServices("backend"); err != nil {
 		fmt.Printf("❌ Backend restart failed: %v\n", err)
 	}
@@ -1404,12 +1412,17 @@ func generateSecrets() {
 	}
 
 	rotateJWT := mode == "all"
+	_, oldEncValid := validateEncryptionKey(currentEnc)
 	fmt.Println("\nℹ️  Zero-Downtime O(1) Master Key Rotation:")
-	if currentEnc != "" {
+	if currentEnc != "" && oldEncValid {
 		fmt.Println("   • A 0600 backup (.env.bak.<timestamp>) will be created before modifying .env.")
 		fmt.Println("   • Your existing ENCRYPTION_KEY will be preserved in ENCRYPTION_KEY_PREVIOUS in a single atomic rewrite.")
 		fmt.Println("   • On startup, the backend will re-wrap storage KEKs, TOTP secrets, PAT peppers, and backup codes in O(1) without re-uploading S3 objects.")
 		fmt.Println("   • After verifying healthy startup via /readyz, back up .env and clear ENCRYPTION_KEY_PREVIOUS.")
+	} else if currentEnc != "" {
+		fmt.Println("   • A 0600 backup (.env.bak.<timestamp>) will be created before modifying .env.")
+		fmt.Println("   • Your existing ENCRYPTION_KEY is weak or malformed and will NOT be copied into ENCRYPTION_KEY_PREVIOUS (prevents a backend startup crash-loop; the old value remains in .env.bak.<timestamp>).")
+		fmt.Println("   • A fresh 256-bit ENCRYPTION_KEY (64 hex chars) will be generated.")
 	} else {
 		fmt.Println("   • A fresh 256-bit ENCRYPTION_KEY (64 hex chars) will be generated.")
 	}
@@ -1420,8 +1433,15 @@ func generateSecrets() {
 
 	confirmTitle := "Rotate ENCRYPTION_KEY now (preserving ENCRYPTION_KEY_PREVIOUS)?"
 	confirmYes := "Yes, rotate ENCRYPTION_KEY"
+	if !oldEncValid {
+		confirmTitle = "Replace ENCRYPTION_KEY with a fresh 256-bit key now?"
+	}
 	if rotateJWT {
-		confirmTitle = "Rotate BOTH JWT_SECRET and ENCRYPTION_KEY now (preserving ENCRYPTION_KEY_PREVIOUS)?"
+		if oldEncValid {
+			confirmTitle = "Rotate BOTH JWT_SECRET and ENCRYPTION_KEY now (preserving ENCRYPTION_KEY_PREVIOUS)?"
+		} else {
+			confirmTitle = "Rotate BOTH JWT_SECRET and ENCRYPTION_KEY now?"
+		}
 		confirmYes = "Yes, rotate ALL secrets"
 	}
 
@@ -1471,16 +1491,22 @@ func generateSecrets() {
 		fmt.Printf("   JWT_SECRET:              %s (48 random bytes, base64)\n", maskSecret(newJWT))
 	}
 	fmt.Printf("   ENCRYPTION_KEY:          %s (64 hex chars, true 256-bit)\n", maskSecret(newEnc))
-	if currentEnc != "" {
+	if currentEnc != "" && oldEncValid {
 		fmt.Printf("   ENCRYPTION_KEY_PREVIOUS: %s (preserved for O(1) KEK re-wrap)\n", maskSecret(currentEnc))
+	} else if currentEnc != "" {
+		fmt.Println("   ENCRYPTION_KEY_PREVIOUS: (omitted — prior ENCRYPTION_KEY was weak/malformed; preserved in backup file)")
 	}
 	fmt.Println("💾 Secrets saved atomically to .env (chmod 600)")
-	fmt.Println("🔄 Restarting backend to apply O(1) KEK re-wrap...")
+	fmt.Println("🔄 Restarting backend to apply key changes...")
 	if err := restartServices("backend"); err != nil {
 		fmt.Printf("❌ Backend restart failed: %v\n", err)
 		return
 	}
-	fmt.Println("✓ Done! Verify healthy startup via /readyz, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
+	if currentEnc != "" && oldEncValid {
+		fmt.Println("✓ Done! Verify healthy startup via /readyz, back up .env securely, then clear ENCRYPTION_KEY_PREVIOUS.")
+	} else {
+		fmt.Println("✓ Done! Verify healthy startup via /readyz and back up .env securely.")
+	}
 }
 
 func generateJWTSecret() (string, error) {
@@ -1519,7 +1545,7 @@ func editQuotas() {
 	currentStorage := getEnvOr("STORAGE_LIMIT_BYTES", "10737418240")
 	currentUpload := getEnvOr("MAX_UPLOAD_SIZE", "5368709120")
 
-	fmt.Println("\nℹ️  Note: .env quota values set startup defaults. Once initialized via the Setup Wizard, DB system_settings (Admin UI -> System Settings) takes precedence over .env.")
+	fmt.Printf("\nℹ️  Note: %s\n", dbOverriddenSettingsNotice)
 
 	validateOptionalBytes := func(s string) error {
 		s = strings.TrimSpace(s)
@@ -1536,13 +1562,13 @@ func editQuotas() {
 	err := huh.NewForm(
 		huh.NewGroup(
 			huh.NewInput().
-				Title("Default Per-User Storage Limit (bytes)").
-				Description(fmt.Sprintf("Current .env default: %s (10GB = 10737418240; leave empty to keep)", formatBytes(currentStorage, 10737418240))).
+				Title("Default Per-User Storage Limit (bytes) — DEFAULT_STORAGE_LIMIT / STORAGE_LIMIT_BYTES (.env first-boot default)").
+				Description(fmt.Sprintf("Current .env default: %s (10GB = 10737418240; leave empty to keep). Overridden by PostgreSQL system_settings after first boot -> Admin → Overview & Users → Cloud Settings.", formatBytes(currentStorage, 10737418240))).
 				Value(&storageLimit).
 				Validate(validateOptionalBytes),
 			huh.NewInput().
-				Title("Max Single-File Upload Size (bytes)").
-				Description(fmt.Sprintf("Current .env default: %s (5GB = 5368709120; leave empty to keep)", formatBytes(currentUpload, 5368709120))).
+				Title("Max Single-File Upload Size (bytes) — MAX_UPLOAD_SIZE (.env first-boot default)").
+				Description(fmt.Sprintf("Current .env default: %s (5GB = 5368709120; leave empty to keep). Overridden by PostgreSQL system_settings after first boot -> Admin → Overview & Users → Cloud Settings.", formatBytes(currentUpload, 5368709120))).
 				Value(&maxUpload).
 				Validate(validateOptionalBytes),
 		),
@@ -1571,7 +1597,7 @@ func editQuotas() {
 		fmt.Printf("❌ Failed to update quotas in .env: %v\n", err)
 		return
 	}
-	fmt.Println("✓ Quotas updated in .env (note: DB system_settings takes precedence if already configured in Admin UI). Restarting backend...")
+	fmt.Println("✓ Quotas updated in .env (note: after first boot, live settings are managed in Admin → Overview & Users → Cloud Settings). Restarting backend...")
 	if err := restartServices("backend"); err != nil {
 		fmt.Printf("❌ Backend restart failed: %v\n", err)
 	}
@@ -1724,8 +1750,14 @@ func rotateSecretsInEnv(envPath, currentEnc, newEnc, newJWT string, now time.Tim
 	updates := map[string]string{
 		"ENCRYPTION_KEY": strings.TrimSpace(newEnc),
 	}
+	// Only preserve the prior ENCRYPTION_KEY in ENCRYPTION_KEY_PREVIOUS when it passes
+	// backend-equivalent 256-bit key validation; otherwise copying a weak/malformed key
+	// into ENCRYPTION_KEY_PREVIOUS would crash-loop backend startup (the prior .env is
+	// still preserved intact in .env.bak.<timestamp>).
 	if trimmedOld := strings.TrimSpace(currentEnc); trimmedOld != "" {
-		updates["ENCRYPTION_KEY_PREVIOUS"] = trimmedOld
+		if _, valid := validateEncryptionKey(trimmedOld); valid {
+			updates["ENCRYPTION_KEY_PREVIOUS"] = trimmedOld
+		}
 	}
 	if strings.TrimSpace(newJWT) != "" {
 		updates["JWT_SECRET"] = strings.TrimSpace(newJWT)

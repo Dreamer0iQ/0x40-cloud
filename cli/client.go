@@ -37,9 +37,17 @@ const (
 	MaxRetryAfterDelay                 = 5 * time.Minute
 	UploadSessionMaxAge                = 24 * time.Hour
 	ZeroUUID                           = "00000000-0000-0000-0000-000000000000"
+	defaultFileListPageSize            = 1000
 )
 
-var errRedirectBlocked = errors.New("redirect blocked by security policy")
+var (
+	errRedirectBlocked = errors.New("redirect blocked by security policy")
+
+	// ErrPreconditionFailed is returned when the server rejects a conditional
+	// upload or delete with HTTP 412 Precondition Failed due to a concurrent
+	// remote modification (If-Match / If-None-Match / X-Expected-SHA256 mismatch).
+	ErrPreconditionFailed = errors.New("precondition failed: remote file was modified concurrently")
+)
 
 // ProgressFunc receives cumulative bytes transferred and total expected bytes (-1 if unknown).
 type ProgressFunc func(transferred, total int64)
@@ -58,6 +66,13 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("API error (%d): %s", e.StatusCode, msg)
 	}
 	return fmt.Sprintf("API error (%d): %s", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+func (e *APIError) Unwrap() error {
+	if e != nil && e.StatusCode == http.StatusPreconditionFailed {
+		return ErrPreconditionFailed
+	}
+	return nil
 }
 
 func isAPIStatus(err error, status int) bool {
@@ -279,14 +294,30 @@ type ChunkUploadResponse struct {
 	TotalChunks   int `json:"total_chunks"`
 }
 
-// UploadOptions provides optional local file metadata for SHA-256 deduplication
-// and persistent resumable upload sessions.
+// UploadOptions provides optional local file metadata for SHA-256 deduplication,
+// persistent resumable upload sessions, and optimistic concurrency preconditions.
 type UploadOptions struct {
-	LocalPath       string
-	ModTimeUnixNano int64
-	SHA256          string
-	UploadsPath     string
-	StatCachePath   string
+	LocalPath            string
+	ModTimeUnixNano      int64
+	SHA256               string
+	UploadsPath          string
+	StatCachePath        string
+	ExpectedRemoteSHA256 string
+	RequireNotExists     bool
+}
+
+func applyPreconditionHeaders(h http.Header, expectedSHA256 string, requireNotExists bool) {
+	if h == nil {
+		return
+	}
+	if exp := strings.TrimSpace(expectedSHA256); exp != "" {
+		h.Set("If-Match", `"`+exp+`"`)
+		h.Set("X-Expected-SHA256", exp)
+		return
+	}
+	if requireNotExists {
+		h.Set("If-None-Match", "*")
+	}
 }
 
 // UploadResult holds the uploaded FileItem along with deduplication and resume stats.
@@ -619,6 +650,10 @@ func (c *Client) doJSONContext(ctx context.Context, method, apiPath string, reqB
 }
 
 func (c *Client) doJSONWithClientContext(ctx context.Context, httpClient *http.Client, method, apiPath string, reqBody any, dst any) error {
+	return c.doJSONWithHeadersContext(ctx, httpClient, method, apiPath, nil, reqBody, dst)
+}
+
+func (c *Client) doJSONWithHeadersContext(ctx context.Context, httpClient *http.Client, method, apiPath string, extraHeaders http.Header, reqBody any, dst any) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -660,6 +695,11 @@ func (c *Client) doJSONWithClientContext(ctx context.Context, httpClient *http.C
 			req.Header.Set("Content-Type", "application/json")
 		}
 		req.Header.Set("Accept", "application/json")
+		for k, vals := range extraHeaders {
+			for _, v := range vals {
+				req.Header.Set(k, v)
+			}
+		}
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
@@ -748,23 +788,72 @@ func (c *Client) ListByPathContext(ctx context.Context, remotePath string) ([]Fi
 	return resp.Files, nil
 }
 
-// GetAllFiles calls GET /api/files and returns all non-deleted files and folder markers.
-func (c *Client) GetAllFiles() ([]FileItem, error) {
-	return c.GetAllFilesContext(context.Background())
+// ListFiles calls paginated GET /api/files?limit=1000&offset=<N> and returns all
+// non-deleted files and folder markers without hitting the 32 MiB single-response cap.
+func (c *Client) ListFiles() ([]FileItem, error) {
+	return c.ListFilesContext(context.Background())
 }
 
-// GetAllFilesContext calls GET /api/files honoring ctx cancellation.
-func (c *Client) GetAllFilesContext(ctx context.Context) ([]FileItem, error) {
-	var resp struct {
-		Files []FileItem `json:"files"`
+// ListFilesContext calls paginated GET /api/files?limit=1000&offset=<N> honoring ctx
+// cancellation. Loops while has_more == true and falls back cleanly when talking to
+// older servers that omit has_more.
+func (c *Client) ListFilesContext(ctx context.Context) ([]FileItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := c.doJSONContext(ctx, http.MethodGet, "/api/files", nil, &resp); err != nil {
-		return nil, err
+	offset := 0
+	var all []FileItem
+	seenIDs := make(map[string]struct{})
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(defaultFileListPageSize))
+		q.Set("offset", strconv.Itoa(offset))
+
+		var resp struct {
+			Files   []FileItem `json:"files"`
+			HasMore *bool      `json:"has_more,omitempty"`
+			Total   *int64     `json:"total,omitempty"`
+		}
+		if err := c.doJSONContext(ctx, http.MethodGet, "/api/files?"+q.Encode(), nil, &resp); err != nil {
+			return nil, err
+		}
+
+		for _, item := range resp.Files {
+			if item.ID != "" {
+				if _, dup := seenIDs[item.ID]; dup {
+					continue
+				}
+				seenIDs[item.ID] = struct{}{}
+			}
+			all = append(all, item)
+		}
+
+		// Older servers ignore ?limit=&offset= and omit "has_more" -> return page 1 cleanly.
+		// Also break if has_more is false or an empty page is returned (guard against loops).
+		if resp.HasMore == nil || !*resp.HasMore || len(resp.Files) == 0 {
+			break
+		}
+		offset += len(resp.Files)
 	}
-	if resp.Files == nil {
+
+	if all == nil {
 		return []FileItem{}, nil
 	}
-	return resp.Files, nil
+	return all, nil
+}
+
+// GetAllFiles calls paginated GET /api/files and returns all non-deleted files and folder markers.
+func (c *Client) GetAllFiles() ([]FileItem, error) {
+	return c.ListFilesContext(context.Background())
+}
+
+// GetAllFilesContext calls paginated GET /api/files honoring ctx cancellation.
+func (c *Client) GetAllFilesContext(ctx context.Context) ([]FileItem, error) {
+	return c.ListFilesContext(ctx)
 }
 
 // CreateFolder calls POST /api/files/folder to create a single folder under parentPath.
@@ -1028,7 +1117,7 @@ func (c *Client) UploadFileWithOptionsContext(ctx context.Context, file *os.File
 	if size > c.chunkThreshold() {
 		return c.UploadFileChunkedWithOptionsContext(ctx, filename, virtualPath, file, size, opts, progress)
 	}
-	item, err := c.UploadFileDirectContext(ctx, filename, virtualPath, file, size, progress)
+	item, err := c.uploadFileDirectWithPreconditionsContext(ctx, filename, virtualPath, file, size, opts.ExpectedRemoteSHA256, opts.RequireNotExists, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,6 +1135,10 @@ func (c *Client) UploadFileDirect(filename, virtualPath string, r io.Reader, siz
 
 // UploadFileDirectContext streams a multipart upload to POST /api/files/upload with context cancellation.
 func (c *Client) UploadFileDirectContext(ctx context.Context, filename, virtualPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, error) {
+	return c.uploadFileDirectWithPreconditionsContext(ctx, filename, virtualPath, r, size, "", false, progress)
+}
+
+func (c *Client) uploadFileDirectWithPreconditionsContext(ctx context.Context, filename, virtualPath string, r io.Reader, size int64, expectedRemoteSHA256 string, requireNotExists bool, progress ProgressFunc) (*FileItem, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1091,7 +1184,7 @@ func (c *Client) UploadFileDirectContext(ctx context.Context, filename, virtualP
 		lastRetryAfter = 0
 		hasRetryAfter = false
 
-		item, retryAfter, gotRetryAfter, retryable, upErr := c.uploadFileDirectOnce(ctx, cleanName, cleanPath, r, size, progress)
+		item, retryAfter, gotRetryAfter, retryable, upErr := c.uploadFileDirectOnce(ctx, cleanName, cleanPath, r, size, expectedRemoteSHA256, requireNotExists, progress)
 		if upErr == nil {
 			return item, nil
 		}
@@ -1106,7 +1199,7 @@ func (c *Client) UploadFileDirectContext(ctx context.Context, filename, virtualP
 	return nil, lastErr
 }
 
-func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath string, r io.Reader, size int64, progress ProgressFunc) (*FileItem, time.Duration, bool, bool, error) {
+func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath string, r io.Reader, size int64, expectedRemoteSHA256 string, requireNotExists bool, progress ProgressFunc) (*FileItem, time.Duration, bool, bool, error) {
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	contentType := mw.FormDataContentType()
@@ -1155,6 +1248,7 @@ func (c *Client) uploadFileDirectOnce(ctx context.Context, cleanName, cleanPath 
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "application/json")
+	applyPreconditionHeaders(req.Header, expectedRemoteSHA256, requireNotExists)
 
 	resp, doErr := c.HTTPClient.Do(req)
 	if doErr != nil {
@@ -1517,7 +1611,13 @@ func (c *Client) UploadFileChunkedWithOptionsContext(ctx context.Context, filena
 			SHA256:      shaHex,
 		}
 
-		if err := c.doJSONContext(ctx, http.MethodPost, "/api/files/uploads/init", initReq, &status); err != nil {
+		var precondHeaders http.Header
+		if strings.TrimSpace(opts.ExpectedRemoteSHA256) != "" || opts.RequireNotExists {
+			precondHeaders = make(http.Header)
+			applyPreconditionHeaders(precondHeaders, opts.ExpectedRemoteSHA256, opts.RequireNotExists)
+		}
+
+		if err := c.doJSONWithHeadersContext(ctx, c.HTTPClient, http.MethodPost, "/api/files/uploads/init", precondHeaders, initReq, &status); err != nil {
 			return nil, fmt.Errorf("failed to initialize chunked upload: %w", err)
 		}
 
@@ -1633,8 +1733,13 @@ func (c *Client) UploadFileChunkedWithOptionsContext(ctx context.Context, filena
 	completePath := fmt.Sprintf("/api/files/uploads/%s/complete", url.PathEscape(status.UploadID))
 	completeClient, cleanupComplete := c.completeUploadHTTPClient()
 	defer cleanupComplete()
-	if err := c.doJSONWithClientContext(ctx, completeClient, http.MethodPost, completePath, nil, &completed); err != nil {
-		if sessionKey != "" && (isAPIStatus(err, http.StatusNotFound) || isAPIStatus(err, http.StatusBadRequest)) {
+	var completeHeaders http.Header
+	if strings.TrimSpace(opts.ExpectedRemoteSHA256) != "" || opts.RequireNotExists {
+		completeHeaders = make(http.Header)
+		applyPreconditionHeaders(completeHeaders, opts.ExpectedRemoteSHA256, opts.RequireNotExists)
+	}
+	if err := c.doJSONWithHeadersContext(ctx, completeClient, http.MethodPost, completePath, completeHeaders, nil, &completed); err != nil {
+		if sessionKey != "" && (isAPIStatus(err, http.StatusNotFound) || isAPIStatus(err, http.StatusBadRequest) || errors.Is(err, ErrPreconditionFailed)) {
 			deleteUploadSession(uploadsPath, sessionKey, c.now())
 		}
 		return nil, fmt.Errorf("failed to complete chunked upload: %w", err)
@@ -1927,11 +2032,29 @@ func (c *Client) DeleteFile(fileID string) error {
 
 // DeleteFileContext calls DELETE /api/files/:id honoring ctx cancellation.
 func (c *Client) DeleteFileContext(ctx context.Context, fileID string) error {
+	return c.DeleteFileIfMatchContext(ctx, fileID, "")
+}
+
+// DeleteFileIfMatch calls DELETE /api/files/:id with optimistic concurrency headers
+// (If-Match: "<expectedSHA256>" and X-Expected-SHA256: <expectedSHA256>) when
+// expectedSHA256 is non-empty, returning ErrPreconditionFailed on HTTP 412.
+func (c *Client) DeleteFileIfMatch(fileID, expectedSHA256 string) error {
+	return c.DeleteFileIfMatchContext(context.Background(), fileID, expectedSHA256)
+}
+
+// DeleteFileIfMatchContext calls DELETE /api/files/:id with optional optimistic
+// concurrency precondition headers honoring ctx cancellation.
+func (c *Client) DeleteFileIfMatchContext(ctx context.Context, fileID, expectedSHA256 string) error {
 	if err := validateAPIPathID("file_id", fileID); err != nil {
 		return err
 	}
 	delPath := fmt.Sprintf("/api/files/%s", url.PathEscape(fileID))
-	return c.doJSONContext(ctx, http.MethodDelete, delPath, nil, nil)
+	var hdrs http.Header
+	if strings.TrimSpace(expectedSHA256) != "" {
+		hdrs = make(http.Header)
+		applyPreconditionHeaders(hdrs, expectedSHA256, false)
+	}
+	return c.doJSONWithHeadersContext(ctx, c.HTTPClient, http.MethodDelete, delPath, hdrs, nil, nil)
 }
 
 // DeleteFolder calls DELETE /api/files/folder?path=<path>.

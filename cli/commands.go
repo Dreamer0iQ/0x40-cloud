@@ -355,6 +355,9 @@ func (a *App) cmdLogin(args []string) error {
 	if a.Sleep != nil {
 		client.Sleep = a.Sleep
 	}
+	if a.RetryBaseDelay > 0 {
+		client.RetryBaseDelay = a.RetryBaseDelay
+	}
 
 	user, err := client.GetMe()
 	if err != nil {

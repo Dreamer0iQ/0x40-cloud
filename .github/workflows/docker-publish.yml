@@ -90,7 +90,9 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           load: true
-          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
+          build-args: |
+            APK_UPGRADE_EPOCH=${{ github.run_id }}
+            ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-amd64
           cache-from: type=gha,scope=edge-${{ matrix.component }}-amd64
           cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}-amd64
@@ -165,6 +167,7 @@ jobs:
 
           docker exec --user 1000:1000 "$cname" sh -c '
             set -e
+            ! command -v openssl >/dev/null 2>&1
             uid="$(awk "/^Uid:/{print \$2}" /proc/1/status)"
             gid="$(awk "/^Gid:/{print \$2}" /proc/1/status)"
             [ "$uid" = "1000" ]
@@ -381,7 +384,9 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/arm64
           load: true
-          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
+          build-args: |
+            APK_UPGRADE_EPOCH=${{ github.run_id }}
+            ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: 0x40-cloud-edge-scan/${{ matrix.component }}:edge-arm64
           cache-from: type=gha,scope=edge-${{ matrix.component }}-arm64
           cache-to: type=gha,mode=max,scope=edge-${{ matrix.component }}-arm64
@@ -410,7 +415,9 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
-          build-args: ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
+          build-args: |
+            APK_UPGRADE_EPOCH=${{ github.run_id }}
+            ${{ matrix.component == 'management' && 'VERSION=edge' || '' }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:edge
             ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.component }}:sha-${{ env.SHORT_SHA }}
