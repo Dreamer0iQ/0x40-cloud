@@ -111,6 +111,7 @@ export default function FileListContextMenu({
       onClose();
     };
     const handleMenuKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === 'Escape' || e.key === 'Tab') {
         e.preventDefault();
         e.stopPropagation();

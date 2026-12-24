@@ -375,4 +375,34 @@ describe('FileList unified DOM focus, roving tabIndex, batch Delete, ContextMenu
     expect(screen.getByText('work-spec.md')).toBeInTheDocument();
     expect(screen.queryByText('stale-root.txt')).not.toBeInTheDocument();
   });
+
+  it('suppresses FileList keyboard shortcuts when a role="listbox" (Spotlight dropdown) is open', async () => {
+    vi.mocked(fileService.getFilesByPath).mockResolvedValue([makeFile('f1', 'alpha.txt')]);
+
+    const { container } = render(
+      <MemoryRouter>
+        <main>
+          <div role="listbox" aria-label="Spotlight results">
+            <div role="option" aria-selected="false">
+              Result
+            </div>
+          </div>
+          <FileList currentPath="/" mode="storage" />
+        </main>
+      </MemoryRouter>
+    );
+
+    await screen.findByText('alpha.txt');
+    const alphaRow = container.querySelector<HTMLElement>('[data-item-key="file:f1"]');
+    expect(alphaRow).not.toBeNull();
+
+    const arrowEvent = new KeyboardEvent('keydown', {
+      key: 'ArrowDown',
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(arrowEvent);
+    expect(arrowEvent.defaultPrevented).toBe(false);
+    expect(alphaRow).not.toHaveFocus();
+  });
 });

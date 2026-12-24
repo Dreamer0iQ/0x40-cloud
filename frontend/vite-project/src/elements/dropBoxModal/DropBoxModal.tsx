@@ -349,7 +349,7 @@ export default function DropBoxModal({
                                     id="dropbox-max-files"
                                     type="number"
                                     min="1"
-                                    placeholder="Unlimited"
+                                    placeholder="Default (1000)"
                                     value={maxFiles}
                                     onChange={(e) => setMaxFiles(e.target.value)}
                                 />
@@ -399,7 +399,9 @@ export default function DropBoxModal({
                                         />
                                         <p className={styles.helperNote}>
                                             Generate offline with: <code>0x40 keygen</code> — files are encrypted with
-                                            X25519 + ML-KEM-768; the server never holds the private key.
+                                            X25519 + ML-KEM-768. Browser-side encryption protects against leaked
+                                            storage/S3/DB dumps and passive server access; defending against a
+                                            root-compromised server requires the offline <code>0x40</code> CLI.
                                         </p>
                                     </div>
                                 )}

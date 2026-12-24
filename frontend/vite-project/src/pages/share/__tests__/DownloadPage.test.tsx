@@ -332,4 +332,172 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
       });
     }
   });
+
+  it('guards PublicGalleryLightbox against modifier keys, defaultPrevented, and focused <video> scrubbing', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValueOnce({
+      token: 'pub-gallery-1',
+      share_type: 'folder',
+      name: 'Trip Media',
+      has_password: false,
+      locked: false,
+      allow_preview: true,
+      burn_after_read: false,
+      files: [
+        {
+          id: 'img-1',
+          filename: 'beach.jpg',
+          original_name: 'beach.jpg',
+          size: 1024,
+          mime_type: 'image/jpeg',
+        },
+        {
+          id: 'vid-1',
+          filename: 'waves.mp4',
+          original_name: 'waves.mp4',
+          size: 2048,
+          mime_type: 'video/mp4',
+        },
+        {
+          id: 'img-2',
+          filename: 'sunset.jpg',
+          original_name: 'sunset.jpg',
+          size: 1024,
+          mime_type: 'image/jpeg',
+        },
+      ],
+    });
+
+    renderDownloadRoute('pub-gallery-1');
+
+    // Open waves.mp4 directly in PublicGalleryLightbox (index 1 of 3)
+    const videoCardBtn = await screen.findByRole('button', { name: 'Preview waves.mp4' });
+    await user.click(videoCardBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: 'waves.mp4' });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    // Modifier-key shortcuts (Alt+ArrowLeft, Ctrl+ArrowRight, Meta+ArrowLeft) must NOT hijack or navigate
+    for (const init of [
+      { key: 'ArrowLeft', altKey: true },
+      { key: 'ArrowRight', ctrlKey: true },
+      { key: 'ArrowLeft', metaKey: true },
+    ]) {
+      const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      window.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    // Already defaultPrevented ArrowRight must be ignored
+    const preventedArrow = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      bubbles: true,
+      cancelable: true,
+    });
+    preventedArrow.preventDefault();
+    window.dispatchEvent(preventedArrow);
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    // Focused <video> must retain native ArrowLeft/ArrowRight/Space scrubbing
+    const videoEl = dialog.querySelector('video') as HTMLVideoElement;
+    expect(videoEl).not.toBeNull();
+    videoEl.tabIndex = 0;
+    videoEl.focus();
+    expect(videoEl).toHaveFocus();
+
+    for (const key of ['ArrowLeft', 'ArrowRight', ' ']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      videoEl.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    // Moving focus off <video> restores normal ArrowRight navigation to item 3 / 3
+    const closeBtn = screen.getByRole('button', { name: 'Close lightbox' });
+    closeBtn.focus();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    expect(await screen.findByRole('dialog', { name: 'sunset.jpg' })).toBeInTheDocument();
+    expect(screen.getByText('3 / 3')).toBeInTheDocument();
+  });
+
+  it('ignores Alt+ArrowLeft, Cmd+ArrowLeft, and Ctrl+ArrowRight on Gallery/List tablist while preserving plain arrow switching', async () => {
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValueOnce({
+      token: 'pub-tabs-1',
+      share_type: 'folder',
+      name: 'Photos',
+      has_password: false,
+      locked: false,
+      allow_preview: true,
+      burn_after_read: false,
+      files: [
+        {
+          id: 'img-1',
+          filename: 'pic1.jpg',
+          original_name: 'pic1.jpg',
+          size: 1024,
+          mime_type: 'image/jpeg',
+        },
+      ],
+    });
+
+    renderDownloadRoute('pub-tabs-1');
+
+    const galleryTab = await screen.findByRole('tab', { name: 'Gallery' });
+    const listTab = screen.getByRole('tab', { name: 'List' });
+    expect(galleryTab).toHaveAttribute('aria-selected', 'true');
+    expect(listTab).toHaveAttribute('aria-selected', 'false');
+
+    galleryTab.focus();
+    for (const init of [
+      { key: 'ArrowLeft', altKey: true },
+      { key: 'ArrowLeft', metaKey: true },
+      { key: 'ArrowRight', ctrlKey: true },
+    ]) {
+      const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      galleryTab.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(galleryTab).toHaveAttribute('aria-selected', 'true');
+    expect(listTab).toHaveAttribute('aria-selected', 'false');
+
+    // Plain ArrowRight switches to List tab and focuses it
+    const switchToList = new KeyboardEvent('keydown', {
+      key: 'ArrowRight',
+      bubbles: true,
+      cancelable: true,
+    });
+    galleryTab.dispatchEvent(switchToList);
+    expect(switchToList.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(listTab).toHaveAttribute('aria-selected', 'true');
+      expect(listTab).toHaveFocus();
+    });
+
+    // Modifier-key ArrowLeft on List tab must also be ignored
+    for (const init of [
+      { key: 'ArrowLeft', altKey: true },
+      { key: 'ArrowLeft', metaKey: true },
+      { key: 'ArrowLeft', ctrlKey: true },
+    ]) {
+      const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      listTab.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(listTab).toHaveAttribute('aria-selected', 'true');
+
+    // Plain ArrowLeft switches back to Gallery tab
+    const switchToGallery = new KeyboardEvent('keydown', {
+      key: 'ArrowLeft',
+      bubbles: true,
+      cancelable: true,
+    });
+    listTab.dispatchEvent(switchToGallery);
+    expect(switchToGallery.defaultPrevented).toBe(true);
+    await waitFor(() => {
+      expect(galleryTab).toHaveAttribute('aria-selected', 'true');
+      expect(galleryTab).toHaveFocus();
+    });
+  });
 });

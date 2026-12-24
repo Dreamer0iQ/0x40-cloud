@@ -231,7 +231,22 @@ function PublicGalleryLightbox({
     useEffect(() => {
         const prevOverflow = document.body.style.overflow;
         document.body.style.overflow = 'hidden';
+        const isMediaFocused = (target: EventTarget | null): boolean => {
+            const check = (el: unknown): boolean => {
+                if (!el || !(el instanceof HTMLElement)) return false;
+                const tag = el.tagName.toLowerCase();
+                return tag === 'video' || tag === 'audio';
+            };
+            return check(document.activeElement) || check(target);
+        };
         const onKey = (e: KeyboardEvent) => {
+            if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (
+                isMediaFocused(e.target) &&
+                (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ' ')
+            ) {
+                return;
+            }
             if (e.key === 'ArrowLeft' && index > 0) {
                 e.preventDefault();
                 onNavigate(index - 1);
@@ -959,6 +974,10 @@ export default function DownloadPage() {
                             <span>Zero-Knowledge E2EE · Decrypted in browser</span>
                         </div>
 
+                        <p className={styles.zkThreatHint}>
+                            Browser-side WebAssembly decryption protects against leaked storage/S3/DB dumps and passive server access; defending against a root-compromised server requires the offline <code>0x40</code> CLI.
+                        </p>
+
                         {insecureWasmContext && (
                             <div className={styles.insecureContextBanner} role="alert">
                                 <strong>Insecure HTTP connection detected:</strong> Browser{' '}
@@ -1158,6 +1177,7 @@ export default function DownloadPage() {
                                             className={`${styles.viewToggleBtn} ${folderViewMode === 'gallery' ? styles.viewToggleActive : ''}`}
                                             onClick={() => setFolderViewMode('gallery')}
                                             onKeyDown={(e) => {
+                                                if (e.metaKey || e.ctrlKey || e.altKey) return;
                                                 if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'End') {
                                                     e.preventDefault();
                                                     setFolderViewMode('list');
@@ -1178,6 +1198,7 @@ export default function DownloadPage() {
                                             className={`${styles.viewToggleBtn} ${folderViewMode === 'list' ? styles.viewToggleActive : ''}`}
                                             onClick={() => setFolderViewMode('list')}
                                             onKeyDown={(e) => {
+                                                if (e.metaKey || e.ctrlKey || e.altKey) return;
                                                 if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home') {
                                                     e.preventDefault();
                                                     setFolderViewMode('gallery');

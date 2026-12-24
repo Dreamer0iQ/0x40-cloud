@@ -218,6 +218,7 @@ export default function SetupPage() {
                                     className={styles.eyeBtn}
                                     onClick={() => setShowPassword((prev) => !prev)}
                                     aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                    aria-pressed={showPassword}
                                 >
                                     {showPassword ? 'Hide' : 'Show'}
                                 </button>
@@ -241,6 +242,7 @@ export default function SetupPage() {
                                     className={styles.eyeBtn}
                                     onClick={() => setShowConfirmPassword((prev) => !prev)}
                                     aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                                    aria-pressed={showConfirmPassword}
                                 >
                                     {showConfirmPassword ? 'Hide' : 'Show'}
                                 </button>

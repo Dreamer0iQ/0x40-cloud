@@ -183,8 +183,9 @@ export default function SearchBar() {
 
     useEffect(() => {
         const handleGlobalKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-                if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+                if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) {
                     return;
                 }
                 e.preventDefault();
@@ -532,9 +533,9 @@ export default function SearchBar() {
                     />
 
                     {isExpanded ? (
-                        <kbd className={styles.keycap}>ESC</kbd>
+                        <kbd className={styles.keycap} aria-hidden="true">ESC</kbd>
                     ) : (
-                        <kbd className={styles.keycap}>⌘K</kbd>
+                        <kbd className={styles.keycap} aria-hidden="true">⌘K</kbd>
                     )}
 
                     {isPaletteOpen && (

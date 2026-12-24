@@ -41,7 +41,7 @@ describe('SetupPage first-run initialization, toggle switch keyboard access & ax
       needs_setup: true,
       db_driver: 'postgres',
       storage_backend: 's3',
-      version: '2.12.0',
+      version: '2.13.0',
     });
     vi.mocked(authService.initSetup).mockResolvedValue({
       id: 1,
@@ -60,7 +60,7 @@ describe('SetupPage first-run initialization, toggle switch keyboard access & ax
     vi.clearAllMocks();
   });
 
-  it('renders first-run setup form with accessible toggle switch, submits initSetup, and passes axe', async () => {
+  it('renders first-run setup form with accessible toggle switch, aria-pressed password toggles, submits initSetup, and passes axe', async () => {
     const user = userEvent.setup();
 
     const { container } = render(
@@ -81,6 +81,16 @@ describe('SetupPage first-run initialization, toggle switch keyboard access & ax
     expect(regToggle).toHaveFocus();
     await user.click(regToggle);
     expect(regToggle).not.toBeChecked();
+
+    // Password visibility toggle buttons expose aria-pressed
+    const showPwBtn = screen.getByRole('button', { name: 'Show password' });
+    const showConfirmBtn = screen.getByRole('button', { name: 'Show confirm password' });
+    expect(showPwBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(showConfirmBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(showPwBtn);
+    expect(screen.getByRole('button', { name: 'Hide password' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(showConfirmBtn);
+    expect(screen.getByRole('button', { name: 'Hide confirm password' })).toHaveAttribute('aria-pressed', 'true');
 
     await expectNoAxeViolations(container);
 

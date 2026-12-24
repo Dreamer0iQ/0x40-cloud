@@ -147,7 +147,7 @@ function PhotoTile({
                     </div>
                 )}
 
-                {isVideo && <span className={styles.videoBadge}>VIDEO</span>}
+                {isVideo && <span className={styles.videoBadge} aria-hidden="true">VIDEO</span>}
 
                 <div className={styles.tileOverlay}>
                     <span className={styles.tileName} title={file.original_name}>

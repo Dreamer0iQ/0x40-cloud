@@ -89,6 +89,7 @@ export default function Admin() {
     }, []);
 
     const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, current: AdminTab) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         const idx = ADMIN_TABS.indexOf(current);
         let nextIdx = -1;
         if (e.key === 'ArrowRight') {

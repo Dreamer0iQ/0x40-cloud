@@ -25,6 +25,9 @@ function isStepUpEndpoint(apiRelative: string): boolean {
 
 function isStepUpCredentialMismatch(responseData: unknown): boolean {
     if (!responseData || typeof responseData !== 'object') return false;
+    if ((responseData as { requires_2fa?: unknown }).requires_2fa === true) {
+        return true;
+    }
     const errMsg = (responseData as { error?: unknown }).error;
     if (typeof errMsg !== 'string') return false;
     return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code|step-up|re-auth|recent\s+(?:sso\s+)?(?:sign-?in|login|authentication))\b/i.test(

@@ -150,4 +150,49 @@ describe('PQDecryptModal component tests', () => {
       });
     }
   });
+
+  it('allows previewing and saving an AEAD-authenticated file with an amber warning when uploader-asserted SHA-256 mismatches', async () => {
+    const user = userEvent.setup();
+    const file = makeE2eeFile({
+      original_name: 'anonymous-drop.txt.0x40enc',
+      mime_type: 'text/plain',
+      sha256: 'a'.repeat(64),
+    });
+
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: new Uint8Array([1, 2, 3, 4]).buffer,
+      headers: {},
+    });
+    vi.spyOn(wasmCrypto, 'decryptPQFile').mockResolvedValue({
+      plaintext: new TextEncoder().encode('Verified AEAD drop payload'),
+      sha256: 'f'.repeat(64),
+    });
+    vi.spyOn(window.URL, 'createObjectURL').mockReturnValue('blob:mock-decrypted');
+    vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    render(
+      <ToastProvider>
+        <PQDecryptModal file={file} onClose={vi.fn()} />
+      </ToastProvider>
+    );
+
+    const keyInput = screen.getByLabelText(/Offline Private Key/i);
+    await user.type(keyInput, '0x40_pqsec_validkey123');
+    await user.click(screen.getByRole('button', { name: /Decrypt in browser/i }));
+
+    // Decrypted preview renders and Save button is enabled despite SHA-256 mismatch
+    expect(await screen.findByText('Verified AEAD drop payload')).toBeInTheDocument();
+    expect(screen.getByText(/Decrypted locally · AES-GCM authenticated/i)).toBeInTheDocument();
+
+    const mismatchWarning = screen.getByRole('alert');
+    expect(mismatchWarning).toHaveTextContent(
+      /AEAD integrity verified, but the uploader-asserted SHA-256 does not match the decrypted bytes\./i
+    );
+
+    const saveBtn = screen.getByRole('button', { name: /Save decrypted file/i });
+    expect(saveBtn).toBeEnabled();
+    await user.click(saveBtn);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+  });
 });

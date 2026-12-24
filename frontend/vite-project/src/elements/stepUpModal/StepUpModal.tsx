@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
+import { useOidcEnabled } from '../../hooks/useOidcEnabled';
 import type { StepUpCredentials } from '../../types/auth';
+import {
+    extractStepUpReauthError,
+    FORWARD_AUTH_STEP_UP_GUIDANCE,
+    OIDC_STEP_UP_URL,
+} from '../../utils/stepUpReauth';
 import styles from './stepUpModal.module.scss';
 
 export interface StepUpModalProps {
@@ -15,6 +21,8 @@ export interface StepUpModalProps {
     totpEnabled?: boolean;
     /** Whether to request a 2FA code when `totpEnabled` is true (default: true). */
     includeTotp?: boolean;
+    /** Optional pre-fetched OIDC availability flag from `/api/auth/providers`. */
+    oidcEnabled?: boolean | null;
     /** Runs the step-up protected action. Rejection displays inline error and keeps modal open. */
     onConfirm: (credentials: StepUpCredentials) => Promise<void>;
     onCancel: () => void;
@@ -22,15 +30,27 @@ export interface StepUpModalProps {
     onRequires2FA?: () => void;
 }
 
-function extractStepUpError(err: unknown): { message: string; requires2FA: boolean } {
+function extractStepUpError(err: unknown): {
+    message: string;
+    requires2FA: boolean;
+    requiresReauth: boolean;
+} {
     const errObj = err as {
-        response?: { data?: { error?: string; requires_2fa?: boolean } };
+        response?: {
+            status?: number;
+            data?: { error?: string; requires_2fa?: boolean; requires_reauth?: boolean };
+        };
         message?: string;
     };
     const data = errObj?.response?.data;
+    const reauth = extractStepUpReauthError(
+        err,
+        errObj?.message || 'Verification failed. Please check your credentials and try again.'
+    );
     return {
-        message: data?.error || errObj?.message || 'Verification failed. Please check your credentials and try again.',
+        message: reauth.message,
         requires2FA: Boolean(data?.requires_2fa),
+        requiresReauth: reauth.isReauthRequired,
     };
 }
 
@@ -43,6 +63,7 @@ export default function StepUpModal({
     hasLocalPassword = true,
     totpEnabled = false,
     includeTotp = true,
+    oidcEnabled,
     onConfirm,
     onCancel,
     onRequires2FA,
@@ -58,9 +79,14 @@ export default function StepUpModal({
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [forcedTotp, setForcedTotp] = useState(false);
+    const [requiresReauth, setRequiresReauth] = useState(false);
 
     const requiresPassword = hasLocalPassword !== false;
     const requiresTotp = includeTotp && (totpEnabled || forcedTotp);
+    const resolvedOidcEnabled = useOidcEnabled(
+        oidcEnabled,
+        isOpen && !requiresPassword && requiresReauth
+    );
 
     useEffect(() => {
         if (!isOpen) {
@@ -68,6 +94,7 @@ export default function StepUpModal({
             setTotpCode('');
             setError(null);
             setForcedTotp(false);
+            setRequiresReauth(false);
             setSubmitting(false);
         }
     }, [isOpen]);
@@ -78,6 +105,7 @@ export default function StepUpModal({
         setTotpCode('');
         setError(null);
         setForcedTotp(false);
+        setRequiresReauth(false);
         onCancel();
     }, [submitting, onCancel]);
 
@@ -86,7 +114,6 @@ export default function StepUpModal({
         containerRef: modalRef,
         onClose: handleClose,
         closeOnEscape: !submitting,
-        disabled: submitting,
     });
 
     if (!isOpen) return null;
@@ -113,15 +140,20 @@ export default function StepUpModal({
         try {
             setSubmitting(true);
             setError(null);
+            setRequiresReauth(false);
             await onConfirm(credentials);
             setPassword('');
             setTotpCode('');
             setForcedTotp(false);
+            setRequiresReauth(false);
         } catch (err: unknown) {
             const parsed = extractStepUpError(err);
             if (parsed.requires2FA && includeTotp) {
                 setForcedTotp(true);
                 onRequires2FA?.();
+            }
+            if (parsed.requiresReauth) {
+                setRequiresReauth(true);
             }
             setError(parsed.message);
         } finally {
@@ -193,7 +225,20 @@ export default function StepUpModal({
 
                         {error && (
                             <div className={styles.errorBanner} role="alert">
-                                {error}
+                                <p className={styles.errorText}>{error}</p>
+                                {requiresReauth && !requiresPassword && resolvedOidcEnabled === false && (
+                                    <p className={styles.reauthGuidance}>
+                                        {FORWARD_AUTH_STEP_UP_GUIDANCE}
+                                    </p>
+                                )}
+                            </div>
+                        )}
+
+                        {requiresReauth && !requiresPassword && resolvedOidcEnabled === true && (
+                            <div className={styles.reauthRow}>
+                                <a href={OIDC_STEP_UP_URL} className={styles.reauthLink}>
+                                    Sign in again via SSO
+                                </a>
                             </div>
                         )}
                     </div>
