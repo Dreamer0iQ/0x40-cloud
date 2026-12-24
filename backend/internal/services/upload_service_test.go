@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
@@ -590,6 +591,9 @@ func TestUploadService_SharedChunkCompleteUsesListNotStatAndPrefetches(t *testin
 		t.Fatalf("NewUploadService: %v", err)
 	}
 	uploadSvc.SetChunkStorage(chunkSpy)
+	if err := uploadSvc.SetChunkEncryptionMasterKey(makeTestMasterKey(0x64)); err != nil {
+		t.Fatalf("SetChunkEncryptionMasterKey: %v", err)
+	}
 
 	// 4 chunks (3 x 1 MiB + 1 x 256 KiB = 3.25 MiB) with distinct per-chunk bytes to verify exact ordering.
 	c0 := bytes.Repeat([]byte{0x11}, int(MinUploadChunkSize))
@@ -721,18 +725,31 @@ func (b *prefetchProbeBackend) Get(ctx context.Context, key string) (io.ReadClos
 
 func TestUploadService_BackendSequentialChunkReaderPrefetchAndCancel(t *testing.T) {
 	uploadID := "22222222-3333-4444-5555-666666666666"
+	stagingKey, err := appcrypto.DeriveSubkey(makeTestMasterKey(0x71), appcrypto.PurposeUploadChunkStaging)
+	if err != nil {
+		t.Fatalf("DeriveSubkey: %v", err)
+	}
+	encryptChunk := func(idx int, plain []byte) []byte {
+		var buf bytes.Buffer
+		objKey := uploadChunkObjectKey(uploadID, idx)
+		if _, _, err := appcrypto.EncryptStream(stagingKey, objKey, int64(len(plain)), bytes.NewReader(plain), &buf); err != nil {
+			t.Fatalf("EncryptStream(%d): %v", idx, err)
+		}
+		return buf.Bytes()
+	}
+
 	probe := &prefetchProbeBackend{
 		chunks: map[string][]byte{
-			uploadChunkObjectKey(uploadID, 0): bytes.Repeat([]byte("0"), 4096),
-			uploadChunkObjectKey(uploadID, 1): bytes.Repeat([]byte("1"), 4096),
-			uploadChunkObjectKey(uploadID, 2): bytes.Repeat([]byte("2"), 4096),
-			uploadChunkObjectKey(uploadID, 3): bytes.Repeat([]byte("3"), 4096),
+			uploadChunkObjectKey(uploadID, 0): encryptChunk(0, bytes.Repeat([]byte("0"), 4096)),
+			uploadChunkObjectKey(uploadID, 1): encryptChunk(1, bytes.Repeat([]byte("1"), 4096)),
+			uploadChunkObjectKey(uploadID, 2): encryptChunk(2, bytes.Repeat([]byte("2"), 4096)),
+			uploadChunkObjectKey(uploadID, 3): encryptChunk(3, bytes.Repeat([]byte("3"), 4096)),
 		},
 		chunk1Seen: make(chan struct{}),
 	}
 
 	// 1. Verify chunk 1 is prefetched while chunk 0 is still open, and concurrency stays <= 2.
-	r := newBackendSequentialChunkReader(context.Background(), probe, uploadID, 4)
+	r := newBackendSequentialChunkReader(context.Background(), probe, uploadID, 4, stagingKey)
 	head := make([]byte, 16)
 	if _, err := io.ReadFull(r, head); err != nil {
 		t.Fatalf("ReadFull(head): %v", err)
@@ -760,7 +777,7 @@ func TestUploadService_BackendSequentialChunkReaderPrefetchAndCancel(t *testing.
 		chunks:     probe.chunks,
 		chunk1Seen: make(chan struct{}),
 	}
-	r2 := newBackendSequentialChunkReader(context.Background(), probe2, uploadID, 4)
+	r2 := newBackendSequentialChunkReader(context.Background(), probe2, uploadID, 4, stagingKey)
 	got, err := io.ReadAll(r2)
 	if closeErr := r2.Close(); closeErr != nil {
 		t.Fatalf("r2.Close: %v", closeErr)
@@ -841,6 +858,9 @@ func TestUploadService_PreStoreVerifyCompletionLockAbortsBeforePut(t *testing.T)
 	}
 	defer chunkLocal.Close()
 	uploadSvc.SetChunkStorage(chunkLocal)
+	if err := uploadSvc.SetChunkEncryptionMasterKey(makeTestMasterKey(0x65)); err != nil {
+		t.Fatalf("SetChunkEncryptionMasterKey: %v", err)
+	}
 
 	payload := bytes.Repeat([]byte("P"), 256)
 	initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
@@ -1077,6 +1097,313 @@ func TestUploadService_CompleteUpload_PreExpiryLockCancellationOnRenewalFailure(
 				t.Fatalf("upload session must remain preserved after ErrUploadLockLost")
 			}
 		})
+	}
+}
+
+func TestUploadService_SharedChunkStagingEncryptedFailClosedTamperAndSwap(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	user := &models.User{Username: "encchunk", Email: "encchunk@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	objStore, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(obj): %v", err)
+	}
+	defer objStore.Close()
+
+	chunkStore, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(chunks): %v", err)
+	}
+	defer chunkStore.Close()
+
+	quota := &mockVersionQuotaProvider{userLimit: 100 << 20, maxUploadSize: 100 << 20}
+	masterKey := makeTestMasterKey(0x7A)
+	fileSvc, err := NewFileService(repositories.NewFileRepository(db), nil, nil, objStore, masterKey, quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	uploadSvc, err := NewUploadService(nil, fileSvc, quota, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewUploadService: %v", err)
+	}
+	uploadSvc.SetChunkStorage(chunkStore)
+
+	// Two equal-sized 1 MiB chunks with distinct plaintext sentinels so we can test
+	// both ciphertext confidentiality and cross-chunk swap AAD rejection!
+	sentinel0 := []byte("TOP-SECRET-CHUNK-ZERO-PLAINTEXT-SENTINEL-0x40")
+	sentinel1 := []byte("TOP-SECRET-CHUNK-ONE--PLAINTEXT-SENTINEL-0x40")
+	chunk0 := bytes.Repeat([]byte("A"), int(MinUploadChunkSize))
+	copy(chunk0, sentinel0)
+	chunk1 := bytes.Repeat([]byte("B"), int(MinUploadChunkSize))
+	copy(chunk1, sentinel1)
+	fullPayload := append(append([]byte{}, chunk0...), chunk1...)
+
+	initRes, err := uploadSvc.InitUpload(ctx, user.ID, InitUploadRequest{
+		Filename:    "encrypted-staged.bin",
+		Size:        int64(len(fullPayload)),
+		MimeType:    "application/octet-stream",
+		VirtualPath: "/",
+		ChunkSize:   MinUploadChunkSize,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+
+	// 1. Fail-closed: WITHOUT SetChunkEncryptionMasterKey, UploadChunk MUST fail with
+	//    ErrChunkEncryptionRequired and write ZERO objects to shared chunkStore!
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 0, bytes.NewReader(chunk0)); !errors.Is(err, ErrChunkEncryptionRequired) {
+		t.Fatalf("UploadChunk without staging key = %v, want ErrChunkEncryptionRequired", err)
+	}
+	var leakedKeys []string
+	_ = chunkStore.List(ctx, uploadChunkObjectPrefix(initRes.UploadID), func(obj storage.ObjectInfo) error {
+		leakedKeys = append(leakedKeys, obj.Key)
+		return nil
+	})
+	if len(leakedKeys) != 0 {
+		t.Fatalf("expected 0 staged objects when staging key is unset, got %v", leakedKeys)
+	}
+
+	// 2. Configure staging master key and upload both chunks.
+	if err := uploadSvc.SetChunkEncryptionMasterKey(masterKey); err != nil {
+		t.Fatalf("SetChunkEncryptionMasterKey: %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 0, bytes.NewReader(chunk0)); err != nil {
+		t.Fatalf("UploadChunk(0): %v", err)
+	}
+	if _, err := uploadSvc.UploadChunk(ctx, user.ID, initRes.UploadID, 1, bytes.NewReader(chunk1)); err != nil {
+		t.Fatalf("UploadChunk(1): %v", err)
+	}
+
+	readRawChunk := func(idx int) []byte {
+		t.Helper()
+		rc, _, err := chunkStore.Get(ctx, uploadChunkObjectKey(initRes.UploadID, idx))
+		if err != nil {
+			t.Fatalf("chunkStore.Get(%d): %v", idx, err)
+		}
+		defer rc.Close()
+		b, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("io.ReadAll(%d): %v", idx, err)
+		}
+		return b
+	}
+	writeRawChunk := func(idx int, raw []byte) {
+		t.Helper()
+		if err := chunkStore.Put(ctx, uploadChunkObjectKey(initRes.UploadID, idx), bytes.NewReader(raw), int64(len(raw))); err != nil {
+			t.Fatalf("chunkStore.Put(%d): %v", idx, err)
+		}
+	}
+
+	raw0 := readRawChunk(0)
+	raw1 := readRawChunk(1)
+
+	// 3. Raw staged objects MUST be 0X40V2 ciphertext and MUST NOT contain plaintext!
+	wantMagic := []byte{'0', 'X', '4', '0', 'V', '2', 0x00, 0x00}
+	if !bytes.HasPrefix(raw0, wantMagic) || !bytes.HasPrefix(raw1, wantMagic) {
+		t.Fatalf("expected staged chunks to carry 0X40V2 header magic")
+	}
+	if bytes.Contains(raw0, sentinel0) || bytes.Contains(raw0, bytes.Repeat([]byte("A"), 32)) {
+		t.Fatalf("staged chunk 0 leaked plaintext into shared storage")
+	}
+	if bytes.Contains(raw1, sentinel1) || bytes.Contains(raw1, bytes.Repeat([]byte("B"), 32)) {
+		t.Fatalf("staged chunk 1 leaked plaintext into shared storage")
+	}
+
+	// 4. Tampering a single ciphertext byte MUST cause CompleteUpload to fail authentication!
+	tampered0 := append([]byte(nil), raw0...)
+	tampered0[appcrypto.HeaderSize+32] ^= 0xFF
+	writeRawChunk(0, tampered0)
+	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID); !errors.Is(err, appcrypto.ErrAuthFailed) {
+		t.Fatalf("CompleteUpload with tampered chunk = %v, want appcrypto.ErrAuthFailed", err)
+	}
+
+	// 5. Swapping chunk 0 and chunk 1 (same encrypted size!) MUST fail AAD authentication!
+	writeRawChunk(0, raw1)
+	writeRawChunk(1, raw0)
+	if _, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID); !errors.Is(err, appcrypto.ErrAuthFailed) {
+		t.Fatalf("CompleteUpload with swapped chunk indices = %v, want appcrypto.ErrAuthFailed", err)
+	}
+
+	// 6. Restore authentic encrypted chunks -> CompleteUpload succeeds and yields exact original file!
+	writeRawChunk(0, raw0)
+	writeRawChunk(1, raw1)
+	fileModel, err := uploadSvc.CompleteUpload(ctx, user.ID, initRes.UploadID)
+	if err != nil {
+		t.Fatalf("CompleteUpload(authentic): %v", err)
+	}
+	var assembled bytes.Buffer
+	if err := fileSvc.StreamFile(ctx, fileModel, nil, &assembled); err != nil {
+		t.Fatalf("StreamFile: %v", err)
+	}
+	if !bytes.Equal(assembled.Bytes(), fullPayload) {
+		t.Fatalf("assembled file mismatch: got %d bytes, want %d bytes", assembled.Len(), len(fullPayload))
+	}
+}
+
+func TestFileService_PreconditionsAndPagination(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	user := &models.User{Username: "bisync_u", Email: "bisync_u@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	objStore, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer objStore.Close()
+
+	quota := &mockVersionQuotaProvider{userLimit: 100 << 20, maxUploadSize: 100 << 20}
+	fileRepo := repositories.NewFileRepository(db)
+	verRepo := repositories.NewFileVersionRepository(db)
+	fileSvc, err := NewFileService(fileRepo, nil, nil, objStore, makeTestMasterKey(0x88), quota, nil)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+	fileSvc.SetVersionRepository(verRepo)
+	fileSvc.SetMaxVersionsProvider(func() int { return 5 })
+
+	// 1. If-None-Match: * succeeds on brand-new file and fails 412 when file already exists.
+	v1Body := []byte("version-one-content")
+	created, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", int64(len(v1Body)), "text/plain",
+		bytes.NewReader(v1Body), FilePrecondition{MustNotExist: true},
+	)
+	if err != nil {
+		t.Fatalf("StoreFromReaderWithPrecondition(If-None-Match: * new): %v", err)
+	}
+	if _, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", int64(len(v1Body)), "text/plain",
+		bytes.NewReader([]byte("conflict-body-12345")), FilePrecondition{MustNotExist: true},
+	); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("StoreFromReaderWithPrecondition(If-None-Match: * existing) = %v, want ErrPreconditionFailed", err)
+	}
+
+	// 2. If-Match with wrong SHA-256 fails with ErrPreconditionFailed; matching SHA succeeds (versioned overwrite).
+	wrongSHA := strings.Repeat("0", 64)
+	if _, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", 10, "text/plain",
+		bytes.NewReader([]byte("0123456789")), FilePrecondition{ExpectedSHA256: wrongSHA},
+	); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("StoreFromReaderWithPrecondition(wrong If-Match) = %v, want ErrPreconditionFailed", err)
+	}
+
+	v2Body := []byte("version-two-updated")
+	updated, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", int64(len(v2Body)), "text/plain",
+		bytes.NewReader(v2Body), FilePrecondition{ExpectedSHA256: created.SHA256},
+	)
+	if err != nil {
+		t.Fatalf("StoreFromReaderWithPrecondition(matching If-Match): %v", err)
+	}
+	if updated.ID != created.ID {
+		t.Fatalf("versioned overwrite changed File.ID: got %s, want %s", updated.ID, created.ID)
+	}
+	if updated.SHA256 == created.SHA256 {
+		t.Fatalf("expected updated SHA-256 to change")
+	}
+
+	// 3. UpdateTextContentWithPrecondition rejects stale SHA and succeeds on current SHA.
+	if _, err := fileSvc.UpdateTextContentWithPrecondition(
+		ctx, user.ID, updated.ID, []byte("stale-edit"), FilePrecondition{ExpectedSHA256: created.SHA256},
+	); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("UpdateTextContentWithPrecondition(stale) = %v, want ErrPreconditionFailed", err)
+	}
+	edited, err := fileSvc.UpdateTextContentWithPrecondition(
+		ctx, user.ID, updated.ID, []byte("version-three-edited"), FilePrecondition{ExpectedSHA256: updated.SHA256},
+	)
+	if err != nil {
+		t.Fatalf("UpdateTextContentWithPrecondition(matching): %v", err)
+	}
+
+	// 4. Non-versioned precondition overwrite & edit also enforce CAS cleanly.
+	fileSvc.SetMaxVersionsProvider(func() int { return 0 })
+	if _, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", 4, "text/plain",
+		bytes.NewReader([]byte("nope")), FilePrecondition{ExpectedSHA256: updated.SHA256},
+	); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("non-versioned overwrite(stale) = %v, want ErrPreconditionFailed", err)
+	}
+	replaced, err := fileSvc.StoreFromReaderWithPrecondition(
+		ctx, user.ID, "sync.txt", "/Sync/", "", 12, "text/plain",
+		bytes.NewReader([]byte("v4-replaced!")), FilePrecondition{ExpectedSHA256: edited.SHA256},
+	)
+	if err != nil {
+		t.Fatalf("non-versioned overwrite(matching): %v", err)
+	}
+
+	// 5. DeleteFileWithPrecondition rejects stale SHA and deletes on matching SHA.
+	if err := fileSvc.DeleteFileWithPrecondition(ctx, replaced.ID, user.ID, FilePrecondition{ExpectedSHA256: wrongSHA}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("DeleteFileWithPrecondition(wrong SHA) = %v, want ErrPreconditionFailed", err)
+	}
+	if _, err := fileSvc.GetFileContext(ctx, replaced.ID, user.ID); err != nil {
+		t.Fatalf("file was unexpectedly deleted after failed precondition: %v", err)
+	}
+	if err := fileSvc.DeleteFileWithPrecondition(ctx, replaced.ID, user.ID, FilePrecondition{ExpectedSHA256: replaced.SHA256}); err != nil {
+		t.Fatalf("DeleteFileWithPrecondition(matching SHA): %v", err)
+	}
+	if _, err := fileSvc.GetFileContext(ctx, replaced.ID, user.ID); !errors.Is(err, ErrFileNotFound) {
+		t.Fatalf("expected file soft-deleted after matching DeleteFileWithPrecondition, got err=%v", err)
+	}
+
+	// 6. GetUserFilesPaginatedContext returns deterministic pages and validates bounds.
+	for _, spec := range []struct{ dir, name string }{
+		{"/b/", "2.txt"},
+		{"/", "z.txt"},
+		{"/a/", "1.txt"},
+		{"/", "a.txt"},
+	} {
+		if _, err := fileSvc.StoreFromReader(ctx, user.ID, spec.name, spec.dir, "", 3, "text/plain", bytes.NewReader([]byte("abc"))); err != nil {
+			t.Fatalf("seed %s%s: %v", spec.dir, spec.name, err)
+		}
+	}
+	if _, _, err := fileSvc.GetUserFilesPaginatedContext(ctx, user.ID, 0, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("limit=0: got %v, want ErrInvalidInput", err)
+	}
+	if _, _, err := fileSvc.GetUserFilesPaginatedContext(ctx, user.ID, MaxUserFilesPageLimit+1, 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("limit>2000: got %v, want ErrInvalidInput", err)
+	}
+	if _, _, err := fileSvc.GetUserFilesPaginatedContext(ctx, user.ID, 10, -1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("offset<0: got %v, want ErrInvalidInput", err)
+	}
+	p1, total, err := fileSvc.GetUserFilesPaginatedContext(ctx, user.ID, 2, 0)
+	if err != nil || total != 4 || len(p1) != 2 {
+		t.Fatalf("page1: len=%d total=%d err=%v", len(p1), total, err)
+	}
+	p2, total2, err := fileSvc.GetUserFilesPaginatedContext(ctx, user.ID, 2, 2)
+	if err != nil || total2 != 4 || len(p2) != 2 {
+		t.Fatalf("page2: len=%d total=%d err=%v", len(p2), total2, err)
+	}
+	want := []string{"/a.txt", "/z.txt", "/a/1.txt", "/b/2.txt"}
+	all := append(p1, p2...)
+	for i, w := range want {
+		if got := all[i].VirtualPath + all[i].OriginalName; got != w {
+			t.Fatalf("paginated[%d] = %q, want %q", i, got, w)
+		}
 	}
 }
 

@@ -18,8 +18,9 @@ const (
 	PurposeAuditChain     = "audit-chain-v1"
 	PurposeSettingsSecret = "settings-secret-v1"
 	PurposeOIDCState      = "oidc-state-v1"
-	PurposePasskeyDummyID = "passkey-dummy-id"
-	PurposeDropBoxReceipt = "dropbox-receipt-v2"
+	PurposePasskeyDummyID     = "passkey-dummy-id"
+	PurposeDropBoxReceipt     = "dropbox-receipt-v2"
+	PurposeUploadChunkStaging = "upload-chunk-staging-v1"
 
 	hkdfSalt = "0x40-cloud-v2-hkdf-salt"
 )

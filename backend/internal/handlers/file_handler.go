@@ -75,6 +75,8 @@ func writeFileServiceError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrFolderExists):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPreconditionFailed):
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrFileTooLarge),
 		errors.Is(err, services.ErrQuotaExceeded):
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})

@@ -25,11 +25,92 @@ const (
 	svgSandboxCSP                      = "default-src 'none'; frame-ancestors 'none'; sandbox"
 )
 
+func cleanupMultipartForm(c *gin.Context) {
+	if c != nil && c.Request != nil && c.Request.MultipartForm != nil {
+		_ = c.Request.MultipartForm.RemoveAll()
+	}
+}
+
+func writeFileOpError(c *gin.Context, err error) {
+	if errors.Is(err, services.ErrPreconditionFailed) {
+		c.JSON(http.StatusPreconditionFailed, gin.H{"error": services.ErrPreconditionFailed.Error()})
+		return
+	}
+	writeFileServiceError(c, err)
+}
+
+func normalizePreconditionETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && (s[0] == 'W' || s[0] == 'w') && s[1] == '/' {
+		s = strings.TrimSpace(s[2:])
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func parseFilePrecondition(c *gin.Context, allowIfNoneMatch bool) (services.FilePrecondition, error) {
+	var p services.FilePrecondition
+
+	if rawIfMatch := strings.TrimSpace(c.GetHeader("If-Match")); rawIfMatch != "" {
+		if rawIfMatch == "*" {
+			p.MustExist = true
+		} else {
+			norm := normalizePreconditionETag(rawIfMatch)
+			if norm == "" {
+				p.Conflict = true
+			} else {
+				p.ExpectedSHA256 = norm
+			}
+		}
+	}
+
+	if rawExpected := strings.TrimSpace(c.GetHeader("X-Expected-SHA256")); rawExpected != "" {
+		norm := normalizePreconditionETag(rawExpected)
+		if norm == "" {
+			p.Conflict = true
+		} else if p.ExpectedSHA256 != "" && !strings.EqualFold(p.ExpectedSHA256, norm) {
+			p.Conflict = true
+		} else {
+			p.ExpectedSHA256 = norm
+		}
+	}
+
+	if allowIfNoneMatch {
+		if rawIfNoneMatch := strings.TrimSpace(c.GetHeader("If-None-Match")); rawIfNoneMatch != "" {
+			if rawIfNoneMatch == "*" {
+				p.MustNotExist = true
+			}
+		}
+	}
+
+	if p.MustNotExist && (p.MustExist || p.ExpectedSHA256 != "") {
+		p.Conflict = true
+	}
+
+	if p.Conflict {
+		return p, services.ErrPreconditionFailed
+	}
+
+	return p, nil
+}
+
 func (h *FileHandler) Upload(c *gin.Context) {
 	userID, ok := extractUserID(c)
 	if !ok {
 		return
 	}
+
+	precond, err := parseFilePrecondition(c, true)
+	if err != nil {
+		writeFileOpError(c, err)
+		return
+	}
+
+	// Register multipart temp-file cleanup BEFORE calling c.FormFile so >32 MiB spill
+	// files in /tmp/multipart-* are always removed immediately on return (including errors/quota rejections).
+	defer cleanupMultipartForm(c)
 
 	// SEC-10: Bound raw multipart body BEFORE parsing c.FormFile so oversized uploads are
 	// rejected cleanly with 413 Request Entity Too Large instead of buffering gigabytes in RAM/tmp.
@@ -59,9 +140,9 @@ func (h *FileHandler) Upload(c *gin.Context) {
 	}
 	folderName := c.PostForm("folder_name")
 
-	uploadedFile, err := h.fileService.UploadFileWithPath(c.Request.Context(), userID, file, virtualPath, folderName)
+	uploadedFile, err := h.fileService.UploadFileWithPathAndPrecondition(c.Request.Context(), userID, file, virtualPath, folderName, precond)
 	if err != nil {
-		writeFileServiceError(c, err)
+		writeFileOpError(c, err)
 		return
 	}
 
@@ -74,7 +155,40 @@ func (h *FileHandler) GetUserFiles(c *gin.Context) {
 		return
 	}
 
-	files, err := h.fileService.GetUserFilesContext(c.Request.Context(), userID)
+	limitParam := strings.TrimSpace(c.Query("limit"))
+	if limitParam == "" {
+		files, err := h.fileService.GetUserFilesContext(c.Request.Context(), userID)
+		if err != nil {
+			writeFileServiceError(c, err)
+			return
+		}
+		if files == nil {
+			files = []models.File{}
+		}
+		c.JSON(http.StatusOK, gin.H{"files": files})
+		return
+	}
+
+	limit, err := strconv.Atoi(limitParam)
+	if err != nil || limit < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid limit parameter"})
+		return
+	}
+	if limit > services.MaxUserFilesPageLimit {
+		limit = services.MaxUserFilesPageLimit
+	}
+
+	offset := 0
+	if offsetParam := strings.TrimSpace(c.Query("offset")); offsetParam != "" {
+		parsedOffset, parseErr := strconv.Atoi(offsetParam)
+		if parseErr != nil || parsedOffset < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid offset parameter"})
+			return
+		}
+		offset = parsedOffset
+	}
+
+	files, total, err := h.fileService.GetUserFilesPaginatedContext(c.Request.Context(), userID, limit, offset)
 	if err != nil {
 		writeFileServiceError(c, err)
 		return
@@ -83,7 +197,15 @@ func (h *FileHandler) GetUserFiles(c *gin.Context) {
 		files = []models.File{}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"files": files})
+	nextOffset := offset + len(files)
+	c.JSON(http.StatusOK, gin.H{
+		"files":       files,
+		"total":       total,
+		"limit":       limit,
+		"offset":      offset,
+		"has_more":    int64(nextOffset) < total,
+		"next_offset": nextOffset,
+	})
 }
 
 func (h *FileHandler) GetRecentFiles(c *gin.Context) {
@@ -282,8 +404,14 @@ func (h *FileHandler) DeleteFile(c *gin.Context) {
 		return
 	}
 
-	if err := h.fileService.DeleteFile(fileID, userID); err != nil {
-		writeFileServiceError(c, err)
+	precond, err := parseFilePrecondition(c, false)
+	if err != nil {
+		writeFileOpError(c, err)
+		return
+	}
+
+	if err := h.fileService.DeleteFileWithPrecondition(c.Request.Context(), fileID, userID, precond); err != nil {
+		writeFileOpError(c, err)
 		return
 	}
 
@@ -647,6 +775,12 @@ func (h *FileHandler) UpdateFileContent(c *gin.Context) {
 		return
 	}
 
+	precond, err := parseFilePrecondition(c, false)
+	if err != nil {
+		writeFileOpError(c, err)
+		return
+	}
+
 	var content []byte
 	contentType := strings.ToLower(strings.TrimSpace(c.ContentType()))
 	if contentType == "application/json" {
@@ -682,9 +816,9 @@ func (h *FileHandler) UpdateFileContent(c *gin.Context) {
 		content = rawBody
 	}
 
-	updated, err := h.fileService.UpdateTextContent(c.Request.Context(), userID, fileID, content)
+	updated, err := h.fileService.UpdateTextContentWithPrecondition(c.Request.Context(), userID, fileID, content, precond)
 	if err != nil {
-		writeFileServiceError(c, err)
+		writeFileOpError(c, err)
 		return
 	}
 

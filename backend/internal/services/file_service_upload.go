@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/exif"
@@ -47,6 +48,36 @@ func (s *FileService) StoreFromReader(
 		clientMime,
 		src,
 		StoreOptions{CreateVersionOnOverwrite: true},
+	)
+}
+
+// StoreFromReaderWithPrecondition is the optimistic-concurrency counterpart of StoreFromReader,
+// enforcing precond (If-Match, X-Expected-SHA256, If-None-Match: *) before ingestion and
+// atomically at commit time, returning ErrPreconditionFailed when the remote state mismatches.
+func (s *FileService) StoreFromReaderWithPrecondition(
+	ctx context.Context,
+	userID uint,
+	originalName string,
+	virtualPath string,
+	folderName string,
+	size int64,
+	clientMime string,
+	src io.Reader,
+	precond FilePrecondition,
+) (*models.File, error) {
+	return s.storeFromReaderWithOptions(
+		ctx,
+		userID,
+		originalName,
+		virtualPath,
+		folderName,
+		size,
+		clientMime,
+		src,
+		StoreOptions{
+			CreateVersionOnOverwrite: true,
+			Precondition:             precond,
+		},
 	)
 }
 
@@ -207,6 +238,66 @@ func (s *FileService) encryptAndPutAdaptive(
 	}, nil
 }
 
+// CheckUploadPrecondition validates precond against the current active file or directory
+// at (userID, virtualPath, filename) without mutating storage or database state.
+func (s *FileService) CheckUploadPrecondition(
+	ctx context.Context,
+	userID uint,
+	virtualPath string,
+	filename string,
+	precond FilePrecondition,
+) error {
+	if precond.IsZero() {
+		return nil
+	}
+	if precond.Conflict {
+		return ErrPreconditionFailed
+	}
+
+	cleanName, err := utils.SanitizeFilename(filename)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+
+	return s.checkUploadPreconditionSanitized(ctx, s.repoFor(ctx), userID, cleanPath, cleanName, precond)
+}
+
+func (s *FileService) checkUploadPreconditionSanitized(
+	ctx context.Context,
+	repo fileRepositoryStore,
+	userID uint,
+	cleanPath string,
+	cleanName string,
+	precond FilePrecondition,
+) error {
+	if precond.IsZero() {
+		return nil
+	}
+	if precond.Conflict {
+		return ErrPreconditionFailed
+	}
+	existingPre, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
+	if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("failed to check existing file for precondition: %w", findErr)
+	}
+	if errors.Is(findErr, gorm.ErrRecordNotFound) {
+		existingPre = nil
+	}
+	if existingPre == nil && precond.MustNotExist {
+		if pl, ok := repo.(pointLookupFileRepo); ok {
+			if matches, mErr := pl.FindActiveByDirAndName(ctx, userID, cleanPath, cleanName); mErr == nil && len(matches) > 0 {
+				return ErrPreconditionFailed
+			}
+		}
+	}
+	return precond.Check(existingPre)
+}
+
 func (s *FileService) storeFromReaderWithOptions(
 	ctx context.Context,
 	userID uint,
@@ -241,6 +332,14 @@ func (s *FileService) storeFromReaderWithOptions(
 	if size < 0 {
 		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
 	}
+
+	repo := s.repoFor(ctx)
+	if !opts.Precondition.IsZero() {
+		if err := s.checkUploadPreconditionSanitized(ctx, repo, userID, cleanPath, cleanName, opts.Precondition); err != nil {
+			return nil, err
+		}
+	}
+
 	if !opts.SkipQuotaReservation {
 		if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
 			return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
@@ -290,9 +389,90 @@ func (s *FileService) storeFromReaderWithOptions(
 
 	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
 
-	repo := s.repoFor(ctx)
 	versionRepo := s.getVersionRepo()
 	maxVersions := s.getMaxVersionsPerFile()
+
+	fileModel := &models.File{
+		ID:             fileID,
+		UserID:         userID,
+		Filename:       fileID.String() + filepath.Ext(cleanName),
+		OriginalName:   cleanName,
+		ObjectKey:      objectKey,
+		StorageBackend: s.storageBackend.Name(),
+		VirtualPath:    cleanPath,
+		FolderName:     cleanFolderName,
+		SHA256:         encRes.sha256,
+		MimeType:       mimeType,
+		Size:           size,
+		EncryptedSize:  encRes.encSize,
+		IsCompressed:   encRes.compressed,
+		HasThumbnail:   false,
+		ThumbnailKey:   "",
+	}
+	applyEXIFToFile(fileModel, exifMeta)
+
+	// Optimistic concurrency commit path (If-Match / X-Expected-SHA256 / If-None-Match: *).
+	if !opts.Precondition.IsZero() {
+		if opts.Precondition.MustNotExist {
+			if err := repo.Create(fileModel); err != nil {
+				s.headerCache.Delete(objectKey)
+				_ = s.storageBackend.Delete(context.Background(), objectKey)
+				if isUniqueConstraintError(err) {
+					return nil, ErrPreconditionFailed
+				}
+				return nil, fmt.Errorf("failed to save file metadata: %w", err)
+			}
+			s.triggerThumbnailGeneration(ctx, fileModel)
+			return fileModel, nil
+		}
+
+		// MustExist or ExpectedSHA256: atomically verify existing active file and overwrite.
+		existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
+		if findErr != nil {
+			s.headerCache.Delete(objectKey)
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			if errors.Is(findErr, gorm.ErrRecordNotFound) {
+				return nil, ErrPreconditionFailed
+			}
+			return nil, fmt.Errorf("failed to check existing file for precondition: %w", findErr)
+		}
+		if existing == nil || existing.IsE2EE || existing.ObjectKey == "" {
+			s.headerCache.Delete(objectKey)
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			if err := opts.Precondition.Check(existing); err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: cannot overwrite offline E2EE file", ErrInvalidInput)
+		}
+		if versionRepo != nil && maxVersions > 0 {
+			return s.applyPreconditionedVersionedOverwrite(
+				ctx,
+				versionRepo,
+				existing,
+				objectKey,
+				encRes.sha256,
+				mimeType,
+				size,
+				encRes.encSize,
+				encRes.compressed,
+				exifMeta,
+				maxVersions,
+				true,
+				opts.Precondition,
+			)
+		}
+		if repErr := s.replaceActiveFileWithPrecondition(ctx, repo, userID, existing, fileModel, opts.Precondition); repErr != nil {
+			s.headerCache.Delete(objectKey)
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			if errors.Is(repErr, ErrPreconditionFailed) {
+				return nil, ErrPreconditionFailed
+			}
+			return nil, fmt.Errorf("failed to replace existing file metadata: %w", repErr)
+		}
+		s.triggerThumbnailGeneration(ctx, fileModel)
+		return fileModel, nil
+	}
+
 	if opts.CreateVersionOnOverwrite && versionRepo != nil && maxVersions > 0 {
 		existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
 		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -317,25 +497,6 @@ func (s *FileService) storeFromReaderWithOptions(
 			)
 		}
 	}
-
-	fileModel := &models.File{
-		ID:             fileID,
-		UserID:         userID,
-		Filename:       fileID.String() + filepath.Ext(cleanName),
-		OriginalName:   cleanName,
-		ObjectKey:      objectKey,
-		StorageBackend: s.storageBackend.Name(),
-		VirtualPath:    cleanPath,
-		FolderName:     cleanFolderName,
-		SHA256:         encRes.sha256,
-		MimeType:       mimeType,
-		Size:           size,
-		EncryptedSize:  encRes.encSize,
-		IsCompressed:   encRes.compressed,
-		HasThumbnail:   false,
-		ThumbnailKey:   "",
-	}
-	applyEXIFToFile(fileModel, exifMeta)
 
 	if err := repo.Create(fileModel); err != nil {
 		if isUniqueConstraintError(err) {
@@ -859,6 +1020,214 @@ func (s *FileService) replaceActiveFilesAndCreate(
 	return nil
 }
 
+// applyPreconditionedVersionedOverwrite performs the same atomic CoW versioned overwrite as
+// applyVersionedOverwrite while verifying precond against the locked current DB row inside the
+// transaction (FOR UPDATE on PostgreSQL), rolling back and cleaning up newObjectKey with
+// ErrPreconditionFailed if the file changed concurrently.
+func (s *FileService) applyPreconditionedVersionedOverwrite(
+	ctx context.Context,
+	versionRepo fileVersionStore,
+	existing *models.File,
+	newObjectKey string,
+	newSHA256 string,
+	newMimeType string,
+	newSize int64,
+	newEncSize int64,
+	newCompressed bool,
+	exifMeta *exif.Metadata,
+	maxVersions int,
+	syncThumb bool,
+	precond FilePrecondition,
+) (*models.File, error) {
+	unlock := s.lockFileVersion(existing.ID)
+	defer unlock()
+
+	var (
+		updated     *models.File
+		deduped     bool
+		prunedToDel []models.FileVersion
+	)
+
+	runOverwrite := func(tx *gorm.DB, activeFileRepo fileRepositoryStore, activeVerRepo fileVersionStore) error {
+		current, err := loadFileForVersionUpdate(tx, activeFileRepo, existing.ID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrPreconditionFailed
+			}
+			return fmt.Errorf("failed to reload file for versioned overwrite: %w", err)
+		}
+		if err := precond.Check(current); err != nil {
+			return err
+		}
+
+		if current.SHA256 == newSHA256 && current.Size == newSize {
+			current.UpdatedAt = time.Now().UTC()
+			if err := activeFileRepo.Update(current); err != nil {
+				return fmt.Errorf("failed to update file timestamp: %w", err)
+			}
+			updated = current
+			deduped = true
+			return nil
+		}
+
+		nextVer, err := activeVerRepo.NextVersionNumber(current.ID)
+		if err != nil {
+			return fmt.Errorf("failed to allocate next file version number: %w", err)
+		}
+
+		snapshot := &models.FileVersion{
+			ID:             uuid.New(),
+			FileID:         current.ID,
+			UserID:         current.UserID,
+			VersionNumber:  nextVer,
+			ObjectKey:      current.ObjectKey,
+			StorageBackend: current.StorageBackend,
+			SHA256:         current.SHA256,
+			MimeType:       current.MimeType,
+			Size:           current.Size,
+			EncryptedSize:  current.EncryptedSize,
+			IsCompressed:   current.IsCompressed,
+			ThumbnailKey:   current.ThumbnailKey,
+			CreatedAt:      time.Now().UTC(),
+		}
+		if err := activeVerRepo.Create(snapshot); err != nil {
+			return fmt.Errorf("failed to snapshot previous file version: %w", err)
+		}
+
+		prevFile := *current
+		current.ObjectKey = newObjectKey
+		current.StorageBackend = s.storageBackend.Name()
+		current.SHA256 = newSHA256
+		current.MimeType = newMimeType
+		current.Size = newSize
+		current.EncryptedSize = newEncSize
+		current.IsCompressed = newCompressed
+		current.HasThumbnail = false
+		current.ThumbnailKey = ""
+		current.UpdatedAt = time.Now().UTC()
+		applyEXIFToFile(current, exifMeta)
+
+		if err := activeFileRepo.Update(current); err != nil {
+			*current = prevFile
+			if tx == nil {
+				_ = activeVerRepo.Delete(snapshot.ID)
+			}
+			return fmt.Errorf("failed to update file metadata for new version: %w", err)
+		}
+
+		if maxVersions > 0 {
+			pruned, pruneErr := activeVerRepo.PruneOldest(current.ID, maxVersions)
+			if pruneErr != nil {
+				log.Printf("Warning: failed to prune old versions for file %s: %v", current.ID, pruneErr)
+			} else if len(pruned) > 0 {
+				prunedToDel = pruned
+			}
+		}
+
+		updated = current
+		return nil
+	}
+
+	var txErr error
+	if db := s.versionGormDB(versionRepo); db != nil {
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
+		txErr = db.Transaction(func(tx *gorm.DB) error {
+			return runOverwrite(tx, repositories.NewFileRepository(tx), repositories.NewFileVersionRepository(tx))
+		})
+	} else {
+		txErr = runOverwrite(nil, s.repoFor(ctx), versionRepo)
+	}
+
+	if txErr != nil {
+		s.headerCache.Delete(newObjectKey)
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		return nil, txErr
+	}
+
+	if deduped {
+		s.headerCache.Delete(newObjectKey)
+		_ = s.storageBackend.Delete(context.Background(), newObjectKey)
+		*existing = *updated
+		return existing, nil
+	}
+
+	if len(prunedToDel) > 0 {
+		s.deleteVersionPhysicalObjects(context.Background(), prunedToDel)
+	}
+
+	*existing = *updated
+	if syncThumb {
+		s.triggerThumbnailGeneration(ctx, existing)
+	} else {
+		s.triggerAsyncThumbnailGeneration(existing)
+	}
+
+	return existing, nil
+}
+
+// replaceActiveFileWithPrecondition atomically reloads existing inside a lock + DB transaction,
+// checks precond (returning ErrPreconditionFailed on mismatch), deletes existing with versions,
+// and inserts fileModel, cleaning up replaced physical objects only after commit.
+func (s *FileService) replaceActiveFileWithPrecondition(
+	ctx context.Context,
+	repo fileRepositoryStore,
+	userID uint,
+	existing *models.File,
+	fileModel *models.File,
+	precond FilePrecondition,
+) error {
+	unlock := s.lockFileVersion(existing.ID)
+	defer unlock()
+
+	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
+		db := prov.DB()
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
+		var replacedKeys []string
+		err := db.Transaction(func(tx *gorm.DB) error {
+			txRepo := repositories.NewFileRepository(tx)
+			current, lookupErr := loadFileForVersionUpdate(tx, txRepo, existing.ID)
+			if lookupErr != nil {
+				if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					return ErrPreconditionFailed
+				}
+				return lookupErr
+			}
+			if err := precond.Check(current); err != nil {
+				return err
+			}
+			_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, []uuid.UUID{current.ID})
+			if delErr != nil {
+				return delErr
+			}
+			replacedKeys = keys
+			return txRepo.Create(fileModel)
+		})
+		if err != nil {
+			return err
+		}
+		if len(replacedKeys) > 0 {
+			s.deleteStorageKeys(context.Background(), replacedKeys)
+		}
+		return nil
+	}
+
+	current, lookupErr := repo.FindByID(existing.ID)
+	if lookupErr != nil {
+		if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			return ErrPreconditionFailed
+		}
+		return lookupErr
+	}
+	if err := precond.Check(current); err != nil {
+		return err
+	}
+	return s.replaceActiveFilesAndCreate(ctx, repo, userID, []models.File{*current}, fileModel)
+}
+
 func (s *FileService) permanentlyDeleteReplacedFiles(ctx context.Context, files []models.File) {
 	if len(files) == 0 {
 		return
@@ -910,6 +1279,18 @@ func (s *FileService) UploadFile(ctx context.Context, userID uint, fileHeader *m
 }
 
 func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileHeader *multipart.FileHeader, virtualPath, folderName string) (*models.File, error) {
+	return s.UploadFileWithPathAndPrecondition(ctx, userID, fileHeader, virtualPath, folderName, FilePrecondition{})
+}
+
+// UploadFileWithPathAndPrecondition uploads a multipart file while enforcing optional HTTP
+// optimistic-concurrency preconditions (If-Match, X-Expected-SHA256, If-None-Match: *).
+func (s *FileService) UploadFileWithPathAndPrecondition(
+	ctx context.Context,
+	userID uint,
+	fileHeader *multipart.FileHeader,
+	virtualPath, folderName string,
+	precond FilePrecondition,
+) (*models.File, error) {
 	if fileHeader == nil {
 		return nil, fmt.Errorf("%w: file is required", ErrInvalidInput)
 	}
@@ -919,7 +1300,7 @@ func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileH
 	}
 	defer file.Close()
 
-	return s.StoreFromReader(
+	return s.StoreFromReaderWithPrecondition(
 		ctx,
 		userID,
 		fileHeader.Filename,
@@ -928,6 +1309,7 @@ func (s *FileService) UploadFileWithPath(ctx context.Context, userID uint, fileH
 		fileHeader.Size,
 		fileHeader.Header.Get("Content-Type"),
 		file,
+		precond,
 	)
 }
 
@@ -1042,13 +1424,19 @@ func (s *FileService) DeduplicateUploadBySHA256WithOptions(
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
+	repo := s.repoFor(ctx)
+	if !opts.Precondition.IsZero() {
+		if err := s.checkUploadPreconditionSanitized(ctx, repo, userID, cleanPath, cleanName, opts.Precondition); err != nil {
+			return nil, false, err
+		}
+	}
+
 	if !opts.SkipQuotaReservation {
 		if err := s.CheckUploadQuota(userID, size); err != nil {
 			return nil, false, err
 		}
 	}
 
-	repo := s.repoFor(ctx)
 	existing, err := repo.FindExactMatchBySHA256AndSize(userID, cleanSHA, size)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

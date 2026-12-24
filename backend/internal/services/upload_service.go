@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -38,33 +39,36 @@ const (
 )
 
 var (
-	ErrUploadNotFound   = errors.New("upload session not found")
-	ErrUploadInProgress = errors.New("upload completion already in progress")
-	ErrUploadIncomplete = errors.New("upload is missing chunks or size mismatch")
-	ErrUploadLockLost   = errors.New("upload completion lock lost")
+	ErrUploadNotFound          = errors.New("upload session not found")
+	ErrUploadInProgress        = errors.New("upload completion already in progress")
+	ErrUploadIncomplete        = errors.New("upload is missing chunks or size mismatch")
+	ErrUploadLockLost          = errors.New("upload completion lock lost")
+	ErrChunkEncryptionRequired = errors.New("upload chunk encryption key is required for shared chunk storage")
 )
 
 type InitUploadRequest struct {
-	Filename    string `json:"filename" binding:"required"`
-	Size        int64  `json:"size"`
-	MimeType    string `json:"mime_type"`
-	VirtualPath string `json:"virtual_path"`
-	FolderName  string `json:"folder_name"`
-	ChunkSize   int64  `json:"chunk_size"`
-	SHA256      string `json:"sha256,omitempty"`
+	Filename     string           `json:"filename" binding:"required"`
+	Size         int64            `json:"size"`
+	MimeType     string           `json:"mime_type"`
+	VirtualPath  string           `json:"virtual_path"`
+	FolderName   string           `json:"folder_name"`
+	ChunkSize    int64            `json:"chunk_size"`
+	SHA256       string           `json:"sha256,omitempty"`
+	Precondition FilePrecondition `json:"-"`
 }
 
 type UploadSession struct {
-	UploadID    string    `json:"upload_id"`
-	UserID      uint      `json:"user_id"`
-	Filename    string    `json:"filename"`
-	Size        int64     `json:"size"`
-	MimeType    string    `json:"mime_type"`
-	VirtualPath string    `json:"virtual_path"`
-	FolderName  string    `json:"folder_name"`
-	ChunkSize   int64     `json:"chunk_size"`
-	TotalChunks int       `json:"total_chunks"`
-	CreatedAt   time.Time `json:"created_at"`
+	UploadID     string           `json:"upload_id"`
+	UserID       uint             `json:"user_id"`
+	Filename     string           `json:"filename"`
+	Size         int64            `json:"size"`
+	MimeType     string           `json:"mime_type"`
+	VirtualPath  string           `json:"virtual_path"`
+	FolderName   string           `json:"folder_name"`
+	ChunkSize    int64            `json:"chunk_size"`
+	TotalChunks  int              `json:"total_chunks"`
+	Precondition FilePrecondition `json:"precondition,omitempty"`
+	CreatedAt    time.Time        `json:"created_at"`
 }
 
 type UploadStatusResponse struct {
@@ -316,14 +320,15 @@ func (m *memUploadStore) deleteSession(uploadID string) {
 }
 
 type UploadService struct {
-	redis         *redis.Client
-	memStore      *memUploadStore
-	fileService   *FileService
-	quotaProvider QuotaProvider
-	tempUploadDir string
-	lockTTL       time.Duration
-	initLockWait  time.Duration
-	chunkStorage  storage.Backend
+	redis           *redis.Client
+	memStore        *memUploadStore
+	fileService     *FileService
+	quotaProvider   QuotaProvider
+	tempUploadDir   string
+	lockTTL         time.Duration
+	initLockWait    time.Duration
+	chunkStorage    storage.Backend
+	chunkStagingKey []byte
 
 	userInitMu    sync.Mutex
 	userInitLocks map[uint]*fileLockEntry
@@ -404,6 +409,8 @@ func (s *UploadService) getInitLockWait() time.Duration {
 // SetChunkStorage configures an optional shared storage.Backend (e.g. S3) for staging
 // resumable upload chunks under _0x40/upload-chunks/<uploadID>/<index> across replicas.
 // Passing nil restores the fast local tempUploadDir default for single-node deployments.
+// When a non-nil backend is set, SetChunkEncryptionMasterKey must also be configured or
+// chunk staging fails closed with ErrChunkEncryptionRequired.
 func (s *UploadService) SetChunkStorage(backend storage.Backend) {
 	s.userInitMu.Lock()
 	s.chunkStorage = backend
@@ -415,6 +422,40 @@ func (s *UploadService) getChunkStorage() storage.Backend {
 	b := s.chunkStorage
 	s.userInitMu.Unlock()
 	return b
+}
+
+// SetChunkEncryptionMasterKey derives the 32-byte HKDF-SHA256 staging key
+// (crypto.PurposeUploadChunkStaging) used to encrypt every resumable upload chunk before
+// writing it to shared chunkStorage (e.g. S3) and decrypt it on the fly during CompleteUpload.
+func (s *UploadService) SetChunkEncryptionMasterKey(masterKey []byte) error {
+	derived, err := appcrypto.DeriveSubkey(masterKey, appcrypto.PurposeUploadChunkStaging)
+	if err != nil {
+		s.userInitMu.Lock()
+		if len(s.chunkStagingKey) > 0 {
+			clear(s.chunkStagingKey)
+		}
+		s.chunkStagingKey = nil
+		s.userInitMu.Unlock()
+		return err
+	}
+	s.userInitMu.Lock()
+	if len(s.chunkStagingKey) > 0 {
+		clear(s.chunkStagingKey)
+	}
+	s.chunkStagingKey = derived
+	s.userInitMu.Unlock()
+	return nil
+}
+
+func (s *UploadService) getChunkStagingKey() ([]byte, bool) {
+	s.userInitMu.Lock()
+	defer s.userInitMu.Unlock()
+	if len(s.chunkStagingKey) != 32 {
+		return nil, false
+	}
+	cp := make([]byte, len(s.chunkStagingKey))
+	copy(cp, s.chunkStagingKey)
+	return cp, true
 }
 
 func uploadSessionKey(uploadID string) string  { return "upload:session:" + uploadID }
@@ -642,6 +683,12 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
+	if !req.Precondition.IsZero() {
+		if err := s.fileService.CheckUploadPrecondition(ctx, userID, cleanPath, cleanName, req.Precondition); err != nil {
+			return nil, err
+		}
+	}
+
 	// P1-12: Reserve quota atomically under lockUserInit, then RELEASE lockUserInit before
 	// performing potentially multi-GB server-side SHA-256 CoW deduplication so other
 	// concurrent InitUpload requests for the same user are never blocked.
@@ -673,6 +720,7 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 			StoreOptions{
 				CreateVersionOnOverwrite: true,
 				SkipQuotaReservation:     true,
+				Precondition:             req.Precondition,
 			},
 		)
 		releaseQuota()
@@ -727,16 +775,17 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 
 	uploadID := uuid.New().String()
 	session := UploadSession{
-		UploadID:    uploadID,
-		UserID:      userID,
-		Filename:    cleanName,
-		Size:        req.Size,
-		MimeType:    req.MimeType,
-		VirtualPath: cleanPath,
-		FolderName:  req.FolderName,
-		ChunkSize:   chunkSize,
-		TotalChunks: totalChunks,
-		CreatedAt:   time.Now().UTC(),
+		UploadID:     uploadID,
+		UserID:       userID,
+		Filename:     cleanName,
+		Size:         req.Size,
+		MimeType:     req.MimeType,
+		VirtualPath:  cleanPath,
+		FolderName:   req.FolderName,
+		ChunkSize:    chunkSize,
+		TotalChunks:  totalChunks,
+		Precondition: req.Precondition,
+		CreatedAt:    time.Now().UTC(),
 	}
 
 	cs := s.getChunkStorage()
@@ -814,6 +863,15 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 	}
 
 	cs := s.getChunkStorage()
+	var stagingKey []byte
+	if cs != nil {
+		var ok bool
+		stagingKey, ok = s.getChunkStagingKey()
+		if !ok {
+			return nil, ErrChunkEncryptionRequired
+		}
+		defer clear(stagingKey)
+	}
 	stageDir := s.tempUploadDir
 	var finalPath string
 	if cs == nil {
@@ -869,11 +927,26 @@ func (s *UploadService) UploadChunk(ctx context.Context, userID uint, uploadID s
 			_ = os.Remove(partPath)
 			return nil, fmt.Errorf("failed to rewind chunk %d: %w", chunkIndex, seekErr)
 		}
-		putErr := cs.Put(ctx, uploadChunkObjectKey(uploadID, chunkIndex), f, written)
+		objKey := uploadChunkObjectKey(uploadID, chunkIndex)
+		encSize := appcrypto.EncryptedSize(written, appcrypto.DefaultChunkSize)
+		pr, pw := io.Pipe()
+		encErrCh := make(chan error, 1)
+		go func() {
+			_, _, encErr := appcrypto.EncryptStream(stagingKey, objKey, written, f, pw)
+			_ = pw.CloseWithError(encErr)
+			encErrCh <- encErr
+		}()
+		putErr := cs.Put(ctx, objKey, pr, encSize)
+		_ = pr.Close()
+		encErr := <-encErrCh
 		_ = f.Close()
 		_ = os.Remove(partPath)
 		if putErr != nil {
 			return nil, fmt.Errorf("failed to stage chunk %d in shared storage: %w", chunkIndex, putErr)
+		}
+		if encErr != nil {
+			_ = cs.Delete(context.Background(), objKey)
+			return nil, fmt.Errorf("failed to encrypt staged chunk %d: %w", chunkIndex, encErr)
 		}
 	} else {
 		if closeErr := f.Close(); closeErr != nil {
@@ -992,9 +1065,29 @@ func (s *UploadService) verifyCompletionLock(lockKey, uploadID, lockToken string
 // into storage.Backend using one file descriptor at a time, persists the file record,
 // triggers thumbnail generation, and cleans up temporary chunks and session state.
 func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadID string) (*models.File, error) {
+	return s.CompleteUploadWithPrecondition(ctx, userID, uploadID, FilePrecondition{})
+}
+
+// CompleteUploadWithPrecondition is the optimistic-concurrency counterpart of CompleteUpload,
+// enforcing precond (or the precondition persisted during InitUpload when precond is empty)
+// atomically when committing the assembled file, returning ErrPreconditionFailed on mismatch.
+func (s *UploadService) CompleteUploadWithPrecondition(
+	ctx context.Context,
+	userID uint,
+	uploadID string,
+	precond FilePrecondition,
+) (*models.File, error) {
 	session, err := s.loadSession(ctx, userID, uploadID)
 	if err != nil {
 		return nil, err
+	}
+
+	effPrecond := session.Precondition
+	if !precond.IsZero() {
+		effPrecond = precond
+	}
+	if effPrecond.Conflict {
+		return nil, ErrPreconditionFailed
 	}
 
 	lockToken := uuid.NewString()
@@ -1148,6 +1241,12 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		chunkReader io.ReadCloser
 	)
 	if cs != nil {
+		stagingKey, ok := s.getChunkStagingKey()
+		if !ok {
+			return nil, ErrChunkEncryptionRequired
+		}
+		defer clear(stagingKey)
+
 		prefix := s.chunkStoragePrefix(uploadID)
 		chunkSizes := make(map[int]int64, session.TotalChunks)
 		listErr := cs.List(workCtx, prefix, func(obj storage.ObjectInfo) error {
@@ -1175,20 +1274,21 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 			return nil, fmt.Errorf("failed to list staged chunks: %w", listErr)
 		}
 		for i := 0; i < session.TotalChunks; i++ {
-			chunkSize, ok := chunkSizes[i]
+			chunkObjSize, ok := chunkSizes[i]
 			if !ok {
 				return nil, fmt.Errorf("%w: missing chunk %d", ErrUploadIncomplete, i)
 			}
-			expected := expectedUploadChunkSize(session, i)
-			if chunkSize != expected {
-				return nil, fmt.Errorf("%w: chunk %d size %d bytes, expected %d bytes", ErrUploadIncomplete, i, chunkSize, expected)
+			expectedPlain := expectedUploadChunkSize(session, i)
+			expectedEnc := appcrypto.EncryptedSize(expectedPlain, appcrypto.DefaultChunkSize)
+			if chunkObjSize != expectedEnc {
+				return nil, fmt.Errorf("%w: chunk %d size %d bytes, expected %d bytes", ErrUploadIncomplete, i, chunkObjSize, expectedEnc)
 			}
-			totalBytes += chunkSize
+			totalBytes += expectedPlain
 		}
 		if totalBytes != session.Size {
 			return nil, fmt.Errorf("%w: uploaded %d bytes, expected %d bytes", ErrUploadIncomplete, totalBytes, session.Size)
 		}
-		chunkReader = newBackendSequentialChunkReader(workCtx, cs, uploadID, session.TotalChunks)
+		chunkReader = newBackendSequentialChunkReader(workCtx, cs, uploadID, session.TotalChunks, stagingKey)
 	} else {
 		dir := s.sessionDir(uploadID)
 		for i := 0; i < session.TotalChunks; i++ {
@@ -1272,6 +1372,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, userID uint, uploadI
 		StoreOptions{
 			CreateVersionOnOverwrite: true,
 			SkipQuotaReservation:     true,
+			Precondition:             effPrecond,
 		},
 	)
 	if err != nil {
@@ -1401,20 +1502,58 @@ func (r *sequentialChunkReader) Close() error {
 }
 
 type prefetchedChunk struct {
+	idx int
 	rc  io.ReadCloser
 	err error
 }
 
-// backendSequentialChunkReader streams staged chunks _0x40/upload-chunks/<uploadID>/<index>
-// sequentially from a shared storage.Backend with bounded 1-chunk read-ahead prefetching:
-// while chunk i streams into EncryptStream, a background goroutine prefetches chunk i+1
-// into an unbuffered rendezvous channel (strictly capping concurrent open readers to 2)
-// and cancels/closes cleanly on Close() or ctx.Done().
+type decryptingChunkReadCloser struct {
+	pr        *io.PipeReader
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newDecryptingChunkReadCloser(rawRC io.ReadCloser, stagingKey []byte, objKey string) *decryptingChunkReadCloser {
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	keyCopy := make([]byte, len(stagingKey))
+	copy(keyCopy, stagingKey)
+	go func() {
+		defer close(done)
+		defer clear(keyCopy)
+		defer func() { _ = rawRC.Close() }()
+		err := appcrypto.DecryptStream(keyCopy, objKey, rawRC, pw)
+		_ = pw.CloseWithError(err)
+	}()
+	return &decryptingChunkReadCloser{
+		pr:   pr,
+		done: done,
+	}
+}
+
+func (d *decryptingChunkReadCloser) Read(p []byte) (int, error) {
+	return d.pr.Read(p)
+}
+
+func (d *decryptingChunkReadCloser) Close() error {
+	var err error
+	d.closeOnce.Do(func() {
+		err = d.pr.CloseWithError(io.ErrClosedPipe)
+		<-d.done
+	})
+	return err
+}
+
+// backendSequentialChunkReader streams staged encrypted chunks _0x40/upload-chunks/<uploadID>/<index>
+// sequentially from a shared storage.Backend, decrypting each chunk on the fly via
+// appcrypto.DecryptStream with its uploadChunkObjectKey bound as AAD, with bounded 1-chunk
+// read-ahead prefetching (strictly capping concurrent open readers to 2) and clean cancel/close.
 type backendSequentialChunkReader struct {
 	ctx         context.Context
 	backend     storage.Backend
 	uploadID    string
 	totalChunks int
+	stagingKey  []byte
 
 	prefetchCtx context.Context
 	cancel      context.CancelFunc
@@ -1430,12 +1569,19 @@ func newBackendSequentialChunkReader(
 	backend storage.Backend,
 	uploadID string,
 	totalChunks int,
+	stagingKey []byte,
 ) *backendSequentialChunkReader {
+	var keyCopy []byte
+	if len(stagingKey) > 0 {
+		keyCopy = make([]byte, len(stagingKey))
+		copy(keyCopy, stagingKey)
+	}
 	return &backendSequentialChunkReader{
 		ctx:         ctx,
 		backend:     backend,
 		uploadID:    uploadID,
 		totalChunks: totalChunks,
+		stagingKey:  keyCopy,
 	}
 }
 
@@ -1468,13 +1614,13 @@ func (r *backendSequentialChunkReader) start() {
 			rc, _, err := r.backend.Get(pCtx, uploadChunkObjectKey(r.uploadID, idx))
 			if err != nil {
 				select {
-				case r.prefetched <- prefetchedChunk{err: err}:
+				case r.prefetched <- prefetchedChunk{idx: idx, err: err}:
 				case <-pCtx.Done():
 				}
 				return
 			}
 			select {
-			case r.prefetched <- prefetchedChunk{rc: rc}:
+			case r.prefetched <- prefetchedChunk{idx: idx, rc: rc}:
 			case <-pCtx.Done():
 				_ = rc.Close()
 				return
@@ -1499,6 +1645,9 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 			if r.totalChunks <= 0 {
 				return 0, io.EOF
 			}
+			if len(r.stagingKey) != 32 {
+				return 0, ErrChunkEncryptionRequired
+			}
 			r.start()
 			select {
 			case item, ok := <-r.prefetched:
@@ -1511,7 +1660,8 @@ func (r *backendSequentialChunkReader) Read(p []byte) (int, error) {
 				if item.err != nil {
 					return 0, item.err
 				}
-				r.currentRC = item.rc
+				objKey := uploadChunkObjectKey(r.uploadID, item.idx)
+				r.currentRC = newDecryptingChunkReadCloser(item.rc, r.stagingKey, objKey)
 			case <-r.prefetchCtx.Done():
 				return 0, r.prefetchCtx.Err()
 			}
@@ -1547,6 +1697,9 @@ func (r *backendSequentialChunkReader) Close() error {
 		}
 		if r.done != nil {
 			<-r.done
+		}
+		if len(r.stagingKey) > 0 {
+			clear(r.stagingKey)
 		}
 	})
 	return closeErr

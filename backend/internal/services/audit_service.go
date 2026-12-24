@@ -510,14 +510,11 @@ func (s *AuditService) VerifyChain() (*AuditVerifyResult, error) {
 			return nil
 		}
 
+		txOpts := &sql.TxOptions{ReadOnly: true}
 		if db.Dialector != nil && db.Dialector.Name() == "postgres" {
-			err = db.Transaction(runVerifyInTx, &sql.TxOptions{
-				Isolation: sql.LevelRepeatableRead,
-				ReadOnly:  true,
-			})
-		} else {
-			err = db.Transaction(runVerifyInTx)
+			txOpts.Isolation = sql.LevelRepeatableRead
 		}
+		err = db.Transaction(runVerifyInTx, txOpts)
 	} else {
 		res, err = s.verifyChainBatches(activeKey, fallbackKeys, s.repo.ListAfterID)
 	}

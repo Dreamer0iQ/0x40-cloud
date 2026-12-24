@@ -223,10 +223,15 @@ func TestS3Backend_GetRangeZeroLengthAndStatSHA256(t *testing.T) {
 		t.Fatalf("StatSHA256(composite) = (%d, %q, %v, %v), want (%d, \"\", false, nil)", sz, hexDigest, ok, err, len(payload))
 	}
 
-	// 4. Custom ox40-sha256 metadata fallback works when ChecksumSHA256 is absent.
+	// 4. Self-asserted ox40-sha256 metadata MUST NOT be trusted as a verified checksum (ok=false)
+	//    so Migrate always reads back and genuinely hashes bytes when authoritative ChecksumSHA256 is absent.
 	sz, hexDigest, ok, err = b.StatSHA256(ctx, "users/1/meta.enc")
-	if err != nil || !ok || sz != int64(len(payload)) || hexDigest != wantHex {
-		t.Fatalf("StatSHA256(meta) = (%d, %q, %v, %v), want (%d, %q, true, nil)", sz, hexDigest, ok, err, len(payload), wantHex)
+	if err != nil || ok || hexDigest != "" || sz != int64(len(payload)) {
+		t.Fatalf("StatSHA256(meta) = (%d, %q, %v, %v), want (%d, \"\", false, nil)", sz, hexDigest, ok, err, len(payload))
+	}
+	sz, hexDigest, ok, err = b.StatVerifiedSHA256(ctx, "users/1/meta.enc")
+	if err != nil || ok || hexDigest != "" || sz != int64(len(payload)) {
+		t.Fatalf("StatVerifiedSHA256(meta) = (%d, %q, %v, %v), want (%d, \"\", false, nil)", sz, hexDigest, ok, err, len(payload))
 	}
 }
 
@@ -581,11 +586,11 @@ func TestS3Backend_WireMultipartGetRangeListPaginationAndZeroEgressMigrate(t *te
 	}
 
 	// 2. StatSHA256 on > 5 MiB multipart object (whose S3 checksum header is COMPOSITE) MUST
-	//    succeed in O(1) via x-amz-meta-ox40-sha256 with ZERO GET requests!
+	//    return ok=false rather than trusting self-asserted x-amz-meta-ox40-sha256, with ZERO GET requests!
 	sz, gotHex, ok, err := b.StatSHA256(ctx, "users/1/large.enc")
-	if err != nil || !ok || sz != int64(bigSize) || gotHex != bigHex {
-		t.Fatalf("StatSHA256(>5MiB multipart) = (%d, %q, %v, %v), want (%d, %q, true, nil)",
-			sz, gotHex, ok, err, bigSize, bigHex)
+	if err != nil || ok || sz != int64(bigSize) || gotHex != "" {
+		t.Fatalf("StatSHA256(>5MiB multipart) = (%d, %q, %v, %v), want (%d, \"\", false, nil)",
+			sz, gotHex, ok, err, bigSize)
 	}
 	if fakeS3.getCalls.Load() != 0 {
 		t.Fatalf("StatSHA256 must not issue GET requests, got %d", fakeS3.getCalls.Load())
@@ -641,32 +646,36 @@ func TestS3Backend_WireMultipartGetRangeListPaginationAndZeroEgressMigrate(t *te
 		t.Fatalf("expected multi-page List (>=3 pages for 5 items at pageSize=2), got %d", fakeS3.listPages.Load())
 	}
 
-	// 6. Local -> S3 Migrate on a > 5 MiB (6 MiB) object must attach ox40-sha256 metadata
-	//    and verify via O(1) HeadObject with ZERO S3 GET egress!
+	// 6. Local -> S3 Migrate on a > 8 MiB (9 MiB -> 2 multipart parts) object MUST stream back (dst.Get)
+	//    and genuinely hash the destination bytes instead of trusting self-asserted ox40-sha256 metadata!
 	localSrc, err := NewLocalBackend(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewLocalBackend: %v", err)
 	}
 	defer localSrc.Close()
 
-	migData := make([]byte, 6<<20)
+	migData := make([]byte, 9<<20)
 	for i := range migData {
 		migData[i] = byte((i * 17) % 253)
 	}
-	if err := localSrc.Put(ctx, "users/9/migrated-6m.enc", bytes.NewReader(migData), int64(len(migData))); err != nil {
+	if err := localSrc.Put(ctx, "users/9/migrated-9m.enc", bytes.NewReader(migData), int64(len(migData))); err != nil {
 		t.Fatalf("localSrc.Put: %v", err)
 	}
 
 	getsBefore := fakeS3.getCalls.Load()
+	mpBefore := fakeS3.multipartInit.Load()
 	report, err := Migrate(ctx, localSrc, b, MigrateOptions{Concurrency: 2})
 	if err != nil {
-		t.Fatalf("Migrate(Local -> S3 >5MiB): %v", err)
+		t.Fatalf("Migrate(Local -> S3 >8MiB multipart): %v", err)
 	}
 	if report.Copied != 1 || report.Failed != 0 || report.BytesCopied != int64(len(migData)) {
 		t.Fatalf("unexpected Migrate report: %+v", report)
 	}
-	if deltaGets := fakeS3.getCalls.Load() - getsBefore; deltaGets != 0 {
-		t.Fatalf("expected ZERO S3 GET requests during >5MiB Local->S3 migration, got %d (2x egress regression!)", deltaGets)
+	if fakeS3.multipartInit.Load() <= mpBefore {
+		t.Fatalf("expected true multipart upload for 9 MiB object")
+	}
+	if deltaGets := fakeS3.getCalls.Load() - getsBefore; deltaGets != 1 {
+		t.Fatalf("expected 1 real S3 GET read-back verification during >8MiB multipart Local->S3 migration, got %d", deltaGets)
 	}
 }
 
@@ -918,5 +927,180 @@ func TestS3Backend_ProbeSemaphoreReleasedBeforeMultipartUpload(t *testing.T) {
 		t.Fatalf("probeSem leaked after Put completion: len=%d", held)
 	}
 }
+
+func TestS3Backend_ChecksumModeCompatibilityAndStrictVerification(t *testing.T) {
+	ctx := context.Background()
+
+	// Invalid ChecksumMode must fail fast.
+	if _, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     "http://127.0.0.1:9000",
+		Bucket:       "mybucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		ChecksumMode: "bogus",
+	}); err == nil {
+		t.Fatalf("expected error for invalid S3 ChecksumMode")
+	}
+
+	// 1. Default ("when_required") MUST NOT send x-amz-sdk-checksum-algorithm or
+	//    x-amz-checksum-sha256 headers on single-part PutObject or multipart CreateMultipartUpload/UploadPart
+	//    (simulating strict R2/B2/Yandex/Selectel/Ceph endpoints that reject SDK v2 default checksums).
+	var (
+		mu              sync.Mutex
+		observedHeaders []http.Header
+	)
+	fakeS3, _ := newFakeS3WireServer(t, "compatbucket", 100)
+	compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		observedHeaders = append(observedHeaders, r.Header.Clone())
+		mu.Unlock()
+		fakeS3.serveHTTP(w, r)
+	}))
+	defer compatSrv.Close()
+
+	bDefault, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     compatSrv.URL,
+		Bucket:       "compatbucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend(when_required): %v", err)
+	}
+	if bDefault.Info()["checksum_mode"] != "when_required" {
+		t.Fatalf("Info()[checksum_mode] = %v, want when_required", bDefault.Info()["checksum_mode"])
+	}
+
+	smallPayload := []byte("r2-b2-compat-small-payload")
+	if err := bDefault.Put(ctx, "users/1/small.enc", bytes.NewReader(smallPayload), int64(len(smallPayload))); err != nil {
+		t.Fatalf("Put(small, when_required): %v", err)
+	}
+	largePayload := bytes.Repeat([]byte("R"), 9<<20)
+	if err := bDefault.Put(ctx, "users/1/large.enc", bytes.NewReader(largePayload), int64(len(largePayload))); err != nil {
+		t.Fatalf("Put(large, when_required): %v", err)
+	}
+	if fakeS3.multipartInit.Load() < 1 {
+		t.Fatalf("expected true multipart upload for 9 MiB largePayload in when_required mode")
+	}
+
+	mu.Lock()
+	for i, h := range observedHeaders {
+		if alg := h.Get("X-Amz-Sdk-Checksum-Algorithm"); alg != "" {
+			mu.Unlock()
+			t.Fatalf("when_required request %d unexpectedly sent X-Amz-Sdk-Checksum-Algorithm=%q", i, alg)
+		}
+		if sha := h.Get("X-Amz-Checksum-Sha256"); sha != "" {
+			mu.Unlock()
+			t.Fatalf("when_required request %d unexpectedly sent X-Amz-Checksum-Sha256=%q", i, sha)
+		}
+		if crc := h.Get("X-Amz-Checksum-Crc32"); crc != "" {
+			mu.Unlock()
+			t.Fatalf("when_required request %d unexpectedly sent X-Amz-Checksum-Crc32=%q", i, crc)
+		}
+	}
+	observedHeaders = nil
+	mu.Unlock()
+
+	// 2. "required" mode MUST explicitly send SHA256 checksum algorithm on single-part and multipart uploads.
+	bRequired, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     compatSrv.URL,
+		Bucket:       "compatbucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		ChecksumMode: "required",
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend(required): %v", err)
+	}
+	if bRequired.Info()["checksum_mode"] != "required" {
+		t.Fatalf("Info()[checksum_mode] = %v, want required", bRequired.Info()["checksum_mode"])
+	}
+	if err := bRequired.Put(ctx, "users/1/req-small.enc", bytes.NewReader(smallPayload), int64(len(smallPayload))); err != nil {
+		t.Fatalf("Put(small, required): %v", err)
+	}
+	if err := bRequired.Put(ctx, "users/1/req-large.enc", bytes.NewReader(largePayload), int64(len(largePayload))); err != nil {
+		t.Fatalf("Put(large, required): %v", err)
+	}
+
+	mu.Lock()
+	sawSHA256Header := false
+	for _, h := range observedHeaders {
+		if strings.EqualFold(h.Get("X-Amz-Sdk-Checksum-Algorithm"), "SHA256") ||
+			strings.EqualFold(h.Get("X-Amz-Checksum-Algorithm"), "SHA256") ||
+			h.Get("X-Amz-Checksum-Sha256") != "" {
+			sawSHA256Header = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawSHA256Header {
+		t.Fatalf("expected SHA256 checksum header when S3_CHECKSUM_MODE=required")
+	}
+
+	// 3. Silent multipart corruption on S3 (where x-amz-meta-ox40-sha256 still holds the original hash!)
+	//    MUST be caught by Migrate's real read-back SHA-256 check and MUST NOT delete the source object!
+	corruptFake, _ := newFakeS3WireServer(t, "corruptbucket", 100)
+	corruptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		corruptFake.serveHTTP(w, r)
+		// After CompleteMultipartUpload finishes, silently flip a byte in stored object data
+		// while leaving x-amz-meta-ox40-sha256 untouched!
+		if r.Method == http.MethodPost && r.URL.Query().Get("uploadId") != "" {
+			corruptFake.mu.Lock()
+			for _, obj := range corruptFake.objects {
+				if len(obj.data) > 100 {
+					obj.data[50] ^= 0xFF
+				}
+			}
+			corruptFake.mu.Unlock()
+		}
+	}))
+	defer corruptSrv.Close()
+
+	bCorrupt, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     corruptSrv.URL,
+		Bucket:       "corruptbucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend(corrupt): %v", err)
+	}
+
+	localSrc, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer localSrc.Close()
+
+	mpData := bytes.Repeat([]byte("Z"), 9<<20)
+	if err := localSrc.Put(ctx, "users/1/mp-corrupt.enc", bytes.NewReader(mpData), int64(len(mpData))); err != nil {
+		t.Fatalf("localSrc.Put: %v", err)
+	}
+
+	rep, err := Migrate(ctx, localSrc, bCorrupt, MigrateOptions{
+		Concurrency:  1,
+		DeleteSource: true,
+	})
+	if err == nil || rep.Failed != 1 {
+		t.Fatalf("expected Migrate to detect corrupted multipart S3 object, got rep=%+v err=%v", rep, err)
+	}
+	if rep.Deleted != 0 {
+		t.Fatalf("CRITICAL: Migrate deleted source object despite corrupted destination (Deleted=%d)", rep.Deleted)
+	}
+	if corruptFake.getCalls.Load() != 1 {
+		t.Fatalf("expected 1 read-back GET call during corrupted multipart Migrate, got %d", corruptFake.getCalls.Load())
+	}
+	if _, statErr := localSrc.Stat(ctx, "users/1/mp-corrupt.enc"); statErr != nil {
+		t.Fatalf("source object must remain intact after failed verification: %v", statErr)
+	}
+}
+
 
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,16 +23,17 @@ import (
 )
 
 var (
-	ErrFileNotFound      = errors.New("file not found")
-	ErrVersionNotFound   = errors.New("file version not found")
-	ErrAccessDenied      = errors.New("access denied")
-	ErrFileTooLarge      = errors.New("file exceeds maximum upload size")
-	ErrQuotaExceeded     = errors.New("storage quota exceeded")
-	ErrQuotaBusy         = errors.New("storage quota lock busy; please retry")
-	ErrFolderExists      = errors.New("folder already exists")
-	ErrFolderNotFound    = errors.New("folder not found")
-	ErrInvalidInput      = errors.New("invalid input")
-	ErrThumbnailNotFound = errors.New("thumbnail not found")
+	ErrFileNotFound       = errors.New("file not found")
+	ErrVersionNotFound    = errors.New("file version not found")
+	ErrAccessDenied       = errors.New("access denied")
+	ErrFileTooLarge       = errors.New("file exceeds maximum upload size")
+	ErrQuotaExceeded      = errors.New("storage quota exceeded")
+	ErrQuotaBusy          = errors.New("storage quota lock busy; please retry")
+	ErrFolderExists       = errors.New("folder already exists")
+	ErrFolderNotFound     = errors.New("folder not found")
+	ErrInvalidInput       = errors.New("invalid input")
+	ErrThumbnailNotFound  = errors.New("thumbnail not found")
+	ErrPreconditionFailed = errors.New("precondition failed: remote file changed")
 )
 
 const (
@@ -44,6 +46,8 @@ const (
 	MaxZipEntries = 5_000
 	// MaxZipTotalBytes caps total uncompressed bytes streamed into a single ZIP archive (10 GiB) (SEC-35).
 	MaxZipTotalBytes int64 = 10 << 30
+	// MaxUserFilesPageLimit caps ?limit= on paginated GET /api/files requests.
+	MaxUserFilesPageLimit = 2000
 
 	// pqStreamExtHeaderLen is the exact encoded TLV length written by crypto.EncryptStreamPQ:
 	// TLVTypeHybridKEM (4 + 1122) + TLVTypeRecipientFP (4 + 8) = 1138 bytes.
@@ -56,10 +60,54 @@ type VersionSettingsProvider interface {
 	GetMaxVersionsPerFile() int
 }
 
-// StoreOptions controls optional overwrite/versioning behavior during file ingestion.
+// FilePrecondition expresses optional HTTP optimistic-concurrency preconditions
+// (If-Match, X-Expected-SHA256, If-None-Match: *) checked before overwriting,
+// editing, or deleting a file.
+type FilePrecondition struct {
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	MustExist      bool   `json:"must_exist,omitempty"`
+	MustNotExist   bool   `json:"must_not_exist,omitempty"`
+	Conflict       bool   `json:"conflict,omitempty"`
+}
+
+// IsZero reports whether no precondition headers were supplied.
+func (p FilePrecondition) IsZero() bool {
+	return p.ExpectedSHA256 == "" && !p.MustExist && !p.MustNotExist && !p.Conflict
+}
+
+// Check verifies whether existing (nil if no active file exists at the target) satisfies p.
+func (p FilePrecondition) Check(existing *models.File) error {
+	if p.Conflict {
+		return ErrPreconditionFailed
+	}
+	if p.IsZero() {
+		return nil
+	}
+	if p.MustNotExist {
+		if existing != nil {
+			return ErrPreconditionFailed
+		}
+		return nil
+	}
+	if existing == nil {
+		if p.MustExist || p.ExpectedSHA256 != "" {
+			return ErrPreconditionFailed
+		}
+		return nil
+	}
+	if p.ExpectedSHA256 != "" {
+		if !strings.EqualFold(strings.TrimSpace(existing.SHA256), strings.TrimSpace(p.ExpectedSHA256)) {
+			return ErrPreconditionFailed
+		}
+	}
+	return nil
+}
+
+// StoreOptions controls optional overwrite/versioning/precondition behavior during file ingestion.
 type StoreOptions struct {
 	CreateVersionOnOverwrite bool
 	SkipQuotaReservation     bool
+	Precondition             FilePrecondition
 }
 
 type fileRepositoryStore interface {
@@ -138,6 +186,10 @@ type pointLookupFileRepo interface {
 
 type mediaTimelinePager interface {
 	FindMediaTimelinePage(ctx context.Context, userID uint, mediaType string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]models.File, int64, bool, error)
+}
+
+type paginatedFileRepo interface {
+	FindByUserIDPaginated(userID uint, limit, offset int) ([]models.File, int64, error)
 }
 
 type atomicTrashEmptier interface {
@@ -225,6 +277,7 @@ var (
 	_ contextAwareVersionRepo  = (*repositories.FileVersionRepository)(nil)
 	_ pointLookupFileRepo      = (*repositories.FileRepository)(nil)
 	_ mediaTimelinePager       = (*repositories.FileRepository)(nil)
+	_ paginatedFileRepo        = (*repositories.FileRepository)(nil)
 	_ atomicTrashEmptier       = (*repositories.FileRepository)(nil)
 	_ gormDBProvider           = (*repositories.FileRepository)(nil)
 	_ guardedThumbnailUpdater  = (*repositories.FileRepository)(nil)
@@ -1022,6 +1075,64 @@ func (s *FileService) GetFileContext(ctx context.Context, fileID uuid.UUID, user
 	}
 
 	return file, nil
+}
+
+// GetUserFilesPaginatedContext returns a deterministically ordered page of active files
+// owned by userID (virtual_path ASC, original_name ASC, id ASC) enriched with starred status,
+// along with the total active file count.
+func (s *FileService) GetUserFilesPaginatedContext(ctx context.Context, userID uint, limit, offset int) ([]models.File, int64, error) {
+	if limit < 1 || limit > MaxUserFilesPageLimit {
+		return nil, 0, fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalidInput, MaxUserFilesPageLimit)
+	}
+	if offset < 0 {
+		return nil, 0, fmt.Errorf("%w: offset must be >= 0", ErrInvalidInput)
+	}
+
+	repo := s.repoFor(ctx)
+	var (
+		files []models.File
+		total int64
+		err   error
+	)
+	if pager, ok := repo.(paginatedFileRepo); ok {
+		files, total, err = pager.FindByUserIDPaginated(userID, limit, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else {
+		all, findErr := repo.FindByUserID(userID)
+		if findErr != nil {
+			return nil, 0, findErr
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].VirtualPath != all[j].VirtualPath {
+				return all[i].VirtualPath < all[j].VirtualPath
+			}
+			if all[i].OriginalName != all[j].OriginalName {
+				return all[i].OriginalName < all[j].OriginalName
+			}
+			return all[i].ID.String() < all[j].ID.String()
+		})
+		total = int64(len(all))
+		if offset >= len(all) {
+			files = []models.File{}
+		} else {
+			end := offset + limit
+			if end > len(all) {
+				end = len(all)
+			}
+			files = all[offset:end]
+		}
+	}
+
+	files, err = s.EnrichFilesWithStarredContext(ctx, files, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if files == nil {
+		files = []models.File{}
+	}
+	return files, total, nil
 }
 
 // GetThumbnail decrypts and writes the thumbnail for fileID to dst, generating on demand

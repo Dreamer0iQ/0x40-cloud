@@ -3,7 +3,10 @@ package repositories
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,14 +134,14 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 	}
 
 	// Capture every SQL statement executed by FindExistingReferencedKeys so EXPLAIN QUERY PLAN
-	// verifies the exact queries emitted by production code.
+	// verifies the exact atomic UNION ALL query emitted by production code.
 	type capturedQuery struct {
 		sql  string
 		vars []any
 	}
 	var captured []capturedQuery
 	captureDB := db.Session(&gorm.Session{NewDB: true})
-	if err := captureDB.Callback().Query().After("gorm:query").Register("test:capture_gc_sql", func(tx *gorm.DB) {
+	recordSQL := func(tx *gorm.DB) {
 		if tx.Statement == nil {
 			return
 		}
@@ -149,16 +152,27 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 		varsCopy := make([]any, len(tx.Statement.Vars))
 		copy(varsCopy, tx.Statement.Vars)
 		captured = append(captured, capturedQuery{sql: sqlStr, vars: varsCopy})
-	}); err != nil {
+	}
+	if err := captureDB.Callback().Query().After("gorm:query").Register("test:capture_gc_sql_query", recordSQL); err != nil {
 		t.Fatalf("register query capture callback: %v", err)
 	}
+	if err := captureDB.Callback().Raw().After("gorm:raw").Register("test:capture_gc_sql_raw", recordSQL); err != nil {
+		t.Fatalf("register raw capture callback: %v", err)
+	}
+	if err := captureDB.Callback().Row().After("gorm:row").Register("test:capture_gc_sql_row", recordSQL); err != nil {
+		t.Fatalf("register row capture callback: %v", err)
+	}
 	defer func() {
-		_ = captureDB.Callback().Query().Remove("test:capture_gc_sql")
+		_ = captureDB.Callback().Query().Remove("test:capture_gc_sql_query")
+		_ = captureDB.Callback().Raw().Remove("test:capture_gc_sql_raw")
+		_ = captureDB.Callback().Row().Remove("test:capture_gc_sql_row")
 	}()
 
 	repo := NewFileRepository(captureDB)
 	candidates := []string{
+		fileWithThumb.ObjectKey,
 		fileWithThumb.ThumbnailKey,
+		verWithThumb.ObjectKey,
 		verWithThumb.ThumbnailKey,
 		zkShare.ZKObjectKey,
 		"users/1/orphan-unreferenced.enc",
@@ -167,7 +181,13 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindExistingReferencedKeys: %v", err)
 	}
-	for _, want := range []string{fileWithThumb.ThumbnailKey, verWithThumb.ThumbnailKey, zkShare.ZKObjectKey} {
+	for _, want := range []string{
+		fileWithThumb.ObjectKey,
+		fileWithThumb.ThumbnailKey,
+		verWithThumb.ObjectKey,
+		verWithThumb.ThumbnailKey,
+		zkShare.ZKObjectKey,
+	} {
 		if _, ok := found[want]; !ok {
 			t.Fatalf("expected referenced key %q to be found, got %v", want, found)
 		}
@@ -176,7 +196,8 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 		t.Fatalf("unexpected unreferenced key reported as found")
 	}
 
-	// Run EXPLAIN QUERY PLAN on each captured lookup query and verify all 3 partial indexes are used!
+	// Verify exactly ONE atomic UNION ALL lookup query was executed for the batch
+	// and run EXPLAIN QUERY PLAN to confirm all 3 partial indexes are used!
 	usedIndexes := map[string]bool{
 		"idx_files_thumbnail_key_nonempty":         false,
 		"idx_file_versions_thumbnail_key_nonempty": false,
@@ -184,17 +205,21 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 	}
 
 	type eqpRow struct {
-		ID     int    `gorm:"column:id"`
-		Parent int    `gorm:"column:parent"`
-		NotUsed int   `gorm:"column:notused"`
-		Detail string `gorm:"column:detail"`
+		ID      int    `gorm:"column:id"`
+		Parent  int    `gorm:"column:parent"`
+		NotUsed int    `gorm:"column:notused"`
+		Detail  string `gorm:"column:detail"`
 	}
 
-	var allPlans []string
+	var (
+		allPlans    []string
+		unionChecks int
+	)
 	for _, q := range captured {
-		if !strings.Contains(q.sql, "thumbnail_key") && !strings.Contains(q.sql, "zk_object_key") {
+		if !strings.Contains(q.sql, "UNION ALL") {
 			continue
 		}
+		unionChecks++
 		var rows []eqpRow
 		if err := db.Raw("EXPLAIN QUERY PLAN "+q.sql, q.vars...).Scan(&rows).Error; err != nil {
 			t.Fatalf("EXPLAIN QUERY PLAN %q: %v", q.sql, err)
@@ -207,6 +232,10 @@ func TestFindExistingReferencedKeys_UsesPartialIndexes(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	if unionChecks != 1 {
+		t.Fatalf("expected exactly 1 atomic UNION ALL query for single batch, got %d (captured=%v)", unionChecks, captured)
 	}
 
 	for idxName, used := range usedIndexes {
@@ -291,3 +320,275 @@ func TestEmptyTrash_DeterministicOrderByIDAsc(t *testing.T) {
 		t.Fatalf("EmptyTrashWithKeys did not order trashed rows deterministically by id ASC: %v", observedSelects)
 	}
 }
+
+func TestFindExistingReferencedKeys_ConcurrentRestoreFileVersionSnapshotSafety(t *testing.T) {
+	// Use a file-backed WAL SQLite DB with concurrent connections so writer swaps
+	// (RestoreFileVersion moving key K2 from file_versions -> files and K1 from files -> file_versions)
+	// truly race against FindExistingReferencedKeys across separate connections.
+	dbPath := filepath.Join(t.TempDir(), "gc-snapshot-race.db")
+	db, err := config.InitDatabase(&config.Config{
+		Server: config.ServerConfig{Env: "test"},
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	user := &models.User{
+		Username: "gc_snap_user",
+		Email:    "gc_snap@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	const (
+		key1   = "users/1/k1.enc"
+		key2   = "users/1/k2.enc"
+		thumb1 = "thumbs/1/t1.enc"
+		thumb2 = "thumbs/1/t2.enc"
+		orphan = "users/1/truly-orphan.enc"
+	)
+
+	file := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "live.bin",
+		OriginalName: "live.bin",
+		ObjectKey:    key1,
+		ThumbnailKey: thumb1,
+		VirtualPath:  "/",
+		MimeType:     "application/octet-stream",
+		Size:         1024,
+	}
+	if err := db.Create(file).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+
+	ver := &models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        file.ID,
+		UserID:        user.ID,
+		VersionNumber: 1,
+		ObjectKey:     key2,
+		ThumbnailKey:  thumb2,
+		SHA256:        strings.Repeat("a", 64),
+		MimeType:      "application/octet-stream",
+		Size:          1024,
+		EncryptedSize: 1200,
+	}
+	if err := db.Create(ver).Error; err != nil {
+		t.Fatalf("create file_version: %v", err)
+	}
+
+	// Build a multi-batch candidate slice (> sqlInBatchSize) with key1 in batch 1 and key2 in batch 3
+	// so the single read-only snapshot transaction is also exercised across multiple batches!
+	candidates := make([]string, 0, sqlInBatchSize*2+10)
+	candidates = append(candidates, key1, thumb1)
+	for i := 0; i < sqlInBatchSize*2; i++ {
+		candidates = append(candidates, fmt.Sprintf("users/1/filler-%04d.enc", i))
+	}
+	candidates = append(candidates, key2, thumb2, orphan)
+
+	repo := NewFileRepository(db)
+	ctx := context.Background()
+
+	var (
+		done     atomic.Bool
+		wg       sync.WaitGroup
+		errCh    = make(chan error, 4)
+		verSeq   = 2
+	)
+
+	// Writer goroutine continuously performs atomic RestoreFileVersion pointer swaps
+	// between files and file_versions.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer done.Store(true)
+		for i := 0; i < 80; i++ {
+			err := db.Transaction(func(tx *gorm.DB) error {
+				var curFile models.File
+				if err := tx.First(&curFile, "id = ?", file.ID).Error; err != nil {
+					return err
+				}
+				var curVer models.FileVersion
+				if err := tx.Where("file_id = ?", file.ID).Order("version_number DESC").First(&curVer).Error; err != nil {
+					return err
+				}
+				// Snapshot current active file into file_versions, promote curVer into files, delete old curVer.
+				snap := &models.FileVersion{
+					ID:            uuid.New(),
+					FileID:        curFile.ID,
+					UserID:        user.ID,
+					VersionNumber: verSeq,
+					ObjectKey:     curFile.ObjectKey,
+					ThumbnailKey:  curFile.ThumbnailKey,
+					SHA256:        strings.Repeat("b", 64),
+					MimeType:      curFile.MimeType,
+					Size:          curFile.Size,
+					EncryptedSize: 1200,
+				}
+				verSeq++
+				if err := tx.Create(snap).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&models.File{}).Where("id = ?", curFile.ID).Updates(map[string]any{
+					"object_key":    curVer.ObjectKey,
+					"thumbnail_key": curVer.ThumbnailKey,
+				}).Error; err != nil {
+					return err
+				}
+				return tx.Delete(&models.FileVersion{}, "id = ?", curVer.ID).Error
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("swap %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	// Reader goroutines continuously run FindExistingReferencedKeys during concurrent swaps.
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !done.Load() {
+				found, err := repo.FindExistingReferencedKeys(ctx, candidates)
+				if err != nil {
+					errCh <- fmt.Errorf("FindExistingReferencedKeys: %w", err)
+					return
+				}
+				for _, mustExist := range []string{key1, key2, thumb1, thumb2} {
+					if _, ok := found[mustExist]; !ok {
+						errCh <- fmt.Errorf("DATA LOSS RACE: referenced key %q vanished during concurrent RestoreFileVersion (found=%v)", mustExist, found)
+						return
+					}
+				}
+				if _, ok := found[orphan]; ok {
+					errCh <- fmt.Errorf("unexpected orphan key %q matched", orphan)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestFindByUserIDPaginated_DeterministicOrderAndCounts(t *testing.T) {
+	db := openRepoTestSQLiteDB(t)
+	repo := NewFileRepository(db)
+
+	user := &models.User{
+		Username: "pager_user",
+		Email:    "pager@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	seed := []struct {
+		vpath string
+		name  string
+	}{
+		{"/z/", "a.txt"},
+		{"/", "b.txt"},
+		{"/a/", "c.txt"},
+		{"/", "a.txt"},
+		{"/a/", "a.txt"},
+	}
+	for i, s := range seed {
+		f := &models.File{
+			ID:           uuid.New(),
+			UserID:       user.ID,
+			Filename:     fmt.Sprintf("f-%d.txt", i),
+			OriginalName: s.name,
+			ObjectKey:    fmt.Sprintf("users/1/p-%d.enc", i),
+			VirtualPath:  s.vpath,
+			MimeType:     "text/plain",
+			Size:         10,
+		}
+		if err := db.Create(f).Error; err != nil {
+			t.Fatalf("seed file %d: %v", i, err)
+		}
+	}
+	// Soft-deleted file must be excluded from both page items and total.
+	trashed := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "trashed.txt",
+		OriginalName: "trashed.txt",
+		ObjectKey:    "users/1/trashed.enc",
+		VirtualPath:  "/",
+		MimeType:     "text/plain",
+		Size:         10,
+		DeletedAt:    gorm.DeletedAt{Time: time.Now().UTC(), Valid: true},
+	}
+	if err := db.Create(trashed).Error; err != nil {
+		t.Fatalf("seed trashed: %v", err)
+	}
+
+	wantOrder := []string{"/a.txt", "/b.txt", "/a/a.txt", "/a/c.txt", "/z/a.txt"}
+
+	page1, total, err := repo.FindByUserIDPaginated(user.ID, 2, 0)
+	if err != nil {
+		t.Fatalf("page1: %v", err)
+	}
+	if total != 5 || len(page1) != 2 {
+		t.Fatalf("page1: total=%d len=%d, want 5 and 2", total, len(page1))
+	}
+
+	page2, total2, err := repo.FindByUserIDPaginated(user.ID, 2, 2)
+	if err != nil {
+		t.Fatalf("page2: %v", err)
+	}
+	if total2 != 5 || len(page2) != 2 {
+		t.Fatalf("page2: total=%d len=%d, want 5 and 2", total2, len(page2))
+	}
+
+	page3, total3, err := repo.FindByUserIDPaginated(user.ID, 2, 4)
+	if err != nil {
+		t.Fatalf("page3: %v", err)
+	}
+	if total3 != 5 || len(page3) != 1 {
+		t.Fatalf("page3: total=%d len=%d, want 5 and 1", total3, len(page3))
+	}
+
+	page4, total4, err := repo.FindByUserIDPaginated(user.ID, 2, 5)
+	if err != nil {
+		t.Fatalf("page4: %v", err)
+	}
+	if total4 != 5 || len(page4) != 0 {
+		t.Fatalf("page4: total=%d len=%d, want 5 and 0", total4, len(page4))
+	}
+
+	var gotOrder []string
+	for _, f := range append(append(page1, page2...), page3...) {
+		gotOrder = append(gotOrder, f.VirtualPath+f.OriginalName)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("order[%d] = %q, want %q (all=%v)", i, gotOrder[i], wantOrder[i], gotOrder)
+		}
+	}
+}
+

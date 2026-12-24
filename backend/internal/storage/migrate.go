@@ -80,10 +80,27 @@ func hashBackendObject(ctx context.Context, b Backend, key string) (digest strin
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// resolveBackendObjectSHA256 verifies an object's SHA-256 digest via ChecksumProvider
-// metadata (e.g. S3 HeadObject ChecksumSHA256) when available to avoid 2x egress,
-// transparently falling back to full stream hashing when metadata checksums are absent.
+// verifiedChecksumProvider is implemented by backends that distinguish authoritative,
+// server-computed whole-object SHA-256 digests from self-asserted user metadata headers.
+type verifiedChecksumProvider interface {
+	StatVerifiedSHA256(ctx context.Context, key string) (size int64, sha256Hex string, ok bool, err error)
+}
+
+// resolveBackendObjectSHA256 verifies an object's SHA-256 digest via authoritative server-computed
+// checksum metadata (e.g. S3 FULL_OBJECT ChecksumSHA256) when available, and ALWAYS falls back to
+// streaming back and genuinely hashing the object bytes whenever an authoritative digest is absent
+// (such as multipart S3 uploads or objects carrying only self-asserted x-amz-meta-ox40-sha256).
 func resolveBackendObjectSHA256(ctx context.Context, b Backend, key string) (digest string, size int64, err error) {
+	if vcp, ok := b.(verifiedChecksumProvider); ok {
+		sz, metaDigest, hasDigest, statErr := vcp.StatVerifiedSHA256(ctx, key)
+		if statErr == nil && hasDigest && metaDigest != "" {
+			return metaDigest, sz, nil
+		}
+		if statErr != nil && (errors.Is(statErr, ErrNotFound) || ctx.Err() != nil) {
+			return "", 0, statErr
+		}
+		return hashBackendObject(ctx, b, key)
+	}
 	if cp, ok := b.(ChecksumProvider); ok {
 		sz, metaDigest, hasDigest, statErr := cp.StatSHA256(ctx, key)
 		if statErr == nil && hasDigest && metaDigest != "" {

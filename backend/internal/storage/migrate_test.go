@@ -488,3 +488,86 @@ func TestMigrate_ChecksumProviderAvoids2xEgressAndUsesDeleteBatch(t *testing.T) 
 	}
 }
 
+type selfAssertedCorruptingBackend struct {
+	Backend
+	getCalls        atomic.Int32
+	statVerifiedHit atomic.Int32
+	corruptKey      string
+}
+
+var _ verifiedChecksumProvider = (*selfAssertedCorruptingBackend)(nil)
+
+func (b *selfAssertedCorruptingBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if key == b.corruptKey {
+		// Simulate silent multipart corruption on destination while keeping byte length identical.
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		if len(data) > 0 {
+			data[len(data)/2] ^= 0xFF
+		}
+		return b.Backend.Put(ctx, key, bytes.NewReader(data), int64(len(data)))
+	}
+	return b.Backend.Put(ctx, key, r, size)
+}
+
+func (b *selfAssertedCorruptingBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	b.getCalls.Add(1)
+	return b.Backend.Get(ctx, key)
+}
+
+func (b *selfAssertedCorruptingBackend) StatVerifiedSHA256(ctx context.Context, key string) (int64, string, bool, error) {
+	b.statVerifiedHit.Add(1)
+	sz, err := b.Backend.Stat(ctx, key)
+	if err != nil {
+		return 0, "", false, err
+	}
+	// Simulates multipart S3 where only self-asserted x-amz-meta-ox40-sha256 exists -> ok=false!
+	return sz, "", false, nil
+}
+
+func TestMigrate_UnverifiedMetadataForcesReadBackAndProtectsDeleteSource(t *testing.T) {
+	ctx := context.Background()
+	srcLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	defer srcLocal.Close()
+	dstLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+	defer dstLocal.Close()
+
+	mustPut(t, srcLocal, "users/1/good.enc", bytes.Repeat([]byte("G"), 4096))
+	mustPut(t, srcLocal, "users/1/corrupt.enc", bytes.Repeat([]byte("C"), 4096))
+
+	dstSpy := &selfAssertedCorruptingBackend{
+		Backend:    dstLocal,
+		corruptKey: "users/1/corrupt.enc",
+	}
+
+	rep, err := Migrate(ctx, srcLocal, dstSpy, MigrateOptions{
+		Concurrency:  2,
+		DeleteSource: true,
+	})
+	if err == nil || rep.Failed != 1 {
+		t.Fatalf("expected verification failure for corrupted destination, got rep=%+v err=%v", rep, err)
+	}
+	if rep.Deleted != 0 {
+		t.Fatalf("expected 0 source deletions when destination read-back hash mismatches, got %d", rep.Deleted)
+	}
+	if dstSpy.statVerifiedHit.Load() < 2 {
+		t.Fatalf("expected StatVerifiedSHA256 to be consulted for both objects, got %d", dstSpy.statVerifiedHit.Load())
+	}
+	if dstSpy.getCalls.Load() < 2 {
+		t.Fatalf("expected real dst.Get read-back hashing when StatVerifiedSHA256 returns ok=false, got %d", dstSpy.getCalls.Load())
+	}
+	// Both source objects MUST still exist!
+	for _, k := range []string{"users/1/good.enc", "users/1/corrupt.enc"} {
+		if _, statErr := srcLocal.Stat(ctx, k); statErr != nil {
+			t.Fatalf("source object %q was deleted despite failed read-back verification: %v", k, statErr)
+		}
+	}
+}

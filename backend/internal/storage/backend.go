@@ -22,7 +22,10 @@ type expectedSHA256ContextKey struct{}
 
 // WithExpectedSHA256 attaches a validated 64-char hex SHA-256 digest to ctx so backends
 // such as S3Backend can persist it in object metadata (x-amz-meta-ox40-sha256) on both
-// single-shot and > 5 MiB multipart Put operations, enabling O(1) HeadObject verification.
+// single-shot and > 5 MiB multipart Put operations for diagnostic/informational visibility
+// only. StatVerifiedSHA256 never trusts user-supplied metadata and relies exclusively on
+// authoritative server-computed whole-object checksums (falling back to full stream-back
+// SHA-256 verification otherwise).
 func WithExpectedSHA256(ctx context.Context, hexSHA string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -76,8 +79,9 @@ type BatchDeleter interface {
 }
 
 // ChecksumProvider is an optional extension interface implemented by storage backends
-// capable of returning an object's whole-object SHA-256 hex digest from metadata
-// (such as S3 HeadObject with ChecksumMode=ENABLED) without re-downloading the body.
+// capable of returning an object's authoritative server-computed whole-object SHA-256
+// hex digest (such as S3 HeadObject with ChecksumMode=ENABLED, never self-asserted user
+// metadata) without re-downloading the body.
 type ChecksumProvider interface {
 	StatSHA256(ctx context.Context, key string) (size int64, sha256Hex string, ok bool, err error)
 }
