@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1446,10 +1447,26 @@ func TestShareHandler_AtomicFirstByteBurnBeforeClientWrite(t *testing.T) {
 	}
 }
 
+type everyWriteInspectResponseWriter struct {
+	*httptest.ResponseRecorder
+	onWrite func(call int)
+	calls   int
+}
+
+func (w *everyWriteInspectResponseWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.calls++
+		if w.onWrite != nil {
+			w.onWrite(w.calls)
+		}
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
 func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("consume_slot_db_failure_returns_503_with_zero_payload_bytes", func(t *testing.T) {
+	t.Run("atomic_burn_db_failure_returns_503_with_zero_payload_bytes_and_intact_share", func(t *testing.T) {
 		router, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
 		shareRepo := repositories.NewSharedFileRepository(db)
 
@@ -1483,14 +1500,14 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 			t.Fatalf("expected share unlock cookie")
 		}
 
-		var failUpdate atomic.Bool
-		failUpdate.Store(true)
-		if err := db.Callback().Update().Before("gorm:update").Register("test:fail_share_slot_update", func(tx *gorm.DB) {
-			if failUpdate.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
-				_ = tx.AddError(errors.New("simulated DB failure during ConsumeDownloadSlot"))
+		var failDelete atomic.Bool
+		failDelete.Store(true)
+		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_share_atomic_burn_delete", func(tx *gorm.DB) {
+			if failDelete.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
+				_ = tx.AddError(errors.New("simulated DB failure during AtomicConsumeAndBurnShare"))
 			}
 		}); err != nil {
-			t.Fatalf("register update callback: %v", err)
+			t.Fatalf("register delete callback: %v", err)
 		}
 
 		req := httptest.NewRequest(http.MethodGet, "/api/public/share/"+burnShare.Token+"/download", nil)
@@ -1499,7 +1516,7 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("expected 503 Service Unavailable on ConsumeDownloadSlot DB failure, got %d body=%q", rec.Code, rec.Body.String())
+			t.Fatalf("expected 503 Service Unavailable on AtomicConsumeAndBurnShare DB failure, got %d body=%q", rec.Code, rec.Body.String())
 		}
 		if bytes.Contains(rec.Body.Bytes(), secretPayload) || bytes.Contains(rec.Body.Bytes(), []byte("ULTRA-SECRET")) {
 			t.Fatalf("Security P1-1 violation: secret payload bytes leaked into response body: %q", rec.Body.String())
@@ -1515,13 +1532,24 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 			t.Fatalf("expected clean JSON error body, got %q", rec.Body.String())
 		}
 
-		failUpdate.Store(false)
+		// Share row MUST remain intact with downloads == 0 after single-tx rollback, and succeed on retry!
+		failDelete.Store(false)
 		if persisted, err := shareRepo.GetByToken(burnShare.Token); err != nil || persisted == nil || persisted.Downloads != 0 {
-			t.Fatalf("expected share intact with downloads=0 after failed ConsumeDownloadSlot, got share=%+v err=%v", persisted, err)
+			t.Fatalf("expected share intact with downloads=0 after failed atomic burn, got share=%+v err=%v", persisted, err)
+		}
+		retryReq := httptest.NewRequest(http.MethodGet, "/api/public/share/"+burnShare.Token+"/download", nil)
+		retryReq.AddCookie(unlockCookie)
+		retryRec := httptest.NewRecorder()
+		router.ServeHTTP(retryRec, retryReq)
+		if retryRec.Code != http.StatusOK || !bytes.Equal(retryRec.Body.Bytes(), secretPayload) {
+			t.Fatalf("retry after DB recovery failed: code=%d body=%q", retryRec.Code, retryRec.Body.String())
+		}
+		if _, err := shareRepo.GetByToken(burnShare.Token); !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("expected share burned on retry, got err=%v", err)
 		}
 	})
 
-	t.Run("burn_delete_db_failure_returns_503_with_zero_payload_bytes", func(t *testing.T) {
+	t.Run("zk_burn_delete_db_failure_returns_503_with_zero_payload_bytes", func(t *testing.T) {
 		router, db, faulty, _, shareSvc, user := setupShareHandlerTest(t)
 
 		zkPlain := bytes.Repeat([]byte("ULTRA-SECRET-ZK-BURN-PAYLOAD-NEVER-LEAK-"), 16)
@@ -1541,7 +1569,7 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 		failDelete.Store(true)
 		if err := db.Callback().Delete().Before("gorm:delete").Register("test:fail_share_burn_delete", func(tx *gorm.DB) {
 			if failDelete.Load() && tx.Statement != nil && tx.Statement.Table == "shared_files" {
-				_ = tx.AddError(errors.New("simulated DB failure during BurnIfRequired"))
+				_ = tx.AddError(errors.New("simulated DB failure during AtomicConsumeAndBurnShare"))
 			}
 		}); err != nil {
 			t.Fatalf("register delete callback: %v", err)
@@ -1551,10 +1579,10 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil))
 
 		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("expected 503 Service Unavailable on BurnIfRequired DB failure, got %d body=%q", rec.Code, rec.Body.String())
+			t.Fatalf("expected 503 Service Unavailable on AtomicConsumeAndBurnShare DB failure, got %d body=%q", rec.Code, rec.Body.String())
 		}
 		if bytes.Contains(rec.Body.Bytes(), zkCT[:16]) {
-			t.Fatalf("Security P1-1 violation: ZK ciphertext bytes leaked into response body on BurnIfRequired failure")
+			t.Fatalf("Security P1-1 violation: ZK ciphertext bytes leaked into response body on DB failure")
 		}
 		if rec.Header().Get("X-0x40-ZK") != "" || rec.Header().Get("Content-Disposition") != "" {
 			t.Fatalf("expected prepared ZK headers cleared on 503, got X-0x40-ZK=%q Content-Disposition=%q", rec.Header().Get("X-0x40-ZK"), rec.Header().Get("Content-Disposition"))
@@ -1566,7 +1594,61 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 
 		failDelete.Store(false)
 		if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
-			t.Fatalf("ZK blob should remain intact when BurnIfRequired DB delete failed, stat err=%v", statErr)
+			t.Fatalf("ZK blob should remain intact when atomic burn DB delete failed, stat err=%v", statErr)
+		}
+	})
+
+	t.Run("zk_blob_remains_readable_during_stream_and_deleted_after_completion", func(t *testing.T) {
+		router, db, faulty, _, shareSvc, user := setupShareHandlerTest(t)
+		shareRepo := repositories.NewSharedFileRepository(db)
+
+		zkPlain := bytes.Repeat([]byte("STREAM-SAFE-ZK-BURN-AFTER-READ-PAYLOAD-"), 3000) // ~117 KiB -> multi-chunk
+		zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+		zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+		if err != nil {
+			t.Fatalf("EncryptZKBytes: %v", err)
+		}
+		zkShare, err := shareSvc.CreateZKShare(ctx, user.ID, makeHandlerUploadFileHeader(t, "zk-stream.bin", zkCT), "zk-stream.bin", "application/octet-stream", int64(len(zkPlain)), zkObjKey, models.CreateShareRequest{
+			BurnAfterRead: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateZKShare: %v", err)
+		}
+
+		var (
+			dbGoneEveryWrite    = true
+			blobAliveEveryWrite = true
+		)
+		spy := &everyWriteInspectResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			onWrite: func(_ int) {
+				if _, lookupErr := shareRepo.GetByToken(zkShare.Token); !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+					dbGoneEveryWrite = false
+				}
+				if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); statErr != nil {
+					blobAliveEveryWrite = false
+				}
+			},
+		}
+
+		router.ServeHTTP(spy, httptest.NewRequest(http.MethodGet, "/api/public/share/"+zkShare.Token+"/download", nil))
+		if spy.Code != http.StatusOK {
+			t.Fatalf("DownloadSharedFile(ZK burn): expected 200, got %d body=%q", spy.Code, spy.Body.String())
+		}
+		if spy.calls < 2 {
+			t.Fatalf("expected multi-chunk HTTP response (>=2 writes), got %d", spy.calls)
+		}
+		if !bytes.Equal(spy.Body.Bytes(), zkCT) {
+			t.Fatalf("ZK download payload mismatch: got %d bytes want %d", spy.Body.Len(), len(zkCT))
+		}
+		if !dbGoneEveryWrite {
+			t.Fatalf("burn-after-read DB row must already be deleted atomically before byte 1")
+		}
+		if !blobAliveEveryWrite {
+			t.Fatalf("ZK storage object must remain readable throughout the entire download stream")
+		}
+		if _, statErr := faulty.Stat(ctx, zkShare.ZKObjectKey); !errors.Is(statErr, storage.ErrNotFound) {
+			t.Fatalf("ZK storage object must be deleted immediately after stream completion, got err=%v", statErr)
 		}
 	})
 
@@ -1599,5 +1681,143 @@ func TestShareHandler_BurnAfterReadFailClosedOnFirstByteDBFailure(t *testing.T) 
 		}
 	})
 }
+
+func makeRawMultipartUploadBody(t *testing.T, fieldName, filename string, data []byte, fields map[string]string) (*bytes.Buffer, string) {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile(fieldName, filename)
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	if _, err := part.Write(data); err != nil {
+		t.Fatalf("part.Write: %v", err)
+	}
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("WriteField(%s): %v", k, err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("mw.Close: %v", err)
+	}
+	return &body, mw.FormDataContentType()
+}
+
+func assertNoLeakedMultipartTempFiles(t *testing.T, tmpDir, label string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(tmpDir, "multipart-*"))
+	if err != nil {
+		t.Fatalf("%s: filepath.Glob: %v", label, err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("%s: leaked %d multipart spill temp file(s): %v", label, len(matches), matches)
+	}
+}
+
+func TestUploadHandlers_ZeroLeakedMultipartSpillFiles(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Isolate TMPDIR so every Go multipart spill file lands inside isolatedTmp.
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+
+	_, db, _, fileSvc, shareSvc, user := setupShareHandlerTest(t)
+	if err := db.AutoMigrate(&models.DropBox{}); err != nil {
+		t.Fatalf("AutoMigrate DropBox: %v", err)
+	}
+	dropRepo := repositories.NewDropBoxRepository(db)
+	dropSvc := services.NewDropBoxService(dropRepo, fileSvc, nil, "multipart-cleanup-test-secret-32chars!")
+	dropHandler := NewDropBoxHandler(dropSvc, "false")
+	shareHandler := NewShareHandler(shareSvc, "false")
+
+	r := gin.New()
+	// Force multipart bodies > 1 KiB to spill to disk in isolatedTmp (mirrors >32 MiB prod spill behavior).
+	r.MaxMultipartMemory = 1024
+	r.POST("/api/public/drop/:token/upload", dropHandler.UploadToDropBox)
+	r.POST("/api/shares/zk", func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		shareHandler.CreateZKShare(c)
+	})
+
+	maxFile := int64(256 * 1024)
+	maxTotal := int64(100 * 1024)
+	box, err := dropSvc.CreateDropBox(user.ID, models.CreateDropBoxRequest{
+		Title:        "Spill Cleanup Drop",
+		FolderPath:   "/",
+		MaxFileSize:  &maxFile,
+		MaxTotalSize: &maxTotal,
+	})
+	if err != nil {
+		t.Fatalf("CreateDropBox: %v", err)
+	}
+
+	// 1. Drop-Box success upload (64 KiB > 1 KiB MaxMultipartMemory -> spills to disk, cleaned on return).
+	body1, ct1 := makeRawMultipartUploadBody(t, "file", "good.bin", bytes.Repeat([]byte("A"), 64*1024), nil)
+	req1 := httptest.NewRequest(http.MethodPost, "/api/public/drop/"+box.Token+"/upload", body1)
+	req1.Header.Set("Content-Type", ct1)
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusCreated {
+		t.Fatalf("DropBox success upload: expected 201, got %d body=%s", rec1.Code, rec1.Body.String())
+	}
+	assertNoLeakedMultipartTempFiles(t, isolatedTmp, "dropbox-success")
+
+	// 2. Drop-Box quota rejection (second 64 KiB exceeds 100 KiB MaxTotalSize -> 413, spill cleaned on return!).
+	body2, ct2 := makeRawMultipartUploadBody(t, "file", "quota-over.bin", bytes.Repeat([]byte("B"), 64*1024), nil)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/public/drop/"+box.Token+"/upload", body2)
+	req2.Header.Set("Content-Type", ct2)
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("DropBox quota rejection: expected 413, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	assertNoLeakedMultipartTempFiles(t, isolatedTmp, "dropbox-quota-413")
+
+	// 3. Drop-Box MaxBytesReader 413 rejection (> maxFile + 2 MiB -> cleaned on return!).
+	body3, ct3 := makeRawMultipartUploadBody(t, "file", "huge.bin", bytes.Repeat([]byte("C"), int(maxFile)+int(dropBoxMultipartOverheadBytes)+4096), nil)
+	req3 := httptest.NewRequest(http.MethodPost, "/api/public/drop/"+box.Token+"/upload", body3)
+	req3.Header.Set("Content-Type", ct3)
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("DropBox MaxBytesReader rejection: expected 413, got %d body=%s", rec3.Code, rec3.Body.String())
+	}
+	assertNoLeakedMultipartTempFiles(t, isolatedTmp, "dropbox-maxbytes-413")
+
+	// 4. ZK Share success upload (64 KiB encrypted blob -> spills to disk, cleaned on return!).
+	zkPlain := bytes.Repeat([]byte("Z"), 64*1024)
+	zkObjKey := "users/1/zk/" + uuid.New().String() + ".enc"
+	zkCT, _, _, err := crypto.EncryptZKBytes(zkObjKey, zkPlain)
+	if err != nil {
+		t.Fatalf("EncryptZKBytes: %v", err)
+	}
+	body4, ct4 := makeRawMultipartUploadBody(t, "file", "zk-good.enc", zkCT, map[string]string{
+		"original_name": "zk-good.bin",
+		"object_key":    zkObjKey,
+	})
+	req4 := httptest.NewRequest(http.MethodPost, "/api/shares/zk", body4)
+	req4.Header.Set("Content-Type", ct4)
+	rec4 := httptest.NewRecorder()
+	r.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusCreated {
+		t.Fatalf("CreateZKShare success: expected 201, got %d body=%s", rec4.Code, rec4.Body.String())
+	}
+	assertNoLeakedMultipartTempFiles(t, isolatedTmp, "zk-share-success")
+
+	// 5. ZK Share error rejection (invalid 0X40V2 header on 64 KiB upload -> 400, spill cleaned on return!).
+	body5, ct5 := makeRawMultipartUploadBody(t, "file", "zk-bad.enc", bytes.Repeat([]byte("X"), 64*1024), map[string]string{
+		"original_name": "zk-bad.bin",
+	})
+	req5 := httptest.NewRequest(http.MethodPost, "/api/shares/zk", body5)
+	req5.Header.Set("Content-Type", ct5)
+	rec5 := httptest.NewRecorder()
+	r.ServeHTTP(rec5, req5)
+	if rec5.Code != http.StatusBadRequest {
+		t.Fatalf("CreateZKShare invalid header: expected 400, got %d body=%s", rec5.Code, rec5.Body.String())
+	}
+	assertNoLeakedMultipartTempFiles(t, isolatedTmp, "zk-share-error-400")
+}
+
 
 

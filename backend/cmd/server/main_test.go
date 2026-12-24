@@ -10,6 +10,7 @@ import (
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/handlers"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/metrics"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/middleware"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
@@ -362,5 +363,152 @@ func TestServerCSRFAndSecurityHeadersMiddleware(t *testing.T) {
 	r.ServeHTTP(recPAT, reqPAT)
 	if recPAT.Code != http.StatusOK {
 		t.Fatalf("Bearer API POST: status=%d, want 200", recPAT.Code)
+	}
+}
+
+// TestShareAndDropBoxPATScopeEnforcement verifies that a PAT carrying only shares:write cannot
+// exfiltrate files via file/folder share creation (requires files:read + shares:write) or write
+// data via ZK shares / Drop-Box creation & toggling (requires files:write + shares:write).
+func TestShareAndDropBoxPATScopeEnforcement(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
+	newRouter := func(authMethod string, scopes []string) *gin.Engine {
+		r := gin.New()
+		api := r.Group("/api")
+		api.Use(func(c *gin.Context) {
+			c.Set("auth_method", authMethod)
+			if scopes != nil {
+				c.Set("token_scopes", scopes)
+			}
+			c.Next()
+		})
+		registerShareAndDropBoxRoutes(
+			api,
+			middleware.RequireScope(models.ScopeFilesRead),
+			middleware.RequireScope(models.ScopeFilesWrite),
+			middleware.RequireScope(models.ScopeSharesWrite),
+			shareDropBoxHandlers{
+				CreateShare:       ok,
+				CreateFolderShare: ok,
+				CreateZKShare:     ok,
+				ListShares:        ok,
+				RevokeShare:       ok,
+				CreateDropBox:     ok,
+				ListDropBoxes:     ok,
+				ToggleDropBox:     ok,
+				DeleteDropBox:     ok,
+			},
+		)
+		return r
+	}
+
+	type routeCase struct {
+		method string
+		path   string
+		want   int
+	}
+
+	// 1. PAT with ONLY shares:write: blocked from creating/listing shares & Drop-Boxes (only known-token revocation allowed).
+	rSharesOnly := newRouter(middleware.AuthMethodPAT, []string{models.ScopeSharesWrite})
+	for _, tc := range []routeCase{
+		{http.MethodPost, "/api/files/11111111-1111-1111-1111-111111111111/share", http.StatusForbidden},
+		{http.MethodPost, "/api/files/folder/share", http.StatusForbidden},
+		{http.MethodPost, "/api/shares/zk", http.StatusForbidden},
+		{http.MethodGet, "/api/shares", http.StatusForbidden},
+		{http.MethodPost, "/api/dropboxes", http.StatusForbidden},
+		{http.MethodGet, "/api/dropboxes", http.StatusForbidden},
+		{http.MethodPatch, "/api/dropboxes/tok123/toggle", http.StatusForbidden},
+		{http.MethodDelete, "/api/shares/tok123", http.StatusOK},
+		{http.MethodDelete, "/api/dropboxes/tok123", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		rSharesOnly.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("shares:write-only PAT %s %s: status=%d, want %d (body=%s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// 2. PAT with files:read + shares:write: allowed to share & list shares, still blocked from write-capable ZK shares & Drop-Boxes.
+	rReadShares := newRouter(middleware.AuthMethodPAT, []string{models.ScopeFilesRead, models.ScopeSharesWrite})
+	for _, tc := range []routeCase{
+		{http.MethodPost, "/api/files/11111111-1111-1111-1111-111111111111/share", http.StatusOK},
+		{http.MethodPost, "/api/files/folder/share", http.StatusOK},
+		{http.MethodGet, "/api/shares", http.StatusOK},
+		{http.MethodPost, "/api/shares/zk", http.StatusForbidden},
+		{http.MethodPost, "/api/dropboxes", http.StatusForbidden},
+		{http.MethodGet, "/api/dropboxes", http.StatusForbidden},
+		{http.MethodPatch, "/api/dropboxes/tok123/toggle", http.StatusForbidden},
+	} {
+		rec := httptest.NewRecorder()
+		rReadShares.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("files:read+shares:write PAT %s %s: status=%d, want %d (body=%s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// 3. PAT with files:write + shares:write (files:write implies files:read): permitted on all share & Drop-Box routes.
+	rWriteShares := newRouter(middleware.AuthMethodPAT, []string{models.ScopeFilesWrite, models.ScopeSharesWrite})
+	for _, tc := range []routeCase{
+		{http.MethodPost, "/api/files/11111111-1111-1111-1111-111111111111/share", http.StatusOK},
+		{http.MethodPost, "/api/files/folder/share", http.StatusOK},
+		{http.MethodGet, "/api/shares", http.StatusOK},
+		{http.MethodPost, "/api/shares/zk", http.StatusOK},
+		{http.MethodPost, "/api/dropboxes", http.StatusOK},
+		{http.MethodGet, "/api/dropboxes", http.StatusOK},
+		{http.MethodPatch, "/api/dropboxes/tok123/toggle", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		rWriteShares.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("files:write+shares:write PAT %s %s: status=%d, want %d (body=%s)", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// 4. Interactive session continues to work across all share & Drop-Box routes.
+	rSession := newRouter(middleware.AuthMethodSession, nil)
+	for _, tc := range []routeCase{
+		{http.MethodPost, "/api/files/11111111-1111-1111-1111-111111111111/share", http.StatusOK},
+		{http.MethodPost, "/api/shares/zk", http.StatusOK},
+		{http.MethodPost, "/api/dropboxes", http.StatusOK},
+	} {
+		rec := httptest.NewRecorder()
+		rSession.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("session %s %s: status=%d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+	}
+}
+
+// TestMetricsMiddlewareRecordsPanicked500 verifies that placing metrics.Middleware() before
+// gin.Recovery() (as in cmd/server/main.go) records HTTP 500 responses produced by recovered panics.
+func TestMetricsMiddlewareRecordsPanicked500(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	col := metrics.NewCollector(nil)
+	r := gin.New()
+	r.Use(col.Middleware(), gin.Recovery())
+	r.GET("/api/panic-test", func(c *gin.Context) {
+		panic("boom")
+	})
+	r.GET("/metrics", col.Handler(""))
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/panic-test", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("panicking handler status=%d, want 500", rec.Code)
+	}
+
+	reqMetrics := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqMetrics.RemoteAddr = "127.0.0.1:9090"
+	recMetrics := httptest.NewRecorder()
+	r.ServeHTTP(recMetrics, reqMetrics)
+	if recMetrics.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status=%d, want 200", recMetrics.Code)
+	}
+
+	wantMetric := `ox40_http_requests_total{method="GET",path="/api/panic-test",status="500"} 1`
+	if !strings.Contains(recMetrics.Body.String(), wantMetric) {
+		t.Fatalf("expected Prometheus output to record recovered 500 (%q), got:\n%s", wantMetric, recMetrics.Body.String())
 	}
 }

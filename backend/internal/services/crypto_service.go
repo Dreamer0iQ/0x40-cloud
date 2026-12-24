@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +33,10 @@ const (
 	ManifestObjectKey = "_0x40/manifest.enc"
 
 	manifestFormatVersion           = "0x40-manifest-v1"
+	ManifestFormatVersionV2         = "0x40-rescue-manifest-v2"
+	ManifestV2Magic                 = "0X40RMV2"
 	manifestPrefix                  = "_0x40/"
-	cryptoInstanceVersion           = "2.12.0"
+	cryptoInstanceVersion           = "2.13.0"
 	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)"
 	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName             = "X25519 + ML-KEM-768"
@@ -43,7 +46,13 @@ const (
 	defaultKEKActiveRefreshInterval = 30 * time.Second
 	manifestSyncLeaseKey            = "crypto:manifest:sync:lock"
 	manifestSyncLeaseTTL            = 5 * time.Minute
+	defaultManifestPageSize         = 1000
+	manifestUnscopedLookupChunkSize = 500
+	maxDecompressedCatalogBytes     = 512 * 1024 * 1024 // 512 MiB gzip bomb guard
 )
+
+// manifestPageSize controls DB pagination batch size for SyncManifest (overridable in unit tests).
+var manifestPageSize = defaultManifestPageSize
 
 var (
 	ErrPQRecoveryNotConfigured = errors.New("post-quantum recovery public key is not configured")
@@ -51,6 +60,8 @@ var (
 	ErrManifestSyncInProgress  = errors.New("recovery manifest sync is already in progress on another replica")
 	ErrManifestSyncUnavailable = errors.New("distributed recovery manifest sync coordination is temporarily unavailable")
 	ErrManifestSyncLeaseLost   = fmt.Errorf("%w: distributed lease lost", ErrManifestSyncUnavailable)
+
+	manifestV2MagicBytes = [8]byte{'0', 'X', '4', '0', 'R', 'M', 'V', '2'}
 
 	manifestSyncLeaseReleaseScript = redis.NewScript(`
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -89,6 +100,13 @@ type ManifestDataStore interface {
 	UpdateUser(user *models.User) error
 	FindAllActiveFilesForManifest() ([]models.File, error)
 	FindAllFileVersions() ([]models.FileVersion, error)
+}
+
+// UnscopedManifestFileStore is an optional extension of ManifestDataStore that resolves
+// soft-deleted (trashed) parent file records so historical FileVersion entries retain
+// their original filename and never collide during offline `0x40 rescue --versions`.
+type UnscopedManifestFileStore interface {
+	FindFilesByIDsUnscoped(ids []uuid.UUID) ([]models.File, error)
 }
 
 // Compile-time interface satisfaction checks.
@@ -131,7 +149,31 @@ func (s *repoManifestDataStore) FindAllFileVersions() ([]models.FileVersion, err
 	return s.versionRepo.FindAll()
 }
 
-// RescueManifest is the plaintext JSON schema gzip-compressed and sealed into _0x40/manifest.enc.
+func (s *repoManifestDataStore) FindFilesByIDsUnscoped(ids []uuid.UUID) ([]models.File, error) {
+	if s.fileRepo == nil || len(ids) == 0 {
+		return []models.File{}, nil
+	}
+	out := make([]models.File, 0, len(ids))
+	for _, id := range ids {
+		f, err := s.fileRepo.FindByIDUnscoped(id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		if f != nil {
+			out = append(out, *f)
+		}
+	}
+	return out, nil
+}
+
+// RescueManifest is the full disaster-recovery manifest model.
+// In v2 ("0x40-rescue-manifest-v2"), KEKs and top-level metadata (RescueManifestHeader) are
+// encoded UNCOMPRESSED ahead of a separately gzip-compressed RescueManifestCatalog ({users,
+// files, versions}) inside SealHybrid so attacker-controlled filenames can NEVER leak KEK
+// bytes via CRIME/BREACH compression-ratio side channels.
 type RescueManifest struct {
 	Format          string                  `json:"format"`
 	GeneratedAt     time.Time               `json:"generated_at"`
@@ -141,6 +183,24 @@ type RescueManifest struct {
 	Users           []RescueManifestUser    `json:"users"`
 	Files           []RescueManifestFile    `json:"files"`
 	Versions        []RescueManifestVersion `json:"versions"`
+}
+
+// RescueManifestHeader is the uncompressed JSON prefix in v2 framed manifest payloads
+// (never passed through gzip alongside attacker-controlled filenames).
+type RescueManifestHeader struct {
+	Format          string              `json:"format"`
+	GeneratedAt     time.Time           `json:"generated_at"`
+	InstanceVersion string              `json:"instance_version"`
+	StorageBackend  string              `json:"storage_backend"`
+	KEKs            []RescueManifestKEK `json:"keks"`
+}
+
+// RescueManifestCatalog is the separately gzip-compressed catalog section in v2 framed
+// manifest payloads.
+type RescueManifestCatalog struct {
+	Users    []RescueManifestUser    `json:"users"`
+	Files    []RescueManifestFile    `json:"files"`
+	Versions []RescueManifestVersion `json:"versions"`
 }
 
 type RescueManifestKEK struct {
@@ -200,8 +260,9 @@ type CryptoStatusResponse struct {
 }
 
 type RotateKEKResponse struct {
-	ActiveKEKID uint32    `json:"active_kek_id"`
-	CreatedAt   time.Time `json:"created_at"`
+	ActiveKEKID    uint32    `json:"active_kek_id"`
+	CreatedAt      time.Time `json:"created_at"`
+	ManifestSynced bool      `json:"manifest_synced"`
 }
 
 type PQKeypairGenerateResponse struct {
@@ -685,6 +746,40 @@ func (s *CryptoService) bootstrapKeyRingCore(
 		}
 	}
 
+	if rewrapped {
+		// Master key rotation (ENCRYPTION_KEY_PREVIOUS -> ENCRYPTION_KEY) re-wrapped existing KEKs
+		// whose raw bytes could have been recovered by an attacker holding the old master key.
+		// Immediately mint and activate a brand-new random KEKID++ inside the same bootstrap
+		// transaction so all newly encrypted files use fresh key material while old KEKs remain
+		// available for decryption.
+		nextID, err := computeNextKEKID(rows, kr.IDs())
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, err
+		}
+		freshKEK, err := appcrypto.GenerateRandomKEK()
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: generate fresh KEK after master key rotation: %w", err)
+		}
+		defer clear(freshKEK)
+
+		wrappedFresh, err := appcrypto.WrapKEK(wrapKey, nextID, freshKEK)
+		if err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: wrap fresh KEK %d: %w", nextID, err)
+		}
+		freshRow := &models.EncryptionKey{
+			KEKID:      nextID,
+			WrappedKEK: wrappedFresh,
+			IsActive:   true,
+			CreatedAt:  s.now().UTC(),
+		}
+		if err := keyStore.RotateActivate(freshRow); err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: persist fresh KEK %d after master key rotation: %w", nextID, err)
+		}
+		if err := kr.Add(nextID, freshKEK, true); err != nil {
+			return nil, false, nil, nil, nil, nil, fmt.Errorf("crypto service: activate fresh KEK %d in keyring: %w", nextID, err)
+		}
+	}
+
 	patFallbacks, backupFallbacks, auditChainFallbacks, receiptFallbacks, err = s.syncLegacyHMACPeppersWithStore(
 		settingsStore,
 		wrapKey,
@@ -827,7 +922,12 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
 
 	if s.keyRing == nil || len(s.wrapKey) != 32 {
 		return nil, ErrKeyRingNotInitialized
@@ -953,9 +1053,29 @@ func (s *CryptoService) RotateActiveKEK(ctx context.Context) (*RotateKEKResponse
 		})
 	}
 
+	// Release s.mu before auto-syncing the encrypted recovery manifest (SyncManifest acquires
+	// s.mu internally and may perform network I/O to storage / Redis). Never roll back KEK
+	// rotation if manifest sync fails.
+	s.mu.Unlock()
+	locked = false
+
+	manifestSynced := false
+	if s.settingsStore != nil && s.storageBackend != nil && (s.dataStore != nil || s.db != nil) {
+		if setting, getErr := s.settingsStore.Get(models.SettingPQRecoveryPublicKey); getErr != nil {
+			log.Printf("Warning: failed to read PQ recovery public key after KEK %d rotation: %v", nextID, getErr)
+		} else if setting != nil && strings.TrimSpace(setting.Value) != "" {
+			if _, syncErr := s.SyncManifest(ctx); syncErr != nil {
+				log.Printf("Warning: auto-sync recovery manifest failed after KEK %d rotation: %v", nextID, syncErr)
+			} else {
+				manifestSynced = true
+			}
+		}
+	}
+
 	return &RotateKEKResponse{
-		ActiveKEKID: nextID,
-		CreatedAt:   createdAt,
+		ActiveKEKID:    nextID,
+		CreatedAt:      createdAt,
+		ManifestSynced: manifestSynced,
 	}, nil
 }
 
@@ -1036,9 +1156,10 @@ func (s *CryptoService) SetPQRecoveryPublicKeyWithContext(ctx context.Context, p
 	return s.GetCryptoStatus(statusCtx)
 }
 
-// SyncManifest serializes all KEKs, users, active files, and file versions into a gzip-compressed
-// JSON RescueManifest, seals it with the configured X25519 + ML-KEM-768 recovery public key, and
-// writes the ciphertext to _0x40/manifest.enc in object storage.
+// SyncManifest serializes all KEKs, users, active files, and file versions into a CRIME/BREACH-safe
+// v2 framed rescue manifest (uncompressed KEK header + separately gzip-compressed catalog), seals it
+// with the configured X25519 + ML-KEM-768 recovery public key, and writes the ciphertext to
+// _0x40/manifest.enc in object storage.
 func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1049,7 +1170,7 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	if s.storageBackend == nil {
 		return nil, errors.New("crypto service: storage backend is nil")
 	}
-	if s.dataStore == nil {
+	if s.dataStore == nil && s.db == nil {
 		return nil, errors.New("crypto service: manifest data store is nil")
 	}
 
@@ -1236,130 +1357,35 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	if err := workCtx.Err(); err != nil {
 		return nil, checkLeaseErr(err)
 	}
-	users, err := s.dataStore.FindAllUsers()
-	if err != nil {
-		return nil, checkLeaseErr(fmt.Errorf("crypto service: load users for manifest: %w", err))
-	}
-	files, err := s.dataStore.FindAllActiveFilesForManifest()
-	if err != nil {
-		return nil, checkLeaseErr(fmt.Errorf("crypto service: load files for manifest: %w", err))
-	}
-	versions, err := s.dataStore.FindAllFileVersions()
-	if err != nil {
-		return nil, checkLeaseErr(fmt.Errorf("crypto service: load file versions for manifest: %w", err))
-	}
-
-	userByID := make(map[uint]models.User, len(users))
-	manifestUsers := make([]RescueManifestUser, 0, len(users))
-	for _, u := range users {
-		userByID[u.ID] = u
-		manifestUsers = append(manifestUsers, RescueManifestUser{
-			ID:       u.ID,
-			Username: u.Username,
-			Email:    u.Email,
-		})
-	}
-
-	fileByID := make(map[uuid.UUID]models.File, len(files))
-	manifestFiles := make([]RescueManifestFile, 0, len(files))
-	for _, f := range files {
-		if f.MimeType == "inode/directory" {
-			continue
-		}
-		fileByID[f.ID] = f
-		username := ""
-		if u, ok := userByID[f.UserID]; ok {
-			username = u.Username
-		}
-		manifestFiles = append(manifestFiles, RescueManifestFile{
-			ID:               f.ID.String(),
-			UserID:           f.UserID,
-			Username:         username,
-			VirtualPath:      f.VirtualPath,
-			OriginalName:     f.OriginalName,
-			ObjectKey:        f.ObjectKey,
-			SHA256:           f.SHA256,
-			Size:             f.Size,
-			MimeType:         f.MimeType,
-			IsE2EE:           f.IsE2EE,
-			PQKeyFingerprint: f.PQKeyFingerprint,
-			CreatedAt:        f.CreatedAt.UTC(),
-			UpdatedAt:        f.UpdatedAt.UTC(),
-		})
-	}
-
-	manifestVersions := make([]RescueManifestVersion, 0, len(versions))
-	for _, v := range versions {
-		username := ""
-		if u, ok := userByID[v.UserID]; ok {
-			username = u.Username
-		}
-		virtualPath := "/"
-		originalName := ""
-		if parent, ok := fileByID[v.FileID]; ok {
-			virtualPath = parent.VirtualPath
-			originalName = parent.OriginalName
-		}
-		manifestVersions = append(manifestVersions, RescueManifestVersion{
-			ID:            v.ID.String(),
-			FileID:        v.FileID.String(),
-			UserID:        v.UserID,
-			Username:      username,
-			VersionNumber: v.VersionNumber,
-			VirtualPath:   virtualPath,
-			OriginalName:  originalName,
-			ObjectKey:     v.ObjectKey,
-			SHA256:        v.SHA256,
-			Size:          v.Size,
-			CreatedAt:     v.CreatedAt.UTC(),
-		})
-	}
-
-	now := s.now().UTC()
-	manifest := RescueManifest{
-		Format:          manifestFormatVersion,
-		GeneratedAt:     now,
-		InstanceVersion: cryptoInstanceVersion,
-		StorageBackend:  s.storageBackend.Name(),
-		KEKs:            manifestKEKs,
-		Users:           manifestUsers,
-		Files:           manifestFiles,
-		Versions:        manifestVersions,
-	}
-
-	// Stream JSON encoding directly into gzip via io.Pipe so we never retain an
-	// uncompressed plaintext JSON copy alongside the compressed payload in RAM.
-	pr, pw := io.Pipe()
-	encodeErrCh := make(chan error, 1)
-	go func() {
-		gzWriter := gzip.NewWriter(pw)
-		enc := json.NewEncoder(gzWriter)
-		enc.SetEscapeHTML(false)
-		encErr := enc.Encode(&manifest)
-		closeErr := gzWriter.Close()
-		if encErr == nil {
-			encErr = closeErr
-		}
-		_ = pw.CloseWithError(encErr)
-		encodeErrCh <- encErr
-	}()
 
 	var gzBuf bytes.Buffer
-	_, readErr := io.Copy(&gzBuf, pr)
-	_ = pr.Close()
-	encodeErr := <-encodeErrCh
-	if encodeErr != nil {
+	filesCount, versionsCount, err := s.streamManifestCatalogGZ(workCtx, &gzBuf)
+	if err != nil {
 		clear(gzBuf.Bytes())
-		return nil, fmt.Errorf("crypto service: encode and compress rescue manifest: %w", encodeErr)
-	}
-	if readErr != nil {
-		clear(gzBuf.Bytes())
-		return nil, fmt.Errorf("crypto service: read compressed rescue manifest: %w", readErr)
+		return nil, checkLeaseErr(err)
 	}
 	gzBytes := gzBuf.Bytes()
 	defer clear(gzBytes)
 
-	sealed, err := appcrypto.SealHybrid(pub, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), gzBytes)
+	now := s.now().UTC()
+	header := RescueManifestHeader{
+		Format:          ManifestFormatVersionV2,
+		GeneratedAt:     now,
+		InstanceVersion: cryptoInstanceVersion,
+		StorageBackend:  s.storageBackend.Name(),
+		KEKs:            manifestKEKs,
+	}
+
+	// CRIME/BREACH mitigation: KEKs are serialized UNCOMPRESSED ahead of the separately
+	// gzip-compressed catalog so attacker-controlled filenames (e.g. Drop-Box uploads) are
+	// never compressed in the same deflate stream as secret KEK material.
+	payload, err := frameRescueManifestV2(&header, gzBytes)
+	if err != nil {
+		return nil, fmt.Errorf("crypto service: encode rescue manifest v2: %w", err)
+	}
+	defer clear(payload)
+
+	sealed, err := appcrypto.SealHybrid(pub, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), payload)
 	if err != nil {
 		return nil, fmt.Errorf("crypto service: seal rescue manifest: %w", err)
 	}
@@ -1385,8 +1411,8 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 		actor := auditActorFromContext(ctx)
 		s.audit.Record(actor.UserID, actor.Username, "admin.manifest.sync", ManifestObjectKey, actor.IP, map[string]any{
 			"size":           int64(len(sealed)),
-			"files_count":    len(manifestFiles),
-			"versions_count": len(manifestVersions),
+			"files_count":    filesCount,
+			"versions_count": versionsCount,
 			"keks_count":     len(manifestKEKs),
 			"fingerprint":    pub.Fingerprint(),
 		})
@@ -1395,12 +1421,542 @@ func (s *CryptoService) SyncManifest(ctx context.Context) (*ManifestSyncResponse
 	return &ManifestSyncResponse{
 		ObjectKey:     ManifestObjectKey,
 		Size:          int64(len(sealed)),
-		FilesCount:    len(manifestFiles),
-		VersionsCount: len(manifestVersions),
+		FilesCount:    filesCount,
+		VersionsCount: versionsCount,
 		KEKsCount:     len(manifestKEKs),
 		SyncedAt:      syncedAt,
 		Fingerprint:   pub.Fingerprint(),
 	}, nil
+}
+
+func isRepoManifestDataStore(ds ManifestDataStore) bool {
+	_, ok := ds.(*repoManifestDataStore)
+	return ok
+}
+
+func (s *CryptoService) paginatedManifestDB() (*gorm.DB, bool) {
+	s.mu.Lock()
+	db := s.db
+	s.mu.Unlock()
+	if db != nil && (s.dataStore == nil || isRepoManifestDataStore(s.dataStore)) {
+		return db, true
+	}
+	return nil, false
+}
+
+func effectiveManifestPageSize() int {
+	if manifestPageSize > 0 {
+		return manifestPageSize
+	}
+	return defaultManifestPageSize
+}
+
+type manifestUserRow struct {
+	ID       uint   `gorm:"column:id"`
+	Username string `gorm:"column:username"`
+	Email    string `gorm:"column:email"`
+}
+
+type manifestParentMeta struct {
+	ID           uuid.UUID      `gorm:"column:id"`
+	VirtualPath  string         `gorm:"column:virtual_path"`
+	OriginalName string         `gorm:"column:original_name"`
+	MimeType     string         `gorm:"column:mime_type"`
+	DeletedAt    gorm.DeletedAt `gorm:"column:deleted_at"`
+}
+
+type manifestCatalogStream struct {
+	gz  *gzip.Writer
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+func newManifestCatalogStream(dst io.Writer) *manifestCatalogStream {
+	st := &manifestCatalogStream{
+		gz: gzip.NewWriter(dst),
+	}
+	st.enc = json.NewEncoder(&st.buf)
+	st.enc.SetEscapeHTML(false)
+	return st
+}
+
+func (m *manifestCatalogStream) writeRaw(raw string) error {
+	_, err := io.WriteString(m.gz, raw)
+	return err
+}
+
+func (m *manifestCatalogStream) writeElem(first *bool, elem any) error {
+	if !*first {
+		if _, err := m.gz.Write([]byte{','}); err != nil {
+			return err
+		}
+	}
+	*first = false
+	m.buf.Reset()
+	if err := m.enc.Encode(elem); err != nil {
+		return err
+	}
+	encoded := bytes.TrimRight(m.buf.Bytes(), "\n")
+	_, err := m.gz.Write(encoded)
+	return err
+}
+
+func (m *manifestCatalogStream) close() error {
+	return m.gz.Close()
+}
+
+func resolveManifestVersionPath(fileID uuid.UUID, parentMeta map[uuid.UUID]manifestParentMeta) (virtualPath, originalName string) {
+	if parent, ok := parentMeta[fileID]; ok && !parent.DeletedAt.Valid && parent.MimeType != "inode/directory" {
+		return parent.VirtualPath, parent.OriginalName
+	}
+	// Parent file is soft-deleted (in Trash) or missing. Resolve its name via Unscoped()
+	// and place versions under "/_Trash" with an 8-char FileID prefix so two trashed
+	// files (even sharing the same original filename or empty name) NEVER collide during
+	// `0x40 rescue --versions`.
+	baseName := "file"
+	if parent, ok := parentMeta[fileID]; ok {
+		if trimmed := strings.TrimSpace(parent.OriginalName); trimmed != "" {
+			baseName = trimmed
+		}
+	}
+	idPrefix := fileID.String()
+	if len(idPrefix) > 8 {
+		idPrefix = idPrefix[:8]
+	}
+	return "/_Trash", fmt.Sprintf("%s_%s", idPrefix, baseName)
+}
+
+func (s *CryptoService) loadManifestParentMetaBatch(ctx context.Context, db *gorm.DB, ids []uuid.UUID) (map[uuid.UUID]manifestParentMeta, error) {
+	meta := make(map[uuid.UUID]manifestParentMeta, len(ids))
+	if len(ids) == 0 {
+		return meta, nil
+	}
+	for start := 0; start < len(ids); start += manifestUnscopedLookupChunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + manifestUnscopedLookupChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var rows []manifestParentMeta
+		if err := db.WithContext(ctx).Unscoped().
+			Model(&models.File{}).
+			Select("id, virtual_path, original_name, mime_type, deleted_at").
+			Where("id IN ?", ids[start:end]).
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			meta[row.ID] = row
+		}
+	}
+	return meta, nil
+}
+
+// streamManifestCatalogGZ streams the RescueManifestCatalog JSON directly into a gzip writer
+// in bounded keyset-paginated batches (users, active files, and file versions with per-batch
+// lightweight parent metadata lookups) so SyncManifest never accumulates full tables in RAM.
+func (s *CryptoService) streamManifestCatalogGZ(ctx context.Context, dst io.Writer) (filesCount int, versionsCount int, err error) {
+	stream := newManifestCatalogStream(dst)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = stream.close()
+		}
+	}()
+
+	if err := stream.writeRaw(`{"users":[`); err != nil {
+		return 0, 0, fmt.Errorf("crypto service: write manifest users header: %w", err)
+	}
+
+	db, useDB := s.paginatedManifestDB()
+	pageSize := effectiveManifestPageSize()
+	userMap := make(map[uint]string)
+
+	// 1. Keyset-paginate users selecting only id, username, email into userMap and gzip stream.
+	firstUser := true
+	if useDB {
+		var (
+			lastUserID uint
+			hasCursor  bool
+		)
+		for {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			var batch []manifestUserRow
+			q := db.WithContext(ctx).Model(&models.User{}).
+				Select("id, username, email").
+				Where("deleted_at IS NULL")
+			if hasCursor {
+				q = q.Where("id > ?", lastUserID)
+			}
+			if err := q.Order("id ASC").Limit(pageSize).Scan(&batch).Error; err != nil {
+				return 0, 0, fmt.Errorf("crypto service: load users for manifest: %w", err)
+			}
+			for _, u := range batch {
+				userMap[u.ID] = u.Username
+				if err := stream.writeElem(&firstUser, RescueManifestUser{
+					ID:       u.ID,
+					Username: u.Username,
+					Email:    u.Email,
+				}); err != nil {
+					return 0, 0, fmt.Errorf("crypto service: encode manifest user: %w", err)
+				}
+			}
+			if len(batch) < pageSize {
+				break
+			}
+			lastUserID = batch[len(batch)-1].ID
+			hasCursor = true
+		}
+	} else {
+		users, loadErr := s.dataStore.FindAllUsers()
+		if loadErr != nil {
+			return 0, 0, fmt.Errorf("crypto service: load users for manifest: %w", loadErr)
+		}
+		for _, u := range users {
+			userMap[u.ID] = u.Username
+			if err := stream.writeElem(&firstUser, RescueManifestUser{
+				ID:       u.ID,
+				Username: u.Username,
+				Email:    u.Email,
+			}); err != nil {
+				return 0, 0, fmt.Errorf("crypto service: encode manifest user: %w", err)
+			}
+		}
+	}
+
+	if err := stream.writeRaw(`],"files":[`); err != nil {
+		return 0, 0, fmt.Errorf("crypto service: write manifest files header: %w", err)
+	}
+
+	// 2. Stream active non-directory files in keyset-paginated batches.
+	firstFile := true
+	var mockParentMeta map[uuid.UUID]manifestParentMeta
+	if useDB {
+		var (
+			lastFileID uuid.UUID
+			hasCursor  bool
+		)
+		for {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			var batch []models.File
+			q := db.WithContext(ctx).
+				Select("id, user_id, virtual_path, original_name, object_key, sha256, size, mime_type, is_e2ee, pq_key_fingerprint, created_at, updated_at").
+				Where("mime_type != ?", "inode/directory")
+			if hasCursor {
+				q = q.Where("id > ?", lastFileID)
+			}
+			if err := q.Order("id ASC").Limit(pageSize).Find(&batch).Error; err != nil {
+				return 0, 0, fmt.Errorf("crypto service: load files for manifest: %w", err)
+			}
+			for _, f := range batch {
+				if f.MimeType == "inode/directory" {
+					continue
+				}
+				if err := stream.writeElem(&firstFile, RescueManifestFile{
+					ID:               f.ID.String(),
+					UserID:           f.UserID,
+					Username:         userMap[f.UserID],
+					VirtualPath:      f.VirtualPath,
+					OriginalName:     f.OriginalName,
+					ObjectKey:        f.ObjectKey,
+					SHA256:           f.SHA256,
+					Size:             f.Size,
+					MimeType:         f.MimeType,
+					IsE2EE:           f.IsE2EE,
+					PQKeyFingerprint: f.PQKeyFingerprint,
+					CreatedAt:        f.CreatedAt.UTC(),
+					UpdatedAt:        f.UpdatedAt.UTC(),
+				}); err != nil {
+					return 0, 0, fmt.Errorf("crypto service: encode manifest file: %w", err)
+				}
+				filesCount++
+			}
+			if len(batch) < pageSize {
+				break
+			}
+			lastFileID = batch[len(batch)-1].ID
+			hasCursor = true
+		}
+	} else {
+		files, loadErr := s.dataStore.FindAllActiveFilesForManifest()
+		if loadErr != nil {
+			return 0, 0, fmt.Errorf("crypto service: load files for manifest: %w", loadErr)
+		}
+		mockParentMeta = make(map[uuid.UUID]manifestParentMeta, len(files))
+		for _, f := range files {
+			if f.MimeType == "inode/directory" {
+				continue
+			}
+			mockParentMeta[f.ID] = manifestParentMeta{
+				ID:           f.ID,
+				VirtualPath:  f.VirtualPath,
+				OriginalName: f.OriginalName,
+				MimeType:     f.MimeType,
+			}
+			if err := stream.writeElem(&firstFile, RescueManifestFile{
+				ID:               f.ID.String(),
+				UserID:           f.UserID,
+				Username:         userMap[f.UserID],
+				VirtualPath:      f.VirtualPath,
+				OriginalName:     f.OriginalName,
+				ObjectKey:        f.ObjectKey,
+				SHA256:           f.SHA256,
+				Size:             f.Size,
+				MimeType:         f.MimeType,
+				IsE2EE:           f.IsE2EE,
+				PQKeyFingerprint: f.PQKeyFingerprint,
+				CreatedAt:        f.CreatedAt.UTC(),
+				UpdatedAt:        f.UpdatedAt.UTC(),
+			}); err != nil {
+				return 0, 0, fmt.Errorf("crypto service: encode manifest file: %w", err)
+			}
+			filesCount++
+		}
+	}
+
+	if err := stream.writeRaw(`],"versions":[`); err != nil {
+		return 0, 0, fmt.Errorf("crypto service: write manifest versions header: %w", err)
+	}
+
+	// 3. Stream file versions in keyset-paginated batches with per-batch unscoped parent metadata lookups.
+	firstVersion := true
+	if useDB {
+		var (
+			lastVerID uuid.UUID
+			hasCursor bool
+		)
+		for {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, err
+			}
+			var batch []models.FileVersion
+			q := db.WithContext(ctx).Model(&models.FileVersion{}).
+				Select("id, file_id, user_id, version_number, object_key, sha256, size, created_at")
+			if hasCursor {
+				q = q.Where("id > ?", lastVerID)
+			}
+			if err := q.Order("id ASC").Limit(pageSize).Find(&batch).Error; err != nil {
+				return 0, 0, fmt.Errorf("crypto service: load file versions for manifest: %w", err)
+			}
+			if len(batch) == 0 {
+				break
+			}
+
+			parentIDSet := make(map[uuid.UUID]struct{}, len(batch))
+			parentIDs := make([]uuid.UUID, 0, len(batch))
+			for _, v := range batch {
+				if _, seen := parentIDSet[v.FileID]; !seen {
+					parentIDSet[v.FileID] = struct{}{}
+					parentIDs = append(parentIDs, v.FileID)
+				}
+			}
+
+			parentMeta, metaErr := s.loadManifestParentMetaBatch(ctx, db, parentIDs)
+			if metaErr != nil {
+				return 0, 0, fmt.Errorf("crypto service: load unscoped parent files for manifest versions: %w", metaErr)
+			}
+
+			for _, v := range batch {
+				virtualPath, originalName := resolveManifestVersionPath(v.FileID, parentMeta)
+				if err := stream.writeElem(&firstVersion, RescueManifestVersion{
+					ID:            v.ID.String(),
+					FileID:        v.FileID.String(),
+					UserID:        v.UserID,
+					Username:      userMap[v.UserID],
+					VersionNumber: v.VersionNumber,
+					VirtualPath:   virtualPath,
+					OriginalName:  originalName,
+					ObjectKey:     v.ObjectKey,
+					SHA256:        v.SHA256,
+					Size:          v.Size,
+					CreatedAt:     v.CreatedAt.UTC(),
+				}); err != nil {
+					return 0, 0, fmt.Errorf("crypto service: encode manifest version: %w", err)
+				}
+				versionsCount++
+			}
+
+			if len(batch) < pageSize {
+				break
+			}
+			lastVerID = batch[len(batch)-1].ID
+			hasCursor = true
+		}
+	} else {
+		versions, loadErr := s.dataStore.FindAllFileVersions()
+		if loadErr != nil {
+			return 0, 0, fmt.Errorf("crypto service: load file versions for manifest: %w", loadErr)
+		}
+		missingIDSet := make(map[uuid.UUID]struct{})
+		missingIDs := make([]uuid.UUID, 0)
+		for _, v := range versions {
+			if _, ok := mockParentMeta[v.FileID]; ok {
+				continue
+			}
+			if _, seen := missingIDSet[v.FileID]; !seen {
+				missingIDSet[v.FileID] = struct{}{}
+				missingIDs = append(missingIDs, v.FileID)
+			}
+		}
+		if len(missingIDs) > 0 {
+			if unscopedStore, ok := s.dataStore.(UnscopedManifestFileStore); ok {
+				unscopedParents, unscopedErr := unscopedStore.FindFilesByIDsUnscoped(missingIDs)
+				if unscopedErr != nil {
+					return 0, 0, fmt.Errorf("crypto service: load unscoped parent files for manifest versions: %w", unscopedErr)
+				}
+				for _, p := range unscopedParents {
+					delAt := p.DeletedAt
+					if !delAt.Valid {
+						delAt = gorm.DeletedAt{Valid: true}
+					}
+					mockParentMeta[p.ID] = manifestParentMeta{
+						ID:           p.ID,
+						VirtualPath:  p.VirtualPath,
+						OriginalName: p.OriginalName,
+						MimeType:     p.MimeType,
+						DeletedAt:    delAt,
+					}
+				}
+			}
+		}
+
+		for _, v := range versions {
+			virtualPath, originalName := resolveManifestVersionPath(v.FileID, mockParentMeta)
+			if err := stream.writeElem(&firstVersion, RescueManifestVersion{
+				ID:            v.ID.String(),
+				FileID:        v.FileID.String(),
+				UserID:        v.UserID,
+				Username:      userMap[v.UserID],
+				VersionNumber: v.VersionNumber,
+				VirtualPath:   virtualPath,
+				OriginalName:  originalName,
+				ObjectKey:     v.ObjectKey,
+				SHA256:        v.SHA256,
+				Size:          v.Size,
+				CreatedAt:     v.CreatedAt.UTC(),
+			}); err != nil {
+				return 0, 0, fmt.Errorf("crypto service: encode manifest version: %w", err)
+			}
+			versionsCount++
+		}
+	}
+
+	if err := stream.writeRaw(`]}`); err != nil {
+		return 0, 0, fmt.Errorf("crypto service: write manifest catalog footer: %w", err)
+	}
+	closed = true
+	if err := stream.close(); err != nil {
+		return 0, 0, fmt.Errorf("crypto service: finalize manifest gzip stream: %w", err)
+	}
+	return filesCount, versionsCount, nil
+}
+
+// frameRescueManifestV2 produces the binary framed v2 manifest payload:
+//
+//	[Magic "0X40RMV2" (8B) | headerLen (4B BE) | uncompressed headerJSON | gzCatalog]
+//
+// Separating secret KEKs (uncompressed) from attacker-controlled filenames/catalog (gzip)
+// eliminates CRIME/BREACH compression-ratio side channels.
+func frameRescueManifestV2(header *RescueManifestHeader, gzCatalog []byte) ([]byte, error) {
+	var hdrBuf bytes.Buffer
+	hdrEnc := json.NewEncoder(&hdrBuf)
+	hdrEnc.SetEscapeHTML(false)
+	if err := hdrEnc.Encode(header); err != nil {
+		clear(hdrBuf.Bytes())
+		return nil, fmt.Errorf("encode manifest header: %w", err)
+	}
+	hdrBytes := bytes.TrimRight(hdrBuf.Bytes(), "\n")
+	defer clear(hdrBuf.Bytes())
+
+	if len(hdrBytes) == 0 || uint64(len(hdrBytes)) > uint64(maxDecompressedCatalogBytes) || uint64(len(hdrBytes)) > math.MaxUint32 {
+		return nil, fmt.Errorf("invalid manifest header length: %d", len(hdrBytes))
+	}
+
+	payload := make([]byte, len(manifestV2MagicBytes)+4+len(hdrBytes)+len(gzCatalog))
+	copy(payload[:8], manifestV2MagicBytes[:])
+	binary.BigEndian.PutUint32(payload[8:12], uint32(len(hdrBytes)))
+	copy(payload[12:12+len(hdrBytes)], hdrBytes)
+	copy(payload[12+len(hdrBytes):], gzCatalog)
+	return payload, nil
+}
+
+// ParseRescueManifestPayload decodes either a v2 CRIME/BREACH-safe framed payload
+// ([Magic "0X40RMV2" | headerLen (4B BE) | headerJSON | gzip(catalogJSON)]) or a legacy
+// v1 gzip-compressed RescueManifest JSON payload produced by OpenHybrid on _0x40/manifest.enc.
+func ParseRescueManifestPayload(payload []byte) (*RescueManifest, error) {
+	if len(payload) >= 12 && bytes.Equal(payload[:8], manifestV2MagicBytes[:]) {
+		hdrLen := binary.BigEndian.Uint32(payload[8:12])
+		if hdrLen == 0 || uint64(hdrLen) > uint64(maxDecompressedCatalogBytes) || uint64(12)+uint64(hdrLen) > uint64(len(payload)) {
+			return nil, fmt.Errorf("invalid v2 manifest header length %d (payload=%d)", hdrLen, len(payload))
+		}
+		hdrEnd := 12 + int(hdrLen)
+		var header RescueManifestHeader
+		if err := json.Unmarshal(payload[12:hdrEnd], &header); err != nil {
+			return nil, fmt.Errorf("decode v2 manifest header: %w", err)
+		}
+		if header.Format != "" && header.Format != ManifestFormatVersionV2 {
+			return nil, fmt.Errorf("unsupported v2 manifest format %q", header.Format)
+		}
+		catalogBytes, err := gunzipBounded(payload[hdrEnd:], maxDecompressedCatalogBytes)
+		if err != nil {
+			return nil, fmt.Errorf("decompress v2 manifest catalog: %w", err)
+		}
+		defer clear(catalogBytes)
+
+		var catalog RescueManifestCatalog
+		if err := json.Unmarshal(catalogBytes, &catalog); err != nil {
+			return nil, fmt.Errorf("decode v2 manifest catalog: %w", err)
+		}
+		return &RescueManifest{
+			Format:          header.Format,
+			GeneratedAt:     header.GeneratedAt,
+			InstanceVersion: header.InstanceVersion,
+			StorageBackend:  header.StorageBackend,
+			KEKs:            header.KEKs,
+			Users:           catalog.Users,
+			Files:           catalog.Files,
+			Versions:        catalog.Versions,
+		}, nil
+	}
+
+	// Legacy v1 format: whole RescueManifest JSON compressed in a single gzip stream.
+	rawJSON, err := gunzipBounded(payload, maxDecompressedCatalogBytes)
+	if err != nil {
+		return nil, fmt.Errorf("decompress legacy v1 manifest: %w", err)
+	}
+	defer clear(rawJSON)
+
+	var manifest RescueManifest
+	if err := json.Unmarshal(rawJSON, &manifest); err != nil {
+		return nil, fmt.Errorf("decode legacy v1 manifest: %w", err)
+	}
+	return &manifest, nil
+}
+
+func gunzipBounded(compressed []byte, maxBytes int64) ([]byte, error) {
+	gzr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer gzr.Close()
+
+	limited := io.LimitReader(gzr, maxBytes+1)
+	out, err := io.ReadAll(limited)
+	if err != nil {
+		clear(out)
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		clear(out)
+		return nil, fmt.Errorf("decompressed payload exceeds %d byte limit", maxBytes)
+	}
+	return out, nil
 }
 
 // GetCryptoStatus returns sanitized cryptographic posture metadata, KEK version metadata

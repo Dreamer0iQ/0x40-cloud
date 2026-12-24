@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -352,6 +354,9 @@ func TestCryptoService_BootstrapRotateAndO1MasterKeyRewrap(t *testing.T) {
 	}
 
 	// 5. O(1) Master Key Rotation: ENCRYPTION_KEY=masterKey2, ENCRYPTION_KEY_PREVIOUS=masterKey1.
+	// v2.13.0: Re-wrapping existing KEKs under a new master key MUST also immediately mint and
+	// activate a brand-new random KEKID++ (KEK 3) so newly uploaded files use fresh key material.
+	_, kek2Before := kr.Active()
 	svcRotated := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
 	kr2, rewrapped, err := svcRotated.BootstrapKeyRing(ctx, masterKey2, masterKey1)
 	if err != nil {
@@ -360,11 +365,15 @@ func TestCryptoService_BootstrapRotateAndO1MasterKeyRewrap(t *testing.T) {
 	if !rewrapped {
 		t.Fatalf("expected rewrapped=true after master key rotation")
 	}
-	if activeAfter, _ := kr2.Active(); activeAfter != 2 {
-		t.Fatalf("expected active KEKID 2 preserved after master rotation, got %d", activeAfter)
+	activeAfter, kek3Raw := kr2.Active()
+	if activeAfter != 3 {
+		t.Fatalf("expected fresh auto-rotated active KEKID 3 after master rotation, got %d", activeAfter)
 	}
-	if ids := kr2.IDs(); !slices.Equal(ids, []uint32{0, 1, 2}) {
-		t.Fatalf("expected keyring IDs [0 1 2], got %v", ids)
+	if bytes.Equal(kek3Raw, kek2Before) {
+		t.Fatalf("expected auto-rotated KEK 3 to contain fresh random key material distinct from KEK 2")
+	}
+	if ids := kr2.IDs(); !slices.Equal(ids, []uint32{0, 1, 2, 3}) {
+		t.Fatalf("expected keyring IDs [0 1 2 3], got %v", ids)
 	}
 
 	// Verify Alice's TOTP secret was re-encrypted under masterKey2 and no longer decrypts under masterKey1.
@@ -387,7 +396,8 @@ func TestCryptoService_BootstrapRotateAndO1MasterKeyRewrap(t *testing.T) {
 		t.Fatalf("expected bob's empty TOTP secret to remain empty")
 	}
 
-	// Verify EVERY encrypted file in storage decrypts cleanly under NEW masterKey2 without touching storage!
+	// Verify EVERY encrypted file in storage decrypts cleanly under NEW masterKey2 without touching storage,
+	// AND newly encrypted files use fresh KEK 3!
 	if got := decryptFromLocalBackend(t, backend, kr2, "users/1/f0.enc"); !bytes.Equal(got, plain0) {
 		t.Fatalf("file 0 plaintext mismatch after master key rotation")
 	}
@@ -397,8 +407,11 @@ func TestCryptoService_BootstrapRotateAndO1MasterKeyRewrap(t *testing.T) {
 	if got := decryptFromLocalBackend(t, backend, kr2, "users/1/f2.enc"); !bytes.Equal(got, plain2) {
 		t.Fatalf("file 2 plaintext mismatch after master key rotation")
 	}
+	plain3 := []byte("file three encrypted under fresh auto-rotated KEK 3")
+	encryptToLocalBackend(t, backend, kr2, "users/1/f3.enc", plain3)
 
-	// 6. Subsequent restarts with masterKey2 (with or without previousMasterKey still set) are idempotent.
+	// 6. Subsequent restarts with masterKey2 (with or without previousMasterKey still set) are idempotent
+	// and MUST NOT mint extra KEKs once already wrapped under masterKey2.
 	svcRestart1 := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
 	krRestart, rewrapped, err := svcRestart1.BootstrapKeyRing(ctx, masterKey2, masterKey1)
 	if err != nil {
@@ -407,8 +420,17 @@ func TestCryptoService_BootstrapRotateAndO1MasterKeyRewrap(t *testing.T) {
 	if rewrapped {
 		t.Fatalf("expected rewrapped=false when already wrapped under masterKey2")
 	}
+	if idRestart, _ := krRestart.Active(); idRestart != 3 {
+		t.Fatalf("expected idempotent restart to preserve active KEKID 3, got %d", idRestart)
+	}
+	if ids := krRestart.IDs(); !slices.Equal(ids, []uint32{0, 1, 2, 3}) {
+		t.Fatalf("expected idempotent restart keyring IDs [0 1 2 3], got %v", ids)
+	}
 	if got := decryptFromLocalBackend(t, backend, krRestart, "users/1/f2.enc"); !bytes.Equal(got, plain2) {
 		t.Fatalf("file 2 decrypt failed on restart")
+	}
+	if got := decryptFromLocalBackend(t, backend, krRestart, "users/1/f3.enc"); !bytes.Equal(got, plain3) {
+		t.Fatalf("file 3 decrypt failed on restart")
 	}
 
 	svcRestart2 := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, backend)
@@ -461,6 +483,12 @@ func TestCryptoService_UpgradeFromLegacyWithSimultaneousMasterRotation(t *testin
 	}
 	if !rewrapped {
 		t.Fatalf("expected rewrapped=true on upgrade with previousMasterKey")
+	}
+	if activeID, activeKEK := kr.Active(); activeID != 1 || bytes.Equal(activeKEK, oldFileKEK) {
+		t.Fatalf("expected fresh auto-rotated active KEKID 1 distinct from oldFileKEK, got id=%d", activeID)
+	}
+	if ids := kr.IDs(); !slices.Equal(ids, []uint32{0, 1}) {
+		t.Fatalf("expected keyring IDs [0 1], got %v", ids)
 	}
 
 	// Legacy file must decrypt under the bootstrapped KeyRing.
@@ -676,28 +704,31 @@ func TestCryptoService_PQRecoveryAndOfflineManifestRescue(t *testing.T) {
 	}
 	defer offlinePriv.Zeroize()
 
-	gzBytes, err := appcrypto.OpenHybrid(offlinePriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealedBytes)
+	rawPayload, err := appcrypto.OpenHybrid(offlinePriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealedBytes)
 	if err != nil {
 		t.Fatalf("OpenHybrid(manifest): %v", err)
 	}
+	if len(rawPayload) < 12 || string(rawPayload[:8]) != ManifestV2Magic {
+		t.Fatalf("expected v2 manifest magic %q, got %q", ManifestV2Magic, string(rawPayload[:min(8, len(rawPayload))]))
+	}
+	hdrLen := binary.BigEndian.Uint32(rawPayload[8:12])
+	if hdrLen == 0 || int(12+hdrLen) >= len(rawPayload) {
+		t.Fatalf("invalid v2 manifest header length %d (payload=%d)", hdrLen, len(rawPayload))
+	}
+	var rawHeader RescueManifestHeader
+	if err := json.Unmarshal(rawPayload[12:12+hdrLen], &rawHeader); err != nil {
+		t.Fatalf("expected uncompressed v2 manifest header JSON: %v", err)
+	}
+	if len(rawHeader.KEKs) != 2 {
+		t.Fatalf("expected 2 KEKs in uncompressed header, got %d", len(rawHeader.KEKs))
+	}
 
-	gzReader, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	parsedManifest, err := ParseRescueManifestPayload(rawPayload)
 	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
 	}
-	manifestJSON, err := io.ReadAll(gzReader)
-	if err != nil {
-		t.Fatalf("read gunzipped manifest: %v", err)
-	}
-	if err := gzReader.Close(); err != nil {
-		t.Fatalf("gzip close: %v", err)
-	}
-
-	var manifest RescueManifest
-	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
-		t.Fatalf("json.Unmarshal(RescueManifest): %v", err)
-	}
-	if manifest.Format != manifestFormatVersion || manifest.InstanceVersion != cryptoInstanceVersion || manifest.StorageBackend != "local" {
+	manifest := *parsedManifest
+	if manifest.Format != ManifestFormatVersionV2 || manifest.InstanceVersion != cryptoInstanceVersion || manifest.StorageBackend != "local" {
 		t.Fatalf("unexpected manifest header: %+v", manifest)
 	}
 	if len(manifest.KEKs) != 2 || len(manifest.Users) != 1 || len(manifest.Files) != 2 || len(manifest.Versions) != 1 {
@@ -995,7 +1026,7 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 
 	// 2. Replica A rotates active KEK to ID 1. Replica B has NOT decrypted any KEK 1 file.
 	// Replica B's GetCryptoStatus MUST explicitly reload and immediately report ActiveKEKID == 1!
-	if rot1, err := replicaA.RotateActiveKEK(ctx); err != nil || rot1.ActiveKEKID != 1 {
+	if rot1, err := replicaA.RotateActiveKEK(ctx); err != nil || rot1.ActiveKEKID != 1 || !rot1.ManifestSynced {
 		t.Fatalf("Replica A RotateActiveKEK #1: res=%+v err=%v", rot1, err)
 	}
 	statusB, err := replicaB.GetCryptoStatus(ctx)
@@ -1008,7 +1039,7 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 
 	// 3. Replica A rotates again to KEK 2. Replica B calls SyncManifest WITHOUT touching KEK 2 first.
 	// Replica B's SyncManifest MUST explicitly reload and include KEKs [0, 1, 2] in _0x40/manifest.enc!
-	if rot2, err := replicaA.RotateActiveKEK(ctx); err != nil || rot2.ActiveKEKID != 2 {
+	if rot2, err := replicaA.RotateActiveKEK(ctx); err != nil || rot2.ActiveKEKID != 2 || !rot2.ManifestSynced {
 		t.Fatalf("Replica A RotateActiveKEK #2: res=%+v err=%v", rot2, err)
 	}
 	syncRes, err := replicaB.SyncManifest(ctx)
@@ -1026,22 +1057,19 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	}
 	sealed, _ := io.ReadAll(rc)
 	_ = rc.Close()
-	gzBytes, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+	rawPayload, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
 	if err != nil {
 		t.Fatalf("OpenHybrid(manifest): %v", err)
 	}
-	gzR, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	parsed, err := ParseRescueManifestPayload(rawPayload)
 	if err != nil {
-		t.Fatalf("gzip.NewReader: %v", err)
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
 	}
-	rawManifest, _ := io.ReadAll(gzR)
-	_ = gzR.Close()
-	var parsed RescueManifest
-	if err := json.Unmarshal(rawManifest, &parsed); err != nil {
-		t.Fatalf("Unmarshal(RescueManifest): %v", err)
+	if parsed.Format != ManifestFormatVersionV2 {
+		t.Fatalf("manifest Format = %q, want %q", parsed.Format, ManifestFormatVersionV2)
 	}
-	if parsed.InstanceVersion != "2.12.0" {
-		t.Fatalf("manifest InstanceVersion = %q, want 2.12.0", parsed.InstanceVersion)
+	if parsed.InstanceVersion != "2.13.0" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.13.0", parsed.InstanceVersion)
 	}
 	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
 		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)
@@ -1368,6 +1396,631 @@ func TestCryptoService_SyncManifest_LeaseHeartbeatRenewalAndPreExpiryCancellatio
 	}
 }
 
+type failingPutStorageBackend struct {
+	storage.Backend
+	failErr error
+}
 
+func (f *failingPutStorageBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
+	return f.Backend.Put(ctx, key, r, size)
+}
 
+func TestCryptoService_RotateActiveKEK_AutoSyncsManifestAndToleratesSyncFailure(t *testing.T) {
+	ctx := context.Background()
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = local.Close() })
 
+	keyStore := newMemEncryptionKeyStore()
+	settingsStore := newMemCryptoSettingsStore()
+	dataStore := newMemManifestDataStore()
+
+	svc := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, local)
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0xA1), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+
+	// 1. Without PQ recovery public key configured: rotation succeeds with ManifestSynced=false.
+	rotNoPQ, err := svc.RotateActiveKEK(ctx)
+	if err != nil {
+		t.Fatalf("RotateActiveKEK(no PQ): %v", err)
+	}
+	if rotNoPQ.ActiveKEKID != 1 || rotNoPQ.ManifestSynced {
+		t.Fatalf("expected ActiveKEKID=1 ManifestSynced=false without PQ key, got %+v", rotNoPQ)
+	}
+
+	// 2. With PQ recovery public key configured: rotation immediately auto-syncs _0x40/manifest.enc!
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := svc.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+
+	rotWithPQ, err := svc.RotateActiveKEK(ctx)
+	if err != nil {
+		t.Fatalf("RotateActiveKEK(with PQ): %v", err)
+	}
+	if rotWithPQ.ActiveKEKID != 2 || !rotWithPQ.ManifestSynced {
+		t.Fatalf("expected ActiveKEKID=2 ManifestSynced=true with PQ key, got %+v", rotWithPQ)
+	}
+
+	rc, _, err := local.Get(ctx, ManifestObjectKey)
+	if err != nil {
+		t.Fatalf("expected _0x40/manifest.enc to exist immediately after RotateActiveKEK: %v", err)
+	}
+	sealed, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	payload, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+	if err != nil {
+		t.Fatalf("OpenHybrid: %v", err)
+	}
+	parsed, err := ParseRescueManifestPayload(payload)
+	if err != nil {
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
+	}
+	if len(parsed.KEKs) != 3 || parsed.KEKs[2].KEKID != 2 {
+		t.Fatalf("auto-synced manifest missing newly rotated KEK 2: %+v", parsed.KEKs)
+	}
+
+	// 3. When object storage Put fails during auto-sync, KEK rotation MUST still succeed
+	// (never rolled back!) and report ManifestSynced=false.
+	failBackend := &failingPutStorageBackend{
+		Backend: local,
+		failErr: errors.New("simulated S3 outage"),
+	}
+	svcFailing := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, failBackend)
+	if _, _, err := svcFailing.BootstrapKeyRing(ctx, makeTestMasterKey(0xA1), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(failing): %v", err)
+	}
+	rotFailSync, err := svcFailing.RotateActiveKEK(ctx)
+	if err != nil {
+		t.Fatalf("RotateActiveKEK must not fail when auto-sync fails: %v", err)
+	}
+	if rotFailSync.ActiveKEKID != 3 || rotFailSync.ManifestSynced {
+		t.Fatalf("expected ActiveKEKID=3 ManifestSynced=false on sync failure, got %+v", rotFailSync)
+	}
+	if activeID, _ := svcFailing.KeyRing().Active(); activeID != 3 {
+		t.Fatalf("expected KEK 3 to remain active after failed auto-sync, got %d", activeID)
+	}
+}
+
+func TestCryptoService_SyncManifest_TrashedParentVersionCollisionFix(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}, &models.User{}, &models.File{}, &models.FileVersion{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+
+	user := models.User{Username: "alice", Email: "alice@example.com", Password: "x"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// Two soft-deleted (trashed) files with the EXACT SAME OriginalName ("budget.xlsx"),
+	// plus one version whose parent file was hard-deleted (missing from DB), plus one active file.
+	trashedID1 := uuid.MustParse("11111111-aaaa-4bbb-8ccc-000000000001")
+	trashedID2 := uuid.MustParse("22222222-aaaa-4bbb-8ccc-000000000002")
+	missingID3 := uuid.MustParse("33333333-aaaa-4bbb-8ccc-000000000003")
+	activeID := uuid.MustParse("44444444-aaaa-4bbb-8ccc-000000000004")
+
+	now := time.Now().UTC()
+	for _, f := range []models.File{
+		{ID: trashedID1, UserID: user.ID, Filename: "f1", OriginalName: "budget.xlsx", ObjectKey: "u/1/t1", VirtualPath: "/Finance/", SHA256: strings.Repeat("a", 64), MimeType: "application/octet-stream", Size: 10, EncryptedSize: 20},
+		{ID: trashedID2, UserID: user.ID, Filename: "f2", OriginalName: "budget.xlsx", ObjectKey: "u/1/t2", VirtualPath: "/Finance/", SHA256: strings.Repeat("b", 64), MimeType: "application/octet-stream", Size: 10, EncryptedSize: 20},
+		{ID: activeID, UserID: user.ID, Filename: "f4", OriginalName: "live.txt", ObjectKey: "u/1/live", VirtualPath: "/Docs/", SHA256: strings.Repeat("c", 64), MimeType: "text/plain", Size: 10, EncryptedSize: 20},
+	} {
+		if err := db.Create(&f).Error; err != nil {
+			t.Fatalf("create file %s: %v", f.ID, err)
+		}
+	}
+	if err := db.Delete(&models.File{}, "id IN ?", []uuid.UUID{trashedID1, trashedID2}).Error; err != nil {
+		t.Fatalf("soft-delete trashed files: %v", err)
+	}
+
+	for _, v := range []models.FileVersion{
+		{ID: uuid.New(), FileID: trashedID1, UserID: user.ID, VersionNumber: 1, ObjectKey: "u/1/t1_v1", SHA256: strings.Repeat("1", 64), Size: 10, EncryptedSize: 20, CreatedAt: now},
+		{ID: uuid.New(), FileID: trashedID2, UserID: user.ID, VersionNumber: 1, ObjectKey: "u/1/t2_v1", SHA256: strings.Repeat("2", 64), Size: 10, EncryptedSize: 20, CreatedAt: now},
+		{ID: uuid.New(), FileID: missingID3, UserID: user.ID, VersionNumber: 1, ObjectKey: "u/1/m3_v1", SHA256: strings.Repeat("3", 64), Size: 10, EncryptedSize: 20, CreatedAt: now},
+		{ID: uuid.New(), FileID: activeID, UserID: user.ID, VersionNumber: 1, ObjectKey: "u/1/live_v1", SHA256: strings.Repeat("4", 64), Size: 10, EncryptedSize: 20, CreatedAt: now},
+	} {
+		if err := db.Create(&v).Error; err != nil {
+			t.Fatalf("create version: %v", err)
+		}
+	}
+
+	svc := NewCryptoService(
+		repositories.NewEncryptionKeyRepository(db),
+		repositories.NewSettingsRepository(db),
+		repositories.NewUserRepository(db),
+		repositories.NewFileRepository(db),
+		repositories.NewFileVersionRepository(db),
+		backend,
+	)
+	svc.SetDB(db)
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0xB2), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := svc.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+
+	if _, err := svc.SyncManifest(ctx); err != nil {
+		t.Fatalf("SyncManifest: %v", err)
+	}
+	rc, _, err := backend.Get(ctx, ManifestObjectKey)
+	if err != nil {
+		t.Fatalf("backend.Get: %v", err)
+	}
+	sealed, _ := io.ReadAll(rc)
+	_ = rc.Close()
+
+	payload, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+	if err != nil {
+		t.Fatalf("OpenHybrid: %v", err)
+	}
+	parsed, err := ParseRescueManifestPayload(payload)
+	if err != nil {
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
+	}
+	if len(parsed.Versions) != 4 {
+		t.Fatalf("expected 4 versions in manifest, got %d", len(parsed.Versions))
+	}
+
+	gotByFileID := make(map[string]RescueManifestVersion, len(parsed.Versions))
+	seenDest := make(map[string]bool, len(parsed.Versions))
+	for _, v := range parsed.Versions {
+		gotByFileID[v.FileID] = v
+		if v.OriginalName == "" {
+			t.Fatalf("version %s has empty OriginalName (would collide on rescue!)", v.FileID)
+		}
+		destKey := v.VirtualPath + "|" + v.OriginalName
+		if seenDest[destKey] {
+			t.Fatalf("duplicate rescue destination %q detected!", destKey)
+		}
+		seenDest[destKey] = true
+	}
+
+	if v := gotByFileID[trashedID1.String()]; v.VirtualPath != "/_Trash" || v.OriginalName != "11111111_budget.xlsx" {
+		t.Fatalf("trashedID1 version mismatch: got path=%q name=%q", v.VirtualPath, v.OriginalName)
+	}
+	if v := gotByFileID[trashedID2.String()]; v.VirtualPath != "/_Trash" || v.OriginalName != "22222222_budget.xlsx" {
+		t.Fatalf("trashedID2 version mismatch: got path=%q name=%q", v.VirtualPath, v.OriginalName)
+	}
+	if v := gotByFileID[missingID3.String()]; v.VirtualPath != "/_Trash" || v.OriginalName != "33333333_file" {
+		t.Fatalf("missingID3 version mismatch: got path=%q name=%q", v.VirtualPath, v.OriginalName)
+	}
+	if v := gotByFileID[activeID.String()]; v.VirtualPath != "/Docs/" || v.OriginalName != "live.txt" {
+		t.Fatalf("activeID version mismatch: got path=%q name=%q", v.VirtualPath, v.OriginalName)
+	}
+}
+
+func TestCryptoService_SyncManifest_PaginatedDBReadsAndCRIMEBREACHFraming(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}, &models.User{}, &models.File{}, &models.FileVersion{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+
+	user := models.User{Username: "bob", Email: "bob@example.com", Password: "x"}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	// Seed 5 active files + 1 directory (excluded) + 5 file versions, and force pageSize=2
+	// so SyncManifest executes multiple keyset pagination batches for both tables.
+	dir := models.File{ID: uuid.New(), UserID: user.ID, Filename: "dir", OriginalName: "dir", ObjectKey: "u/1/dir", VirtualPath: "/", SHA256: strings.Repeat("0", 64), MimeType: "inode/directory"}
+	if err := db.Create(&dir).Error; err != nil {
+		t.Fatalf("create dir: %v", err)
+	}
+	var dropFileID uuid.UUID
+	for i := range 5 {
+		fid := uuid.New()
+		if i == 0 {
+			dropFileID = fid
+		}
+		f := models.File{
+			ID:            fid,
+			UserID:        user.ID,
+			Filename:      fmt.Sprintf("obj-%d", i),
+			OriginalName:  fmt.Sprintf("doc-%d.txt", i),
+			ObjectKey:     fmt.Sprintf("users/1/obj-%d", i),
+			VirtualPath:   "/Batch/",
+			SHA256:        strings.Repeat(fmt.Sprintf("%x", i+1), 64),
+			MimeType:      "text/plain",
+			Size:          int64(100 + i),
+			EncryptedSize: int64(150 + i),
+		}
+		if err := db.Create(&f).Error; err != nil {
+			t.Fatalf("create file %d: %v", i, err)
+		}
+		v := models.FileVersion{
+			ID:            uuid.New(),
+			FileID:        fid,
+			UserID:        user.ID,
+			VersionNumber: 1,
+			ObjectKey:     fmt.Sprintf("users/1/obj-%d-v1", i),
+			SHA256:        strings.Repeat(fmt.Sprintf("%x", i+6), 64),
+			Size:          int64(50 + i),
+			EncryptedSize: int64(80 + i),
+		}
+		if err := db.Create(&v).Error; err != nil {
+			t.Fatalf("create version %d: %v", i, err)
+		}
+	}
+
+	origPageSize := manifestPageSize
+	manifestPageSize = 2
+	t.Cleanup(func() { manifestPageSize = origPageSize })
+
+	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	svc := NewCryptoService(
+		repositories.NewEncryptionKeyRepository(db),
+		repositories.NewSettingsRepository(db),
+		repositories.NewUserRepository(db),
+		repositories.NewFileRepository(db),
+		repositories.NewFileVersionRepository(db),
+		backend,
+	)
+	svc.SetDB(db)
+	svc.nowFunc = func() time.Time { return fixedNow }
+
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0xC3), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := svc.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+
+	res1, err := svc.SyncManifest(ctx)
+	if err != nil {
+		t.Fatalf("SyncManifest #1: %v", err)
+	}
+	if res1.FilesCount != 5 || res1.VersionsCount != 5 {
+		t.Fatalf("paginated SyncManifest counts mismatch: files=%d versions=%d, want 5/5", res1.FilesCount, res1.VersionsCount)
+	}
+
+	readOpenedPayload := func() []byte {
+		rc, _, gErr := backend.Get(ctx, ManifestObjectKey)
+		if gErr != nil {
+			t.Fatalf("backend.Get: %v", gErr)
+		}
+		sealed, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		p, oErr := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+		if oErr != nil {
+			t.Fatalf("OpenHybrid: %v", oErr)
+		}
+		return p
+	}
+
+	payload1 := readOpenedPayload()
+	hdrLen1 := binary.BigEndian.Uint32(payload1[8:12])
+	hdrBytes1 := append([]byte(nil), payload1[12:12+hdrLen1]...)
+	gzCatalog1 := payload1[12+hdrLen1:]
+
+	// CRIME/BREACH invariant:
+	// 1. KEK material lives ONLY in uncompressed hdrBytes1 and NEVER inside gzipped catalog.
+	parsed1, err := ParseRescueManifestPayload(payload1)
+	if err != nil {
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
+	}
+	kek0B64 := parsed1.KEKs[0].KeyB64
+	if !bytes.Contains(hdrBytes1, []byte(kek0B64)) {
+		t.Fatalf("expected uncompressed v2 header to contain KEK base64")
+	}
+	catRaw1, err := gunzipBounded(gzCatalog1, maxDecompressedCatalogBytes)
+	if err != nil {
+		t.Fatalf("gunzip catalog: %v", err)
+	}
+	if bytes.Contains(catRaw1, []byte(kek0B64)) {
+		t.Fatalf("CRIME/BREACH violation: KEK bytes appeared inside gzipped catalog section")
+	}
+
+	// 2. An attacker choosing a Drop-Box filename that guesses the exact KEK base64 prefix
+	// MUST produce identical uncompressed header bytes AND cannot compress against the KEK!
+	attackerGuessName := "dropbox_" + kek0B64 + "_probe.bin"
+	if err := db.Model(&models.File{}).Where("id = ?", dropFileID).Update("original_name", attackerGuessName).Error; err != nil {
+		t.Fatalf("update attacker filename: %v", err)
+	}
+	if _, err := svc.SyncManifest(ctx); err != nil {
+		t.Fatalf("SyncManifest #2: %v", err)
+	}
+	payload2 := readOpenedPayload()
+	hdrLen2 := binary.BigEndian.Uint32(payload2[8:12])
+	hdrBytes2 := payload2[12 : 12+hdrLen2]
+	if !bytes.Equal(hdrBytes1, hdrBytes2) {
+		t.Fatalf("uncompressed KEK header changed when untrusted filename changed")
+	}
+
+	// 3. Backward compatibility: ParseRescueManifestPayload still decodes legacy v1 gzip JSON payloads.
+	legacyManifest := RescueManifest{
+		Format:          manifestFormatVersion,
+		GeneratedAt:     fixedNow,
+		InstanceVersion: "2.12.0",
+		StorageBackend:  "local",
+		KEKs:            parsed1.KEKs,
+		Users:           parsed1.Users,
+		Files:           parsed1.Files,
+		Versions:        parsed1.Versions,
+	}
+	var legacyGZ bytes.Buffer
+	gzw := gzip.NewWriter(&legacyGZ)
+	if err := json.NewEncoder(gzw).Encode(&legacyManifest); err != nil {
+		t.Fatalf("encode legacy v1: %v", err)
+	}
+	_ = gzw.Close()
+	decodedLegacy, err := ParseRescueManifestPayload(legacyGZ.Bytes())
+	if err != nil {
+		t.Fatalf("ParseRescueManifestPayload(legacy v1): %v", err)
+	}
+	if decodedLegacy.Format != manifestFormatVersion || len(decodedLegacy.Files) != 5 {
+		t.Fatalf("unexpected decoded legacy v1 manifest: format=%q files=%d", decodedLegacy.Format, len(decodedLegacy.Files))
+	}
+}
+
+func TestCryptoService_SyncManifest_StreamingSchemaAndHdrLenOverflowGuard(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ParseRescueManifestPayload MUST reject zero, oversized (> maxDecompressedCatalogBytes),
+	//    and uint32-wrapping hdrLen values (zero panic, zero wrap).
+	for _, tc := range []struct {
+		name   string
+		hdrLen uint32
+	}{
+		{"zero", 0},
+		{"uint32_wrap_exact_zero", 0xFFFFFFF4}, // uint32(12) + 0xFFFFFFF4 == 0
+		{"uint32_max", 0xFFFFFFFF},
+		{"exceeds_512MiB_cap", uint32(maxDecompressedCatalogBytes) + 1},
+		{"exceeds_payload_len", 1024},
+	} {
+		t.Run("reject_hdrLen_"+tc.name, func(t *testing.T) {
+			bad := make([]byte, 32)
+			copy(bad[:8], manifestV2MagicBytes[:])
+			binary.BigEndian.PutUint32(bad[8:12], tc.hdrLen)
+			if _, err := ParseRescueManifestPayload(bad); err == nil {
+				t.Fatalf("expected ParseRescueManifestPayload to reject hdrLen=%d (%s)", tc.hdrLen, tc.name)
+			}
+		})
+	}
+
+	// 2. Streaming SyncManifest across multiple paginated batches of users, files, and versions
+	//    (active, trashed, and missing parents) MUST match ParseRescueManifestPayload AND the
+	//    exact cli/rescue.go RescueManifestCatalog/RescueManifest JSON schema identically.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&models.EncryptionKey{}, &models.SystemSetting{}, &models.User{}, &models.File{}, &models.FileVersion{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	backend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close() })
+
+	// Create 3 users (> pageSize=2) so user keyset pagination exercises multiple pages.
+	users := []models.User{
+		{Username: "u_alpha", Email: "alpha@example.com", Password: "x"},
+		{Username: "u_beta", Email: "beta@example.com", Password: "x"},
+		{Username: "u_gamma", Email: "gamma@example.com", Password: "x"},
+	}
+	for i := range users {
+		if err := db.Create(&users[i]).Error; err != nil {
+			t.Fatalf("create user %d: %v", i, err)
+		}
+	}
+
+	// Seed 4 active files (1 E2EE, 3 regular), 1 trashed file, and 5 versions across pages.
+	activeIDs := make([]uuid.UUID, 4)
+	for i := range 4 {
+		fid := uuid.New()
+		activeIDs[i] = fid
+		owner := users[i%len(users)]
+		f := models.File{
+			ID:               fid,
+			UserID:           owner.ID,
+			Filename:         fmt.Sprintf("stream-%d", i),
+			OriginalName:     fmt.Sprintf("item-%d&<>.txt", i),
+			ObjectKey:        fmt.Sprintf("users/%d/stream-%d.enc", owner.ID, i),
+			VirtualPath:      "/Stream/",
+			SHA256:           strings.Repeat(fmt.Sprintf("%x", i+1), 64),
+			MimeType:         "text/plain",
+			Size:             int64(200 + i),
+			EncryptedSize:    int64(260 + i),
+			IsE2EE:           i == 3,
+			PQKeyFingerprint: func() string { if i == 3 { return "0123456789abcdef" }; return "" }(),
+		}
+		if err := db.Create(&f).Error; err != nil {
+			t.Fatalf("create file %d: %v", i, err)
+		}
+		v := models.FileVersion{
+			ID:            uuid.New(),
+			FileID:        fid,
+			UserID:        owner.ID,
+			VersionNumber: 1,
+			ObjectKey:     fmt.Sprintf("users/%d/stream-%d-v1.enc", owner.ID, i),
+			SHA256:        strings.Repeat(fmt.Sprintf("%x", i+5), 64),
+			Size:          int64(100 + i),
+			EncryptedSize: int64(140 + i),
+		}
+		if err := db.Create(&v).Error; err != nil {
+			t.Fatalf("create version %d: %v", i, err)
+		}
+	}
+
+	trashedID := uuid.MustParse("aaaaaaaa-bbbb-4ccc-8ddd-000000000099")
+	trashedFile := models.File{
+		ID:            trashedID,
+		UserID:        users[1].ID,
+		Filename:      "trashed-obj",
+		OriginalName:  "old_notes.md",
+		ObjectKey:     "users/2/trashed.enc",
+		VirtualPath:   "/Archive/",
+		SHA256:        strings.Repeat("e", 64),
+		MimeType:      "text/markdown",
+		Size:          42,
+		EncryptedSize: 90,
+	}
+	if err := db.Create(&trashedFile).Error; err != nil {
+		t.Fatalf("create trashed file: %v", err)
+	}
+	if err := db.Delete(&models.File{}, "id = ?", trashedID).Error; err != nil {
+		t.Fatalf("soft-delete trashed file: %v", err)
+	}
+	trashedVer := models.FileVersion{
+		ID:            uuid.New(),
+		FileID:        trashedID,
+		UserID:        users[1].ID,
+		VersionNumber: 2,
+		ObjectKey:     "users/2/trashed-v2.enc",
+		SHA256:        strings.Repeat("f", 64),
+		Size:          40,
+		EncryptedSize: 88,
+	}
+	if err := db.Create(&trashedVer).Error; err != nil {
+		t.Fatalf("create trashed version: %v", err)
+	}
+
+	origPageSize := manifestPageSize
+	manifestPageSize = 2
+	t.Cleanup(func() { manifestPageSize = origPageSize })
+
+	svc := NewCryptoService(
+		repositories.NewEncryptionKeyRepository(db),
+		repositories.NewSettingsRepository(db),
+		repositories.NewUserRepository(db),
+		repositories.NewFileRepository(db),
+		repositories.NewFileVersionRepository(db),
+		backend,
+	)
+	svc.SetDB(db)
+
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0xD4), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := svc.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+
+	res, err := svc.SyncManifest(ctx)
+	if err != nil {
+		t.Fatalf("SyncManifest: %v", err)
+	}
+	if res.FilesCount != 4 || res.VersionsCount != 5 {
+		t.Fatalf("SyncManifest counts = %d/%d, want 4/5", res.FilesCount, res.VersionsCount)
+	}
+
+	rc, _, err := backend.Get(ctx, ManifestObjectKey)
+	if err != nil {
+		t.Fatalf("backend.Get: %v", err)
+	}
+	sealed, _ := io.ReadAll(rc)
+	_ = rc.Close()
+
+	payload, err := appcrypto.OpenHybrid(pqPriv, appcrypto.PQManifestKEMContext, []byte(ManifestObjectKey), sealed)
+	if err != nil {
+		t.Fatalf("OpenHybrid: %v", err)
+	}
+	parsed, err := ParseRescueManifestPayload(payload)
+	if err != nil {
+		t.Fatalf("ParseRescueManifestPayload: %v", err)
+	}
+	if len(parsed.Users) != 3 || len(parsed.Files) != 4 || len(parsed.Versions) != 5 {
+		t.Fatalf("parsed counts users=%d files=%d versions=%d, want 3/4/5", len(parsed.Users), len(parsed.Files), len(parsed.Versions))
+	}
+
+	// Verify exact top-level JSON keys in compressed catalog match cli/rescue.go RescueManifestCatalog
+	// and unmarshaling with DisallowUnknownFields succeeds identically!
+	hdrLen := binary.BigEndian.Uint32(payload[8:12])
+	hdrEnd := 12 + int(hdrLen)
+	catRaw, err := gunzipBounded(payload[hdrEnd:], maxDecompressedCatalogBytes)
+	if err != nil {
+		t.Fatalf("gunzipBounded: %v", err)
+	}
+	var strictCatalog RescueManifestCatalog
+	dec := json.NewDecoder(bytes.NewReader(catRaw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&strictCatalog); err != nil {
+		t.Fatalf("strict catalog decode failed (schema drift): %v (raw=%s)", err, string(catRaw))
+	}
+	if len(strictCatalog.Users) != 3 || len(strictCatalog.Files) != 4 || len(strictCatalog.Versions) != 5 {
+		t.Fatalf("strictCatalog counts mismatch: %d/%d/%d", len(strictCatalog.Users), len(strictCatalog.Files), len(strictCatalog.Versions))
+	}
+	// Verify HTML characters were not escaped in streamed filenames, and trashed version resolved cleanly.
+	foundUnescaped := false
+	for _, f := range strictCatalog.Files {
+		if strings.Contains(f.OriginalName, "&<>") {
+			foundUnescaped = true
+		}
+		if f.Username == "" {
+			t.Fatalf("streamed file %s missing username", f.ID)
+		}
+	}
+	if !foundUnescaped {
+		t.Fatalf("expected unescaped filename with &<> in streamed manifest catalog")
+	}
+	foundTrashedVer := false
+	for _, v := range strictCatalog.Versions {
+		if v.FileID == trashedID.String() {
+			foundTrashedVer = true
+			if v.VirtualPath != "/_Trash" || v.OriginalName != "aaaaaaaa_old_notes.md" || v.Username != "u_beta" {
+				t.Fatalf("unexpected trashed version entry: %+v", v)
+			}
+		}
+	}
+	if !foundTrashedVer {
+		t.Fatalf("missing trashed file version in streamed manifest")
+	}
+}

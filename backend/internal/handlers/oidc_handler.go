@@ -191,7 +191,8 @@ func (h *OIDCHandler) GetProviders(c *gin.Context) {
 }
 
 // BeginOIDCLogin redirects the browser to the configured OIDC provider with PKCE S256,
-// state, and nonce protection.
+// state, and nonce protection. Pass ?step_up=1 to request fresh IdP re-authentication
+// (prompt=login & max_age=0) for privileged step-up actions.
 // GET /api/auth/oidc/login
 func (h *OIDCHandler) BeginOIDCLogin(c *gin.Context) {
 	if h.service == nil || !h.service.IsOIDCEnabled() {
@@ -200,8 +201,14 @@ func (h *OIDCHandler) BeginOIDCLogin(c *gin.Context) {
 	}
 
 	fallbackRedirect := h.resolveFallbackRedirect(c)
+	stepUpRaw := strings.TrimSpace(c.Query("step_up"))
+	stepUp := stepUpRaw == "1" || strings.EqualFold(stepUpRaw, "true")
 
-	authURL, state, err := h.service.BeginOIDCLogin(c.Request.Context(), fallbackRedirect)
+	authURL, state, err := h.service.BeginOIDCLoginWithOptions(
+		c.Request.Context(),
+		fallbackRedirect,
+		services.OIDCLoginOptions{StepUp: stepUp},
+	)
 	if err != nil {
 		writeOIDCError(c, err)
 		return

@@ -70,8 +70,7 @@ func main() {
 	}
 
 	r := gin.New()
-	r.Use(gin.Logger(), gin.Recovery())
-	r.Use(metrics.Middleware())
+	r.Use(gin.Logger(), metrics.Middleware(), gin.Recovery())
 	r.MaxMultipartMemory = 32 << 20 // 32 MiB before spilling to disk
 
 	// Configure Gin trusted proxies strictly from GIN_TRUSTED_PROXIES (loopback-only by default; SEC-08)
@@ -163,6 +162,14 @@ func main() {
 	activeKEKID, activeKEK := keyRing.Active()
 	if rewrapped {
 		log.Println("✓ O(1) Master Key rotation completed — all KEK versions & TOTP secrets re-wrapped (you may now remove ENCRYPTION_KEY_PREVIOUS from .env)")
+		syncCtx, syncCancel := context.WithTimeout(ctx, 2*time.Minute)
+		if syncRes, syncErr := cryptoService.SyncManifest(syncCtx); syncErr != nil && !errors.Is(syncErr, services.ErrPQRecoveryNotConfigured) && !errors.Is(syncErr, services.ErrManifestSyncInProgress) {
+			log.Printf("Warning: post-rotation PQ recovery manifest sync failed (new KEK #%d will sync on next cycle or via Admin -> Crypto -> Sync Manifest): %v", activeKEKID, syncErr)
+		} else if syncErr == nil {
+			log.Printf("✓ Post-rotation PQ recovery manifest synced %s (%d files, %d versions, %d bytes)",
+				syncRes.ObjectKey, syncRes.FilesCount, syncRes.VersionsCount, syncRes.Size)
+		}
+		syncCancel()
 	}
 	if len(cfg.Storage.PreviousEncryptionKeyBytes) == 32 {
 		if err := tokenService.SetPreviousMasterKey(cfg.Storage.PreviousEncryptionKeyBytes); err != nil {
@@ -215,6 +222,9 @@ func main() {
 	}
 	if redisClient != nil && storageBackend.Name() == "s3" {
 		uploadService.SetChunkStorage(storageBackend)
+		if err := uploadService.SetChunkEncryptionMasterKey(cfg.Storage.EncryptionKeyBytes); err != nil {
+			log.Fatalf("Failed to configure S3 chunk staging encryption key: %v", err)
+		}
 	}
 
 	notificationService := services.NewNotificationServiceWithContext(workerCtx, settingsService)
@@ -466,18 +476,20 @@ func main() {
 			protected.GET("/auth/tokens", sessionOnly, tokenHandler.ListTokens)
 			protected.DELETE("/auth/tokens/:id", sessionOnly, tokenHandler.RevokeToken)
 
-			// Share management (including Zero-Knowledge #key= shares)
-			protected.POST("/files/:id/share", sharesWrite, shareHandler.CreateShare)
-			protected.POST("/files/folder/share", sharesWrite, shareHandler.CreateFolderShare)
-			protected.POST("/shares/zk", sharesWrite, shareHandler.CreateZKShare)
-			protected.GET("/shares", sharesWrite, shareHandler.ListShares)
-			protected.DELETE("/shares/:token", sharesWrite, shareHandler.RevokeShare)
-
-			// Encrypted Write-Only Drop-Boxes
-			protected.POST("/dropboxes", sharesWrite, dropBoxHandler.CreateDropBox)
-			protected.GET("/dropboxes", sharesWrite, dropBoxHandler.ListDropBoxes)
-			protected.PATCH("/dropboxes/:token/toggle", sharesWrite, dropBoxHandler.ToggleDropBox)
-			protected.DELETE("/dropboxes/:token", sharesWrite, dropBoxHandler.DeleteDropBox)
+			// Share management & Drop-Boxes: creating file/folder shares requires files:read + shares:write;
+			// creating ZK shares or creating/toggling Drop-Boxes requires files:write + shares:write so a
+			// shares:write-only PAT cannot read or write user files.
+			registerShareAndDropBoxRoutes(protected, filesRead, filesWrite, sharesWrite, shareDropBoxHandlers{
+				CreateShare:       shareHandler.CreateShare,
+				CreateFolderShare: shareHandler.CreateFolderShare,
+				CreateZKShare:     shareHandler.CreateZKShare,
+				ListShares:        shareHandler.ListShares,
+				RevokeShare:       shareHandler.RevokeShare,
+				CreateDropBox:     dropBoxHandler.CreateDropBox,
+				ListDropBoxes:     dropBoxHandler.ListDropBoxes,
+				ToggleDropBox:     dropBoxHandler.ToggleDropBox,
+				DeleteDropBox:     dropBoxHandler.DeleteDropBox,
+			})
 
 			// Chunked Resumable Upload lifecycle (must precede /files/:id)
 			protected.POST("/files/uploads/init", filesWrite, uploadHandler.InitUpload)
@@ -713,4 +725,40 @@ func main() {
 		}
 	}
 	log.Println("✓ Server stopped")
+}
+
+type shareDropBoxHandlers struct {
+	CreateShare       gin.HandlerFunc
+	CreateFolderShare gin.HandlerFunc
+	CreateZKShare     gin.HandlerFunc
+	ListShares        gin.HandlerFunc
+	RevokeShare       gin.HandlerFunc
+	CreateDropBox     gin.HandlerFunc
+	ListDropBoxes     gin.HandlerFunc
+	ToggleDropBox     gin.HandlerFunc
+	DeleteDropBox     gin.HandlerFunc
+}
+
+// registerShareAndDropBoxRoutes mounts share and Drop-Box routes with least-privilege PAT scope
+// enforcement: sharing or listing file/folder shares (which returns live public bearer tokens)
+// requires files:read + shares:write; creating ZK shares or creating/listing/toggling Drop-Boxes
+// (which expose write-capable public upload tokens) requires files:write + shares:write; revoking
+// known share/Drop-Box tokens requires shares:write.
+func registerShareAndDropBoxRoutes(
+	protected *gin.RouterGroup,
+	filesRead, filesWrite, sharesWrite gin.HandlerFunc,
+	h shareDropBoxHandlers,
+) {
+	// Share management (including Zero-Knowledge #key= shares)
+	protected.POST("/files/:id/share", filesRead, sharesWrite, h.CreateShare)
+	protected.POST("/files/folder/share", filesRead, sharesWrite, h.CreateFolderShare)
+	protected.POST("/shares/zk", filesWrite, sharesWrite, h.CreateZKShare)
+	protected.GET("/shares", filesRead, sharesWrite, h.ListShares)
+	protected.DELETE("/shares/:token", sharesWrite, h.RevokeShare)
+
+	// Encrypted Write-Only Drop-Boxes
+	protected.POST("/dropboxes", filesWrite, sharesWrite, h.CreateDropBox)
+	protected.GET("/dropboxes", filesWrite, sharesWrite, h.ListDropBoxes)
+	protected.PATCH("/dropboxes/:token/toggle", filesWrite, sharesWrite, h.ToggleDropBox)
+	protected.DELETE("/dropboxes/:token", sharesWrite, h.DeleteDropBox)
 }

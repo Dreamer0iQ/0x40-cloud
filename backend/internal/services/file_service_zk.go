@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +39,14 @@ func (e *exactLengthReader) Read(p []byte) (int, error) {
 // ciphertext stream at the exact pre-allocated fileID & objectKey without ever seeing
 // plaintext. Callers must validate the 0X40V2 header, PQ TLV entries, recipient fingerprint,
 // and exact ciphertext length beforehand.
+//
+// Because the server never sees plaintext for pre-encrypted zero-knowledge uploads, any
+// client-asserted plaintextSHA256 is intentionally NOT written to File.SHA256: a bogus digest
+// supplied by an anonymous Drop-Box sender must neither block upload nor poison File.SHA256
+// (which would cause client decryption or offline rescue hash verification to reject valid
+// AEAD-authenticated plaintext). Integrity of the decrypted plaintext is cryptographically
+// guaranteed by the 0X40V2 AES-256-GCM AEAD stream, while the server-verified ciphertext
+// SHA-256 is recorded in DropBoxReceipt.CiphertextSHA256.
 func (s *FileService) StorePreEncryptedPQFromReader(
 	ctx context.Context,
 	userID uint,
@@ -50,7 +57,7 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 	clientMime string,
 	plaintextSize int64,
 	encryptedSize int64,
-	plaintextSHA256 string,
+	_ string,
 	pqKeyFingerprint string,
 	ciphertextReader io.Reader,
 ) (*models.File, error) {
@@ -73,16 +80,6 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	cleanPath = normalizeDirPath(cleanPath)
-
-	cleanSHA := strings.ToLower(strings.TrimSpace(plaintextSHA256))
-	if cleanSHA != "" {
-		if len(cleanSHA) != 64 {
-			return nil, fmt.Errorf("%w: plaintext_sha256 must be 64 hex characters", ErrInvalidInput)
-		}
-		if _, decErr := hex.DecodeString(cleanSHA); decErr != nil {
-			return nil, fmt.Errorf("%w: invalid plaintext_sha256 hex", ErrInvalidInput)
-		}
-	}
 
 	billedSize := plaintextSize
 	if encryptedSize > billedSize {
@@ -140,7 +137,7 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 		StorageBackend:   s.storageBackend.Name(),
 		VirtualPath:      cleanPath,
 		FolderName:       "",
-		SHA256:           cleanSHA,
+		SHA256:           "", // Unverified client-asserted plaintext SHA-256 is never persisted on File.SHA256
 		MimeType:         mimeType,
 		Size:             plaintextSize,
 		EncryptedSize:    encryptedSize,

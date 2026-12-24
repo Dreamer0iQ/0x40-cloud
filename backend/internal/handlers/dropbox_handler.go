@@ -250,6 +250,13 @@ func (h *DropBoxHandler) UploadToDropBox(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBody)
 	}
 
+	// Immediately clean up any >32 MiB multipart temp spill files on exit (both success and error/413/quota rejections).
+	defer func() {
+		if c.Request != nil && c.Request.MultipartForm != nil {
+			_ = c.Request.MultipartForm.RemoveAll()
+		}
+	}()
+
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError

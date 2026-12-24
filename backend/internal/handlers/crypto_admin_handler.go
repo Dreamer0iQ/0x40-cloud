@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -20,6 +21,17 @@ func NewCryptoAdminHandler(cryptoService *services.CryptoService, janitorService
 		cryptoService:  cryptoService,
 		janitorService: janitorService,
 	}
+}
+
+// cryptoAuditContext attaches the authenticated admin's user ID, username, and client IP
+// via services.WithAuditActor so cryptographic control-plane and janitor audit logs record
+// the real admin actor_id instead of 0, while preserving any caller-supplied actor context
+// when Gin user_id is unset (e.g., direct handler unit tests).
+func cryptoAuditContext(c *gin.Context) context.Context {
+	if adminID, ok := getContextUserID(c); ok && adminID > 0 {
+		return auditContext(c, adminID)
+	}
+	return c.Request.Context()
 }
 
 // SetStepUpVerifier attaches a session-aware step-up re-authentication callback
@@ -71,7 +83,7 @@ func (h *CryptoAdminHandler) RotateKEK(c *gin.Context) {
 		}
 	}
 
-	res, err := h.cryptoService.RotateActiveKEK(c.Request.Context())
+	res, err := h.cryptoService.RotateActiveKEK(cryptoAuditContext(c))
 	if err != nil {
 		if errors.Is(err, services.ErrKeyRingNotInitialized) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
@@ -123,7 +135,7 @@ func (h *CryptoAdminHandler) SetPQRecoveryPublicKey(c *gin.Context) {
 		}
 	}
 
-	status, err := h.cryptoService.SetPQRecoveryPublicKeyWithContext(c.Request.Context(), req.PublicKey)
+	status, err := h.cryptoService.SetPQRecoveryPublicKeyWithContext(cryptoAuditContext(c), req.PublicKey)
 	if err != nil {
 		if errors.Is(err, services.ErrInvalidInput) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -161,7 +173,7 @@ func (h *CryptoAdminHandler) SyncManifest(c *gin.Context) {
 		}
 	}
 
-	res, err := h.cryptoService.SyncManifest(c.Request.Context())
+	res, err := h.cryptoService.SyncManifest(cryptoAuditContext(c))
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrPQRecoveryNotConfigured),
@@ -213,7 +225,7 @@ func (h *CryptoAdminHandler) RunJanitor(c *gin.Context) {
 		}
 	}
 
-	report, err := h.janitorService.Run(c.Request.Context(), req.DryRun)
+	report, err := h.janitorService.Run(cryptoAuditContext(c), req.DryRun)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrJanitorAlreadyRunning):

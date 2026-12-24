@@ -165,6 +165,13 @@ func (h *ShareHandler) CreateZKShare(c *gin.Context) {
 	const maxZKShareUploadBodyBytes = (128 << 20) + (2 << 20)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxZKShareUploadBodyBytes)
 
+	// Immediately clean up any >32 MiB multipart temp spill files on exit (both success and error/413/quota rejections).
+	defer func() {
+		if c.Request != nil && c.Request.MultipartForm != nil {
+			_ = c.Request.MultipartForm.RemoveAll()
+		}
+	}()
+
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -582,7 +589,18 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 		}
 	}
 
-	// P0-2: Preflight storage/stream BEFORE ConsumeDownloadSlot, BEFORE BurnIfRequired,
+	// Defer post-stream ZK blob cleanup BEFORE prepared.Close() so LIFO order guarantees:
+	// 1. prepared.Close() finishes reading & closes the storage stream,
+	// 2. CleanupBurnedZKObject deletes the ZK blob after streaming completes,
+	// 3. releaseBurn() releases the burn lease.
+	var burnedZKObjectKey string
+	defer func() {
+		if burnedZKObjectKey != "" {
+			h.service.CleanupBurnedZKObject(context.Background(), burnedZKObjectKey)
+		}
+	}()
+
+	// P0-2: Preflight storage/stream BEFORE ConsumeDownloadSlot, BEFORE AtomicConsumeAndBurnShare,
 	// and BEFORE writing HTTP 200/206 headers so transient S3 errors or missing blobs
 	// return clean 404/500 JSON and NEVER destroy a burn-after-read share or its ZK blob.
 	prepared, err := h.service.PreparePublicShareStream(streamCtx, target, byteRange)
@@ -593,8 +611,8 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	defer prepared.Close()
 
 	// For non-burn shares, atomically enforce limit & expiration right after preflight.
-	// For burn-after-read shares, consume & burn synchronously on the first authenticated
-	// payload byte (or post-loop for 0-byte files).
+	// For burn-after-read shares, atomically validate & delete the share row in ONE DB tx
+	// synchronously on the first authenticated payload byte (or post-loop for 0-byte files).
 	if !isBurn {
 		if err := h.service.ConsumeDownloadSlot(token); err != nil {
 			writeShareError(c, err)
@@ -609,21 +627,17 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	)
 	burnNow := func() error {
 		burnedOnce.Do(func() {
-			if slotErr := h.service.ConsumeDownloadSlot(token); slotErr != nil {
-				if errors.Is(slotErr, services.ErrShareExpired) ||
-					errors.Is(slotErr, services.ErrShareLimitReached) ||
-					errors.Is(slotErr, services.ErrShareNotFound) {
-					burnErr = slotErr
-				} else {
-					log.Printf("Warning: failed to consume download slot for burn share %s before first-byte write: %v", token, slotErr)
-					burnErr = fmt.Errorf("%w: %w", services.ErrShareBurnUnavailable, slotErr)
+			zkKey, bErr := h.service.AtomicConsumeAndBurnShare(token)
+			if bErr != nil {
+				if !errors.Is(bErr, services.ErrShareExpired) &&
+					!errors.Is(bErr, services.ErrShareLimitReached) &&
+					!errors.Is(bErr, services.ErrShareNotFound) {
+					log.Printf("Warning: failed to atomically consume & burn share %s before first-byte write: %v", token, bErr)
 				}
+				burnErr = bErr
 				return
 			}
-			if bErr := h.service.BurnIfRequired(token); bErr != nil {
-				log.Printf("Warning: failed to burn share %s before first-byte write: %v", token, bErr)
-				burnErr = fmt.Errorf("%w: %w", services.ErrShareBurnUnavailable, bErr)
-			}
+			burnedZKObjectKey = zkKey
 		})
 		return burnErr
 	}
@@ -634,9 +648,9 @@ func (h *ShareHandler) DownloadSharedFile(c *gin.Context) {
 	}
 	if isBurn {
 		// P1-1 / P1-2: Fail-closed first-byte atomic burn — runs synchronously on the very first
-		// authenticated payload byte BEFORE writing byte 1 to c.Writer. If ConsumeDownloadSlot or
-		// BurnIfRequired returns an error, Write aborts immediately with ZERO payload bytes written
-		// and the handler returns 503/410 JSON without clearing the unlock cookie or sending 200 OK.
+		// authenticated payload byte BEFORE writing byte 1 to c.Writer. If AtomicConsumeAndBurnShare
+		// returns an error, Write aborts immediately with ZERO payload bytes written and the handler
+		// returns 503/410 JSON without clearing the unlock cookie or sending 200 OK.
 		tracker.onFirstWrite = func() error {
 			if err := burnNow(); err != nil {
 				return err

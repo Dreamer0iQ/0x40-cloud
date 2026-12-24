@@ -21,6 +21,7 @@ const (
 	HybridPrivPrefix = "0x40_pqsec_"
 
 	HybridKEMVersion        = uint16(1)
+	HybridKEMVersionV2      = uint16(2)
 	HybridKEMCiphertextSize = 1122 // version(2) + ephX25519Pub(32) + mlkem768CT(1088)
 	HybridPubKeyBinarySize  = 1226 // magic(8) + version(2) + x25519Pub(32) + mlkem768EK(1184)
 	HybridPrivKeyBinarySize = 106  // magic(8) + version(2) + x25519Priv(32) + mlkem768Seed(64)
@@ -31,6 +32,7 @@ const (
 	x25519KeySize            = 32
 	hybridKEMSaltPrefix      = "0x40-hybrid-kem-v1:"
 	hybridKEMHKDFInfo        = "0x40-x25519-mlkem768-v1"
+	hybridKEMV2SaltDomain    = "0x40-hybrid-kem-v2-salt"
 	hybridEnvelopeAADPrefix  = "0x40-pqenv-v1:"
 	hybridEnvelopeHeaderSize = 8 + 2 + HybridKEMCiphertextSize + nonceSize // 1144 bytes
 )
@@ -39,6 +41,7 @@ var (
 	hybridPubMagic      = [8]byte{'0', 'X', '4', '0', 'P', 'Q', 'P', 'K'}
 	hybridPrivMagic     = [8]byte{'0', 'X', '4', '0', 'P', 'Q', 'S', 'K'}
 	hybridEnvelopeMagic = [8]byte{'0', 'X', '4', '0', 'P', 'Q', 'E', 'N'}
+	hybridKEMV2Salt     = sha256.Sum256([]byte(hybridKEMV2SaltDomain))
 
 	ErrInvalidPQKey        = errors.New("crypto: invalid hybrid post-quantum key")
 	ErrInvalidPQCiphertext = errors.New("crypto: invalid hybrid post-quantum ciphertext")
@@ -269,7 +272,7 @@ func ParseHybridPrivateKeyBytes(raw []byte) (*HybridPrivateKey, error) {
 }
 
 // EncapsulateHybrid performs hybrid X25519 + ML-KEM-768 encapsulation against pub,
-// returning a 32-byte HKDF-SHA256 combined shared key and a 1122-byte KEM ciphertext.
+// returning a 32-byte HKDF-SHA256 combined shared key and a 1122-byte v2 KEM ciphertext.
 func EncapsulateHybrid(pub *HybridPublicKey, contextLabel string) (sharedKey []byte, kemCiphertext []byte, err error) {
 	if pub == nil || pub.x25519 == nil || pub.mlkem == nil {
 		return nil, nil, ErrInvalidPQKey
@@ -295,20 +298,21 @@ func EncapsulateHybrid(pub *HybridPublicKey, contextLabel string) (sharedKey []b
 		return nil, nil, errors.New("crypto: unexpected hybrid KEM component length")
 	}
 
-	sharedKey, err = combineHybridSecrets(ssX25519, ssMLKEM, contextLabel, ephPubBytes, recipientPubBytes, mlCT)
+	sharedKey, err = combineHybridSecretsV2(ssX25519, ssMLKEM, contextLabel, ephPubBytes, recipientPubBytes, mlCT)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	kemCiphertext = make([]byte, HybridKEMCiphertextSize)
-	binary.BigEndian.PutUint16(kemCiphertext[0:2], HybridKEMVersion)
+	binary.BigEndian.PutUint16(kemCiphertext[0:2], HybridKEMVersionV2)
 	copy(kemCiphertext[2:34], ephPubBytes)
 	copy(kemCiphertext[34:HybridKEMCiphertextSize], mlCT)
 
 	return sharedKey, kemCiphertext, nil
 }
 
-// DecapsulateHybrid recovers the 32-byte hybrid shared key from a 1122-byte KEM ciphertext.
+// DecapsulateHybrid recovers the 32-byte hybrid shared key from a 1122-byte KEM ciphertext,
+// transparently supporting both legacy v1 and RFC 5869 v2 combiners.
 func DecapsulateHybrid(priv *HybridPrivateKey, kemCiphertext []byte, contextLabel string) (sharedKey []byte, err error) {
 	if priv == nil || priv.x25519 == nil || priv.mlkem == nil {
 		return nil, ErrInvalidPQKey
@@ -317,7 +321,7 @@ func DecapsulateHybrid(priv *HybridPrivateKey, kemCiphertext []byte, contextLabe
 		return nil, fmt.Errorf("%w: expected %d bytes, got %d", ErrInvalidPQCiphertext, HybridKEMCiphertextSize, len(kemCiphertext))
 	}
 	ver := binary.BigEndian.Uint16(kemCiphertext[0:2])
-	if ver != HybridKEMVersion {
+	if ver != HybridKEMVersion && ver != HybridKEMVersionV2 {
 		return nil, fmt.Errorf("%w: unsupported KEM ciphertext version %d", ErrUnsupportedFormat, ver)
 	}
 
@@ -342,10 +346,17 @@ func DecapsulateHybrid(priv *HybridPrivateKey, kemCiphertext []byte, contextLabe
 	defer clear(ssMLKEM)
 
 	recipientPubBytes := priv.x25519.PublicKey().Bytes()
-	return combineHybridSecrets(ssX25519, ssMLKEM, contextLabel, ephPubBytes, recipientPubBytes, mlCT)
+	switch ver {
+	case HybridKEMVersion:
+		return combineHybridSecretsV1(ssX25519, ssMLKEM, contextLabel, ephPubBytes, recipientPubBytes, mlCT)
+	case HybridKEMVersionV2:
+		return combineHybridSecretsV2(ssX25519, ssMLKEM, contextLabel, ephPubBytes, recipientPubBytes, mlCT)
+	default:
+		return nil, fmt.Errorf("%w: unsupported KEM ciphertext version %d", ErrUnsupportedFormat, ver)
+	}
 }
 
-func combineHybridSecrets(ssX25519, ssMLKEM []byte, contextLabel string, ephX25519Pub, recipientX25519Pub, mlkemCiphertext []byte) ([]byte, error) {
+func combineHybridSecretsV1(ssX25519, ssMLKEM []byte, contextLabel string, ephX25519Pub, recipientX25519Pub, mlkemCiphertext []byte) ([]byte, error) {
 	if len(ssX25519) != x25519KeySize || len(ssMLKEM) != mlkem.SharedKeySize {
 		return nil, errors.New("crypto: unexpected hybrid shared secret length")
 	}
@@ -371,6 +382,47 @@ func combineHybridSecrets(ssX25519, ssMLKEM []byte, contextLabel string, ephX255
 	return sharedKey, nil
 }
 
+func buildHybridKEMV2Info(contextLabel string, ephX25519Pub, recipientX25519Pub, mlkemCiphertext []byte) string {
+	totalLen := 4 + len(contextLabel) +
+		4 + len(ephX25519Pub) +
+		4 + len(recipientX25519Pub) +
+		4 + len(mlkemCiphertext)
+	buf := make([]byte, 0, totalLen)
+	appendLP := func(b []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(b)))
+		buf = append(buf, lenBuf[:]...)
+		buf = append(buf, b...)
+	}
+	appendLP([]byte(contextLabel))
+	appendLP(ephX25519Pub)
+	appendLP(recipientX25519Pub)
+	appendLP(mlkemCiphertext)
+	return string(buf)
+}
+
+// combineHybridSecretsV2 implements an RFC 5869 / HPKE-aligned hybrid KEM combiner:
+// HKDF-Extract uses a fixed constant salt = SHA-256("0x40-hybrid-kem-v2-salt") (never
+// attacker-controlled ciphertexts or public keys in the salt), and HKDF-Expand binds the
+// length-prefixed transcript (contextLabel || ephX25519Pub || recipientX25519Pub || mlkemCT) in info.
+func combineHybridSecretsV2(ssX25519, ssMLKEM []byte, contextLabel string, ephX25519Pub, recipientX25519Pub, mlkemCiphertext []byte) ([]byte, error) {
+	if len(ssX25519) != x25519KeySize || len(ssMLKEM) != mlkem.SharedKeySize {
+		return nil, errors.New("crypto: unexpected hybrid shared secret length")
+	}
+
+	var ikm [x25519KeySize + mlkem.SharedKeySize]byte
+	defer clear(ikm[:])
+	copy(ikm[0:x25519KeySize], ssX25519)
+	copy(ikm[x25519KeySize:], ssMLKEM)
+
+	info := buildHybridKEMV2Info(contextLabel, ephX25519Pub, recipientX25519Pub, mlkemCiphertext)
+	sharedKey, err := hkdf.Key(sha256.New, ikm[:], hybridKEMV2Salt[:], info, keySize)
+	if err != nil {
+		return nil, fmt.Errorf("crypto: derive hybrid v2 shared key: %w", err)
+	}
+	return sharedKey, nil
+}
+
 func buildHybridEnvelopeAAD(header []byte, contextLabel string, callerAAD []byte) []byte {
 	out := make([]byte, 0, len(hybridEnvelopeAADPrefix)+len(header)+len(contextLabel)+len(callerAAD))
 	out = append(out, hybridEnvelopeAADPrefix...)
@@ -381,7 +433,7 @@ func buildHybridEnvelopeAAD(header []byte, contextLabel string, callerAAD []byte
 }
 
 // SealHybrid encrypts plaintext into a self-contained post-quantum hybrid envelope:
-// [Magic "0X40PQEN" (8B) | Version=1 (2B BE) | kemCT (1122B) | nonce (12B) | gcmCT+tag].
+// [Magic "0X40PQEN" (8B) | Version=2 (2B BE) | kemCT (1122B) | nonce (12B) | gcmCT+tag].
 func SealHybrid(pub *HybridPublicKey, contextLabel string, aad, plaintext []byte) ([]byte, error) {
 	sharedKey, kemCT, err := EncapsulateHybrid(pub, contextLabel)
 	if err != nil {
@@ -401,7 +453,7 @@ func SealHybrid(pub *HybridPublicKey, contextLabel string, aad, plaintext []byte
 
 	envelope := make([]byte, hybridEnvelopeHeaderSize, hybridEnvelopeHeaderSize+len(plaintext)+GCMTagSize)
 	copy(envelope[0:8], hybridEnvelopeMagic[:])
-	binary.BigEndian.PutUint16(envelope[8:10], HybridKEMVersion)
+	binary.BigEndian.PutUint16(envelope[8:10], HybridKEMVersionV2)
 	copy(envelope[10:10+HybridKEMCiphertextSize], kemCT)
 	copy(envelope[10+HybridKEMCiphertextSize:hybridEnvelopeHeaderSize], nonce[:])
 
@@ -411,7 +463,7 @@ func SealHybrid(pub *HybridPublicKey, contextLabel string, aad, plaintext []byte
 }
 
 // OpenHybrid validates, decapsulates, authenticates, and decrypts a hybrid envelope
-// produced by SealHybrid.
+// produced by SealHybrid (accepting both legacy v1 and RFC 5869 v2 envelopes).
 func OpenHybrid(priv *HybridPrivateKey, contextLabel string, aad, envelope []byte) ([]byte, error) {
 	if priv == nil || priv.x25519 == nil || priv.mlkem == nil {
 		return nil, ErrInvalidPQKey
@@ -423,11 +475,14 @@ func OpenHybrid(priv *HybridPrivateKey, contextLabel string, aad, envelope []byt
 		return nil, fmt.Errorf("%w: bad envelope magic", ErrInvalidPQEnvelope)
 	}
 	ver := binary.BigEndian.Uint16(envelope[8:10])
-	if ver != HybridKEMVersion {
+	if ver != HybridKEMVersion && ver != HybridKEMVersionV2 {
 		return nil, fmt.Errorf("%w: unsupported envelope version %d", ErrUnsupportedFormat, ver)
 	}
 
 	kemCT := envelope[10 : 10+HybridKEMCiphertextSize]
+	if kemVer := binary.BigEndian.Uint16(kemCT[0:2]); kemVer != ver {
+		return nil, fmt.Errorf("%w: envelope version %d does not match KEM ciphertext version %d", ErrInvalidPQEnvelope, ver, kemVer)
+	}
 	nonce := envelope[10+HybridKEMCiphertextSize : hybridEnvelopeHeaderSize]
 	ciphertext := envelope[hybridEnvelopeHeaderSize:]
 

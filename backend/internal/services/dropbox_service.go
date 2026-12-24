@@ -34,15 +34,20 @@ import (
 )
 
 const (
-	dropBoxMaxTitleRunes       = 120
-	dropBoxMaxDescRunes        = 500
-	dropBoxMaxSenderRunes      = 40
-	dropBoxMaxCombinedRunes    = 200
-	dropBoxPreEncryptTokenTTL  = 15 * time.Minute
-	dropBoxPreEncryptMACPrefix = "dropbox-preenc-v1:"
-	maxDropBoxPreEncryptNonces = 50_000
-	dropBoxPQKeyCacheMaxSize   = 1024
-	dropBoxShellUnsafeRunes    = "<>:\"|?*$`;&()'!"
+	// DefaultDropBoxMaxFiles bounds the maximum number of uploads per Drop-Box when the
+	// creator leaves max_files unspecified, preventing unbounded 0-byte spam.
+	DefaultDropBoxMaxFiles = 1000
+
+	dropBoxMinBilledBytes      int64 = 4096 // 4 KiB minimum billed size per Drop-Box upload against MaxTotalSize
+	dropBoxMaxTitleRunes             = 120
+	dropBoxMaxDescRunes              = 500
+	dropBoxMaxSenderRunes            = 40
+	dropBoxMaxCombinedRunes          = 200
+	dropBoxPreEncryptTokenTTL        = 15 * time.Minute
+	dropBoxPreEncryptMACPrefix       = "dropbox-preenc-v1:"
+	maxDropBoxPreEncryptNonces       = 50_000
+	dropBoxPQKeyCacheMaxSize         = 1024
+	dropBoxShellUnsafeRunes          = "<>:\"|?*$`;&()'!"
 )
 
 // maxDropBoxPreEncryptNoncesLimit is a package variable so unit tests can exercise
@@ -511,7 +516,8 @@ func (s *DropBoxService) CreateDropBoxWithContext(ctx context.Context, userID ui
 		maxFileSize = maxTotalSize
 	}
 
-	var maxFiles *int
+	defaultMaxFiles := DefaultDropBoxMaxFiles
+	maxFiles := &defaultMaxFiles
 	if req.MaxFiles != nil {
 		if *req.MaxFiles <= 0 {
 			return nil, fmt.Errorf("%w: max_files must be positive", ErrInvalidInput)
@@ -1085,13 +1091,14 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		return nil, fmt.Errorf("%w: ciphertext size mismatch (got %d bytes, expected %d bytes)", ErrInvalidInput, fileHeader.Size, expectedCiphertextLen)
 	}
 
-	billedSize := plaintextSize
-	if expectedCiphertextLen > billedSize {
-		billedSize = expectedCiphertextLen
+	effectiveSize := plaintextSize
+	if expectedCiphertextLen > effectiveSize {
+		effectiveSize = expectedCiphertextLen
 	}
-	if box.MaxFileSize > 0 && billedSize > box.MaxFileSize {
+	if box.MaxFileSize > 0 && effectiveSize > box.MaxFileSize {
 		return nil, fmt.Errorf("%w: max file size for this drop-box is %d bytes", ErrFileTooLarge, box.MaxFileSize)
 	}
+	billedSize := dropBoxBilledBytes(effectiveSize)
 
 	rawName := strings.TrimSpace(originalFilename)
 	if rawName == "" {
@@ -1101,6 +1108,10 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	if err != nil {
 		return nil, err
 	}
+
+	// Untrusted client-asserted plaintext_sha256 must never block upload or poison File.SHA256;
+	// retain it only in the receipt's plaintext_sha256_asserted field if syntactically valid hex.
+	cleanAssertedPlainSHA := sanitizeOptionalSHA256Hex(plaintextSHA256)
 
 	// SEC-15: Atomically consume the single-use upload_token nonce BEFORE reserving quota or writing storage.
 	if err := s.consumePreEncryptNonce(ctx, fileUUID.String()); err != nil {
@@ -1137,7 +1148,7 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 		originalMime,
 		plaintextSize,
 		expectedCiphertextLen,
-		plaintextSHA256,
+		cleanAssertedPlainSHA,
 		box.PQFingerprint,
 		fullCiphertext,
 	)
@@ -1149,9 +1160,27 @@ func (s *DropBoxService) UploadPreEncryptedToDropBox(
 	}
 
 	ciphertextSHA := hex.EncodeToString(ctHasher.Sum(nil))
-	receipt := s.buildUploadReceipt(box, uploaded, plaintextSHA256, ciphertextSHA, true, true, box.PQFingerprint)
+	receipt := s.buildUploadReceipt(box, uploaded, cleanAssertedPlainSHA, ciphertextSHA, true, true, box.PQFingerprint)
 	s.notifyUpload(box, receipt)
 	return receipt, nil
+}
+
+func dropBoxBilledBytes(effectiveSize int64) int64 {
+	if effectiveSize < dropBoxMinBilledBytes {
+		return dropBoxMinBilledBytes
+	}
+	return effectiveSize
+}
+
+func sanitizeOptionalSHA256Hex(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if len(clean) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return ""
+	}
+	return clean
 }
 
 // UploadToDropBox enforces access, file size, atomic quota reservation, filename sanitization,
@@ -1193,12 +1222,13 @@ func (s *DropBoxService) UploadToDropBox(
 		return nil, err
 	}
 
-	reserved, err := s.repo.TryReserveUpload(token, fileHeader.Size)
+	billedSize := dropBoxBilledBytes(fileHeader.Size)
+	reserved, err := s.repo.TryReserveUpload(token, billedSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to reserve drop-box upload slot: %w", err)
 	}
 	if !reserved {
-		return nil, s.classifyReservationFailure(token, fileHeader.Size)
+		return nil, s.classifyReservationFailure(token, billedSize)
 	}
 
 	headerCopy := *fileHeader
@@ -1213,7 +1243,7 @@ func (s *DropBoxService) UploadToDropBox(
 		uploaded, err = s.fileService.UploadDropBoxFileWithPath(ctx, box.UserID, &headerCopy, box.FolderPath, "")
 	}
 	if err != nil {
-		if relErr := s.repo.ReleaseUploadReservation(token, fileHeader.Size); relErr != nil {
+		if relErr := s.repo.ReleaseUploadReservation(token, billedSize); relErr != nil {
 			log.Printf("Warning: failed to release drop-box %s upload reservation: %v", token, relErr)
 		}
 		return nil, err
