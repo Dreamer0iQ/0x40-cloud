@@ -81,6 +81,10 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
+	if err := s.validateRegularFilePath(ctx, s.repoFor(ctx), userID, cleanPath, cleanName); err != nil {
+		return nil, err
+	}
+
 	billedSize := plaintextSize
 	if encryptedSize > billedSize {
 		billedSize = encryptedSize
@@ -147,24 +151,32 @@ func (s *FileService) StorePreEncryptedPQFromReader(
 		PQKeyFingerprint: strings.ToLower(strings.TrimSpace(pqKeyFingerprint)),
 	}
 
-	if err := s.fileRepo.Create(fileModel); err != nil {
+	if err := s.withUserNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+		if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, cleanName); err != nil {
+			return err
+		}
+		err := txRepo.Create(fileModel)
+		if err == nil {
+			return nil
+		}
 		if isUniqueConstraintError(err) {
 			// SEC-15: If fileID itself collided, another winner already owns objectKey; never delete it.
-			if _, idErr := s.fileRepo.FindByIDUnscoped(fileID); idErr == nil {
-				return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
+			if _, idErr := txRepo.FindByIDUnscoped(fileID); idErr == nil {
+				return fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
 			}
 			// Otherwise the collision was on the active (user_id, virtual_path, original_name)
 			// unique index; disambiguate the filename without overwriting existing files.
-			if retryErr := s.createWithCollisionSafeName(s.fileRepo, fileModel); retryErr == nil {
-				return fileModel, nil
-			} else {
-				if !isUniqueConstraintError(retryErr) {
-					_ = s.storageBackend.Delete(context.Background(), objectKey)
-				}
-				return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", retryErr)
-			}
+			return s.createWithCollisionSafeName(ctx, txRepo, fileModel)
 		}
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		return err
+	}); err != nil {
+		// Preserve objectKey if fileID itself collided in DB (SEC-15).
+		if _, idErr := s.fileRepo.FindByIDUnscoped(fileID); idErr != nil {
+			_ = s.storageBackend.Delete(context.Background(), objectKey)
+		}
+		if errors.Is(err, ErrPathConflict) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to save pre-encrypted file metadata: %w", err)
 	}
 	return fileModel, nil

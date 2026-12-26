@@ -73,7 +73,8 @@ func writeFileServiceError(c *gin.Context, err error) {
 		errors.Is(err, services.ErrFolderNotFound),
 		errors.Is(err, services.ErrThumbnailNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrFolderExists):
+	case errors.Is(err, services.ErrFolderExists),
+		errors.Is(err, services.ErrPathConflict):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrPreconditionFailed):
 		c.JSON(http.StatusPreconditionFailed, gin.H{"error": err.Error()})

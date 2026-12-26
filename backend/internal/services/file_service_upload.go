@@ -334,6 +334,9 @@ func (s *FileService) storeFromReaderWithOptions(
 	}
 
 	repo := s.repoFor(ctx)
+	if err := s.validateRegularFilePath(ctx, repo, userID, cleanPath, cleanName); err != nil {
+		return nil, err
+	}
 	if !opts.Precondition.IsZero() {
 		if err := s.checkUploadPreconditionSanitized(ctx, repo, userID, cleanPath, cleanName, opts.Precondition); err != nil {
 			return nil, err
@@ -411,14 +414,30 @@ func (s *FileService) storeFromReaderWithOptions(
 	}
 	applyEXIFToFile(fileModel, exifMeta)
 
+	cleanupObject := func() {
+		s.headerCache.Delete(objectKey)
+		_ = s.storageBackend.Delete(context.Background(), objectKey)
+	}
+
+	// Serialize all metadata/path conflict checks & mutations per user namespace.
+	unlockNS := s.lockUserNamespace(userID)
+	defer unlockNS()
+
 	// Optimistic concurrency commit path (If-Match / X-Expected-SHA256 / If-None-Match: *).
 	if !opts.Precondition.IsZero() {
 		if opts.Precondition.MustNotExist {
-			if err := repo.Create(fileModel); err != nil {
-				s.headerCache.Delete(objectKey)
-				_ = s.storageBackend.Delete(context.Background(), objectKey)
+			if err := s.runNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+				if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, cleanName); err != nil {
+					return err
+				}
+				return txRepo.Create(fileModel)
+			}); err != nil {
+				cleanupObject()
 				if isUniqueConstraintError(err) {
 					return nil, ErrPreconditionFailed
+				}
+				if errors.Is(err, ErrPathConflict) {
+					return nil, err
 				}
 				return nil, fmt.Errorf("failed to save file metadata: %w", err)
 			}
@@ -429,16 +448,14 @@ func (s *FileService) storeFromReaderWithOptions(
 		// MustExist or ExpectedSHA256: atomically verify existing active file and overwrite.
 		existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
 		if findErr != nil {
-			s.headerCache.Delete(objectKey)
-			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			cleanupObject()
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
 				return nil, ErrPreconditionFailed
 			}
 			return nil, fmt.Errorf("failed to check existing file for precondition: %w", findErr)
 		}
 		if existing == nil || existing.IsE2EE || existing.ObjectKey == "" {
-			s.headerCache.Delete(objectKey)
-			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			cleanupObject()
 			if err := opts.Precondition.Check(existing); err != nil {
 				return nil, err
 			}
@@ -462,8 +479,7 @@ func (s *FileService) storeFromReaderWithOptions(
 			)
 		}
 		if repErr := s.replaceActiveFileWithPrecondition(ctx, repo, userID, existing, fileModel, opts.Precondition); repErr != nil {
-			s.headerCache.Delete(objectKey)
-			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			cleanupObject()
 			if errors.Is(repErr, ErrPreconditionFailed) {
 				return nil, ErrPreconditionFailed
 			}
@@ -476,8 +492,7 @@ func (s *FileService) storeFromReaderWithOptions(
 	if opts.CreateVersionOnOverwrite && versionRepo != nil && maxVersions > 0 {
 		existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
 		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
-			s.headerCache.Delete(objectKey)
-			_ = s.storageBackend.Delete(context.Background(), objectKey)
+			cleanupObject()
 			return nil, fmt.Errorf("failed to check existing file for versioning: %w", findErr)
 		}
 		if existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
@@ -498,60 +513,71 @@ func (s *FileService) storeFromReaderWithOptions(
 		}
 	}
 
-	if err := repo.Create(fileModel); err != nil {
-		if isUniqueConstraintError(err) {
-			if opts.CreateVersionOnOverwrite {
-				existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
-				if findErr == nil && existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
-					if versionRepo != nil && maxVersions > 0 {
-						return s.applyVersionedOverwrite(
-							ctx,
-							versionRepo,
-							existing,
-							objectKey,
-							encRes.sha256,
-							mimeType,
-							size,
-							encRes.encSize,
-							encRes.compressed,
-							exifMeta,
-							maxVersions,
-							true,
-						)
-					}
-					if repErr := s.replaceActiveFilesAndCreate(ctx, repo, userID, []models.File{*existing}, fileModel); repErr != nil {
-						s.headerCache.Delete(objectKey)
-						_ = s.storageBackend.Delete(context.Background(), objectKey)
-						return nil, fmt.Errorf("failed to replace existing file metadata: %w", repErr)
-					}
-					s.triggerThumbnailGeneration(ctx, fileModel)
-					return fileModel, nil
+	errNeedsOverwriteRetry := errors.New("needs overwrite retry")
+	createErr := s.runNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+		if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, cleanName); err != nil {
+			return err
+		}
+		err := txRepo.Create(fileModel)
+		if err == nil {
+			return nil
+		}
+		if !isUniqueConstraintError(err) {
+			return err
+		}
+		if opts.CreateVersionOnOverwrite {
+			return errNeedsOverwriteRetry
+		}
+		return s.createWithCollisionSafeName(ctx, txRepo, fileModel)
+	})
+	if createErr != nil {
+		if errors.Is(createErr, errNeedsOverwriteRetry) {
+			existing, findErr := repo.FindExistingRegularFile(userID, cleanPath, cleanName)
+			if findErr == nil && existing != nil && !existing.IsE2EE && existing.ObjectKey != "" {
+				if versionRepo != nil && maxVersions > 0 {
+					return s.applyVersionedOverwrite(
+						ctx,
+						versionRepo,
+						existing,
+						objectKey,
+						encRes.sha256,
+						mimeType,
+						size,
+						encRes.encSize,
+						encRes.compressed,
+						exifMeta,
+						maxVersions,
+						true,
+					)
 				}
-				if pl, ok := repo.(pointLookupFileRepo); ok {
-					if matches, mErr := pl.FindActiveByDirAndName(ctx, userID, cleanPath, cleanName); mErr == nil {
-						for _, m := range matches {
-							if m.MimeType == "inode/directory" {
-								s.headerCache.Delete(objectKey)
-								_ = s.storageBackend.Delete(context.Background(), objectKey)
-								return nil, fmt.Errorf("%w: folder %q already exists at %q", ErrFolderExists, cleanName, cleanPath)
-							}
-						}
-					}
+				if repErr := s.replaceActiveFilesAndCreate(ctx, repo, userID, []models.File{*existing}, fileModel); repErr != nil {
+					cleanupObject()
+					return nil, fmt.Errorf("failed to replace existing file metadata: %w", repErr)
 				}
+				s.triggerThumbnailGeneration(ctx, fileModel)
+				return fileModel, nil
 			}
-			// Non-overwriting uploads (Drop-Box, Copy, or collision with an offline E2EE file)
-			// must never overwrite the existing record; disambiguate filename cleanly.
-			if retryErr := s.createWithCollisionSafeName(repo, fileModel); retryErr != nil {
-				s.headerCache.Delete(objectKey)
-				_ = s.storageBackend.Delete(context.Background(), objectKey)
+			// Non-versioned E2EE / concurrent file collision: disambiguate filename under namespace tx.
+			if retryErr := s.runNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+				if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, cleanName); err != nil {
+					return err
+				}
+				return s.createWithCollisionSafeName(ctx, txRepo, fileModel)
+			}); retryErr != nil {
+				cleanupObject()
+				if errors.Is(retryErr, ErrPathConflict) {
+					return nil, retryErr
+				}
 				return nil, fmt.Errorf("failed to save file metadata: %w", retryErr)
 			}
 			s.triggerThumbnailGeneration(ctx, fileModel)
 			return fileModel, nil
 		}
-		s.headerCache.Delete(objectKey)
-		_ = s.storageBackend.Delete(context.Background(), objectKey)
-		return nil, fmt.Errorf("failed to save file metadata: %w", err)
+		cleanupObject()
+		if errors.Is(createErr, ErrPathConflict) {
+			return nil, createErr
+		}
+		return nil, fmt.Errorf("failed to save file metadata: %w", createErr)
 	}
 
 	s.triggerThumbnailGeneration(ctx, fileModel)
@@ -599,6 +625,10 @@ func (s *FileService) StorePQFromReader(
 
 	if size < 0 {
 		return nil, fmt.Errorf("%w: negative file size", ErrInvalidInput)
+	}
+	repo := s.repoFor(ctx)
+	if err := s.validateRegularFilePath(ctx, repo, userID, cleanPath, cleanName); err != nil {
+		return nil, err
 	}
 	if maxUpload := s.getMaxUploadSize(); maxUpload > 0 && size > maxUpload {
 		return nil, fmt.Errorf("%w: max size is %d bytes", ErrFileTooLarge, maxUpload)
@@ -685,16 +715,23 @@ func (s *FileService) StorePQFromReader(
 		PQKeyFingerprint: recipientPub.Fingerprint(),
 	}
 
-	repo := s.repoFor(ctx)
-	if err := repo.Create(fileModel); err != nil {
-		if isUniqueConstraintError(err) {
-			if retryErr := s.createWithCollisionSafeName(repo, fileModel); retryErr == nil {
-				return fileModel, nil
-			} else {
-				err = retryErr
-			}
+	if err := s.withUserNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+		if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, cleanName); err != nil {
+			return err
 		}
+		err := txRepo.Create(fileModel)
+		if err == nil {
+			return nil
+		}
+		if isUniqueConstraintError(err) {
+			return s.createWithCollisionSafeName(ctx, txRepo, fileModel)
+		}
+		return err
+	}); err != nil {
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		if errors.Is(err, ErrPathConflict) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to save post-quantum file metadata: %w", err)
 	}
 
@@ -744,6 +781,9 @@ func (s *FileService) ReplaceOrUploadStream(
 	}
 
 	repo := s.repoFor(ctx)
+	if err := s.validateRegularFilePath(ctx, repo, userID, cleanPath, cleanName); err != nil {
+		return nil, err
+	}
 	var existingFiles []models.File
 	if pl, ok := repo.(pointLookupFileRepo); ok {
 		matches, lookupErr := pl.FindActiveByDirAndName(ctx, userID, cleanPath, cleanName)
@@ -857,6 +897,9 @@ func (s *FileService) ReplaceOrUploadStream(
 
 	exifMeta := parseEXIFIfImage(mimeType, exifBuf.Bytes())
 
+	unlockNS := s.lockUserNamespace(userID)
+	defer unlockNS()
+
 	if useVersioning {
 		target := existingFiles[0]
 		updated, err := s.applyVersionedOverwrite(
@@ -954,11 +997,18 @@ func collisionSafeCandidate(originalName string, attempt int) string {
 	return fmt.Sprintf("%s (%s)%s", stem, uuid.NewString()[:8], ext)
 }
 
-func (s *FileService) createWithCollisionSafeName(repo fileRepositoryStore, fileModel *models.File) error {
+func (s *FileService) createWithCollisionSafeName(ctx context.Context, repo fileRepositoryStore, fileModel *models.File) error {
 	baseName := fileModel.OriginalName
 	var lastErr error
 	for attempt := 1; attempt <= 20; attempt++ {
 		fileModel.OriginalName = collisionSafeCandidate(baseName, attempt)
+		if pathErr := s.validateRegularFilePath(ctx, repo, fileModel.UserID, fileModel.VirtualPath, fileModel.OriginalName); pathErr != nil {
+			if !errors.Is(pathErr, ErrPathConflict) {
+				return pathErr
+			}
+			lastErr = pathErr
+			continue
+		}
 		err := repo.Create(fileModel)
 		if err == nil {
 			return nil
@@ -996,7 +1046,13 @@ func (s *FileService) replaceActiveFilesAndCreate(
 		}
 		var replacedKeys []string
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := repositories.AcquireUserNamespaceLockTx(tx, userID); err != nil {
+				return err
+			}
 			txRepo := repositories.NewFileRepository(tx)
+			if err := s.validateRegularFilePath(ctx, txRepo, userID, fileModel.VirtualPath, fileModel.OriginalName); err != nil {
+				return err
+			}
 			_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, ids)
 			if delErr != nil {
 				return delErr
@@ -1134,6 +1190,9 @@ func (s *FileService) applyPreconditionedVersionedOverwrite(
 			db = db.WithContext(ctx)
 		}
 		txErr = db.Transaction(func(tx *gorm.DB) error {
+			if err := repositories.AcquireUserNamespaceLockTx(tx, existing.UserID); err != nil {
+				return err
+			}
 			return runOverwrite(tx, repositories.NewFileRepository(tx), repositories.NewFileVersionRepository(tx))
 		})
 	} else {
@@ -1188,6 +1247,9 @@ func (s *FileService) replaceActiveFileWithPrecondition(
 		}
 		var replacedKeys []string
 		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := repositories.AcquireUserNamespaceLockTx(tx, userID); err != nil {
+				return err
+			}
 			txRepo := repositories.NewFileRepository(tx)
 			current, lookupErr := loadFileForVersionUpdate(tx, txRepo, existing.ID)
 			if lookupErr != nil {
@@ -1197,6 +1259,9 @@ func (s *FileService) replaceActiveFileWithPrecondition(
 				return lookupErr
 			}
 			if err := precond.Check(current); err != nil {
+				return err
+			}
+			if err := s.validateRegularFilePath(ctx, txRepo, userID, fileModel.VirtualPath, fileModel.OriginalName); err != nil {
 				return err
 			}
 			_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, []uuid.UUID{current.ID})
@@ -1425,6 +1490,9 @@ func (s *FileService) DeduplicateUploadBySHA256WithOptions(
 	cleanPath = normalizeDirPath(cleanPath)
 
 	repo := s.repoFor(ctx)
+	if err := s.validateRegularFilePath(ctx, repo, userID, cleanPath, cleanName); err != nil {
+		return nil, false, err
+	}
 	if !opts.Precondition.IsZero() {
 		if err := s.checkUploadPreconditionSanitized(ctx, repo, userID, cleanPath, cleanName, opts.Precondition); err != nil {
 			return nil, false, err

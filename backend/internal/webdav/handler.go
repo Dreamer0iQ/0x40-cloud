@@ -665,6 +665,10 @@ func (w *davPutErrorResponseWriter) WriteHeader(statusCode int) {
 	if statusCode >= 400 && w.errFn != nil {
 		if writeErr := w.errFn(); writeErr != nil {
 			switch {
+			case errors.Is(writeErr, services.ErrPathConflict),
+				errors.Is(writeErr, services.ErrFolderExists):
+				w.overrideStatus = http.StatusConflict
+				statusCode = http.StatusConflict
 			case errors.Is(writeErr, services.ErrFileTooLarge):
 				w.overrideStatus = http.StatusRequestEntityTooLarge
 				statusCode = http.StatusRequestEntityTooLarge

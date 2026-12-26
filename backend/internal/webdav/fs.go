@@ -207,7 +207,8 @@ func mapServiceErr(err error) error {
 	switch {
 	case errors.Is(err, services.ErrFileNotFound), errors.Is(err, services.ErrFolderNotFound):
 		return os.ErrNotExist
-	case errors.Is(err, services.ErrFolderExists):
+	case errors.Is(err, services.ErrFolderExists),
+		errors.Is(err, services.ErrPathConflict):
 		return os.ErrExist
 	case errors.Is(err, services.ErrAccessDenied), errors.Is(err, crypto.ErrE2EEFile):
 		return os.ErrPermission
@@ -227,6 +228,7 @@ func (fs *userFileSystem) ensureParentDirExists(ctx context.Context, parentDir s
 		return mapServiceErr(err)
 	}
 	if !isDir {
+		fs.recordWriteErr(fmt.Errorf("%w: parent path %q is a regular file", services.ErrPathConflict, parentDir))
 		return os.ErrInvalid
 	}
 	return nil
@@ -578,6 +580,7 @@ func (fs *userFileSystem) OpenFile(ctx context.Context, name string, flag int, _
 		foundFile, isDir, err := fs.findByFullPath(ctx, clean)
 		if err == nil {
 			if isDir {
+				fs.recordWriteErr(fmt.Errorf("%w: %q is an existing directory", services.ErrPathConflict, clean))
 				return nil, os.ErrInvalid
 			}
 			if flag&os.O_EXCL != 0 {

@@ -419,6 +419,18 @@ func (s *FileService) CopyFiles(
 		}
 	}
 
+	// Validate destination directory/file paths upfront before allocating quota or streaming objects.
+	for _, fp := range folderPlans {
+		if err := s.validateFolderPath(ctx, repo, userID, fp.parentDir, fp.name); err != nil {
+			return nil, err
+		}
+	}
+	for _, plan := range filePlans {
+		if err := s.validateRegularFilePath(ctx, repo, userID, plan.targetDir, plan.dstName); err != nil {
+			return nil, err
+		}
+	}
+
 	// Atomically reserve aggregate copy quota before creating any copied objects (SEC-12).
 	releaseQuota, err := s.reserveUserQuotaBytes(userID, totalBytes, 0, false)
 	if err != nil {

@@ -20,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/services"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
@@ -1724,6 +1726,99 @@ func TestWebDAV_RedisLockHoldHeartbeatRenewal(t *testing.T) {
 	release()
 	if err := lsB.Unlock(time.Now().UTC(), tok); err != nil {
 		t.Fatalf("peer Unlock after release = %v, want nil", err)
+	}
+}
+
+func TestWebDAV_RegularFileVsDirectoryConflictReturns409(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: filepath.Join(t.TempDir(), "webdav_conflict.db"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	userRepo := repositories.NewUserRepository(db)
+	if err := userRepo.Create(&models.User{
+		Username: "alice",
+		Email:    "alice@example.com",
+		Password: "hashed-password",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	store, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	kek := make([]byte, 32)
+	if _, err := rand.Read(kek); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	qp := &mockQuotaProvider{userLimit: 50 << 20, maxUploadSize: 10 << 20}
+	fileSvc, err := services.NewFileService(
+		repositories.NewFileRepository(db),
+		repositories.NewStarredFileRepository(db),
+		repositories.NewStarredFolderRepository(db),
+		store,
+		kek,
+		qp,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+
+	authFn := func(_ context.Context, username, password string) (uint, bool, error) {
+		if username == "alice" && password == "0x40_pat_alice_rw" {
+			return 1, true, nil
+		}
+		return 0, false, errors.New("invalid credentials")
+	}
+	h := newHandlerWithBackend(fileSvc, authFn, qp, nil, t.TempDir())
+	router := gin.New()
+	h.RegisterRoutes(router)
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+
+	doReq := func(method, urlPath string, body io.Reader) int {
+		req, err := http.NewRequest(method, srv.URL+urlPath, body)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.SetBasicAuth("alice", "0x40_pat_alice_rw")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do(%s %s): %v", method, urlPath, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. PUT /dav/docs succeeds, then MKCOL /dav/docs fails and PUT /dav/docs/note.txt returns 409 Conflict.
+	if code := doReq(http.MethodPut, "/dav/docs", strings.NewReader("regular")); code != http.StatusCreated {
+		t.Fatalf("PUT /dav/docs = %d, want 201", code)
+	}
+	if code := doReq("MKCOL", "/dav/docs", nil); code != http.StatusMethodNotAllowed && code != http.StatusConflict {
+		t.Fatalf("MKCOL /dav/docs = %d, want 405 or 409", code)
+	}
+	if code := doReq(http.MethodPut, "/dav/docs/note.txt", strings.NewReader("nested")); code != http.StatusConflict {
+		t.Fatalf("PUT /dav/docs/note.txt = %d, want 409", code)
+	}
+
+	// 2. Implicit folder /sub/a.txt blocks PUT /dav/sub with 409 Conflict.
+	if _, err := fileSvc.StoreFromReader(context.Background(), 1, "a.txt", "/sub/", "", 1, "text/plain", strings.NewReader("x")); err != nil {
+		t.Fatalf("StoreFromReader(/sub/a.txt): %v", err)
+	}
+	if code := doReq(http.MethodPut, "/dav/sub", strings.NewReader("shadow")); code != http.StatusConflict {
+		t.Fatalf("PUT /dav/sub = %d, want 409", code)
 	}
 }
 

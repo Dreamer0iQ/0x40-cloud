@@ -76,6 +76,9 @@ func (s *FileService) applyVersionedOverwrite(
 			}
 			return fmt.Errorf("failed to reload file for versioned overwrite: %w", err)
 		}
+		if err := s.validateRegularFilePath(ctx, activeFileRepo, current.UserID, current.VirtualPath, current.OriginalName); err != nil {
+			return err
+		}
 
 		// Identical content: discard newly uploaded duplicate blob and touch UpdatedAt.
 		if current.SHA256 == newSHA256 && current.Size == newSize {
@@ -152,6 +155,9 @@ func (s *FileService) applyVersionedOverwrite(
 			db = db.WithContext(ctx)
 		}
 		txErr = db.Transaction(func(tx *gorm.DB) error {
+			if err := repositories.AcquireUserNamespaceLockTx(tx, existing.UserID); err != nil {
+				return err
+			}
 			return runOverwrite(tx, repositories.NewFileRepository(tx), repositories.NewFileVersionRepository(tx))
 		})
 	} else {

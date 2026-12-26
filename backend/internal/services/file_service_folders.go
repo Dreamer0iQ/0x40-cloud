@@ -167,24 +167,33 @@ func (s *FileService) MoveFolder(userID uint, folderPath, newParentPath string) 
 		return "", fmt.Errorf("%w: cannot move a folder into itself", ErrInvalidInput)
 	}
 
-	exists, err := s.fileRepo.FolderExists(userID, oldParent, folderName, oldPrefix)
-	if err != nil {
-		return "", fmt.Errorf("failed to check source folder existence: %w", err)
-	}
-	if !exists {
-		return "", ErrFolderNotFound
-	}
+	if err := s.withUserNamespaceTx(context.Background(), userID, func(repo fileRepositoryStore) error {
+		exists, err := repo.FolderExists(userID, oldParent, folderName, oldPrefix)
+		if err != nil {
+			return fmt.Errorf("failed to check source folder existence: %w", err)
+		}
+		if !exists {
+			return ErrFolderNotFound
+		}
 
-	targetExists, err := s.fileRepo.FolderExists(userID, cleanNewParent, folderName, newPrefix)
-	if err != nil {
-		return "", fmt.Errorf("failed to check target folder collision: %w", err)
-	}
-	if targetExists {
-		return "", ErrFolderExists
-	}
+		if err := s.validateFolderPath(context.Background(), repo, userID, cleanNewParent, folderName); err != nil {
+			return err
+		}
 
-	if err := s.fileRepo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanNewParent, folderName); err != nil {
-		return "", fmt.Errorf("failed to move folder: %w", err)
+		targetExists, err := repo.FolderExists(userID, cleanNewParent, folderName, newPrefix)
+		if err != nil {
+			return fmt.Errorf("failed to check target folder collision: %w", err)
+		}
+		if targetExists {
+			return ErrFolderExists
+		}
+
+		if err := repo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanNewParent, folderName); err != nil {
+			return fmt.Errorf("failed to move folder: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
 
 	return newPrefix, nil
@@ -237,6 +246,10 @@ func (s *FileService) AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstPare
 			}
 		}
 
+		if err := s.validateRegularFilePath(context.Background(), repo, userID, cleanPath, cleanName); err != nil {
+			return err
+		}
+
 		src.VirtualPath = cleanPath
 		src.OriginalName = cleanName
 		src.UpdatedAt = time.Now().UTC()
@@ -249,12 +262,7 @@ func (s *FileService) AtomicMoveRenameFile(userID uint, srcID uuid.UUID, dstPare
 		return nil
 	}
 
-	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
-		return prov.DB().Transaction(func(tx *gorm.DB) error {
-			return run(repositories.NewFileRepository(tx))
-		})
-	}
-	return run(s.fileRepo)
+	return s.withUserNamespaceTx(context.Background(), userID, run)
 }
 
 // CreateFolder creates a DB-only folder marker without touching physical/object storage.
@@ -274,13 +282,6 @@ func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) 
 	if _, err := utils.SanitizePath(folderPrefix); err != nil {
 		return nil, fmt.Errorf("%w: invalid folder name characters", ErrInvalidInput)
 	}
-	exists, err := s.fileRepo.FolderExists(userID, cleanPath, cleanName, folderPrefix)
-	if err != nil {
-		return nil, fmt.Errorf("failed to check existing folder: %w", err)
-	}
-	if exists {
-		return nil, ErrFolderExists
-	}
 
 	fileID := uuid.New()
 	fileModel := &models.File{
@@ -298,11 +299,26 @@ func (s *FileService) CreateFolder(userID uint, virtualPath, folderName string) 
 		EncryptedSize:  0,
 	}
 
-	if err := s.fileRepo.Create(fileModel); err != nil {
-		if isUniqueConstraintError(err) {
-			return nil, ErrFolderExists
+	if err := s.withUserNamespaceTx(context.Background(), userID, func(repo fileRepositoryStore) error {
+		if err := s.validateFolderPath(context.Background(), repo, userID, cleanPath, cleanName); err != nil {
+			return err
 		}
-		return nil, fmt.Errorf("failed to create folder record: %w", err)
+		exists, err := repo.FolderExists(userID, cleanPath, cleanName, folderPrefix)
+		if err != nil {
+			return fmt.Errorf("failed to check existing folder: %w", err)
+		}
+		if exists {
+			return ErrFolderExists
+		}
+		if err := repo.Create(fileModel); err != nil {
+			if isUniqueConstraintError(err) {
+				return ErrFolderExists
+			}
+			return fmt.Errorf("failed to create folder record: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	return fileModel, nil
@@ -564,8 +580,20 @@ func (s *FileService) RestoreFile(fileID uuid.UUID, userID uint) error {
 	if file.UserID != userID {
 		return ErrAccessDenied
 	}
+	if !file.DeletedAt.Valid {
+		return nil
+	}
 
-	if err := s.fileRepo.Restore(fileID); err != nil {
+	if err := s.withUserNamespaceTx(context.Background(), userID, func(repo fileRepositoryStore) error {
+		if restorer, ok := repo.(recursiveFolderRestorer); ok {
+			_, restoreErr := restorer.RestoreWithFolders(context.Background(), userID, []uuid.UUID{fileID})
+			return restoreErr
+		}
+		return repo.Restore(fileID)
+	}); err != nil {
+		if errors.Is(err, ErrPathConflict) {
+			return err
+		}
 		if isUniqueConstraintError(err) {
 			return fmt.Errorf("%w: an active file or folder named %q already exists at %q", ErrFolderExists, file.OriginalName, file.VirtualPath)
 		}
@@ -575,13 +603,35 @@ func (s *FileService) RestoreFile(fileID uuid.UUID, userID uint) error {
 }
 
 func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUID, userID uint) error {
-	// Serialize permanent deletion with concurrent version operations and in-place edits (SEC-16).
-	unlock := s.lockFileVersion(fileID)
-
 	repo := s.repoFor(ctx)
+	targetIDs := []uuid.UUID{fileID}
+	if exp, ok := repo.(deletedFolderExpander); ok {
+		expanded, expErr := exp.ExpandDeletedFolderIDs(ctx, userID, targetIDs)
+		if expErr != nil {
+			return fmt.Errorf("failed to expand deleted folder contents: %w", expErr)
+		}
+		if len(expanded) > 0 {
+			sort.Slice(expanded, func(i, j int) bool {
+				return expanded[i].String() < expanded[j].String()
+			})
+			targetIDs = expanded
+		}
+	}
+
+	// Serialize permanent deletion with concurrent version operations and in-place edits (SEC-16).
+	unlocks := make([]func(), 0, len(targetIDs))
+	for _, id := range targetIDs {
+		unlocks = append(unlocks, s.lockFileVersion(id))
+	}
+	unlockAll := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+
 	if atomicRepo, ok := repo.(atomicPermanentDeleter); ok {
-		deletedCount, keys, err := atomicRepo.DeletePermanentlyWithVersions(ctx, userID, []uuid.UUID{fileID})
-		unlock()
+		deletedCount, keys, err := atomicRepo.DeletePermanentlyWithVersions(ctx, userID, targetIDs)
+		unlockAll()
 		if err != nil {
 			return fmt.Errorf("failed to delete file permanently: %w", err)
 		}
@@ -604,14 +654,14 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 
 	file, err := repo.FindByIDUnscoped(fileID)
 	if err != nil {
-		unlock()
+		unlockAll()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrFileNotFound
 		}
 		return fmt.Errorf("failed to lookup file: %w", err)
 	}
 	if file.UserID != userID {
-		unlock()
+		unlockAll()
 		return ErrAccessDenied
 	}
 
@@ -626,10 +676,10 @@ func (s *FileService) DeleteFilePermanently(ctx context.Context, fileID uuid.UUI
 	}
 
 	if err := repo.DeletePermanently(fileID); err != nil {
-		unlock()
+		unlockAll()
 		return fmt.Errorf("failed to delete file permanently: %w", err)
 	}
-	unlock()
+	unlockAll()
 
 	s.deleteStorageKeys(ctx, collectFileAndVersionKeys([]models.File{*file}, versions))
 	return nil
@@ -725,8 +775,24 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		return affected, nil
 
 	case "restore":
-		affected, err := repo.RestoreBatch(uniqueIDs, userID)
+		var affected int64
+		err := s.withUserNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+			if restorer, ok := txRepo.(recursiveFolderRestorer); ok {
+				n, rErr := restorer.RestoreWithFolders(ctx, userID, uniqueIDs)
+				if errors.Is(rErr, gorm.ErrRecordNotFound) {
+					return nil
+				}
+				affected = n
+				return rErr
+			}
+			n, rErr := txRepo.RestoreBatch(uniqueIDs, userID)
+			affected = n
+			return rErr
+		})
 		if err != nil {
+			if errors.Is(err, ErrPathConflict) {
+				return 0, err
+			}
 			if isUniqueConstraintError(err) {
 				return 0, fmt.Errorf("%w: one or more restored files conflict with an existing active path", ErrFolderExists)
 			}
@@ -738,6 +804,15 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 		if atomicRepo, ok := repo.(atomicPermanentDeleter); ok {
 			sortedIDs := make([]uuid.UUID, len(uniqueIDs))
 			copy(sortedIDs, uniqueIDs)
+			if exp, ok := repo.(deletedFolderExpander); ok {
+				expanded, expErr := exp.ExpandDeletedFolderIDs(ctx, userID, uniqueIDs)
+				if expErr != nil {
+					return 0, fmt.Errorf("failed to expand deleted folders for permanent delete: %w", expErr)
+				}
+				if len(expanded) > 0 {
+					sortedIDs = expanded
+				}
+			}
 			sort.Slice(sortedIDs, func(i, j int) bool {
 				return sortedIDs[i].String() < sortedIDs[j].String()
 			})
@@ -811,14 +886,29 @@ func (s *FileService) BatchAction(ctx context.Context, userID uint, action strin
 			}
 		}
 		if len(regularIDs) > 0 {
-			n, err := repo.MoveBatch(regularIDs, userID, cleanPath)
-			if err != nil {
-				if isUniqueConstraintError(err) {
-					return affected, fmt.Errorf("%w: one or more moved files conflict with an existing active path in %q", ErrFolderExists, cleanPath)
+			var movedRegular int64
+			if err := s.withUserNamespaceTx(ctx, userID, func(txRepo fileRepositoryStore) error {
+				for _, rf := range files {
+					if rf.MimeType == "inode/directory" {
+						continue
+					}
+					if err := s.validateRegularFilePath(ctx, txRepo, userID, cleanPath, rf.OriginalName); err != nil {
+						return err
+					}
 				}
-				return affected, fmt.Errorf("failed to batch move files: %w", err)
+				n, err := txRepo.MoveBatch(regularIDs, userID, cleanPath)
+				if err != nil {
+					if isUniqueConstraintError(err) {
+						return fmt.Errorf("%w: one or more moved files conflict with an existing active path in %q", ErrFolderExists, cleanPath)
+					}
+					return fmt.Errorf("failed to batch move files: %w", err)
+				}
+				movedRegular = n
+				return nil
+			}); err != nil {
+				return affected, err
 			}
-			affected += n
+			affected += movedRegular
 		}
 		return affected, nil
 

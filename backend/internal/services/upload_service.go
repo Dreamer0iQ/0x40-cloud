@@ -750,6 +750,12 @@ func (s *UploadService) InitUpload(ctx context.Context, userID uint, req InitUpl
 	}
 	cleanPath = normalizeDirPath(cleanPath)
 
+	if s.fileService != nil {
+		if err := s.fileService.ValidateRegularFilePath(ctx, userID, cleanPath, cleanName); err != nil {
+			return nil, err
+		}
+	}
+
 	if !req.Precondition.IsZero() {
 		if err := s.fileService.CheckUploadPrecondition(ctx, userID, cleanPath, cleanName, req.Precondition); err != nil {
 			return nil, err

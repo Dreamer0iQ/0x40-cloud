@@ -592,3 +592,97 @@ func TestFindByUserIDPaginated_DeterministicOrderAndCounts(t *testing.T) {
 	}
 }
 
+func TestFolderDeletionRevokesDropBoxesAndSparesSiblingPrefix(t *testing.T) {
+	db := openRepoTestSQLiteDB(t)
+	fileRepo := NewFileRepository(db)
+	dropBoxRepo := NewDropBoxRepository(db)
+
+	user := &models.User{
+		Username: "dropbox_folder_del",
+		Email:    "dbfd@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	makeFolder := func(vpath, name string) *models.File {
+		f := &models.File{
+			ID:           uuid.New(),
+			UserID:       user.ID,
+			Filename:     uuid.NewString(),
+			OriginalName: name,
+			ObjectKey:    "",
+			VirtualPath:  vpath,
+			FolderName:   name,
+			MimeType:     "inode/directory",
+		}
+		if err := db.Create(f).Error; err != nil {
+			t.Fatalf("create folder %s%s: %v", vpath, name, err)
+		}
+		return f
+	}
+
+	_ = makeFolder("/", "docs")
+	hardFolder := makeFolder("/", "hard")
+	janitorFolder := makeFolder("/", "janitor")
+	_ = makeFolder("/", "docs2")
+
+	for _, tc := range []struct {
+		token      string
+		folderPath string
+	}{
+		{"db-docs-exact", "/docs/"},
+		{"db-docs-nested", "/docs/sub/"},
+		{"db-docs2-sibling", "/docs2/"},
+		{"db-hard-exact", "/hard/"},
+		{"db-janitor-nested", "/janitor/inner/"},
+	} {
+		if err := dropBoxRepo.Create(&models.DropBox{
+			Token:      tc.token,
+			UserID:     user.ID,
+			Title:      tc.token,
+			FolderPath: tc.folderPath,
+			IsActive:   true,
+		}); err != nil {
+			t.Fatalf("create dropbox %s: %v", tc.token, err)
+		}
+	}
+
+	// 1. SoftDeleteFolderRecursively("/docs/") revokes /docs/ and /docs/sub/, spares /docs2/.
+	if _, err := fileRepo.SoftDeleteFolderRecursively(user.ID, "/docs/", "/", "docs"); err != nil {
+		t.Fatalf("SoftDeleteFolderRecursively: %v", err)
+	}
+	if _, err := dropBoxRepo.GetByToken("db-docs-exact"); err == nil {
+		t.Fatalf("expected db-docs-exact revoked on folder soft-delete")
+	}
+	if _, err := dropBoxRepo.GetByToken("db-docs-nested"); err == nil {
+		t.Fatalf("expected db-docs-nested revoked on folder soft-delete")
+	}
+	if _, err := dropBoxRepo.GetByToken("db-docs2-sibling"); err != nil {
+		t.Fatalf("expected sibling db-docs2-sibling spared, got %v", err)
+	}
+
+	// 2. DeletePermanentlyWithVersions revokes /hard/.
+	if _, _, err := fileRepo.DeletePermanentlyWithVersions(context.Background(), user.ID, []uuid.UUID{hardFolder.ID}); err != nil {
+		t.Fatalf("DeletePermanentlyWithVersions: %v", err)
+	}
+	if _, err := dropBoxRepo.GetByToken("db-hard-exact"); err == nil {
+		t.Fatalf("expected db-hard-exact revoked on permanent folder delete")
+	}
+
+	// 3. DeleteTrashedPermanentlyWithVersions (Janitor purge) revokes /janitor/inner/.
+	if err := db.Delete(janitorFolder).Error; err != nil {
+		t.Fatalf("soft delete janitorFolder: %v", err)
+	}
+	deleted, _, err := fileRepo.DeleteTrashedPermanentlyWithVersions(context.Background(), janitorFolder.ID, time.Time{})
+	if err != nil || !deleted {
+		t.Fatalf("DeleteTrashedPermanentlyWithVersions: deleted=%v err=%v", deleted, err)
+	}
+	if _, err := dropBoxRepo.GetByToken("db-janitor-nested"); err == nil {
+		t.Fatalf("expected db-janitor-nested revoked on janitor purge")
+	}
+}
+

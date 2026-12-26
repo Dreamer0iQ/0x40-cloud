@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -25,6 +26,7 @@ var (
 	// ErrCannotDeleteLastAdmin is returned when DeleteAllUserDataAndAccountUnscoped
 	// attempts to delete the last remaining active administrator (P2-1).
 	ErrCannotDeleteLastAdmin = errors.New("cannot delete the last active admin")
+	ErrPathConflict          = errors.New("path conflicts with an existing file or folder")
 	errTrashedFileRestored   = errors.New("trashed file already restored or deleted")
 )
 
@@ -509,6 +511,136 @@ func (r *FileRepository) FolderExists(userID uint, parentPath, folderName, folde
 	return r.HasActiveSubtree(nil, userID, folderPrefix)
 }
 
+// AcquireUserNamespaceLockTx serializes concurrent namespace mutations (uploads, folder
+// creation, moves, renames, restores) for userID on PostgreSQL using a transaction-scoped
+// advisory lock. On SQLite, callers serialize via FileService.lockUserNamespace.
+func AcquireUserNamespaceLockTx(tx *gorm.DB, userID uint) error {
+	if tx == nil || tx.Dialector == nil || tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	lockKey := (int64(40410000) << 32) | int64(userID)
+	return tx.Exec("SELECT pg_advisory_xact_lock(?)", lockKey).Error
+}
+
+func ancestorPathPairs(dir string) [][2]string {
+	norm := normalizeDirPath(dir)
+	trimmed := strings.Trim(norm, "/")
+	if trimmed == "" {
+		return nil
+	}
+	segs := strings.Split(trimmed, "/")
+	pairs := make([][2]string, 0, len(segs))
+	parent := "/"
+	for _, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		pairs = append(pairs, [2]string{parent, seg})
+		parent = parent + seg + "/"
+	}
+	return pairs
+}
+
+// HasAncestorRegularFile checks whether any ancestor segment of dir exists as an active
+// non-directory file for userID (which would cause ENOTDIR/shadowing on sync/rescue/WebDAV).
+func (r *FileRepository) HasAncestorRegularFile(ctx context.Context, userID uint, dir string) (string, bool, error) {
+	pairs := ancestorPathPairs(dir)
+	if len(pairs) == 0 {
+		return "", false, nil
+	}
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	orCond := db.Where("virtual_path = ? AND original_name = ?", pairs[0][0], pairs[0][1])
+	for _, p := range pairs[1:] {
+		orCond = orCond.Or("virtual_path = ? AND original_name = ?", p[0], p[1])
+	}
+	var match struct {
+		VirtualPath  string `gorm:"column:virtual_path"`
+		OriginalName string `gorm:"column:original_name"`
+	}
+	err := db.Model(&models.File{}).
+		Select("virtual_path, original_name").
+		Where("user_id = ? AND COALESCE(mime_type, '') != ?", userID, "inode/directory").
+		Where(orCond).
+		Limit(1).
+		Take(&match).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return normalizeDirPath(match.VirtualPath) + match.OriginalName, true, nil
+}
+
+// HasRegularFileAtPath reports whether an active regular (non-directory) file exists at (parentDir, name).
+func (r *FileRepository) HasRegularFileAtPath(ctx context.Context, userID uint, parentDir, name string) (bool, error) {
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+	parentDir = normalizeDirPath(parentDir)
+	var probe int
+	err := db.Model(&models.File{}).
+		Select("1").
+		Where("user_id = ? AND virtual_path = ? AND original_name = ? AND COALESCE(mime_type, '') != ?",
+			userID, parentDir, name, "inode/directory").
+		Limit(1).
+		Scan(&probe).Error
+	if err != nil {
+		return false, err
+	}
+	return probe == 1, nil
+}
+
+// HasActiveDirectoryAtPath reports whether an explicit folder marker or implicit active subtree
+// exists at (parentDir, name).
+func (r *FileRepository) HasActiveDirectoryAtPath(ctx context.Context, userID uint, parentDir, name string) (bool, error) {
+	parentDir = normalizeDirPath(parentDir)
+	prefix := parentDir + strings.Trim(name, "/") + "/"
+	return r.WithContext(ctx).FolderExists(userID, parentDir, name, prefix)
+}
+
+// ValidateRegularFilePath verifies that placing a regular file at (dir, name) neither traverses
+// an existing regular-file ancestor nor collides with an explicit or implicit folder at (dir, name).
+func (r *FileRepository) ValidateRegularFilePath(ctx context.Context, userID uint, dir, name string) error {
+	dir = normalizeDirPath(dir)
+	if conflictPath, found, err := r.HasAncestorRegularFile(ctx, userID, dir); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: parent path %q conflicts with existing regular file %q", ErrPathConflict, dir, conflictPath)
+	}
+	isDir, err := r.HasActiveDirectoryAtPath(ctx, userID, dir, name)
+	if err != nil {
+		return err
+	}
+	if isDir {
+		return fmt.Errorf("%w: %q conflicts with an existing folder at %q", ErrPathConflict, name, dir)
+	}
+	return nil
+}
+
+// ValidateFolderPath verifies that creating/placing a folder at (parentDir, folderName) neither
+// traverses an existing regular-file ancestor nor collides with a regular file at (parentDir, folderName).
+func (r *FileRepository) ValidateFolderPath(ctx context.Context, userID uint, parentDir, folderName string) error {
+	parentDir = normalizeDirPath(parentDir)
+	if conflictPath, found, err := r.HasAncestorRegularFile(ctx, userID, parentDir); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: parent path %q conflicts with existing regular file %q", ErrPathConflict, parentDir, conflictPath)
+	}
+	hasFile, err := r.HasRegularFileAtPath(ctx, userID, parentDir, folderName)
+	if err != nil {
+		return err
+	}
+	if hasFile {
+		return fmt.Errorf("%w: folder %q conflicts with an existing regular file at %q", ErrPathConflict, folderName, parentDir)
+	}
+	return nil
+}
+
 func (r *FileRepository) FindDeletedByUserID(userID uint) ([]models.File, error) {
 	var files []models.File
 	err := r.db.Unscoped().
@@ -520,6 +652,189 @@ func (r *FileRepository) FindDeletedByUserID(userID uint) ([]models.File, error)
 
 func (r *FileRepository) Restore(id uuid.UUID) error {
 	return r.db.Unscoped().Model(&models.File{}).Where("id = ?", id).Update("deleted_at", nil).Error
+}
+
+// ExpandDeletedFolderIDs expands any soft-deleted folder marker in ids belonging to userID
+// to include all soft-deleted descendant files and nested subfolders under that folder prefix.
+func (r *FileRepository) ExpandDeletedFolderIDs(ctx context.Context, userID uint, ids []uuid.UUID) ([]uuid.UUID, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	result := make([]uuid.UUID, 0, len(ids))
+	prefixes := make([]string, 0)
+	seenPrefixes := make(map[string]struct{})
+
+	for start := 0; start < len(ids); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		var rows []models.File
+		if err := db.Unscoped().
+			Select("id, virtual_path, original_name, mime_type").
+			Where("user_id = ? AND id IN ? AND deleted_at IS NOT NULL", userID, ids[start:end]).
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if _, ok := seen[row.ID]; !ok {
+				seen[row.ID] = struct{}{}
+				result = append(result, row.ID)
+			}
+			if row.MimeType == "inode/directory" && row.OriginalName != "" {
+				prefix := joinDirPrefix(row.VirtualPath, row.OriginalName)
+				if _, ok := seenPrefixes[prefix]; !ok {
+					seenPrefixes[prefix] = struct{}{}
+					prefixes = append(prefixes, prefix)
+				}
+			}
+		}
+	}
+
+	for _, prefix := range prefixes {
+		var descIDs []uuid.UUID
+		q := db.Unscoped().Model(&models.File{}).
+			Select("id").
+			Where("user_id = ? AND deleted_at IS NOT NULL", userID)
+		if err := wherePathPrefix(q, "virtual_path", prefix).Find(&descIDs).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range descIDs {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				result = append(result, id)
+			}
+		}
+	}
+
+	return result, nil
+}
+
+func joinDirPrefix(virtualPath, folderName string) string {
+	parent := normalizeDirPath(virtualPath)
+	name := strings.Trim(folderName, "/")
+	if name == "" {
+		return parent
+	}
+	return parent + name + "/"
+}
+
+// RestoreWithFolders atomically restores deleted items (and for folders, all soft-deleted
+// descendants under each folder's prefix) inside a transaction after verifying no active path
+// collision or regular-file-vs-folder conflict exists for any restored entry.
+func (r *FileRepository) RestoreWithFolders(ctx context.Context, userID uint, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	db := r.db
+	if ctx != nil {
+		db = db.WithContext(ctx)
+	}
+
+	var restoredCount int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := AcquireUserNamespaceLockTx(tx, userID); err != nil {
+			return err
+		}
+		txRepo := NewFileRepository(tx)
+		expandedIDs, err := txRepo.ExpandDeletedFolderIDs(ctx, userID, ids)
+		if err != nil {
+			return err
+		}
+		if len(expandedIDs) == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		items := make([]models.File, 0, len(expandedIDs))
+		for start := 0; start < len(expandedIDs); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(expandedIDs) {
+				end = len(expandedIDs)
+			}
+			var chunk []models.File
+			if err := tx.Unscoped().
+				Select("id, virtual_path, original_name, mime_type").
+				Where("user_id = ? AND id IN ? AND deleted_at IS NOT NULL", userID, expandedIDs[start:end]).
+				Find(&chunk).Error; err != nil {
+				return err
+			}
+			items = append(items, chunk...)
+		}
+		if len(items) == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		seenExact := make(map[[2]string]struct{}, len(items))
+		restoringRegularFiles := make(map[[2]string]struct{})
+		for _, item := range items {
+			normDir := normalizeDirPath(item.VirtualPath)
+			key := [2]string{normDir, item.OriginalName}
+			if _, dup := seenExact[key]; dup {
+				return fmt.Errorf("%w: duplicate destination %q conflicts during restore", ErrPathConflict, normDir+item.OriginalName)
+			}
+			seenExact[key] = struct{}{}
+			if item.MimeType != "inode/directory" {
+				restoringRegularFiles[key] = struct{}{}
+			}
+		}
+
+		for _, item := range items {
+			normDir := normalizeDirPath(item.VirtualPath)
+			for _, anc := range ancestorPathPairs(normDir) {
+				if _, conflict := restoringRegularFiles[anc]; conflict {
+					return fmt.Errorf("%w: restored path %q conflicts with restored regular file %q", ErrPathConflict, normDir+item.OriginalName, anc[0]+anc[1])
+				}
+			}
+
+			var exactProbe int
+			if err := tx.Model(&models.File{}).
+				Select("1").
+				Where("user_id = ? AND virtual_path = ? AND original_name = ?", userID, normDir, item.OriginalName).
+				Limit(1).
+				Scan(&exactProbe).Error; err != nil {
+				return err
+			}
+			if exactProbe == 1 {
+				return fmt.Errorf("%w: an active file or folder named %q already exists at %q", ErrPathConflict, item.OriginalName, normDir)
+			}
+
+			if item.MimeType == "inode/directory" {
+				if err := txRepo.ValidateFolderPath(ctx, userID, normDir, item.OriginalName); err != nil {
+					return err
+				}
+			} else {
+				if err := txRepo.ValidateRegularFilePath(ctx, userID, normDir, item.OriginalName); err != nil {
+					return err
+				}
+			}
+		}
+
+		restoreIDs := make([]uuid.UUID, 0, len(items))
+		for _, item := range items {
+			restoreIDs = append(restoreIDs, item.ID)
+		}
+		for start := 0; start < len(restoreIDs); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(restoreIDs) {
+				end = len(restoreIDs)
+			}
+			res := tx.Unscoped().Model(&models.File{}).
+				Where("user_id = ? AND id IN ? AND deleted_at IS NOT NULL", userID, restoreIDs[start:end]).
+				Update("deleted_at", nil)
+			if res.Error != nil {
+				return res.Error
+			}
+			restoredCount += res.RowsAffected
+		}
+		return nil
+	})
+	return restoredCount, err
 }
 
 func revokeFolderSharesInTx(tx *gorm.DB, userID uint, folderPrefix string) error {
@@ -535,6 +850,24 @@ func revokeFolderSharesInTx(tx *gorm.DB, userID uint, folderPrefix string) error
 		if err := tx.Where("user_id = ? AND share_type = ? AND folder_path = ?",
 			userID, models.ShareTypeFolder, trimmed).
 			Delete(&models.SharedFile{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revokeFolderDropBoxesInTx(tx *gorm.DB, userID uint, folderPrefix string) error {
+	folderPrefix = normalizeDirPath(folderPrefix)
+	if err := wherePathPrefix(
+		tx.Where("user_id = ?", userID),
+		"folder_path",
+		folderPrefix,
+	).Delete(&models.DropBox{}).Error; err != nil {
+		return err
+	}
+	if trimmed := strings.TrimSuffix(folderPrefix, "/"); trimmed != "" {
+		if err := tx.Where("user_id = ? AND folder_path = ?", userID, trimmed).
+			Delete(&models.DropBox{}).Error; err != nil {
 			return err
 		}
 	}
@@ -577,6 +910,7 @@ func collectFolderShareZKKeysInTx(tx *gorm.DB, userID uint, folderPrefix string,
 }
 
 func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
+	hasDropBoxes := r.hasTable(&models.DropBox{}, "drop_boxes")
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		var target models.File
 		if err := tx.Unscoped().Where("id = ?", id).First(&target).Error; err == nil {
@@ -584,6 +918,11 @@ func (r *FileRepository) DeletePermanently(id uuid.UUID) error {
 				folderPrefix := normalizeDirPath(path.Join(target.VirtualPath, target.OriginalName))
 				if err := revokeFolderSharesInTx(tx, target.UserID, folderPrefix); err != nil {
 					return err
+				}
+				if hasDropBoxes {
+					if err := revokeFolderDropBoxesInTx(tx, target.UserID, folderPrefix); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -634,6 +973,7 @@ func (r *FileRepository) DeletePermanentlyWithVersions(ctx context.Context, user
 	}
 	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
 	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+	hasDropBoxes := r.hasTable(&models.DropBox{}, "drop_boxes")
 	hasStars := r.hasTable(&models.StarredFile{}, "starred_files")
 
 	type keyRow struct {
@@ -676,15 +1016,22 @@ func (r *FileRepository) DeletePermanentlyWithVersions(ctx context.Context, user
 				matchedIDs = append(matchedIDs, f.ID)
 				addKey(f.ObjectKey)
 				addKey(f.ThumbnailKey)
-				if hasShares && f.MimeType == "inode/directory" && f.OriginalName != "" {
+				if (hasShares || hasDropBoxes) && f.MimeType == "inode/directory" && f.OriginalName != "" {
 					folderPrefix := normalizeDirPath(path.Join(f.VirtualPath, f.OriginalName))
 					if _, ok := seenFolders[folderPrefix]; !ok {
 						seenFolders[folderPrefix] = struct{}{}
-						if err := collectFolderShareZKKeysInTx(tx, userID, folderPrefix, addKey); err != nil {
-							return err
+						if hasShares {
+							if err := collectFolderShareZKKeysInTx(tx, userID, folderPrefix, addKey); err != nil {
+								return err
+							}
+							if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
+								return err
+							}
 						}
-						if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
-							return err
+						if hasDropBoxes {
+							if err := revokeFolderDropBoxesInTx(tx, userID, folderPrefix); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -773,6 +1120,7 @@ func (r *FileRepository) DeleteTrashedPermanentlyWithVersions(ctx context.Contex
 	}
 	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
 	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+	hasDropBoxes := r.hasTable(&models.DropBox{}, "drop_boxes")
 	hasStars := r.hasTable(&models.StarredFile{}, "starred_files")
 
 	whereCond := "id = ? AND deleted_at IS NOT NULL"
@@ -805,10 +1153,17 @@ func (r *FileRepository) DeleteTrashedPermanentlyWithVersions(ctx context.Contex
 			}
 		}
 
-		if hasShares && target.MimeType == "inode/directory" && target.OriginalName != "" {
+		if (hasShares || hasDropBoxes) && target.MimeType == "inode/directory" && target.OriginalName != "" {
 			folderPrefix := normalizeDirPath(path.Join(target.VirtualPath, target.OriginalName))
-			if err := revokeFolderSharesInTx(tx, target.UserID, folderPrefix); err != nil {
-				return err
+			if hasShares {
+				if err := revokeFolderSharesInTx(tx, target.UserID, folderPrefix); err != nil {
+					return err
+				}
+			}
+			if hasDropBoxes {
+				if err := revokeFolderDropBoxesInTx(tx, target.UserID, folderPrefix); err != nil {
+					return err
+				}
 			}
 		}
 		if hasVersions {
@@ -918,6 +1273,7 @@ func (r *FileRepository) EmptyTrashWithKeys(ctx context.Context, userID uint) (i
 	}
 	hasVersions := r.hasTable(&models.FileVersion{}, "file_versions")
 	hasShares := r.hasTable(&models.SharedFile{}, "shared_files")
+	hasDropBoxes := r.hasTable(&models.DropBox{}, "drop_boxes")
 	hasStars := r.hasTable(&models.StarredFile{}, "starred_files")
 
 	type keyRow struct {
@@ -953,15 +1309,22 @@ func (r *FileRepository) EmptyTrashWithKeys(ctx context.Context, userID uint) (i
 			ids[i] = f.ID
 			addKey(f.ObjectKey)
 			addKey(f.ThumbnailKey)
-			if hasShares && f.MimeType == "inode/directory" && f.OriginalName != "" {
+			if (hasShares || hasDropBoxes) && f.MimeType == "inode/directory" && f.OriginalName != "" {
 				folderPrefix := normalizeDirPath(path.Join(f.VirtualPath, f.OriginalName))
 				if _, ok := seenFolders[folderPrefix]; !ok {
 					seenFolders[folderPrefix] = struct{}{}
-					if err := collectFolderShareZKKeysInTx(tx, userID, folderPrefix, addKey); err != nil {
-						return err
+					if hasShares {
+						if err := collectFolderShareZKKeysInTx(tx, userID, folderPrefix, addKey); err != nil {
+							return err
+						}
+						if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
+							return err
+						}
 					}
-					if err := revokeFolderSharesInTx(tx, userID, folderPrefix); err != nil {
-						return err
+					if hasDropBoxes {
+						if err := revokeFolderDropBoxesInTx(tx, userID, folderPrefix); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1290,6 +1653,7 @@ func (r *FileRepository) FindAllRecursively(userID uint, virtualPathPrefix strin
 func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPrefix, parentPath, folderName string) (int64, error) {
 	virtualPathPrefix = normalizeDirPath(virtualPathPrefix)
 	parentPath = normalizeDirPath(parentPath)
+	hasDropBoxes := r.hasTable(&models.DropBox{}, "drop_boxes")
 
 	var totalAffected int64
 	err := r.db.Transaction(func(tx *gorm.DB) error {
@@ -1310,6 +1674,11 @@ func (r *FileRepository) SoftDeleteFolderRecursively(userID uint, virtualPathPre
 
 		if err := revokeFolderSharesInTx(tx, userID, virtualPathPrefix); err != nil {
 			return err
+		}
+		if hasDropBoxes {
+			if err := revokeFolderDropBoxesInTx(tx, userID, virtualPathPrefix); err != nil {
+				return err
+			}
 		}
 
 		return nil

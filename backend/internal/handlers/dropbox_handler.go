@@ -46,10 +46,13 @@ func (h *DropBoxHandler) isDropBoxUnlocked(c *gin.Context, token string) bool {
 
 func writeDropBoxError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, services.ErrDropBoxNotFound),
-		errors.Is(err, services.ErrFileNotFound),
+	case errors.Is(err, services.ErrFileNotFound),
+		errors.Is(err, services.ErrDropBoxNotFound),
 		errors.Is(err, services.ErrFolderNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, services.ErrPathConflict),
+		errors.Is(err, services.ErrFolderExists):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrDropBoxInactive),
 		errors.Is(err, services.ErrDropBoxExpired),
 		errors.Is(err, services.ErrDropBoxLimitReached):

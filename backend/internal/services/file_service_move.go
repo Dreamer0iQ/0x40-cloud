@@ -1,12 +1,15 @@
 package services
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // MoveFile moves a file (or folder marker and its descendants) to newPath after sanitizing the destination path.
@@ -34,29 +37,60 @@ func (s *FileService) MoveFile(fileID uuid.UUID, userID uint, newPath string) (*
 			return nil, fmt.Errorf("%w: cannot move a folder into itself", ErrInvalidInput)
 		}
 
-		exists, err := s.fileRepo.FolderExists(userID, cleanPath, file.OriginalName, newPrefix)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check target folder collision: %w", err)
-		}
-		if exists {
-			return nil, ErrFolderExists
-		}
-
-		if err := s.fileRepo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanPath, file.OriginalName); err != nil {
-			return nil, fmt.Errorf("failed to move folder: %w", err)
+		if err := s.withUserNamespaceTx(context.Background(), userID, func(repo fileRepositoryStore) error {
+			if err := s.validateFolderPath(context.Background(), repo, userID, cleanPath, file.OriginalName); err != nil {
+				return err
+			}
+			exists, err := repo.FolderExists(userID, cleanPath, file.OriginalName, newPrefix)
+			if err != nil {
+				return fmt.Errorf("failed to check target folder collision: %w", err)
+			}
+			if exists {
+				return ErrFolderExists
+			}
+			if err := repo.MoveFolderPaths(userID, oldPrefix, newPrefix, oldParent, cleanPath, file.OriginalName); err != nil {
+				return fmt.Errorf("failed to move folder: %w", err)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 
 		file.VirtualPath = cleanPath
 		return file, nil
 	}
 
-	file.VirtualPath = cleanPath
-	if err := s.fileRepo.Update(file); err != nil {
-		if isUniqueConstraintError(err) {
-			return nil, fmt.Errorf("%w: an active file or folder named %q already exists in %q", ErrFolderExists, file.OriginalName, cleanPath)
-		}
-		return nil, fmt.Errorf("failed to move file: %w", err)
+	if normalizeDirPath(file.VirtualPath) == cleanPath {
+		return file, nil
 	}
 
-	return file, nil
+	var updated *models.File
+	if err := s.withUserNamespaceTx(context.Background(), userID, func(repo fileRepositoryStore) error {
+		cur, err := repo.FindByID(fileID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrFileNotFound
+			}
+			return err
+		}
+		if cur.UserID != userID {
+			return ErrAccessDenied
+		}
+		if err := s.validateRegularFilePath(context.Background(), repo, userID, cleanPath, cur.OriginalName); err != nil {
+			return err
+		}
+		cur.VirtualPath = cleanPath
+		if err := repo.Update(cur); err != nil {
+			if isUniqueConstraintError(err) {
+				return fmt.Errorf("%w: an active file or folder named %q already exists in %q", ErrFolderExists, cur.OriginalName, cleanPath)
+			}
+			return fmt.Errorf("failed to move file: %w", err)
+		}
+		updated = cur
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return updated, nil
 }

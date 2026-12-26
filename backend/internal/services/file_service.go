@@ -17,6 +17,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
@@ -31,6 +32,7 @@ var (
 	ErrQuotaBusy          = errors.New("storage quota lock busy; please retry")
 	ErrFolderExists       = errors.New("folder already exists")
 	ErrFolderNotFound     = errors.New("folder not found")
+	ErrPathConflict       = repositories.ErrPathConflict
 	ErrInvalidInput       = errors.New("invalid input")
 	ErrThumbnailNotFound  = errors.New("thumbnail not found")
 	ErrPreconditionFailed = errors.New("precondition failed: remote file changed")
@@ -184,12 +186,25 @@ type pointLookupFileRepo interface {
 	HasActiveSubtree(ctx context.Context, userID uint, dirPrefix string) (bool, error)
 }
 
+type pathConflictValidator interface {
+	ValidateRegularFilePath(ctx context.Context, userID uint, dir, name string) error
+	ValidateFolderPath(ctx context.Context, userID uint, parentDir, folderName string) error
+}
+
 type mediaTimelinePager interface {
 	FindMediaTimelinePage(ctx context.Context, userID uint, mediaType string, cursorTime *time.Time, cursorID *uuid.UUID, limit int) ([]models.File, int64, bool, error)
 }
 
 type paginatedFileRepo interface {
 	FindByUserIDPaginated(userID uint, limit, offset int) ([]models.File, int64, error)
+}
+
+type deletedFolderExpander interface {
+	ExpandDeletedFolderIDs(ctx context.Context, userID uint, ids []uuid.UUID) ([]uuid.UUID, error)
+}
+
+type recursiveFolderRestorer interface {
+	RestoreWithFolders(ctx context.Context, userID uint, ids []uuid.UUID) (int64, error)
 }
 
 type atomicTrashEmptier interface {
@@ -276,6 +291,9 @@ var (
 	_ contextAwareFileRepo     = (*repositories.FileRepository)(nil)
 	_ contextAwareVersionRepo  = (*repositories.FileVersionRepository)(nil)
 	_ pointLookupFileRepo      = (*repositories.FileRepository)(nil)
+	_ pathConflictValidator    = (*repositories.FileRepository)(nil)
+	_ deletedFolderExpander    = (*repositories.FileRepository)(nil)
+	_ recursiveFolderRestorer  = (*repositories.FileRepository)(nil)
 	_ mediaTimelinePager       = (*repositories.FileRepository)(nil)
 	_ paginatedFileRepo        = (*repositories.FileRepository)(nil)
 	_ atomicTrashEmptier       = (*repositories.FileRepository)(nil)
@@ -307,11 +325,156 @@ type FileService struct {
 	keyLocksMu sync.Mutex
 	keyLocks   map[string]*fileLockEntry
 
+	nsLocksMu sync.Mutex
+	nsLocks   map[uint]*fileLockEntry
+
 	quotaLocksMu  sync.Mutex
 	quotaLocks    map[uint]*fileLockEntry
 	quotaReserved map[uint]int64
 
 	bgWG sync.WaitGroup
+}
+
+func (s *FileService) lockUserNamespace(userID uint) func() {
+	s.nsLocksMu.Lock()
+	if s.nsLocks == nil {
+		s.nsLocks = make(map[uint]*fileLockEntry)
+	}
+	entry, ok := s.nsLocks[userID]
+	if !ok {
+		entry = &fileLockEntry{}
+		s.nsLocks[userID] = entry
+	}
+	entry.refs++
+	s.nsLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.nsLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.nsLocks[userID] == entry {
+			delete(s.nsLocks, userID)
+		}
+		s.nsLocksMu.Unlock()
+	}
+}
+
+func (s *FileService) runNamespaceTx(ctx context.Context, userID uint, fn func(repo fileRepositoryStore) error) error {
+	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
+		db := prov.DB()
+		if ctx != nil {
+			db = db.WithContext(ctx)
+		}
+		return db.Transaction(func(tx *gorm.DB) error {
+			if err := repositories.AcquireUserNamespaceLockTx(tx, userID); err != nil {
+				return err
+			}
+			return fn(repositories.NewFileRepository(tx))
+		})
+	}
+	return fn(s.repoFor(ctx))
+}
+
+func (s *FileService) withUserNamespaceTx(ctx context.Context, userID uint, fn func(repo fileRepositoryStore) error) error {
+	unlock := s.lockUserNamespace(userID)
+	defer unlock()
+	return s.runNamespaceTx(ctx, userID, fn)
+}
+
+func (s *FileService) validateRegularFilePath(ctx context.Context, repo fileRepositoryStore, userID uint, dir, name string) error {
+	dir = normalizeDirPath(dir)
+	if v, ok := repo.(pathConflictValidator); ok && v != nil {
+		return v.ValidateRegularFilePath(ctx, userID, dir, name)
+	}
+	// Fallback validation for in-memory mock repositories.
+	trimmed := strings.Trim(dir, "/")
+	if trimmed != "" {
+		parent := "/"
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == "" {
+				continue
+			}
+			entries, err := repo.FindByUserIDAndPath(userID, parent)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.OriginalName == seg && e.MimeType != "inode/directory" {
+					return fmt.Errorf("%w: parent path %q conflicts with existing regular file %q", ErrPathConflict, dir, parent+seg)
+				}
+			}
+			parent = parent + seg + "/"
+		}
+	}
+	entries, err := repo.FindByUserIDAndPath(userID, dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.OriginalName == name && e.MimeType == "inode/directory" {
+			return fmt.Errorf("%w: %q conflicts with an existing folder at %q", ErrPathConflict, name, dir)
+		}
+	}
+	if pl, ok := repo.(pointLookupFileRepo); ok {
+		if hasSub, err := pl.HasActiveSubtree(ctx, userID, joinDirPath(dir, name)); err != nil {
+			return err
+		} else if hasSub {
+			return fmt.Errorf("%w: %q conflicts with an existing folder at %q", ErrPathConflict, name, dir)
+		}
+	}
+	return nil
+}
+
+func (s *FileService) validateFolderPath(ctx context.Context, repo fileRepositoryStore, userID uint, parentDir, folderName string) error {
+	parentDir = normalizeDirPath(parentDir)
+	if v, ok := repo.(pathConflictValidator); ok && v != nil {
+		return v.ValidateFolderPath(ctx, userID, parentDir, folderName)
+	}
+	trimmed := strings.Trim(parentDir, "/")
+	if trimmed != "" {
+		parent := "/"
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == "" {
+				continue
+			}
+			entries, err := repo.FindByUserIDAndPath(userID, parent)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.OriginalName == seg && e.MimeType != "inode/directory" {
+					return fmt.Errorf("%w: parent path %q conflicts with existing regular file %q", ErrPathConflict, parentDir, parent+seg)
+				}
+			}
+			parent = parent + seg + "/"
+		}
+	}
+	entries, err := repo.FindByUserIDAndPath(userID, parentDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.OriginalName == folderName && e.MimeType != "inode/directory" {
+			return fmt.Errorf("%w: folder %q conflicts with an existing regular file at %q", ErrPathConflict, folderName, parentDir)
+		}
+	}
+	return nil
+}
+
+// ValidateRegularFilePath checks whether a regular file can be created/updated at (virtualPath, filename)
+// without conflicting with an existing folder or an existing ancestor regular file.
+func (s *FileService) ValidateRegularFilePath(ctx context.Context, userID uint, virtualPath, filename string) error {
+	cleanName, err := utils.SanitizeFilename(filename)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath, err := utils.SanitizePath(virtualPath)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	cleanPath = normalizeDirPath(cleanPath)
+	return s.validateRegularFilePath(ctx, s.repoFor(ctx), userID, cleanPath, cleanName)
 }
 
 func (s *FileService) lockFileVersion(fileID uuid.UUID) func() {
