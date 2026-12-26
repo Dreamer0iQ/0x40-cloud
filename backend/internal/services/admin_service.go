@@ -347,7 +347,7 @@ func (s *AdminService) UpdateSettingsWithContext(ctx context.Context, req *model
 			meta["instance_tagline"] = *req.InstanceTagline
 		}
 		if req.WebhookURL != nil {
-			meta["webhook_url"] = strings.TrimSpace(*req.WebhookURL)
+			meta["webhook_url"] = redactURLCredentials(*req.WebhookURL)
 		}
 		if req.WebhookSecret != nil {
 			if strings.TrimSpace(*req.WebhookSecret) == "" {
@@ -367,7 +367,7 @@ func (s *AdminService) UpdateSettingsWithContext(ctx context.Context, req *model
 			meta["telegram_chat_id"] = strings.TrimSpace(*req.TelegramChatID)
 		}
 		if req.NtfyURL != nil {
-			meta["ntfy_url"] = strings.TrimSpace(*req.NtfyURL)
+			meta["ntfy_url"] = redactURLCredentials(*req.NtfyURL)
 		}
 		if req.NtfyTopic != nil {
 			meta["ntfy_topic"] = strings.TrimSpace(*req.NtfyTopic)

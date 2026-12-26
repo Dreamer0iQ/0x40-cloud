@@ -12,6 +12,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "golang.org/x/image/webp"
 )
@@ -424,11 +425,12 @@ func parseTIFFASCII(val []byte) string {
 	if idx := bytes.IndexByte(val, 0); idx >= 0 {
 		val = val[:idx]
 	}
+	valid := strings.ToValidUTF8(string(val), "")
 	var b strings.Builder
-	b.Grow(len(val))
-	for _, c := range val {
-		if c >= 0x20 && c != 0x7f {
-			b.WriteByte(c)
+	b.Grow(len(valid))
+	for _, r := range valid {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
 		}
 	}
 	return strings.TrimSpace(b.String())
@@ -482,9 +484,23 @@ func parseGPSDMS(bo binary.ByteOrder, typ uint16, count uint32, val []byte) (flo
 	return parts[0] + parts[1]/60.0 + parts[2]/3600.0, true
 }
 
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+func truncateString(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	if len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxLen]
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if size <= 0 || n+size > maxBytes {
+			break
+		}
+		n += size
+	}
+	return s[:n]
 }

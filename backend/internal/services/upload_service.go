@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -334,6 +335,70 @@ type UploadService struct {
 	userInitLocks map[uint]*fileLockEntry
 }
 
+// ensurePrivateTempUploadDir validates that dir is a real directory (not a symlink or
+// non-directory), owned by the effective UID, and restricted to owner-only permissions (0700).
+// Checks os.Lstat both before and after os.MkdirAll and after any os.Chmod tightening.
+func ensurePrivateTempUploadDir(dir string) error {
+	cleanDir := filepath.Clean(dir)
+	if cleanDir == "" || cleanDir == "." {
+		return errors.New("temp upload dir is empty")
+	}
+
+	if info, err := os.Lstat(cleanDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("temp upload dir %q must not be a symlink", cleanDir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("temp upload dir %q exists and is not a directory", cleanDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to stat temp upload dir %q: %w", cleanDir, err)
+	}
+
+	if err := os.MkdirAll(cleanDir, 0700); err != nil {
+		return fmt.Errorf("failed to create temp upload dir %q: %w", cleanDir, err)
+	}
+
+	verifyDir := func() (os.FileInfo, error) {
+		info, err := os.Lstat(cleanDir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to verify temp upload dir %q: %w", cleanDir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("temp upload dir %q must not be a symlink", cleanDir)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("temp upload dir %q is not a directory", cleanDir)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			euid := uint32(os.Geteuid())
+			if st.Uid != euid {
+				return nil, fmt.Errorf("temp upload dir %q is owned by uid %d, expected %d", cleanDir, st.Uid, euid)
+			}
+		}
+		return info, nil
+	}
+
+	info, err := verifyDir()
+	if err != nil {
+		return err
+	}
+
+	if info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(cleanDir, 0700); err != nil {
+			return fmt.Errorf("failed to tighten permissions on temp upload dir %q: %w", cleanDir, err)
+		}
+		info, err = verifyDir()
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			return fmt.Errorf("temp upload dir %q permissions %04o remain overly permissive", cleanDir, info.Mode().Perm())
+		}
+	}
+	return nil
+}
+
 func NewUploadService(
 	redisClient *redis.Client,
 	fileService *FileService,
@@ -343,11 +408,13 @@ func NewUploadService(
 	if fileService == nil {
 		return nil, errors.New("upload service: file service is nil")
 	}
+	tempUploadDir = strings.TrimSpace(tempUploadDir)
 	if tempUploadDir == "" {
-		tempUploadDir = "/tmp/0x40-uploads"
+		tempUploadDir = filepath.Join(os.TempDir(), fmt.Sprintf("0x40-uploads-%d", os.Getuid()))
 	}
-	if err := os.MkdirAll(tempUploadDir, 0700); err != nil {
-		return nil, fmt.Errorf("upload service: failed to create temp upload dir: %w", err)
+	tempUploadDir = filepath.Clean(tempUploadDir)
+	if err := ensurePrivateTempUploadDir(tempUploadDir); err != nil {
+		return nil, fmt.Errorf("upload service: %w", err)
 	}
 
 	var mem *memUploadStore

@@ -429,3 +429,91 @@ func TestNotificationService_DrainAndCloseWithContextBoundedOnHungConfigProvider
 	}
 }
 
+func TestNotificationService_RejectsEmbeddedURLCredentials(t *testing.T) {
+	credentialedURLs := []string{
+		"https://admin:secret@hooks.example.com/notify",
+		"https://u:p@ntfy.sh",
+		"https://onlyuser@hooks.example.com/notify",
+		"https://:onlypass@hooks.example.com/notify",
+	}
+
+	for _, raw := range credentialedURLs {
+		for _, allowPrivate := range []bool{false, true} {
+			if _, err := validateOutboundURL(raw, allowPrivate); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("validateOutboundURL(%q, allowPrivate=%v) = %v, want ErrInvalidInput", raw, allowPrivate, err)
+			}
+		}
+	}
+
+	// SendTest must reject embedded credentials for both Webhook and ntfy even when AllowPrivateTargets is true.
+	for _, cfg := range []NotificationConfig{
+		{InstanceName: "Test", WebhookURL: "https://admin:secret@hooks.example.com/notify"},
+		{InstanceName: "Test", NtfyURL: "https://u:p@ntfy.sh", NtfyTopic: "alerts"},
+	} {
+		svc := NewNotificationService(&staticNotificationConfigProvider{cfg: cfg})
+		svc.AllowPrivateTargets = true
+		err := svc.SendTest(context.Background())
+		svc.Close()
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("SendTest(%+v) = %v, want ErrInvalidInput", cfg, err)
+		}
+	}
+
+	// SettingsService must reject embedded credentials on save AND scrub legacy DB rows on GetSettings.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	settingsRepo := repositories.NewSettingsRepository(db)
+	userRepo := repositories.NewUserRepository(db)
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, &config.Config{
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0x77)},
+	})
+
+	whCred := "https://admin:secret@hooks.example.com/notify"
+	if _, err := settingsSvc.UpdateSettings(&models.UpdateSystemSettingsRequest{WebhookURL: &whCred}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateSettings(webhook with creds) = %v, want ErrInvalidInput", err)
+	}
+	ntfyCred := "https://u:p@ntfy.sh"
+	if _, err := settingsSvc.UpdateSettings(&models.UpdateSystemSettingsRequest{NtfyURL: &ntfyCred}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateSettings(ntfy with creds) = %v, want ErrInvalidInput", err)
+	}
+
+	// Simulate legacy DB rows containing embedded userinfo: GetSettings must redact userinfo.
+	if err := settingsRepo.Set(models.SettingWebhookURL, whCred); err != nil {
+		t.Fatalf("seed legacy webhook: %v", err)
+	}
+	if err := settingsRepo.Set(models.SettingNtfyURL, ntfyCred); err != nil {
+		t.Fatalf("seed legacy ntfy: %v", err)
+	}
+	settingsSvc.invalidateCache()
+
+	dto, err := settingsSvc.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if dto.WebhookURL != "https://hooks.example.com/notify" {
+		t.Fatalf("GetSettings WebhookURL = %q, want redacted https://hooks.example.com/notify", dto.WebhookURL)
+	}
+	if dto.NtfyURL != "https://ntfy.sh" {
+		t.Fatalf("GetSettings NtfyURL = %q, want redacted https://ntfy.sh", dto.NtfyURL)
+	}
+	if strings.Contains(dto.WebhookURL, "secret") || strings.Contains(dto.NtfyURL, "u:p") {
+		t.Fatalf("legacy embedded credentials leaked in GetSettings DTO: %+v", dto)
+	}
+
+	// Outbound delivery against legacy DB rows with embedded credentials must still fail closed.
+	notifSvc := NewNotificationService(settingsSvc)
+	defer notifSvc.Close()
+	if err := notifSvc.SendTest(context.Background()); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("SendTest against legacy credentialed DB row = %v, want ErrInvalidInput", err)
+	}
+}
+
+

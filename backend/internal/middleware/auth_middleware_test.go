@@ -318,6 +318,35 @@ func TestAuthMiddlewarePATAndSession(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit Authorization header never falls back to valid session cookie", func(t *testing.T) {
+		// Expired/invalid Bearer JWT + valid session cookie -> MUST fail 401 (no silent cookie fallback).
+		reqBadJWT := httptest.NewRequest(http.MethodGet, "/whoami", nil)
+		reqBadJWT.AddCookie(&http.Cookie{Name: "auth_token", Value: "valid-session-jwt"})
+		reqBadJWT.Header.Set("Authorization", "Bearer expired-or-invalid-jwt")
+		recBadJWT := httptest.NewRecorder()
+		router.ServeHTTP(recBadJWT, reqBadJWT)
+		if recBadJWT.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for invalid Bearer JWT even with valid cookie present, got %d (%s)", recBadJWT.Code, recBadJWT.Body.String())
+		}
+
+		// Malformed Authorization header + valid session cookie -> MUST fail 401 with invalid format error.
+		for _, badHeader := range []string{"Basic dXNlcjpwYXNz", "Bearer ", "Token abc"} {
+			reqMalformed := httptest.NewRequest(http.MethodGet, "/whoami", nil)
+			reqMalformed.AddCookie(&http.Cookie{Name: "auth_token", Value: "valid-session-jwt"})
+			reqMalformed.Header.Set("Authorization", badHeader)
+			recMalformed := httptest.NewRecorder()
+			router.ServeHTTP(recMalformed, reqMalformed)
+			if recMalformed.Code != http.StatusUnauthorized {
+				t.Fatalf("header=%q with valid cookie: expected 401, got %d (%s)", badHeader, recMalformed.Code, recMalformed.Body.String())
+			}
+			var body map[string]string
+			_ = json.Unmarshal(recMalformed.Body.Bytes(), &body)
+			if body["error"] != "invalid authorization header format" {
+				t.Fatalf("header=%q: error=%q, want %q", badHeader, body["error"], "invalid authorization header format")
+			}
+		}
+	})
+
 	t.Run("revoked PAT immediately returns 401", func(t *testing.T) {
 		if err := tokenSvc.RevokeToken(alice.ID, createdPAT.ID); err != nil {
 			t.Fatalf("RevokeToken: %v", err)

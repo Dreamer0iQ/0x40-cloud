@@ -118,9 +118,16 @@ type backupCodeCASStore interface {
 	CompareAndSwapBackupCodes(userID uint, expectedBackupCodes, newBackupCodes string) (bool, error)
 }
 
+// userColumnUpdater is optionally implemented by user stores (including repositories.UserRepository)
+// to perform targeted column updates without clobbering concurrently modified user columns.
+type userColumnUpdater interface {
+	UpdateColumns(userID uint, fields map[string]any) error
+}
+
 var (
 	_ authUserStore      = (*repositories.UserRepository)(nil)
 	_ backupCodeCASStore = (*repositories.UserRepository)(nil)
+	_ userColumnUpdater  = (*repositories.UserRepository)(nil)
 	_ userTokenRevoker   = (*repositories.APITokenRepository)(nil)
 )
 
@@ -784,11 +791,20 @@ func (s *AuthService) consumeBackupCodeAtomic(ctx context.Context, user *models.
 		return fmt.Errorf("failed to update backup codes: %w", marshalErr)
 	}
 	refreshed.BackupCodes = string(encoded)
-	if err := s.userRepo.Update(refreshed); err != nil {
+	if err := s.updateUserColumns(refreshed, map[string]any{
+		"backup_codes": refreshed.BackupCodes,
+	}); err != nil {
 		return fmt.Errorf("failed to persist consumed backup code: %w", err)
 	}
 	user.BackupCodes = refreshed.BackupCodes
 	return nil
+}
+
+func (s *AuthService) updateUserColumns(user *models.User, fields map[string]any) error {
+	if updater, ok := s.userRepo.(userColumnUpdater); ok {
+		return updater.UpdateColumns(user.ID, fields)
+	}
+	return s.userRepo.Update(user)
 }
 
 // consumeTOTPCode prevents replay of a valid 6-digit TOTP code within its ±30s skew window
@@ -1087,7 +1103,9 @@ func (s *AuthService) Login(ctx context.Context, req *models.LoginRequest, userA
 	if needsRehash {
 		if upgraded, hashErr := hashPasswordContext(ctx, req.Password); hashErr == nil {
 			user.Password = upgraded
-			_ = s.userRepo.Update(user)
+			_ = s.updateUserColumns(user, map[string]any{
+				"password": upgraded,
+			})
 		}
 	}
 
@@ -1541,7 +1559,10 @@ func (s *AuthService) ChangePasswordWithOptions(
 	wasPasswordless := !user.HasLocalPassword
 	user.Password = hashedPassword
 	user.HasLocalPassword = true
-	if err := s.userRepo.Update(user); err != nil {
+	if err := s.updateUserColumns(user, map[string]any{
+		"password":           hashedPassword,
+		"has_local_password": true,
+	}); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}
 
@@ -1608,7 +1629,10 @@ func (s *AuthService) Setup2FA(userID uint) (secret string, otpauthURL string, e
 
 	user.TOTPSecret = encryptedSecret
 	user.TOTPEnabled = false
-	if err := s.userRepo.Update(user); err != nil {
+	if err := s.updateUserColumns(user, map[string]any{
+		"totp_secret":  encryptedSecret,
+		"totp_enabled": false,
+	}); err != nil {
 		return "", "", fmt.Errorf("failed to save TOTP secret: %w", err)
 	}
 
@@ -1693,7 +1717,10 @@ func (s *AuthService) VerifyAndEnable2FAWithContext(ctx context.Context, userID 
 
 	user.BackupCodes = string(encodedHashes)
 	user.TOTPEnabled = true
-	if err := s.userRepo.Update(user); err != nil {
+	if err := s.updateUserColumns(user, map[string]any{
+		"backup_codes": string(encodedHashes),
+		"totp_enabled": true,
+	}); err != nil {
 		return nil, fmt.Errorf("failed to enable 2FA: %w", err)
 	}
 
@@ -1766,7 +1793,11 @@ func (s *AuthService) Disable2FAWithSessionContext(
 	user.TOTPSecret = ""
 	user.BackupCodes = ""
 	user.TOTPEnabled = false
-	if err := s.userRepo.Update(user); err != nil {
+	if err := s.updateUserColumns(user, map[string]any{
+		"totp_secret":  "",
+		"backup_codes": "",
+		"totp_enabled": false,
+	}); err != nil {
 		return fmt.Errorf("failed to disable 2FA: %w", err)
 	}
 

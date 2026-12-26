@@ -16,7 +16,9 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -118,6 +120,45 @@ func (m *memAuthUserStore) CompareAndSwapBackupCodes(userID uint, expectedBackup
 	u.BackupCodes = newBackupCodes
 	m.updateHistory = append(m.updateHistory, *u)
 	return true, nil
+}
+
+func (m *memAuthUserStore) UpdateColumns(userID uint, fields map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateCalls++
+	if m.failOnUpdateN > 0 && m.updateCalls == m.failOnUpdateN {
+		return errors.New("injected db write failure")
+	}
+	u, ok := m.users[userID]
+	if !ok {
+		return nil
+	}
+	for col, val := range fields {
+		switch col {
+		case "password":
+			u.Password = val.(string)
+		case "has_local_password":
+			u.HasLocalPassword = val.(bool)
+		case "totp_secret":
+			u.TOTPSecret = val.(string)
+		case "totp_enabled":
+			u.TOTPEnabled = val.(bool)
+		case "backup_codes":
+			u.BackupCodes = val.(string)
+		case "role":
+			u.Role = val.(string)
+		case "is_active":
+			u.IsActive = val.(bool)
+		case "storage_limit":
+			u.StorageLimit = val.(int64)
+		case "oidc_issuer":
+			u.OIDCIssuer = val.(string)
+		case "oidc_subject":
+			u.OIDCSubject = val.(string)
+		}
+	}
+	m.updateHistory = append(m.updateHistory, *u)
+	return nil
 }
 
 func TestDisable2FA_ConsumesBackupCodeAndRateLimits(t *testing.T) {
@@ -1166,3 +1207,271 @@ func TestAuthService_ChangePasswordLockoutAndUnifiedDisable2FA(t *testing.T) {
 		t.Fatalf("u2 ChangePassword during unified 2FA lockout: expected ErrTooMany2FAAttempts, got %v", err)
 	}
 }
+
+type interceptingAuthUserStore struct {
+	inner             *repositories.UserRepository
+	mu                sync.Mutex
+	fullUpdateCalls   int
+	columnUpdateCalls int
+	onFindByEmail     func(u *models.User)
+	onFindByID        func(callNum int, u *models.User)
+	findByIDCalls     int
+}
+
+func (s *interceptingAuthUserStore) FindByEmail(email string) (*models.User, error) {
+	u, err := s.inner.FindByEmail(email)
+	if err == nil && u != nil && s.onFindByEmail != nil {
+		s.onFindByEmail(u)
+	}
+	return u, err
+}
+
+func (s *interceptingAuthUserStore) FindByUsername(username string) (*models.User, error) {
+	return s.inner.FindByUsername(username)
+}
+
+func (s *interceptingAuthUserStore) FindByID(id uint) (*models.User, error) {
+	u, err := s.inner.FindByID(id)
+	if err == nil && u != nil {
+		s.mu.Lock()
+		s.findByIDCalls++
+		n := s.findByIDCalls
+		fn := s.onFindByID
+		s.mu.Unlock()
+		if fn != nil {
+			fn(n, u)
+		}
+	}
+	return u, err
+}
+
+func (s *interceptingAuthUserStore) Create(user *models.User) error {
+	return s.inner.Create(user)
+}
+
+func (s *interceptingAuthUserStore) Update(user *models.User) error {
+	s.mu.Lock()
+	s.fullUpdateCalls++
+	s.mu.Unlock()
+	return s.inner.Update(user)
+}
+
+func (s *interceptingAuthUserStore) UpdateColumns(userID uint, fields map[string]any) error {
+	s.mu.Lock()
+	s.columnUpdateCalls++
+	s.mu.Unlock()
+	return s.inner.UpdateColumns(userID, fields)
+}
+
+func (s *interceptingAuthUserStore) CompareAndSwapBackupCodes(userID uint, expectedCurrent, updated string) (bool, error) {
+	return s.inner.CompareAndSwapBackupCodes(userID, expectedCurrent, updated)
+}
+
+func TestAuthService_TargetedColumnUpdatesPreventLostUpdates(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	sqlDB.SetMaxOpenConns(1)
+	if err := config.RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT: config.JWTConfig{
+			Secret:     strings.Repeat("z", 48),
+			Expiration: "24h",
+		},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x61),
+		},
+	}
+
+	// 1. Login transparent bcrypt -> Argon2id upgrade MUST NOT clobber concurrent role,
+	//    is_active, storage_limit, or backup_codes updates occurring while password verification/hashing runs.
+	bcryptBytes, err := bcrypt.GenerateFromPassword([]byte("LegacyPass!2026"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt.GenerateFromPassword: %v", err)
+	}
+	loginUser := &models.User{
+		Username:         "legacy_login",
+		Email:            "legacy_login@example.com",
+		Password:         string(bcryptBytes),
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     1000,
+		BackupCodes:      `["initial"]`,
+	}
+	if err := userRepo.Create(loginUser); err != nil {
+		t.Fatalf("create loginUser: %v", err)
+	}
+
+	loginStore := &interceptingAuthUserStore{
+		inner: userRepo,
+		onFindByEmail: func(u *models.User) {
+			// Simulate concurrent admin mutation right after Login reads the user row
+			// and before bcrypt verify + Argon2id rehash completes.
+			if err := userRepo.UpdateColumns(u.ID, map[string]any{
+				"role":          models.RoleAdmin,
+				"is_active":     false,
+				"storage_limit": int64(555555),
+				"backup_codes":  `["concurrent_edit"]`,
+			}); err != nil {
+				t.Errorf("concurrent admin UpdateColumns during Login: %v", err)
+			}
+		},
+	}
+	authLogin := newAuthServiceWithStore(loginStore, sessionRepo, nil, nil, cfg)
+	if _, err := authLogin.Login(ctx, &models.LoginRequest{
+		Email:    loginUser.Email,
+		Password: "LegacyPass!2026",
+	}, "TestUA", "127.0.0.1"); err != nil {
+		t.Fatalf("Login(legacy bcrypt): %v", err)
+	}
+
+	afterLogin, err := userRepo.FindByID(loginUser.ID)
+	if err != nil || afterLogin == nil {
+		t.Fatalf("FindByID(loginUser): got=%v err=%v", afterLogin, err)
+	}
+	if !strings.HasPrefix(afterLogin.Password, "$argon2id$") {
+		t.Fatalf("expected legacy bcrypt hash transparently upgraded to argon2id, got %q", afterLogin.Password)
+	}
+	if afterLogin.Role != models.RoleAdmin || afterLogin.IsActive != false || afterLogin.StorageLimit != 555555 || afterLogin.BackupCodes != `["concurrent_edit"]` {
+		t.Fatalf("Login rehash clobbered concurrent DB edits: role=%q is_active=%v storage_limit=%d backup_codes=%q",
+			afterLogin.Role, afterLogin.IsActive, afterLogin.StorageLimit, afterLogin.BackupCodes)
+	}
+	if loginStore.fullUpdateCalls != 0 || loginStore.columnUpdateCalls != 1 {
+		t.Fatalf("expected 0 full Update calls and 1 UpdateColumns call during Login rehash, got full=%d cols=%d",
+			loginStore.fullUpdateCalls, loginStore.columnUpdateCalls)
+	}
+
+	// 2. ChangePassword MUST NOT clobber concurrent role, is_active, storage_limit, or backup_codes
+	//    updates occurring during slow Argon2id hashing of the new password.
+	pwHash, err := appcrypto.HashPassword("StartPass!2026")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	pwUser := &models.User{
+		Username:         "pw_race_user",
+		Email:            "pw_race@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     2000,
+		BackupCodes:      `["b1","b2"]`,
+	}
+	if err := userRepo.Create(pwUser); err != nil {
+		t.Fatalf("create pwUser: %v", err)
+	}
+
+	changeStore := &interceptingAuthUserStore{
+		inner: userRepo,
+		onFindByID: func(callNum int, u *models.User) {
+			// Call #1 is inside VerifyStepUpSessionContext; call #2 is the reload right before
+			// Argon2id hashes req.NewPassword. Mutate DB concurrently on call #2.
+			if callNum == 2 {
+				if err := userRepo.UpdateColumns(u.ID, map[string]any{
+					"role":          models.RoleAdmin,
+					"is_active":     false,
+					"storage_limit": int64(888888),
+					"backup_codes":  `["b2"]`,
+				}); err != nil {
+					t.Errorf("concurrent admin UpdateColumns during ChangePassword: %v", err)
+				}
+			}
+		},
+	}
+	authChange := newAuthServiceWithStore(changeStore, sessionRepo, nil, nil, cfg)
+	if err := authChange.ChangePassword(ctx, pwUser.ID, uuid.Nil, &models.ChangePasswordRequest{
+		CurrentPassword: "StartPass!2026",
+		NewPassword:     "BrandNewPass!2026",
+	}); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
+
+	afterChange, err := userRepo.FindByID(pwUser.ID)
+	if err != nil || afterChange == nil {
+		t.Fatalf("FindByID(pwUser): got=%v err=%v", afterChange, err)
+	}
+	if ok, _, err := appcrypto.VerifyPassword(afterChange.Password, "BrandNewPass!2026"); err != nil || !ok {
+		t.Fatalf("new password failed verification after ChangePassword: ok=%v err=%v", ok, err)
+	}
+	if !afterChange.HasLocalPassword {
+		t.Fatalf("expected HasLocalPassword=true after ChangePassword")
+	}
+	if afterChange.Role != models.RoleAdmin || afterChange.IsActive != false || afterChange.StorageLimit != 888888 || afterChange.BackupCodes != `["b2"]` {
+		t.Fatalf("ChangePassword clobbered concurrent DB edits: role=%q is_active=%v storage_limit=%d backup_codes=%q",
+			afterChange.Role, afterChange.IsActive, afterChange.StorageLimit, afterChange.BackupCodes)
+	}
+	if changeStore.fullUpdateCalls != 0 || changeStore.columnUpdateCalls != 1 {
+		t.Fatalf("expected 0 full Update calls and 1 UpdateColumns call during ChangePassword, got full=%d cols=%d",
+			changeStore.fullUpdateCalls, changeStore.columnUpdateCalls)
+	}
+
+	// 3. Setup2FA, VerifyAndEnable2FA, and Disable2FA MUST also use targeted UpdateColumns
+	//    and never clobber concurrent role/storage_limit edits.
+	twoFAUser := &models.User{
+		Username:         "tfa_race_user",
+		Email:            "tfa_race@example.com",
+		Password:         pwHash,
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     100,
+	}
+	if err := userRepo.Create(twoFAUser); err != nil {
+		t.Fatalf("create twoFAUser: %v", err)
+	}
+
+	var nextConcurrentLimit int64 = 100
+	tfaStore := &interceptingAuthUserStore{
+		inner: userRepo,
+		onFindByID: func(_ int, u *models.User) {
+			nextConcurrentLimit += 500
+			_ = userRepo.UpdateColumns(u.ID, map[string]any{
+				"storage_limit": nextConcurrentLimit,
+				"role":          models.RoleAdmin,
+			})
+		},
+	}
+	authTFA := newAuthServiceWithStore(tfaStore, sessionRepo, nil, nil, cfg)
+	secret, _, err := authTFA.Setup2FA(twoFAUser.ID)
+	if err != nil {
+		t.Fatalf("Setup2FA: %v", err)
+	}
+	gotAfterSetup, _ := userRepo.FindByID(twoFAUser.ID)
+	if gotAfterSetup.Role != models.RoleAdmin || gotAfterSetup.StorageLimit != nextConcurrentLimit || gotAfterSetup.TOTPSecret == "" {
+		t.Fatalf("Setup2FA clobbered concurrent edits: %+v (want limit=%d)", gotAfterSetup, nextConcurrentLimit)
+	}
+
+	code1, err := totp.GenerateCode(secret, time.Now().Add(-30*time.Second))
+	if err != nil {
+		t.Fatalf("totp.GenerateCode(1): %v", err)
+	}
+	backupCodes, err := authTFA.VerifyAndEnable2FA(twoFAUser.ID, code1)
+	if err != nil || len(backupCodes) == 0 {
+		t.Fatalf("VerifyAndEnable2FA: err=%v", err)
+	}
+	gotAfterEnable, _ := userRepo.FindByID(twoFAUser.ID)
+	if gotAfterEnable.Role != models.RoleAdmin || gotAfterEnable.StorageLimit != nextConcurrentLimit || !gotAfterEnable.TOTPEnabled {
+		t.Fatalf("VerifyAndEnable2FA clobbered concurrent edits: %+v (want limit=%d)", gotAfterEnable, nextConcurrentLimit)
+	}
+
+	if err := authTFA.Disable2FA(twoFAUser.ID, "StartPass!2026", backupCodes[0]); err != nil {
+		t.Fatalf("Disable2FA: %v", err)
+	}
+	gotAfterDisable, _ := userRepo.FindByID(twoFAUser.ID)
+	if gotAfterDisable.Role != models.RoleAdmin || gotAfterDisable.StorageLimit != nextConcurrentLimit || gotAfterDisable.TOTPEnabled || gotAfterDisable.TOTPSecret != "" || gotAfterDisable.BackupCodes != "" {
+		t.Fatalf("Disable2FA clobbered concurrent edits or failed to clear 2FA: %+v (want limit=%d)", gotAfterDisable, nextConcurrentLimit)
+	}
+	if tfaStore.fullUpdateCalls != 0 {
+		t.Fatalf("expected 0 full Update calls across 2FA lifecycle, got %d", tfaStore.fullUpdateCalls)
+	}
+}
+

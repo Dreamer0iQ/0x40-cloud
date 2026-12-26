@@ -22,6 +22,76 @@ func (r *UserRepository) Create(user *models.User) error {
 	return r.db.Create(user).Error
 }
 
+// CreatePasswordless atomically inserts a new user with has_local_password = false
+// in a single SQL INSERT statement. Using a column map bypasses GORM's struct
+// `default:true` zero-value substitution (which otherwise rewrites false -> true
+// even under Select("*")), eliminating any non-atomic Create + Update race window
+// while preserving auto-incrementing primary keys on both SQLite and PostgreSQL.
+func (r *UserRepository) CreatePasswordless(user *models.User) error {
+	if user == nil {
+		return errors.New("user is nil")
+	}
+	user.HasLocalPassword = false
+	if user.Role == "" {
+		user.Role = models.RoleUser
+	}
+	now := r.db.NowFunc()
+	if user.CreatedAt.IsZero() {
+		user.CreatedAt = now
+	}
+	if user.UpdatedAt.IsZero() {
+		user.UpdatedAt = now
+	}
+
+	row := map[string]any{
+		"created_at":         user.CreatedAt,
+		"updated_at":         user.UpdatedAt,
+		"username":           user.Username,
+		"email":              user.Email,
+		"password":           user.Password,
+		"has_local_password": false,
+		"role":               user.Role,
+		"is_active":          user.IsActive,
+		"storage_limit":      user.StorageLimit,
+		"totp_secret":        user.TOTPSecret,
+		"totp_enabled":       user.TOTPEnabled,
+		"backup_codes":       user.BackupCodes,
+		"oidc_issuer":        user.OIDCIssuer,
+		"oidc_subject":       user.OIDCSubject,
+	}
+
+	if err := r.db.Model(&models.User{}).
+		Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).
+		Create(&row).Error; err != nil {
+		return err
+	}
+
+	switch v := row["id"].(type) {
+	case uint:
+		user.ID = v
+	case uint64:
+		user.ID = uint(v)
+	case uint32:
+		user.ID = uint(v)
+	case int64:
+		if v > 0 {
+			user.ID = uint(v)
+		}
+	case int:
+		if v > 0 {
+			user.ID = uint(v)
+		}
+	case int32:
+		if v > 0 {
+			user.ID = uint(v)
+		}
+	}
+	if user.ID == 0 {
+		return errors.New("failed to determine created user id")
+	}
+	return nil
+}
+
 var ErrUsersAlreadyExist = errors.New("initial setup already completed")
 
 // CreateFirstAdminIfEmpty atomically creates the first admin user if and only if
@@ -230,6 +300,16 @@ func (r *UserRepository) CompareAndSwapBackupCodes(userID uint, expectedCurrent,
 		return false, res.Error
 	}
 	return res.RowsAffected == 1, nil
+}
+
+// UpdateColumns updates only the specified columns on the user row identified by userID,
+// avoiding full-row db.Save lost-update races against concurrently modified columns such
+// as role, is_active, storage_limit, or backup_codes.
+func (r *UserRepository) UpdateColumns(userID uint, fields map[string]any) error {
+	if len(fields) == 0 {
+		return nil
+	}
+	return r.db.Model(&models.User{}).Where("id = ?", userID).Updates(fields).Error
 }
 
 func (r *UserRepository) Update(user *models.User) error {

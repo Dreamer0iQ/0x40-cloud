@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1406,4 +1408,89 @@ func TestFileService_PreconditionsAndPagination(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadService_EnsurePrivateTempUploadDirHardening(t *testing.T) {
+	base := t.TempDir()
+
+	// Helper stub FileService (NewUploadService only checks fileService != nil before validating tempUploadDir).
+	stubFileSvc := &FileService{}
+
+	// 1. Symlink pointing to an existing directory MUST be rejected (with and without trailing slash).
+	realTarget := filepath.Join(base, "real-target")
+	if err := os.Mkdir(realTarget, 0700); err != nil {
+		t.Fatalf("mkdir realTarget: %v", err)
+	}
+	symlinkDir := filepath.Join(base, "link-to-dir")
+	if err := os.Symlink(realTarget, symlinkDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := NewUploadService(nil, stubFileSvc, nil, symlinkDir); err == nil {
+		t.Fatalf("expected symlink tempUploadDir %q to be rejected", symlinkDir)
+	}
+	if _, err := NewUploadService(nil, stubFileSvc, nil, symlinkDir+string(os.PathSeparator)); err == nil {
+		t.Fatalf("expected symlink tempUploadDir with trailing slash to be rejected")
+	}
+
+	// 2. Dangling symlink MUST be rejected.
+	danglingLink := filepath.Join(base, "dangling-link")
+	if err := os.Symlink(filepath.Join(base, "does-not-exist"), danglingLink); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+	if _, err := NewUploadService(nil, stubFileSvc, nil, danglingLink); err == nil {
+		t.Fatalf("expected dangling symlink tempUploadDir %q to be rejected", danglingLink)
+	}
+
+	// 3. Regular file at tempUploadDir MUST be rejected.
+	regularFile := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	if _, err := NewUploadService(nil, stubFileSvc, nil, regularFile); err == nil {
+		t.Fatalf("expected regular-file tempUploadDir %q to be rejected", regularFile)
+	}
+
+	// 4. Overly permissive directory owned by current UID MUST be tightened to 0700.
+	looseDir := filepath.Join(base, "loose-perms")
+	if err := os.Mkdir(looseDir, 0755); err != nil {
+		t.Fatalf("mkdir looseDir: %v", err)
+	}
+	if err := os.Chmod(looseDir, 0777); err != nil {
+		t.Fatalf("chmod looseDir 0777: %v", err)
+	}
+	svc, err := NewUploadService(nil, stubFileSvc, nil, looseDir)
+	if err != nil {
+		t.Fatalf("NewUploadService(owned loose dir): %v", err)
+	}
+	if svc.tempUploadDir != looseDir {
+		t.Fatalf("tempUploadDir = %q, want %q", svc.tempUploadDir, looseDir)
+	}
+	info, err := os.Lstat(looseDir)
+	if err != nil {
+		t.Fatalf("Lstat(looseDir): %v", err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("expected looseDir permissions tightened to 0700, got %04o", info.Mode().Perm())
+	}
+
+	// 5. Newly created non-existent directory succeeds with 0700 permissions.
+	freshDir := filepath.Join(base, "nested", "fresh-uploads")
+	if _, err := NewUploadService(nil, stubFileSvc, nil, freshDir); err != nil {
+		t.Fatalf("NewUploadService(fresh dir): %v", err)
+	}
+	freshInfo, err := os.Lstat(freshDir)
+	if err != nil {
+		t.Fatalf("Lstat(freshDir): %v", err)
+	}
+	if freshInfo.Mode().Perm()&0077 != 0 {
+		t.Fatalf("expected freshDir to have no group/other perms, got %04o", freshInfo.Mode().Perm())
+	}
+
+	// 6. Directory owned by another UID (e.g. root-owned /tmp when running unprivileged) MUST fail closed.
+	if os.Geteuid() != 0 {
+		if _, err := NewUploadService(nil, stubFileSvc, nil, os.TempDir()); err == nil {
+			t.Fatalf("expected foreign-UID directory %q to be rejected when euid=%d", os.TempDir(), os.Geteuid())
+		}
+	}
+}
+
 

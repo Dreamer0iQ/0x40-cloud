@@ -63,6 +63,43 @@ func (r *PasskeyRepository) UpdateCredentialJSON(id uuid.UUID, credentialJSON st
 		}).Error
 }
 
+// UpdateCredentialJSONAtomic atomically persists updated WebAuthn credential state
+// using compare-and-swap on sign_count so concurrent assertions or counter downgrades
+// fail closed without bypassing clone detection:
+//   - When prevSignCount == 0 && newSignCount == 0: requires sign_count = 0 (preserving
+//     legitimate zero-counter authenticators such as iCloud Keychain / Windows Hello).
+//   - Otherwise: requires sign_count = prevSignCount AND sign_count < newSignCount.
+func (r *PasskeyRepository) UpdateCredentialJSONAtomic(
+	id uuid.UUID,
+	prevSignCount, newSignCount uint32,
+	credentialJSON string,
+	lastUsedAt time.Time,
+) (bool, error) {
+	updates := map[string]any{
+		"credential_json": credentialJSON,
+		"sign_count":      newSignCount,
+		"last_used_at":    lastUsedAt,
+	}
+
+	var res *gorm.DB
+	if prevSignCount == 0 && newSignCount == 0 {
+		res = r.db.Model(&models.PasskeyCredential{}).
+			Where("id = ? AND sign_count = 0", id).
+			Updates(updates)
+	} else {
+		if newSignCount <= prevSignCount {
+			return false, nil
+		}
+		res = r.db.Model(&models.PasskeyCredential{}).
+			Where("id = ? AND sign_count = ? AND sign_count < ?", id, prevSignCount, newSignCount).
+			Updates(updates)
+	}
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
 func (r *PasskeyRepository) DeleteByIDAndUserID(id uuid.UUID, userID uint) (bool, error) {
 	res := r.db.
 		Where("id = ? AND user_id = ?", id, userID).

@@ -1498,3 +1498,184 @@ func TestOIDCService_StepUpHardening_AuthTimeAndForwardAuthAntiLoop(t *testing.T
 		t.Fatalf("aged ForwardAuth account MUST fail step-up with ErrStepUpReauthRequired, got %v", err)
 	}
 }
+
+type countingOIDCUserStore struct {
+	inner                   *repositories.UserRepository
+	mu                      sync.Mutex
+	createCalls             int
+	createPasswordlessCalls int
+	updateCalls             int
+	updateColumnsCalls      int
+	onFindByEmail           func(u *models.User)
+}
+
+func (s *countingOIDCUserStore) FindByOIDC(issuer, subject string) (*models.User, error) {
+	return s.inner.FindByOIDC(issuer, subject)
+}
+
+func (s *countingOIDCUserStore) FindByEmail(email string) (*models.User, error) {
+	u, err := s.inner.FindByEmail(email)
+	if err == nil && u != nil && s.onFindByEmail != nil {
+		s.onFindByEmail(u)
+	}
+	return u, err
+}
+
+func (s *countingOIDCUserStore) FindByUsername(username string) (*models.User, error) {
+	return s.inner.FindByUsername(username)
+}
+
+func (s *countingOIDCUserStore) Create(user *models.User) error {
+	s.mu.Lock()
+	s.createCalls++
+	s.mu.Unlock()
+	return s.inner.Create(user)
+}
+
+func (s *countingOIDCUserStore) CreatePasswordless(user *models.User) error {
+	s.mu.Lock()
+	s.createPasswordlessCalls++
+	s.mu.Unlock()
+	return s.inner.CreatePasswordless(user)
+}
+
+func (s *countingOIDCUserStore) Update(user *models.User) error {
+	s.mu.Lock()
+	s.updateCalls++
+	s.mu.Unlock()
+	return s.inner.Update(user)
+}
+
+func (s *countingOIDCUserStore) UpdateColumns(userID uint, fields map[string]any) error {
+	s.mu.Lock()
+	s.updateColumnsCalls++
+	s.mu.Unlock()
+	return s.inner.UpdateColumns(userID, fields)
+}
+
+func TestOIDCService_AtomicPasswordlessProvisioningAndTargetedLink(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "oidc_atomic_provision.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	userRepo := repositories.NewUserRepository(db)
+	countingStore := &countingOIDCUserStore{inner: userRepo}
+	idp := newMockOIDCProvider(t)
+	issuer := &mockSessionIssuer{}
+
+	svc := NewOIDCService(
+		countingStore,
+		issuer,
+		nil,
+		"test-jwt-secret-oidc-atomic",
+		OIDCConfig{
+			DisplayName:     "Atomic IdP",
+			IssuerURL:       idp.server.URL,
+			ClientID:        "client-atomic",
+			RedirectURL:     "https://cloud.example.com/api/auth/oidc/callback",
+			AutoRegister:    true,
+			AutoLinkByEmail: true,
+			HTTPClient:      idp.server.Client(),
+		},
+		ForwardAuthConfig{
+			Header:       "Remote-User",
+			EmailHeader:  "Remote-Email",
+			TrustedCIDRs: []string{"127.0.0.1/32"},
+			AutoRegister: true,
+		},
+	)
+
+	// 1. OIDC auto-provisioning: single CreatePasswordless call, 0 Update calls, HasLocalPassword == false in DB.
+	authURL, state, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin: %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL, "code-atomic-1", "sub-atomic-1", "oidc_atomic@example.com", true, "oidc_atomic")
+	respOIDC, _, err := svc.CompleteOIDCCallback(ctx, state, "code-atomic-1", "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("CompleteOIDCCallback: %v", err)
+	}
+	if respOIDC.User.HasLocalPassword {
+		t.Fatalf("expected OIDC user response HasLocalPassword == false")
+	}
+	dbOIDCUser, err := userRepo.FindByID(respOIDC.User.ID)
+	if err != nil || dbOIDCUser == nil || dbOIDCUser.HasLocalPassword {
+		t.Fatalf("expected DB OIDC user HasLocalPassword == false, got %+v err=%v", dbOIDCUser, err)
+	}
+	if countingStore.createPasswordlessCalls != 1 || countingStore.createCalls != 0 || countingStore.updateCalls != 0 || countingStore.updateColumnsCalls != 0 {
+		t.Fatalf("OIDC provisioning must use single atomic create with 0 updates, got createPWless=%d create=%d update=%d updateCols=%d",
+			countingStore.createPasswordlessCalls, countingStore.createCalls, countingStore.updateCalls, countingStore.updateColumnsCalls)
+	}
+
+	// 2. ForwardAuth auto-provisioning: single CreatePasswordless call, 0 Update calls, HasLocalPassword == false in DB.
+	faHeaders := http.Header{}
+	faHeaders.Set("Remote-User", "fwd_atomic")
+	faHeaders.Set("Remote-Email", "fwd_atomic@example.com")
+	respFA, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:5000", faHeaders, "UA", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth: %v", err)
+	}
+	if respFA.User.HasLocalPassword {
+		t.Fatalf("expected ForwardAuth user response HasLocalPassword == false")
+	}
+	dbFAUser, err := userRepo.FindByID(respFA.User.ID)
+	if err != nil || dbFAUser == nil || dbFAUser.HasLocalPassword {
+		t.Fatalf("expected DB ForwardAuth user HasLocalPassword == false, got %+v err=%v", dbFAUser, err)
+	}
+	if countingStore.createPasswordlessCalls != 2 || countingStore.createCalls != 0 || countingStore.updateCalls != 0 || countingStore.updateColumnsCalls != 0 {
+		t.Fatalf("ForwardAuth provisioning must use single atomic create with 0 updates, got createPWless=%d create=%d update=%d updateCols=%d",
+			countingStore.createPasswordlessCalls, countingStore.createCalls, countingStore.updateCalls, countingStore.updateColumnsCalls)
+	}
+
+	// 3. OIDC verified-email auto-linking uses targeted UpdateColumns and preserves concurrent edits.
+	localUser := &models.User{
+		Username:         "link_target",
+		Email:            "link_target@example.com",
+		Password:         "local-hash",
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+		StorageLimit:     1000,
+	}
+	if err := userRepo.Create(localUser); err != nil {
+		t.Fatalf("create localUser: %v", err)
+	}
+	countingStore.onFindByEmail = func(u *models.User) {
+		if u.ID == localUser.ID {
+			_ = userRepo.UpdateColumns(u.ID, map[string]any{
+				"storage_limit": int64(777777),
+				"backup_codes":  `["preserved"]`,
+			})
+		}
+	}
+	authURL2, state2, err := svc.BeginOIDCLogin(ctx, "")
+	if err != nil {
+		t.Fatalf("BeginOIDCLogin(link): %v", err)
+	}
+	idp.issueCodeFromAuthURL(t, authURL2, "code-link-1", "sub-link-1", localUser.Email, true, "link_target")
+	if _, _, err := svc.CompleteOIDCCallback(ctx, state2, "code-link-1", "UA", "10.0.0.3"); err != nil {
+		t.Fatalf("CompleteOIDCCallback(link): %v", err)
+	}
+	linked, err := userRepo.FindByID(localUser.ID)
+	if err != nil || linked == nil {
+		t.Fatalf("FindByID(linked): got=%v err=%v", linked, err)
+	}
+	if linked.OIDCSubject != "sub-link-1" || linked.StorageLimit != 777777 || linked.BackupCodes != `["preserved"]` {
+		t.Fatalf("OIDC link clobbered concurrent columns: subject=%q limit=%d codes=%q", linked.OIDCSubject, linked.StorageLimit, linked.BackupCodes)
+	}
+	if countingStore.updateCalls != 0 || countingStore.updateColumnsCalls != 1 {
+		t.Fatalf("expected OIDC link to use UpdateColumns (1) and never full Update (0), got update=%d updateCols=%d",
+			countingStore.updateCalls, countingStore.updateColumnsCalls)
+	}
+}
+

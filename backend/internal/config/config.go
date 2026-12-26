@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -240,6 +241,12 @@ func ParseS3ChecksumMode(raw string) (string, error) {
 	}
 }
 
+// DefaultTempUploadDir returns a per-UID staging directory under os.TempDir()
+// so concurrent local users on shared hosts do not collide on a single /tmp path.
+func DefaultTempUploadDir() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("0x40-uploads-%d", os.Getuid()))
+}
+
 func Load() *Config {
 	if err := godotenv.Load(); err != nil {
 		log.Println("Info: .env file not found, using environment variables")
@@ -360,7 +367,7 @@ func Load() *Config {
 		Storage: StorageConfig{
 			Backend:                    backendType,
 			Path:                       getEnv("STORAGE_PATH", "./storage"),
-			TempUploadDir:              getEnv("TEMP_UPLOAD_DIR", "/tmp/0x40-uploads"),
+			TempUploadDir:              getEnv("TEMP_UPLOAD_DIR", DefaultTempUploadDir()),
 			EncryptionKey:              encKeyRaw,
 			EncryptionKeyBytes:         encKeyBytes,
 			PreviousEncryptionKey:      prevEncKeyRaw,

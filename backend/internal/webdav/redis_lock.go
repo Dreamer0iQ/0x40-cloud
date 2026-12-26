@@ -28,20 +28,27 @@ const (
 // allowing arbitrary bytes (including '|', XML, Unicode) in root and ownerXML with zero JSON escaping.
 const davRedisLockLuaHelpers = `
 local function parse_entry(val)
+	if type(val) ~= "string" then return nil end
 	local p1 = string.find(val, "|", 1, true)
 	if not p1 then return nil end
 	local p2 = string.find(val, "|", p1 + 1, true)
+	if not p2 then return nil end
 	local p3 = string.find(val, "|", p2 + 1, true)
+	if not p3 then return nil end
 	local p4 = string.find(val, "|", p3 + 1, true)
+	if not p4 then return nil end
 	local p5 = string.find(val, "|", p4 + 1, true)
+	if not p5 then return nil end
 	local p6 = string.find(val, "|", p5 + 1, true)
 	if not p6 then return nil end
-	local zd = tonumber(string.sub(val, 1, p1 - 1)) or 0
-	local expMs = tonumber(string.sub(val, p1 + 1, p2 - 1)) or 0
+	local zd = tonumber(string.sub(val, 1, p1 - 1))
+	local expMs = tonumber(string.sub(val, p1 + 1, p2 - 1))
 	local heldTok = string.sub(val, p2 + 1, p3 - 1)
-	local heldExp = tonumber(string.sub(val, p3 + 1, p4 - 1)) or 0
+	local heldExp = tonumber(string.sub(val, p3 + 1, p4 - 1))
 	local durNs = string.sub(val, p4 + 1, p5 - 1)
-	local rootLen = tonumber(string.sub(val, p5 + 1, p6 - 1)) or 0
+	local rootLen = tonumber(string.sub(val, p5 + 1, p6 - 1))
+	if not zd or not expMs or not heldExp or not rootLen then return nil end
+	if rootLen < 0 or (p6 + rootLen) > #val then return nil end
 	local rootStart = p6 + 1
 	local rootEnd = p6 + rootLen
 	local root = string.sub(val, rootStart, rootEnd)

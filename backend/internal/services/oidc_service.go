@@ -67,7 +67,16 @@ type OIDCUserStore interface {
 	Update(user *models.User) error
 }
 
-var _ OIDCUserStore = (*repositories.UserRepository)(nil)
+// passwordlessUserCreator is optionally implemented by user stores (including *repositories.UserRepository)
+// to atomically insert a passwordless user (has_local_password = false) in a single SQL INSERT.
+type passwordlessUserCreator interface {
+	CreatePasswordless(user *models.User) error
+}
+
+var (
+	_ OIDCUserStore           = (*repositories.UserRepository)(nil)
+	_ passwordlessUserCreator = (*repositories.UserRepository)(nil)
+)
 
 // StepUpSessionIssuer is an optional extension of SessionIssuer (implemented by *AuthService)
 // that records verified step-up timestamps on newly issued sessions and detects existing
@@ -1157,6 +1166,21 @@ func (s *OIDCService) fetchUserinfo(ctx context.Context, userinfoURL, accessToke
 	return &ui, nil
 }
 
+func (s *OIDCService) updateUserColumns(user *models.User, fields map[string]any) error {
+	if updater, ok := s.userRepo.(userColumnUpdater); ok {
+		return updater.UpdateColumns(user.ID, fields)
+	}
+	return s.userRepo.Update(user)
+}
+
+func (s *OIDCService) createPasswordlessUser(user *models.User) error {
+	user.HasLocalPassword = false
+	if creator, ok := s.userRepo.(passwordlessUserCreator); ok {
+		return creator.CreatePasswordless(user)
+	}
+	return s.userRepo.Create(user)
+}
+
 func (s *OIDCService) resolveOrProvisionOIDCUser(
 	issuer string,
 	subject string,
@@ -1207,7 +1231,10 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 			}
 			byEmail.OIDCIssuer = issuer
 			byEmail.OIDCSubject = subject
-			if err := s.userRepo.Update(byEmail); err != nil {
+			if err := s.updateUserColumns(byEmail, map[string]any{
+				"oidc_issuer":  issuer,
+				"oidc_subject": subject,
+			}); err != nil {
 				return nil, fmt.Errorf("failed to link OIDC identity: %w", err)
 			}
 			return byEmail, nil
@@ -1252,13 +1279,8 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 		OIDCIssuer:       issuer,
 		OIDCSubject:      subject,
 	}
-	if err := s.userRepo.Create(newUser); err != nil {
+	if err := s.createPasswordlessUser(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision OIDC user: %w", err)
-	}
-	// Persist HasLocalPassword=false explicitly because GORM skips zero-value bools with `default:true` on INSERT.
-	newUser.HasLocalPassword = false
-	if err := s.userRepo.Update(newUser); err != nil {
-		return nil, fmt.Errorf("failed to finalize OIDC user provisioning: %w", err)
 	}
 	return newUser, nil
 }
@@ -1334,13 +1356,8 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 		IsActive:         true,
 		StorageLimit:     0,
 	}
-	if err := s.userRepo.Create(newUser); err != nil {
+	if err := s.createPasswordlessUser(newUser); err != nil {
 		return nil, fmt.Errorf("failed to provision forward-auth user: %w", err)
-	}
-	// Persist HasLocalPassword=false explicitly because GORM skips zero-value bools with `default:true` on INSERT.
-	newUser.HasLocalPassword = false
-	if err := s.userRepo.Update(newUser); err != nil {
-		return nil, fmt.Errorf("failed to finalize forward-auth user provisioning: %w", err)
 	}
 	return newUser, nil
 }
