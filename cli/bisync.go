@@ -1397,6 +1397,9 @@ func downloadFileAtomic(client *Client, fileID, dstPath string) (int64, string, 
 
 func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRename func() error) (int64, string, error) {
 	parentDir := filepath.Dir(dstPath)
+	if err := ensureHostDirNoFileConflict(parentDir); err != nil {
+		return 0, "", err
+	}
 	if err := os.MkdirAll(parentDir, 0o777); err != nil {
 		return 0, "", fmt.Errorf("create directory %s: %w", parentDir, err)
 	}
@@ -1407,6 +1410,9 @@ func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRen
 	defer root.Close()
 
 	baseName := filepath.Base(dstPath)
+	if st, stErr := root.Lstat(baseName); stErr == nil && st.IsDir() {
+		return 0, "", fmt.Errorf("path conflict: local %q is a directory (cannot overwrite with regular file)", dstPath)
+	}
 	var (
 		hasExisting bool
 		existing    os.FileMode
@@ -1416,6 +1422,77 @@ func downloadFileAtomicChecked(client *Client, fileID, dstPath string, beforeRen
 		existing = st.Mode().Perm()
 	}
 	return downloadFileAtomicInRoot(client, fileID, root, baseName, hasExisting, existing, beforeRename)
+}
+
+func ensureHostDirNoFileConflict(dirPath string) error {
+	clean := filepath.Clean(dirPath)
+	vol := filepath.VolumeName(clean)
+	rest := strings.TrimPrefix(clean, vol)
+	cur := vol
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		cur += string(filepath.Separator)
+		rest = strings.TrimLeft(rest, string(filepath.Separator))
+	}
+	if rest == "" {
+		return nil
+	}
+	for _, seg := range strings.Split(rest, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" || cur == string(filepath.Separator) || cur == vol+string(filepath.Separator) {
+			cur += seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			targetSt, statErr := os.Stat(cur)
+			if statErr == nil && targetSt.IsDir() {
+				continue
+			}
+			return fmt.Errorf("path conflict: local ancestor %q is not a directory (cannot create directory %q)", cur, dirPath)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("path conflict: local ancestor %q is a regular file (cannot create directory %q)", cur, dirPath)
+		}
+	}
+	return nil
+}
+
+func ensureRootDirNoFileConflict(root *os.Root, parentRel string) error {
+	slashRel := strings.Trim(filepath.ToSlash(parentRel), "/")
+	if slashRel == "" || slashRel == "." {
+		return nil
+	}
+	var cur string
+	for _, seg := range strings.Split(slashRel, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		st, err := root.Lstat(filepath.FromSlash(cur))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("path conflict: local ancestor %q is a regular file (cannot create directory %q)", cur, filepath.ToSlash(parentRel))
+		}
+	}
+	return nil
 }
 
 // downloadFileAtomicInRoot downloads fileID strictly inside root to relOS atomically,
@@ -1451,9 +1528,15 @@ func downloadFileAtomicInRootContext(
 	}
 	parentRel := filepath.Dir(relOS)
 	if parentRel != "" && parentRel != "." {
+		if err := ensureRootDirNoFileConflict(root, parentRel); err != nil {
+			return 0, "", err
+		}
 		if err := root.MkdirAll(parentRel, 0o777); err != nil {
 			return 0, "", fmt.Errorf("create directory %s: %w", parentRel, err)
 		}
+	}
+	if st, stErr := root.Lstat(relOS); stErr == nil && st.IsDir() {
+		return 0, "", fmt.Errorf("path conflict: local %q is a directory (cannot overwrite with regular file)", filepath.ToSlash(relOS))
 	}
 
 	createPerm := os.FileMode(0o666)

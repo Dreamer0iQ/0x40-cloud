@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -664,25 +665,11 @@ func (a *App) cmdRescue(args []string) error {
 		keks[entry.KEKID] = rawKEK
 	}
 
-	userMap := make(map[uint]string, len(manifest.Users))
-	for _, u := range manifest.Users {
-		if strings.TrimSpace(u.Username) != "" {
-			userMap[u.ID] = strings.TrimSpace(u.Username)
-		}
-	}
-
-	resolveUsername := func(explicit string, userID uint) string {
-		if s := strings.TrimSpace(explicit); s != "" {
-			return s
-		}
-		if s := userMap[userID]; s != "" {
-			return s
-		}
-		return fmt.Sprintf("user-%d", userID)
-	}
+	userMapper := buildRescueUserDirMapper(manifest)
 
 	userFilter := strings.TrimSpace(*userFlag)
 	seenDest := make(map[string]string)
+	seenDirs := make(map[string]string)
 
 	var (
 		restoredCount int
@@ -704,14 +691,34 @@ func (a *App) cmdRescue(args []string) error {
 		}
 
 		// Prevent silent overwrites from duplicate manifest paths, case collisions,
-		// or a user named "_versions" colliding with historical version paths (SEC-72).
+		// or regular-file vs directory prefix conflicts (SEC-72).
 		destKey := strings.ToLower(relDisplay)
 		if prevObj, dup := seenDest[destKey]; dup {
 			failedCount++
 			fmt.Fprintf(a.Stderr, "FAILED  %s: destination path collision with object %s\n", sanitizeTerminalString(relDisplay), sanitizeTerminalString(prevObj))
 			return
 		}
+		if prevChild, isDir := seenDirs[destKey]; isDir {
+			failedCount++
+			fmt.Fprintf(a.Stderr, "FAILED  %s: destination path collision with directory used by %s\n", sanitizeTerminalString(relDisplay), sanitizeTerminalString(prevChild))
+			return
+		}
+		relParts := strings.Split(relDisplay, "/")
+		for i := 1; i < len(relParts); i++ {
+			ancKey := strings.ToLower(strings.Join(relParts[:i], "/"))
+			if prevFileObj, isFile := seenDest[ancKey]; isFile {
+				failedCount++
+				fmt.Fprintf(a.Stderr, "FAILED  %s: destination path collision with regular file object %s\n", sanitizeTerminalString(relDisplay), sanitizeTerminalString(prevFileObj))
+				return
+			}
+		}
 		seenDest[destKey] = objectKey
+		for i := 1; i < len(relParts); i++ {
+			ancKey := strings.ToLower(strings.Join(relParts[:i], "/"))
+			if _, exists := seenDirs[ancKey]; !exists {
+				seenDirs[ancKey] = relDisplay
+			}
+		}
 
 		objReader, exists, openErr := src.OpenObject(ctx, objectKey)
 		if openErr != nil {
@@ -842,15 +849,15 @@ func (a *App) cmdRescue(args []string) error {
 		if f.MimeType == "inode/directory" && strings.TrimSpace(f.ObjectKey) == "" {
 			continue
 		}
-		uname := resolveUsername(f.Username, f.UserID)
-		if userFilter != "" && uname != userFilter {
+		rawName, dirName := userMapper.resolve(f.Username, f.UserID)
+		if !rescueUserMatchesFilter(userFilter, rawName, dirName) {
 			continue
 		}
 		mtime := f.UpdatedAt
 		if mtime.IsZero() {
 			mtime = f.CreatedAt
 		}
-		processEntry(nil, uname, f.VirtualPath, f.OriginalName, f.ObjectKey, f.SHA256, f.IsE2EE, mtime)
+		processEntry(nil, dirName, f.VirtualPath, f.OriginalName, f.ObjectKey, f.SHA256, f.IsE2EE, mtime)
 	}
 
 	if *versionsFlag && ctx.Err() == nil {
@@ -858,8 +865,8 @@ func (a *App) cmdRescue(args []string) error {
 			if ctx.Err() != nil {
 				break
 			}
-			uname := resolveUsername(v.Username, v.UserID)
-			if userFilter != "" && uname != userFilter {
+			rawName, dirName := userMapper.resolve(v.Username, v.UserID)
+			if !rescueUserMatchesFilter(userFilter, rawName, dirName) {
 				continue
 			}
 			targetVirtualPath := v.VirtualPath
@@ -872,7 +879,7 @@ func (a *App) cmdRescue(args []string) error {
 				shortID, fullID := rescueTrashedVersionIDs(v)
 				vSuffix := "_v" + strconv.Itoa(v.VersionNumber)
 				versionedName = clampFilenameWithSuffix(shortID, vSuffix, "", maxFilenameBytes)
-				if relCheck, _, checkErr := safeResolveRescueDestRel([]string{"_versions"}, uname, targetVirtualPath, versionedName); checkErr == nil {
+				if relCheck, _, checkErr := safeResolveRescueDestRel([]string{"_versions"}, dirName, targetVirtualPath, versionedName); checkErr == nil {
 					if _, dup := seenDest[strings.ToLower(relCheck)]; dup && fullID != shortID {
 						versionedName = clampFilenameWithSuffix(fullID, vSuffix, "", maxFilenameBytes)
 					}
@@ -884,7 +891,7 @@ func (a *App) cmdRescue(args []string) error {
 					versionedName = clampFilenameWithSuffix(v.OriginalName, versionSuffix, "", maxFilenameBytes)
 				}
 			}
-			processEntry([]string{"_versions"}, uname, targetVirtualPath, versionedName, v.ObjectKey, v.SHA256, e2eeFileIDs[v.FileID], v.CreatedAt)
+			processEntry([]string{"_versions"}, dirName, targetVirtualPath, versionedName, v.ObjectKey, v.SHA256, e2eeFileIDs[v.FileID], v.CreatedAt)
 		}
 	}
 
@@ -1093,5 +1100,134 @@ func rescueTrashedVersionIDs(v RescueManifestVersion) (shortID, fullID string) {
 		fullID = "f_" + fullID
 	}
 	return shortID, fullID
+}
+
+type rescueUserKey struct {
+	userID uint
+	raw    string
+}
+
+type rescueUserDirMapper struct {
+	rawByKey map[rescueUserKey]string
+	dirByKey map[rescueUserKey]string
+}
+
+func rescueUserKeyFor(explicit string, userID uint) rescueUserKey {
+	if userID > 0 {
+		return rescueUserKey{userID: userID}
+	}
+	return rescueUserKey{userID: 0, raw: strings.TrimSpace(explicit)}
+}
+
+func isRescueSafeUsernameDir(s string) bool {
+	if strings.EqualFold(s, "_versions") {
+		return false
+	}
+	if strings.HasSuffix(s, ".") || strings.HasSuffix(s, " ") {
+		return false
+	}
+	return validateSafePathSegment(s) == nil
+}
+
+func rescueUserMatchesFilter(filter, rawName, dirName string) bool {
+	if filter == "" {
+		return true
+	}
+	return rawName == filter || dirName == filter
+}
+
+func buildRescueUserDirMapper(manifest *RescueManifest) *rescueUserDirMapper {
+	rawByKey := make(map[rescueUserKey]string)
+	register := func(explicit string, userID uint) {
+		k := rescueUserKeyFor(explicit, userID)
+		trimmed := strings.TrimSpace(explicit)
+		if existing, exists := rawByKey[k]; !exists {
+			rawByKey[k] = trimmed
+		} else if existing == "" && trimmed != "" {
+			rawByKey[k] = trimmed
+		}
+	}
+
+	if manifest != nil {
+		for _, u := range manifest.Users {
+			register(u.Username, u.ID)
+		}
+		for _, f := range manifest.Files {
+			register(f.Username, f.UserID)
+		}
+		for _, v := range manifest.Versions {
+			register(v.Username, v.UserID)
+		}
+	}
+
+	keys := make([]rescueUserKey, 0, len(rawByKey))
+	for k, raw := range rawByKey {
+		if raw == "" {
+			rawByKey[k] = fmt.Sprintf("user-%d", k.userID)
+		}
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].userID != keys[j].userID {
+			return keys[i].userID < keys[j].userID
+		}
+		return keys[i].raw < keys[j].raw
+	})
+
+	usedDirLower := map[string]bool{
+		"_versions": true,
+	}
+	claimFallback := func(uid uint) string {
+		base := fmt.Sprintf("user-%d", uid)
+		if !usedDirLower[strings.ToLower(base)] {
+			usedDirLower[strings.ToLower(base)] = true
+			return base
+		}
+		for n := 2; ; n++ {
+			cand := fmt.Sprintf("user-%d-%d", uid, n)
+			if !usedDirLower[strings.ToLower(cand)] {
+				usedDirLower[strings.ToLower(cand)] = true
+				return cand
+			}
+		}
+	}
+
+	dirByKey := make(map[rescueUserKey]string, len(keys))
+	for _, k := range keys {
+		raw := rawByKey[k]
+		if isRescueSafeUsernameDir(raw) {
+			lower := strings.ToLower(raw)
+			if !usedDirLower[lower] {
+				usedDirLower[lower] = true
+				dirByKey[k] = raw
+				continue
+			}
+			suffixed := clampFilenameWithSuffix(raw, fmt.Sprintf("__uid%d", k.userID), "", maxFilenameBytes)
+			if isRescueSafeUsernameDir(suffixed) && !usedDirLower[strings.ToLower(suffixed)] {
+				usedDirLower[strings.ToLower(suffixed)] = true
+				dirByKey[k] = suffixed
+				continue
+			}
+		}
+		dirByKey[k] = claimFallback(k.userID)
+	}
+
+	return &rescueUserDirMapper{
+		rawByKey: rawByKey,
+		dirByKey: dirByKey,
+	}
+}
+
+func (m *rescueUserDirMapper) resolve(explicit string, userID uint) (rawName, dirName string) {
+	k := rescueUserKeyFor(explicit, userID)
+	rawName = m.rawByKey[k]
+	if rawName == "" {
+		rawName = firstNonEmpty(explicit, fmt.Sprintf("user-%d", userID))
+	}
+	dirName = m.dirByKey[k]
+	if dirName == "" {
+		dirName = fmt.Sprintf("user-%d", userID)
+	}
+	return rawName, dirName
 }
 
