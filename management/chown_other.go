@@ -9,3 +9,7 @@ func resolveTargetOwner(_ string, _ func(string) string) (uid int, gid int, ok b
 }
 
 func preserveOwnerOnTempFile(_ *os.File, _ string) {}
+
+func statOwnerUID(_ os.FileInfo) (int, bool) {
+	return 0, false
+}

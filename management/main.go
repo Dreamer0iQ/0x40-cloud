@@ -30,6 +30,8 @@ var Version = "2.13.1"
 
 const (
 	composeProjectName = "0x40-cloud"
+	aioContainerName   = "0x40-cloud"
+	aioComposeFile     = "docker-compose.aio.yml"
 
 	maxEnvFileBytes int64 = 1 << 20 // 1 MiB safety cap for .env reads
 
@@ -82,6 +84,78 @@ var managedContainers = []containerSpec{
 	{label: "Frontend (SPA)   ", name: "0x40-frontend"},
 	{label: "PostgreSQL 16    ", name: "0x40-postgres"},
 	{label: "Redis 7          ", name: "0x40-redis"},
+}
+
+var containerInspectNamesFn = defaultInspectAllContainerNames
+
+func defaultInspectAllContainerNames() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{.Names}}")
+	cmd.Env = cleanComposeEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+func hasExactContainerName(namesOutput, target string) bool {
+	for _, line := range strings.Split(namesOutput, "\n") {
+		if strings.TrimSpace(line) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isAIOModeFromNames(dir, namesOutput string) bool {
+	switch strings.ToLower(strings.TrimSpace(getEnv("OX40_DEPLOY_MODE"))) {
+	case "aio":
+		return true
+	case "compose", "multi", "standard":
+		return false
+	}
+
+	stdExists := false
+	aioExists := false
+	if strings.TrimSpace(dir) != "" {
+		if fi, err := os.Stat(filepath.Join(dir, "docker-compose.yml")); err == nil && !fi.IsDir() {
+			stdExists = true
+		}
+		if fi, err := os.Stat(filepath.Join(dir, aioComposeFile)); err == nil && !fi.IsDir() {
+			aioExists = true
+		}
+	}
+	if aioExists && !stdExists {
+		return true
+	}
+	if hasExactContainerName(namesOutput, aioContainerName) {
+		for _, spec := range managedContainers {
+			if hasExactContainerName(namesOutput, spec.name) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isAIOMode(dir string) bool {
+	switch strings.ToLower(strings.TrimSpace(getEnv("OX40_DEPLOY_MODE"))) {
+	case "aio":
+		return true
+	case "compose", "multi", "standard":
+		return false
+	}
+	if strings.TrimSpace(dir) != "" {
+		_, stdErr := os.Stat(filepath.Join(dir, "docker-compose.yml"))
+		_, aioErr := os.Stat(filepath.Join(dir, aioComposeFile))
+		if aioErr == nil && stdErr != nil {
+			return true
+		}
+	}
+	return isAIOModeFromNames(dir, containerInspectNamesFn())
 }
 
 type s3Preset struct {
@@ -550,6 +624,9 @@ func hasRunningStackContainer(psNamesOutput string) bool {
 		if name == "" {
 			continue
 		}
+		if name == aioContainerName {
+			return true
+		}
 		for _, spec := range managedContainers {
 			if name == spec.name {
 				return true
@@ -861,8 +938,12 @@ func showStatus() {
 	maxVersions := getEnvOr("MAX_VERSIONS_PER_FILE", "10")
 
 	fmt.Println("\n=== CONTAINERS ===")
-	for _, c := range managedContainers {
-		fmt.Printf("  %-20s %s\n", c.label, containerStatus(c.name))
+	if isAIOMode(workdirPath()) {
+		fmt.Printf("  %-20s %s\n", "All-in-One (AIO)", containerStatus(aioContainerName))
+	} else {
+		for _, c := range managedContainers {
+			fmt.Printf("  %-20s %s\n", c.label, containerStatus(c.name))
+		}
 	}
 
 	fmt.Println("\n=== DOMAIN & ACCESS ===")
@@ -1124,6 +1205,33 @@ func formatOrigin(scheme, host, port, defaultPort string) string {
 	return fmt.Sprintf("%s://%s", scheme, formatted)
 }
 
+// isStaleHTTPPublicIPOrigin identifies an auto-generated http://<publicIP>[:prevHTTPPort]
+// origin so switching from HTTP mode to an HTTPS domain strips stale public-IP origins
+// while leaving private LAN, localhost/127.0.0.1 (if custom), and custom origins intact.
+func isStaleHTTPPublicIPOrigin(origin, prevHTTPPort string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(u.Hostname()))
+	if err != nil || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	port := strings.TrimSpace(u.Port())
+	if port == "" {
+		port = "80"
+	}
+	normPrev := strings.TrimSpace(prevHTTPPort)
+	if normPrev == "" {
+		normPrev = "80"
+	}
+	return port == normPrev || port == "80"
+}
+
 // mergeAllowedOrigins replaces only the previously managed domain/HTTP primary origin(s)
 // while preserving any additional custom or non-domain origins already present in ALLOWED_ORIGINS.
 func mergeAllowedOrigins(existing, prevDomain, prevHTTPPort, prevHTTPSPort, newDomain, newHTTPPort, newHTTPSPort, publicIP string) string {
@@ -1142,6 +1250,10 @@ func mergeAllowedOrigins(existing, prevDomain, prevHTTPPort, prevHTTPSPort, newD
 		addDrop(formatOrigin("http", "127.0.0.1", prevHTTPPort, "80"))
 		addDrop("http://localhost")
 		addDrop("http://127.0.0.1")
+		if publicIP != "" && publicIP != "localhost" && publicIP != "127.0.0.1" {
+			addDrop(formatOrigin("http", publicIP, prevHTTPPort, "80"))
+			addDrop(formatOrigin("http", publicIP, "80", "80"))
+		}
 	}
 
 	var result []string
@@ -1175,6 +1287,9 @@ func mergeAllowedOrigins(existing, prevDomain, prevHTTPPort, prevHTTPSPort, newD
 			continue
 		}
 		if dropSet[strings.ToLower(o)] {
+			continue
+		}
+		if !isHTTPSDomain(prevDomain) && isHTTPSDomain(newDomain) && isStaleHTTPPublicIPOrigin(o, prevHTTPPort) {
 			continue
 		}
 		appendUnique(o)
@@ -1251,7 +1366,7 @@ func configureDomain() {
 	httpsPort := strings.TrimSpace(httpsPortInput)
 
 	publicIP := ""
-	if !isHTTPSDomain(finalDomain) {
+	if !isHTTPSDomain(currentDomain) || !isHTTPSDomain(finalDomain) {
 		publicIP = detectPublicIP()
 	}
 	allowedOrigins := mergeAllowedOrigins(
@@ -1608,12 +1723,16 @@ func toggleCloud() {
 	dir := workdirPath()
 
 	if isCloudRunning() {
+		stopDesc := "Stops Caddy, Backend, Frontend, PostgreSQL, and Redis and disconnects active users."
+		if isAIOMode(dir) {
+			stopDesc = "Stops the All-in-One 0x40-cloud container and disconnects active users."
+		}
 		confirm := false
 		err := huh.NewForm(
 			huh.NewGroup(
 				huh.NewConfirm().
 					Title("Stop 0x40 Cloud services (docker compose down)?").
-					Description("Stops Caddy, Backend, Frontend, PostgreSQL, and Redis and disconnects active users.").
+					Description(stopDesc).
 					Affirmative("Yes, stop cloud").
 					Negative("Cancel").
 					Value(&confirm),
@@ -1939,8 +2058,12 @@ func buildComposeArgs(dir string, args ...string) []string {
 	if absDir, err := filepath.Abs(projectDir); err == nil {
 		projectDir = absDir
 	}
-	fullArgs := make([]string, 0, 5+len(args))
+	fullArgs := make([]string, 0, 7+len(args))
 	fullArgs = append(fullArgs, "compose", "-p", composeProjectName, "--project-directory", projectDir)
+	aioPath := filepath.Join(projectDir, aioComposeFile)
+	if fi, err := os.Stat(aioPath); err == nil && !fi.IsDir() && isAIOMode(projectDir) {
+		fullArgs = append(fullArgs, "-f", aioPath)
+	}
 	fullArgs = append(fullArgs, args...)
 	return fullArgs
 }
@@ -1949,13 +2072,79 @@ func runCompose(dir string, args ...string) error {
 	return runComposeWithTimeout(dir, composeTimeoutForArgs(args), args...)
 }
 
+// validateComposeFileSafety verifies that the compose working directory and any
+// present compose/env configuration files are neither symlinks, group/world-writable,
+// nor owned by an untrusted UID when running as root (CHAIN 5).
+func validateComposeFileSafety(dir string, files ...string) error {
+	return validateComposeFileSafetyWithEUid(dir, os.Geteuid(), os.Getenv("HOST_UID"), files...)
+}
+
+func validateComposeFileSafetyWithEUid(dir string, euid int, hostUIDRaw string, files ...string) error {
+	projectDir := strings.TrimSpace(dir)
+	if projectDir == "" {
+		projectDir = workdirPath()
+	}
+	trustedHostUID, hasTrustedHostUID := parseHostOwnerID(hostUIDRaw)
+
+	checkEntry := func(p string, requireExist bool, expectDir bool) error {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && !requireExist {
+				return nil
+			}
+			return fmt.Errorf("compose safety check failed for %s: %w", p, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing compose operation: %s is a symlink", p)
+		}
+		if expectDir && !fi.IsDir() {
+			return fmt.Errorf("refusing compose operation: %s is not a directory", p)
+		}
+		if !expectDir && fi.IsDir() {
+			return fmt.Errorf("refusing compose operation: %s is a directory", p)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("refusing compose operation: %s has group/world-writable permissions (%04o); run chmod go-w %s", p, fi.Mode().Perm(), p)
+		}
+		if euid == 0 {
+			if ownerUID, ok := statOwnerUID(fi); ok {
+				if ownerUID != 0 && ownerUID != euid && (!hasTrustedHostUID || ownerUID != trustedHostUID) {
+					return fmt.Errorf("refusing compose operation: %s is owned by untrusted UID %d when running as root", p, ownerUID)
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := checkEntry(projectDir, true, true); err != nil {
+		return err
+	}
+	for _, f := range files {
+		cleanName := strings.TrimSpace(f)
+		if cleanName == "" {
+			continue
+		}
+		if err := checkEntry(filepath.Join(projectDir, cleanName), false, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func runComposeWithTimeout(dir string, timeout time.Duration, args ...string) error {
+	projectDir := strings.TrimSpace(dir)
+	if projectDir == "" {
+		projectDir = workdirPath()
+	}
+	if err := validateComposeFileSafety(projectDir, "docker-compose.yml", "docker-compose.aio.yml", ".env"); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	fullArgs := buildComposeArgs(dir, args...)
+	fullArgs := buildComposeArgs(projectDir, args...)
 	cmd := composeCommandFn(ctx, "docker", fullArgs...)
-	cmd.Dir = dir
+	cmd.Dir = projectDir
 	cmd.Env = cleanComposeEnv()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -1972,7 +2161,11 @@ func restartServices(services ...string) error {
 		fmt.Println("Cloud is currently stopped. Configuration saved and will apply on next start.")
 		return nil
 	}
-	args := append([]string{"up", "-d", "--force-recreate", "--no-deps"}, services...)
+	targetServices := services
+	if isAIOMode(dir) && len(services) > 0 {
+		targetServices = []string{aioContainerName}
+	}
+	args := append([]string{"up", "-d", "--force-recreate", "--no-deps"}, targetServices...)
 	if err := runComposeFn(dir, args...); err != nil {
 		return fmt.Errorf("docker compose %s failed (no unrelated services were stopped): %w", strings.Join(args, " "), err)
 	}

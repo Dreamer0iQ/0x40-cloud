@@ -58,3 +58,14 @@ func preserveOwnerOnTempFile(tmp *os.File, targetPath string) {
 		fmt.Fprintf(os.Stderr, "Warning: could not preserve %d:%d ownership on %s: %v\n", uid, gid, targetPath, err)
 	}
 }
+
+func statOwnerUID(fi os.FileInfo) (int, bool) {
+	if fi == nil {
+		return 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return int(st.Uid), true
+}

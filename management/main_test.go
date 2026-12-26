@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1027,6 +1028,134 @@ func TestV213_DBOverriddenSettingsNoticeMentionsAllKeysAndAdminPath(t *testing.T
 		if !strings.Contains(dbOverriddenSettingsNotice, want) {
 			t.Errorf("dbOverriddenSettingsNotice missing %q: %q", want, dbOverriddenSettingsNotice)
 		}
+	}
+}
+
+func TestValidateComposeFileSafety(t *testing.T) {
+	dir := t.TempDir()
+	composePath := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte("DOMAIN=:80\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean dir and 0600 files succeed for non-root euid.
+	if err := validateComposeFileSafetyWithEUid(dir, os.Geteuid(), "", "docker-compose.yml", ".env"); err != nil {
+		t.Fatalf("expected valid compose files to pass, got %v", err)
+	}
+
+	// 2. Group/world-writable compose file must fail closed.
+	if err := os.Chmod(composePath, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateComposeFileSafetyWithEUid(dir, os.Geteuid(), "", "docker-compose.yml", ".env"); err == nil || !strings.Contains(err.Error(), "group/world-writable") {
+		t.Fatalf("expected group/world-writable error, got %v", err)
+	}
+	_ = os.Chmod(composePath, 0o600)
+
+	// 3. Symlink compose file must fail closed.
+	linkPath := filepath.Join(dir, "docker-compose.aio.yml")
+	if err := os.Symlink(composePath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateComposeFileSafetyWithEUid(dir, os.Geteuid(), "", "docker-compose.yml", "docker-compose.aio.yml", ".env"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink error, got %v", err)
+	}
+	_ = os.Remove(linkPath)
+
+	// 4. Untrusted owner UID when running as euid=0 must fail closed (unless HOST_UID matches).
+	if os.Geteuid() != 0 {
+		if err := validateComposeFileSafetyWithEUid(dir, 0, "", "docker-compose.yml", ".env"); err == nil || !strings.Contains(err.Error(), "untrusted UID") {
+			t.Fatalf("expected untrusted UID error for non-root files inspected as euid=0 without HOST_UID, got %v", err)
+		}
+		trustedStr := fmt.Sprintf("%d", os.Geteuid())
+		if err := validateComposeFileSafetyWithEUid(dir, 0, trustedStr, "docker-compose.yml", ".env"); err != nil {
+			t.Fatalf("expected matching HOST_UID=%s to be trusted, got %v", trustedStr, err)
+		}
+	}
+}
+
+func TestV2132_AIODetectionComposeAndStalePublicIPOrigins(t *testing.T) {
+	// 1. hasRunningStackContainer detects AIO container 0x40-cloud.
+	if !hasRunningStackContainer("other\n0x40-cloud\n") {
+		t.Fatal("expected hasRunningStackContainer to recognize 0x40-cloud AIO container")
+	}
+
+	// 2. AIO compose detection passes -f <dir>/docker-compose.aio.yml and maps restartServices to 0x40-cloud.
+	origInspectFn := containerInspectNamesFn
+	origRunComposeFn := runComposeFn
+	origIsRunningFn := isCloudRunningFn
+	defer func() {
+		containerInspectNamesFn = origInspectFn
+		runComposeFn = origRunComposeFn
+		isCloudRunningFn = origIsRunningFn
+	}()
+
+	aioDir := t.TempDir()
+	absAIODir, _ := filepath.Abs(aioDir)
+	aioFile := filepath.Join(aioDir, "docker-compose.aio.yml")
+	if err := os.WriteFile(aioFile, []byte("services:\n  0x40-cloud:\n    image: test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	containerInspectNamesFn = func() string { return "0x40-cloud\n" }
+	if !isAIOMode(aioDir) {
+		t.Fatal("expected isAIOMode=true for AIO compose directory")
+	}
+	gotArgs := buildComposeArgs(aioDir, "up", "-d")
+	wantArgs := []string{"compose", "-p", "0x40-cloud", "--project-directory", absAIODir, "-f", filepath.Join(absAIODir, "docker-compose.aio.yml"), "up", "-d"}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("buildComposeArgs(AIO) = %v, want %v", gotArgs, wantArgs)
+	}
+
+	t.Setenv("OX40_WORKDIR", aioDir)
+	isCloudRunningFn = func() bool { return true }
+	var restarted []string
+	runComposeFn = func(_ string, args ...string) error {
+		restarted = append([]string(nil), args...)
+		return nil
+	}
+	if err := restartServices("backend", "caddy"); err != nil {
+		t.Fatalf("restartServices(AIO) failed: %v", err)
+	}
+	wantRestart := []string{"up", "-d", "--force-recreate", "--no-deps", "0x40-cloud"}
+	if !reflect.DeepEqual(restarted, wantRestart) {
+		t.Fatalf("restartServices(AIO) args = %v, want %v", restarted, wantRestart)
+	}
+
+	// 3. mergeAllowedOrigins drops stale HTTP public-IP origins when switching HTTP -> HTTPS,
+	//    while preserving custom private/LAN origins.
+	merged := mergeAllowedOrigins(
+		"http://localhost,http://127.0.0.1,http://203.0.113.10,http://203.0.113.10:8080,http://192.168.1.50:8080,https://extra.example",
+		":80",
+		"8080",
+		"443",
+		"cloud.example.com",
+		"80",
+		"443",
+		"203.0.113.10",
+	)
+	wantMerged := "https://cloud.example.com,http://192.168.1.50:8080,https://extra.example"
+	if merged != wantMerged {
+		t.Fatalf("mergeAllowedOrigins() = %q, want %q", merged, wantMerged)
+	}
+
+	// Even when publicIP lookup was skipped (""), public global-unicast http://<ip>[:prevPort] is stripped on HTTPS transition.
+	mergedSkipped := mergeAllowedOrigins(
+		"http://localhost,http://198.51.100.42:8080,http://192.168.1.50:8080",
+		":80",
+		"8080",
+		"443",
+		"cloud.example.com",
+		"80",
+		"443",
+		"",
+	)
+	wantSkipped := "https://cloud.example.com,http://192.168.1.50:8080"
+	if mergedSkipped != wantSkipped {
+		t.Fatalf("mergeAllowedOrigins(skipped publicIP) = %q, want %q", mergedSkipped, wantSkipped)
 	}
 }
 

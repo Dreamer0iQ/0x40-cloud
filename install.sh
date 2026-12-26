@@ -111,13 +111,7 @@ normalize_id() {
 # When executed directly as root WITHOUT sudo (SUDO_UID) or explicit PUID/PGID,
 # return 0:0 so root's 0600 .env master keys and repo files are NEVER handed to an arbitrary local UID 1000.
 detect_host_owner_uid() {
-    if [ -n "${PUID:-}" ]; then
-        if [ "$(id -u)" = "0" ] && [ "$PUID" = "0" ]; then
-            printf '0'
-        else
-            normalize_id "PUID" "$PUID"
-        fi
-    elif [ "$(id -u)" != "0" ]; then
+    if [ "$(id -u)" != "0" ]; then
         id -u
     elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != "0" ]; then
         normalize_id "SUDO_UID" "$SUDO_UID"
@@ -127,13 +121,7 @@ detect_host_owner_uid() {
 }
 
 detect_host_owner_gid() {
-    if [ -n "${PGID:-}" ]; then
-        if [ "$(id -u)" = "0" ] && [ "$PGID" = "0" ]; then
-            printf '0'
-        else
-            normalize_id "PGID" "$PGID"
-        fi
-    elif [ "$(id -u)" != "0" ]; then
+    if [ "$(id -u)" != "0" ]; then
         id -g
     elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != "0" ]; then
         if [ -n "${SUDO_GID:-}" ] && [ "${SUDO_GID}" != "0" ]; then
@@ -141,8 +129,6 @@ detect_host_owner_gid() {
         else
             normalize_id "SUDO_UID" "$SUDO_UID"
         fi
-    elif [ -n "${PUID:-}" ] && [ "$PUID" != "0" ]; then
-        normalize_id "PUID" "$PUID"
     else
         printf '0'
     fi
@@ -728,14 +714,14 @@ else
     fi
 fi
 
-# Detect host file owner (stays 0:0 for direct root unless sudo or explicit PUID/PGID is supplied)
+# Detect host file owner (stays 0:0 for direct root unless invoked via sudo; never inherits container PUID/PGID)
 # and non-root backend storage UID/GID (always 1..2147483647, default 1000:1000 for direct root).
 HOST_OP_UID="$(detect_host_owner_uid)"
 HOST_OP_GID="$(detect_host_owner_gid)"
 DEFAULT_STORAGE_PUID="$(detect_storage_puid)"
 DEFAULT_STORAGE_PGID="$(detect_storage_pgid)"
 
-# Transfer ownership of a fresh clone only when invoked via sudo or explicit operator PUID/PGID
+# Transfer ownership of a fresh clone only when invoked via sudo (non-root SUDO_UID/SUDO_GID)
 if [ "$FRESH_CLONE" -eq 1 ] && [ "$(id -u)" -eq 0 ] && { [ "$HOST_OP_UID" != "0" ] || [ "$HOST_OP_GID" != "0" ]; }; then
     chown -Rh "${HOST_OP_UID}:${HOST_OP_GID}" . 2>/dev/null || print_warn "Could not transfer ownership of cloned directory to ${HOST_OP_UID}:${HOST_OP_GID}."
 fi
@@ -944,7 +930,7 @@ else
     ENV_FILE=".env"
     print_info ".env file already exists. Enforcing chmod 600..."
     chmod 600 "$ENV_FILE" 2>/dev/null || run_privileged chmod 600 "$ENV_FILE"
-    if [ "$(id -u)" -eq 0 ] && { [ -n "${SUDO_UID:-}" ] || [ -n "${PUID:-}" ]; } && [ "$HOST_OP_UID" != "0" ] && [ "$(stat -c '%u' "$ENV_FILE" 2>/dev/null || echo '')" = "0" ]; then
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ "$HOST_OP_UID" != "0" ] && [ "$(stat -c '%u' "$ENV_FILE" 2>/dev/null || stat -f '%u' "$ENV_FILE" 2>/dev/null || echo '')" = "0" ]; then
         chown "${HOST_OP_UID}:${HOST_OP_GID}" "$ENV_FILE"
     fi
 
@@ -1124,6 +1110,64 @@ trap cleanup_wrapper_tmp EXIT
     printf 'DEFAULT_TAG=%s\n' "$ESCAPED_DEFAULT_TAG"
     printf 'DOCKER_CMD=(%s)\n' "$DOCKER_CMD"
     cat <<'EOF'
+_ox40_stat_uid_mode() {
+    if stat -c '%u:%a' "$1" >/dev/null 2>&1; then
+        stat -c '%u:%a' "$1"
+    else
+        stat -f '%u:%Lp' "$1"
+    fi
+}
+
+_ox40_check_host_safety() {
+    local target="$1"
+    local kind="$2"
+    local required="$3"
+    if [ -L "$target" ]; then
+        printf 'Security error: refusing to use symlink %s.\nRemediation: remove the symlink and restore a real %s owned by root (or the installing sudo user).\n' "$target" "$kind" >&2
+        exit 1
+    fi
+    if [ ! -e "$target" ]; then
+        if [ "$required" -eq 1 ]; then
+            printf 'Security error: required %s %s is missing.\n' "$kind" "$target" >&2
+            exit 1
+        fi
+        return 0
+    fi
+    if [ "$kind" = "dir" ] && [ ! -d "$target" ]; then
+        printf 'Security error: expected directory at %s.\n' "$target" >&2
+        exit 1
+    fi
+    if [ "$kind" = "file" ] && [ ! -f "$target" ]; then
+        printf 'Security error: expected regular file at %s.\n' "$target" >&2
+        exit 1
+    fi
+    local meta uid mode
+    meta="$(_ox40_stat_uid_mode "$target" 2>/dev/null || true)"
+    uid="${meta%%:*}"
+    mode="${meta#*:}"
+    if ! [[ "$uid" =~ ^[0-9]+$ ]] || ! [[ "$mode" =~ ^[0-7]+$ ]]; then
+        printf 'Security error: failed to inspect ownership and permissions of %s.\n' "$target" >&2
+        exit 1
+    fi
+    if [ $((8#$mode & 022)) -ne 0 ]; then
+        printf 'Security error: %s has unsafe group/world-writable permissions (mode %s).\nRemediation: chmod go-w %s\n' "$target" "$mode" "$target" >&2
+        exit 1
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        local trusted_uid="${SUDO_UID:-0}"
+        if [ "$uid" != "0" ] && [ "$uid" != "$trusted_uid" ]; then
+            printf 'Security error: refusing to read or mount %s owned by untrusted UID %s while running as root.\nRemediation: sudo chown root:root %s\n' "$target" "$uid" "$target" >&2
+            exit 1
+        fi
+    fi
+}
+
+_ox40_check_host_safety "${INSTALL_PATH}" "dir" 1
+_ox40_check_host_safety "${INSTALL_PATH}/.env" "file" 0
+_ox40_check_host_safety "${INSTALL_PATH}/docker-compose.yml" "file" 0
+_ox40_check_host_safety "${INSTALL_PATH}/docker-compose.aio.yml" "file" 0
+_ox40_check_host_safety "${INSTALL_PATH}/Caddyfile" "file" 0
+
 TAG="$DEFAULT_TAG"
 MGMT_DIGEST=""
 ENV_FILE="${INSTALL_PATH}/.env"
