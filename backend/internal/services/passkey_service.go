@@ -52,6 +52,13 @@ type PasskeyStore interface {
 	DeleteByIDAndUserID(id uuid.UUID, userID uint) (bool, error)
 }
 
+// atomicPasskeyStore is optionally implemented by PasskeyStore implementations
+// (including *repositories.PasskeyRepository) to atomically compare-and-swap sign_count
+// against concurrent replay or counter downgrades.
+type atomicPasskeyStore interface {
+	UpdateCredentialJSONAtomic(id uuid.UUID, prevSignCount, newSignCount uint32, credentialJSON string, lastUsedAt time.Time) (bool, error)
+}
+
 // PasskeyUserStore abstracts user lookup operations required by PasskeyService.
 type PasskeyUserStore interface {
 	FindByID(id uint) (*models.User, error)
@@ -59,8 +66,9 @@ type PasskeyUserStore interface {
 }
 
 var (
-	_ PasskeyStore     = (*repositories.PasskeyRepository)(nil)
-	_ PasskeyUserStore = (*repositories.UserRepository)(nil)
+	_ PasskeyStore       = (*repositories.PasskeyRepository)(nil)
+	_ atomicPasskeyStore = (*repositories.PasskeyRepository)(nil)
+	_ PasskeyUserStore   = (*repositories.UserRepository)(nil)
 )
 
 // PasskeyConfig configures WebAuthn Relying Party settings.
@@ -653,8 +661,29 @@ func (s *PasskeyService) FinishLogin(
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to serialize updated passkey state: %w", err)
 	}
-	if err := s.passkeyRepo.UpdateCredentialJSON(dbCred.ID, string(updatedJSON), verified.Authenticator.SignCount, now); err != nil {
-		return nil, "", fmt.Errorf("failed to update passkey sign count: %w", err)
+	if atomicStore, ok := s.passkeyRepo.(atomicPasskeyStore); ok {
+		updated, updateErr := atomicStore.UpdateCredentialJSONAtomic(
+			dbCred.ID,
+			dbCred.SignCount,
+			verified.Authenticator.SignCount,
+			string(updatedJSON),
+			now,
+		)
+		if updateErr != nil {
+			return nil, "", fmt.Errorf("failed to update passkey sign count: %w", updateErr)
+		}
+		if !updated {
+			s.recordAudit(matchedUser.ID, matchedUser.Username, "auth.passkey.clone_warning", dbCred.ID.String(), ipAddress, map[string]any{
+				"passkey_id":      dbCred.ID.String(),
+				"prev_sign_count": dbCred.SignCount,
+				"sign_count":      verified.Authenticator.SignCount,
+			})
+			return nil, "", ErrPasskeyCloneDetected
+		}
+	} else {
+		if err := s.passkeyRepo.UpdateCredentialJSON(dbCred.ID, string(updatedJSON), verified.Authenticator.SignCount, now); err != nil {
+			return nil, "", fmt.Errorf("failed to update passkey sign count: %w", err)
+		}
 	}
 
 	authResp, token, err := s.sessionIssuer.IssueSessionForUser(matchedUser, userAgent, ipAddress)

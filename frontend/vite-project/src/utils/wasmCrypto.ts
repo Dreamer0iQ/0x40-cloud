@@ -1,3 +1,5 @@
+import { computeSha384Base64 } from './sha384';
+
 export interface PQKeypairResult {
   publicKey: string;
   privateKey: string;
@@ -86,7 +88,7 @@ declare global {
   }
 }
 
-export const WASM_ASSET_VERSION = '2.13.0';
+export const WASM_ASSET_VERSION = '2.13.1';
 export const WASM_EXEC_SRI: string =
   typeof __WASM_EXEC_SRI__ === 'string' ? __WASM_EXEC_SRI__ : '';
 export const WASM_BINARY_SRI: string =
@@ -94,8 +96,9 @@ export const WASM_BINARY_SRI: string =
 
 /**
  * Returns true when running in a non-secure browser context (plain non-loopback HTTP
- * where `window.isSecureContext === false`), where browsers disable `SubtleCrypto`
- * and cannot enforce runtime SHA-384 SRI verification on the WASM crypto module.
+ * where `window.isSecureContext === false`), where transport lacks TLS confidentiality
+ * and browsers disable native `SubtleCrypto` (runtime WASM SHA-384 SRI verification
+ * still runs via the pure-TS fallback).
  */
 export function isInsecureWasmContext(): boolean {
   return typeof window !== 'undefined' && window.isSecureContext === false;
@@ -132,16 +135,6 @@ function makeSriError(message: string): CodedError {
   return err;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -161,21 +154,21 @@ async function verifyWasmBinarySri(
     throw makeSriError(`Unsupported SRI digest algorithm for ${url}`);
   }
   const subtle = typeof crypto !== 'undefined' ? crypto.subtle : undefined;
-  if (!subtle || typeof subtle.digest !== 'function') {
+  let digestB64: string;
+  if (subtle && typeof subtle.digest === 'function') {
+    digestB64 = await computeSha384Base64(buffer, subtle);
+  } else {
     if (typeof window !== 'undefined' && window.location?.protocol === 'https:') {
       throw makeSriError(
         `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
       );
     }
-    if (isInsecureWasmContext()) {
-      console.warn(
-        `[0x40-crypto] Insecure HTTP context detected: SubtleCrypto is unavailable, so SHA-384 SRI verification for ${url} is disabled. Serve over HTTPS for full integrity protection.`
-      );
-    }
-    return;
+    console.warn(
+      `[0x40-crypto] Insecure HTTP context detected: transport lacks TLS confidentiality, while SHA-384 SRI integrity for ${url} is still verified via pure-TS fallback. Serve over HTTPS for full transport protection.`
+    );
+    digestB64 = await computeSha384Base64(buffer, null);
   }
-  const digest = await subtle.digest('SHA-384', buffer);
-  const actualSri = `sha384-${bytesToBase64(new Uint8Array(digest))}`;
+  const actualSri = `sha384-${digestB64}`;
   if (!constantTimeEqual(actualSri, expectedSri)) {
     throw makeSriError(`SRI integrity mismatch for ${url}`);
   }
@@ -354,7 +347,7 @@ function ensureWorker(): Promise<Worker> {
     await sendWorkerRpc(
       worker,
       'init',
-      { version: WASM_ASSET_VERSION, wasmSri: WASM_BINARY_SRI },
+      { version: WASM_ASSET_VERSION },
       [],
       WORKER_INIT_TIMEOUT_MS
     );

@@ -695,6 +695,27 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+      - name: Record multi-arch image digest artifact
+        env:
+          COMPONENT: ${{ matrix.component }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid digest '${IMAGE_DIGEST}' for ${COMPONENT}" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/image-digests
+          printf '%s\n' "$IMAGE_DIGEST" > "/tmp/image-digests/${COMPONENT}.digest"
+
+      - name: Upload multi-arch image digest artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.component }}
+          path: /tmp/image-digests/${{ matrix.component }}.digest
+          if-no-files-found: error
+          retention-days: 1
+
   github-release:
     name: Build CLI, Migrator & Management Binaries & Publish GitHub Release
     needs: [verify, postgres-redis-integration, docker-release]
@@ -755,11 +776,45 @@ jobs:
           skip-dirs: dist
           exit-code: "0"
 
+      - name: Download multi-arch container image digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          path: /tmp/image-digests
+          merge-multiple: true
+
+      - name: Assemble image-digests.env
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          : > dist/image-digests.env
+          for pair in \
+            "backend:BACKEND_IMAGE_DIGEST" \
+            "frontend:FRONTEND_IMAGE_DIGEST" \
+            "aio:AIO_IMAGE_DIGEST" \
+            "management:MANAGEMENT_IMAGE_DIGEST"
+          do
+            comp="${pair%%:*}"
+            var="${pair#*:}"
+            f="/tmp/image-digests/${comp}.digest"
+            if [ ! -f "$f" ]; then
+              echo "ERROR: missing digest artifact for ${comp} (${f})" >&2
+              exit 1
+            fi
+            digest="$(tr -d '[:space:]' < "$f")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "ERROR: invalid digest '${digest}' for ${comp}" >&2
+              exit 1
+            fi
+            printf '%s=@%s\n' "$var" "$digest" >> dist/image-digests.env
+          done
+          cat dist/image-digests.env
+
       - name: Generate SHA256SUMS.txt
         run: |
           (
             cd dist
-            sha256sum 0x40-* > SHA256SUMS.txt
+            sha256sum 0x40-* image-digests.env > SHA256SUMS.txt
           )
           cat dist/SHA256SUMS.txt
 
@@ -768,6 +823,7 @@ jobs:
         with:
           subject-path: |
             dist/0x40-*
+            dist/image-digests.env
             dist/SHA256SUMS.txt
 
       - name: Detect prerelease tag
@@ -798,4 +854,5 @@ jobs:
             dist/0x40-cloud-management-linux-amd64
             dist/0x40-cloud-management-linux-arm64
             dist/0x40-cloud-sbom.cdx.json
+            dist/image-digests.env
             dist/SHA256SUMS.txt

@@ -32,6 +32,7 @@ var (
 	_ Backend          = (*S3Backend)(nil)
 	_ BatchDeleter     = (*S3Backend)(nil)
 	_ ChecksumProvider = (*S3Backend)(nil)
+	_ StatInfoProvider = (*S3Backend)(nil)
 )
 
 // S3Backend stores objects in Amazon S3 or any S3-compatible object store (MinIO, R2, B2, etc.).
@@ -358,9 +359,23 @@ func (b *S3Backend) GetRange(ctx context.Context, key string, offset, length int
 }
 
 func (b *S3Backend) Stat(ctx context.Context, key string) (int64, error) {
-	fullKey, err := b.objectKey(key)
+	info, err := b.StatInfo(ctx, key)
 	if err != nil {
 		return 0, err
+	}
+	return info.Size, nil
+}
+
+// StatInfo issues a single HeadObject call and returns full ObjectInfo metadata
+// (normalized key, size, and UTC LastModified) without listing any prefix.
+func (b *S3Backend) StatInfo(ctx context.Context, key string) (ObjectInfo, error) {
+	cleanKey, err := cleanObjectKey(key)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	fullKey := cleanKey
+	if b.prefix != "" {
+		fullKey = b.prefix + "/" + cleanKey
 	}
 
 	out, err := b.client.HeadObject(ctx, &s3.HeadObjectInput{
@@ -368,14 +383,22 @@ func (b *S3Backend) Stat(ctx context.Context, key string) (int64, error) {
 		Key:    aws.String(fullKey),
 	})
 	if err != nil {
-		return 0, wrapS3Error("stat", key, err)
+		return ObjectInfo{}, wrapS3Error("stat", key, err)
 	}
 
 	var length int64
 	if out.ContentLength != nil {
 		length = *out.ContentLength
 	}
-	return length, nil
+	var lastMod time.Time
+	if out.LastModified != nil {
+		lastMod = out.LastModified.UTC()
+	}
+	return ObjectInfo{
+		Key:          cleanKey,
+		Size:         length,
+		LastModified: lastMod,
+	}, nil
 }
 
 // StatSHA256 issues a HeadObject request with ChecksumMode=ENABLED to retrieve the

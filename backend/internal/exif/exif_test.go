@@ -9,8 +9,10 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type syntheticEXIFSpec struct {
@@ -420,3 +422,91 @@ func TestParse_MalformedAndAdversarialInputsNeverPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestParse_UTF8TruncationAndInvalidByteSanitization(t *testing.T) {
+	cases := []struct {
+		name      string
+		makeStr   string
+		modelStr  string
+		wantMake  string // optional substring check
+		wantModel string // optional substring check
+	}{
+		{
+			name:      "Cyrillic >128 bytes with odd byte offset",
+			makeStr:   "A" + strings.Repeat("Ж", 80), // 1 + 160 = 161 bytes; byte 128 splits a 2-byte rune
+			modelStr:  strings.Repeat("Камера", 30),
+			wantMake:  "AЖЖЖ",
+			wantModel: "Камера",
+		},
+		{
+			name:      "CJK >128 bytes",
+			makeStr:   strings.Repeat("キヤノン", 30), // 360 bytes (3 bytes/rune)
+			modelStr:  "X" + strings.Repeat("カメラ", 30),
+			wantMake:  "キヤノン",
+			wantModel: "Xカメラ",
+		},
+		{
+			name:      "Emoji >128 bytes with offset",
+			makeStr:   "AB" + strings.Repeat("📷", 40), // 2 + 160 = 162 bytes (4 bytes/rune)
+			modelStr:  "Z" + strings.Repeat("📸", 40),
+			wantMake:  "AB📷",
+			wantModel: "Z📸",
+		},
+		{
+			name:      "Raw invalid Latin-1 and broken UTF-8 bytes plus control chars",
+			makeStr:   string([]byte{'C', 'a', 'n', 'o', 'n', 0xe9, ' ', 0xff, 0xfe, 0x01, 0x1f, 0x7f, 'P', 'r', 'o'}),
+			modelStr:  string([]byte{'M', 'o', 'd', 'e', 'l', '-', 0xe4, 0xb8, ' ', 0xf0, 0x9f, 0x93, 'X', 0x80, '9'}),
+			wantMake:  "Canon Pro",
+			wantModel: "Model- X9",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jpg := buildSyntheticEXIFJPEG(t, 32, 32, syntheticEXIFSpec{
+				byteOrder: binary.LittleEndian,
+				makeStr:   tc.makeStr,
+				modelStr:  tc.modelStr,
+			})
+			meta, err := Parse(bytes.NewReader(jpg))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			if len(meta.CameraMake) > maxCameraFieldLen {
+				t.Fatalf("CameraMake len=%d exceeds %d", len(meta.CameraMake), maxCameraFieldLen)
+			}
+			if len(meta.CameraModel) > maxCameraFieldLen {
+				t.Fatalf("CameraModel len=%d exceeds %d", len(meta.CameraModel), maxCameraFieldLen)
+			}
+			if !utf8.ValidString(meta.CameraMake) {
+				t.Fatalf("CameraMake is not valid UTF-8: %x", []byte(meta.CameraMake))
+			}
+			if !utf8.ValidString(meta.CameraModel) {
+				t.Fatalf("CameraModel is not valid UTF-8: %x", []byte(meta.CameraModel))
+			}
+			if tc.wantMake != "" && !strings.Contains(meta.CameraMake, tc.wantMake) {
+				t.Fatalf("CameraMake = %q, want substring %q", meta.CameraMake, tc.wantMake)
+			}
+			if tc.wantModel != "" && !strings.Contains(meta.CameraModel, tc.wantModel) {
+				t.Fatalf("CameraModel = %q, want substring %q", meta.CameraModel, tc.wantModel)
+			}
+		})
+	}
+
+	// Direct truncateString invariants on edge cases.
+	for _, s := range []string{
+		"A" + strings.Repeat("Ж", 80),
+		strings.Repeat("日", 60),
+		"X" + strings.Repeat("📷", 40),
+		string([]byte{0xff, 'a', 0xfe, 'b', 0xc3}),
+	} {
+		out := truncateString(s, maxCameraFieldLen)
+		if len(out) > maxCameraFieldLen || !utf8.ValidString(out) {
+			t.Fatalf("truncateString(%x) produced len=%d valid=%v", []byte(s), len(out), utf8.ValidString(out))
+		}
+	}
+	if got := truncateString("abc", 0); got != "" {
+		t.Fatalf("truncateString(maxBytes=0) = %q, want empty", got)
+	}
+}
+

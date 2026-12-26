@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -241,3 +242,67 @@ func TestAdminService_ConcurrentLastAdminGuardAndNotificationSettingsAudit(t *te
 		}
 	}
 }
+
+func TestAdminService_RejectsEmbeddedCredentialsInNotificationURLsAndNeverAudits(t *testing.T) {
+	ctx := WithAuditActor(context.Background(), AuditActor{
+		UserID:   1,
+		Username: "admin1",
+		IP:       "192.0.2.99",
+	})
+	db := openAdminTestDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x23),
+		},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	audit := &mockAuditRecorder{}
+	adminSvc := NewAdminService(userRepo, sessionRepo, settingsSvc, &stubFileAdmin{}, nil, nil)
+	adminSvc.SetAuditRecorder(audit)
+
+	badWebhook := "https://admin:secret@hooks.example.com/notify"
+	if _, err := adminSvc.UpdateSettingsWithContext(ctx, &models.UpdateSystemSettingsRequest{
+		WebhookURL: &badWebhook,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateSettings(webhook with embedded creds) = %v, want ErrInvalidInput", err)
+	}
+
+	badNtfy := "https://u:p@ntfy.sh"
+	if _, err := adminSvc.UpdateSettingsWithContext(ctx, &models.UpdateSystemSettingsRequest{
+		NtfyURL: &badNtfy,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateSettings(ntfy with embedded creds) = %v, want ErrInvalidInput", err)
+	}
+
+	// Verify neither URL was persisted in DB.
+	gotSettings, err := adminSvc.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if gotSettings.WebhookURL != "" || gotSettings.NtfyURL != "" {
+		t.Fatalf("expected rejected credentialed URLs not to be persisted, got webhook=%q ntfy=%q", gotSettings.WebhookURL, gotSettings.NtfyURL)
+	}
+
+	// Verify zero audit events were recorded (validation ran before auditing, and secrets were never logged).
+	audit.mu.Lock()
+	defer audit.mu.Unlock()
+	if len(audit.events) != 0 {
+		t.Fatalf("expected 0 audit events after rejected settings updates, got %+v", audit.events)
+	}
+
+	// Also verify defensive redaction helper directly.
+	if got := redactURLCredentials(badWebhook); got != "https://hooks.example.com/notify" || strings.Contains(got, "secret") {
+		t.Fatalf("redactURLCredentials(%q) = %q", badWebhook, got)
+	}
+	if got := redactURLCredentials(badNtfy); got != "https://ntfy.sh" || strings.Contains(got, "u:p") {
+		t.Fatalf("redactURLCredentials(%q) = %q", badNtfy, got)
+	}
+	if got := redactURLCredentials("https://hooks.example.com/notify?token=ok"); got != "https://hooks.example.com/notify?token=ok" {
+		t.Fatalf("redactURLCredentials(clean) = %q", got)
+	}
+}
+

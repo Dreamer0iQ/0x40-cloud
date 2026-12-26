@@ -18,8 +18,9 @@ import (
 )
 
 var (
-	_ Backend      = (*LocalBackend)(nil)
-	_ BatchDeleter = (*LocalBackend)(nil)
+	_ Backend          = (*LocalBackend)(nil)
+	_ BatchDeleter     = (*LocalBackend)(nil)
+	_ StatInfoProvider = (*LocalBackend)(nil)
 )
 
 // LocalBackend stores objects on the local filesystem rooted at baseDir using
@@ -252,30 +253,45 @@ func (b *LocalBackend) GetRange(ctx context.Context, key string, offset, length 
 }
 
 func (b *LocalBackend) Stat(ctx context.Context, key string) (int64, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	relPath, err := b.resolveRelPath(key)
+	info, err := b.StatInfo(ctx, key)
 	if err != nil {
 		return 0, err
 	}
+	return info.Size, nil
+}
+
+// StatInfo returns full ObjectInfo metadata (key, size, UTC LastModified) for key
+// in a single O(1) Lstat call while rejecting symlinks and directories.
+func (b *LocalBackend) StatInfo(ctx context.Context, key string) (ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectInfo{}, err
+	}
+
+	cleanKey, err := cleanObjectKey(key)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	relPath := filepath.FromSlash(cleanKey)
 
 	info, err := b.root.Lstat(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, fmt.Errorf("%w: %w", ErrNotFound, err)
+			return ObjectInfo{}, fmt.Errorf("%w: %w", ErrNotFound, err)
 		}
-		return 0, fmt.Errorf("storage: stat object: %w", err)
+		return ObjectInfo{}, fmt.Errorf("storage: stat object: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return 0, fmt.Errorf("%w: symlinks are not allowed", ErrInvalidKey)
+		return ObjectInfo{}, fmt.Errorf("%w: symlinks are not allowed", ErrInvalidKey)
 	}
 	if info.IsDir() {
-		return 0, fmt.Errorf("%w: key points to directory", ErrInvalidKey)
+		return ObjectInfo{}, fmt.Errorf("%w: key points to directory", ErrInvalidKey)
 	}
 
-	return info.Size(), nil
+	return ObjectInfo{
+		Key:          cleanKey,
+		Size:         info.Size(),
+		LastModified: info.ModTime().UTC(),
+	}, nil
 }
 
 func (b *LocalBackend) Delete(ctx context.Context, key string) error {

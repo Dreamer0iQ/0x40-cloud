@@ -417,6 +417,9 @@ func (f *fakeS3WireServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
 		w.Header().Set("ETag", `"etag"`)
+		if !obj.lastMod.IsZero() {
+			w.Header().Set("Last-Modified", obj.lastMod.UTC().Format(http.TimeFormat))
+		}
 		for mk, mv := range obj.metadata {
 			w.Header().Set("x-amz-meta-"+mk, mv)
 		}
@@ -1099,6 +1102,63 @@ func TestS3Backend_ChecksumModeCompatibilityAndStrictVerification(t *testing.T) 
 	}
 	if _, statErr := localSrc.Stat(ctx, "users/1/mp-corrupt.enc"); statErr != nil {
 		t.Fatalf("source object must remain intact after failed verification: %v", statErr)
+	}
+}
+
+func TestS3Backend_StatInfo(t *testing.T) {
+	ctx := context.Background()
+	fake, srv := newFakeS3WireServer(t, "statbucket", 100)
+
+	b, err := NewS3Backend(ctx, config.S3Config{
+		Endpoint:     srv.URL,
+		Bucket:       "statbucket",
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		Prefix:       "tenant-x",
+	})
+	if err != nil {
+		t.Fatalf("NewS3Backend: %v", err)
+	}
+
+	var provider StatInfoProvider = b
+	key := "_0x40/manifest.enc"
+	payload := []byte("sealed-s3-manifest-bytes")
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	wantMod := time.Date(2026, 7, 1, 14, 15, 16, 0, time.UTC)
+	fake.mu.Lock()
+	fake.objects["tenant-x/"+key].lastMod = wantMod
+	fake.mu.Unlock()
+
+	headBefore := fake.headCalls.Load()
+	listBefore := fake.listPages.Load()
+
+	info, err := provider.StatInfo(ctx, key)
+	if err != nil {
+		t.Fatalf("StatInfo(%q): %v", key, err)
+	}
+	if info.Key != key || info.Size != int64(len(payload)) {
+		t.Fatalf("StatInfo = %+v, want key=%q size=%d", info, key, len(payload))
+	}
+	if info.LastModified.Location() != time.UTC || !info.LastModified.Equal(wantMod) {
+		t.Fatalf("StatInfo LastModified = %v (loc=%v), want %v UTC", info.LastModified, info.LastModified.Location(), wantMod)
+	}
+	if fake.headCalls.Load()-headBefore != 1 {
+		t.Fatalf("expected exactly 1 HeadObject call, got %d", fake.headCalls.Load()-headBefore)
+	}
+	if fake.listPages.Load()-listBefore != 0 {
+		t.Fatalf("expected 0 ListObjectsV2 calls, got %d", fake.listPages.Load()-listBefore)
+	}
+
+	if _, err := provider.StatInfo(ctx, "_0x40/missing.enc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing key, got %v", err)
+	}
+	if _, err := provider.StatInfo(ctx, "../escape"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for traversal key, got %v", err)
 	}
 }
 

@@ -1295,6 +1295,15 @@ func dropBoxReceiptPayload(boxToken string, r *DropBoxReceipt) string {
 	return string(raw)
 }
 
+func containsPipeChar(fields ...string) bool {
+	for _, f := range fields {
+		if strings.ContainsRune(f, '|') {
+			return true
+		}
+	}
+	return false
+}
+
 // dropBoxReceiptLegacyV1Payload produces the exact pre-v2.7 (v2.6.0–v2.6.3) 9-field
 // pipe-delimited payload signed with "dropbox-receipt-v1:".
 func dropBoxReceiptLegacyV1Payload(boxToken string, r *DropBoxReceipt) string {
@@ -1428,7 +1437,22 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 		return false
 	}
 
-	// Legacy migration fallback (explicit opt-in via DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true):
+	// Legacy migration fallback (explicit opt-in via DROPBOX_ALLOW_LEGACY_V1_RECEIPTS=true).
+	// Reject legacy pipe-delimited verification if ANY variable string field contains '|'
+	// so delimiter characters can never smuggle or shift HMAC field boundaries.
+	if containsPipeChar(
+		boxToken,
+		receipt.ReceiptID,
+		receipt.OriginalName,
+		receipt.SHA256,
+		receipt.CiphertextSHA256,
+		receipt.PlaintextSHA256Asserted,
+		receipt.SHA256Source,
+		receipt.PQFingerprint,
+	) {
+		return false
+	}
+
 	// 1. v2.7.0–v2.9.0 12-field pipe-delimited "dropbox-receipt-v2:" receipts.
 	legacyPipeV2 := dropBoxReceiptLegacyPipeV2Payload(boxToken, receipt)
 	for _, key := range candidates {
@@ -1440,7 +1464,12 @@ func (s *DropBoxService) VerifyUploadReceipt(boxToken string, receipt *DropBoxRe
 
 	// 2. Pre-v2.7 (v2.6.0–v2.6.3) 9-field pipe-delimited "dropbox-receipt-v1:" receipts
 	//    signed under the JWT_SECRET HKDF subkey (v2.6.2+) or raw JWT_SECRET (v2.6.0–v2.6.1).
-	if hasJWTSecret {
+	//    Only allow a v1 match when all v2.7+ fields that v1 never authenticated are empty,
+	//    preventing forgery of sha256_source ("server_verified") or ciphertext_sha256.
+	if hasJWTSecret &&
+		receipt.CiphertextSHA256 == "" &&
+		receipt.PlaintextSHA256Asserted == "" &&
+		receipt.SHA256Source == "" {
 		legacyV1Payload := dropBoxReceiptLegacyV1Payload(boxToken, receipt)
 		if len(legacyV1Subkey) > 0 {
 			expected := computeDropBoxReceiptMACWithPrefix(legacyV1Subkey, dropBoxReceiptLegacyV1Prefix, legacyV1Payload)

@@ -277,7 +277,7 @@ func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 					snap.dto.InstanceTagline = strings.TrimSpace(row.Value)
 				case models.SettingWebhookURL:
 					val := strings.TrimSpace(row.Value)
-					snap.dto.WebhookURL = val
+					snap.dto.WebhookURL = redactURLCredentials(val)
 					snap.notify.WebhookURL = val
 				case models.SettingWebhookSecret:
 					val := s.decryptSettingSecret(models.SettingWebhookSecret, row.Value)
@@ -293,7 +293,7 @@ func (s *SettingsService) loadSnapshot() (settingsSnapshot, error) {
 					snap.notify.TelegramChatID = val
 				case models.SettingNtfyURL:
 					val := strings.TrimSpace(row.Value)
-					snap.dto.NtfyURL = val
+					snap.dto.NtfyURL = redactURLCredentials(val)
 					snap.notify.NtfyURL = val
 				case models.SettingNtfyTopic:
 					val := strings.TrimSpace(row.Value)
@@ -385,6 +385,9 @@ func validateOptionalHTTPURL(raw, fieldName string) (string, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("%w: %s must be a valid http:// or https:// URL", ErrInvalidInput, fieldName)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("%w: %s must not contain embedded credentials", ErrInvalidInput, fieldName)
 	}
 	// SEC-29: Validate outbound URL against SSRF blocklist immediately on save.
 	if _, ssrfErr := validateOutboundURL(trimmed, false); ssrfErr != nil {

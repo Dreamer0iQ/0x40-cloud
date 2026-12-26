@@ -1070,7 +1070,7 @@ func (a *App) cmdRm(args []string) error {
 					"folder":  true,
 				})
 			}
-			fmt.Fprintf(a.Stdout, "Deleted folder (id=%s)\n", id)
+			fmt.Fprintf(a.Stdout, "Deleted folder (id=%s)\n", sanitizeTerminalString(id))
 			return nil
 		}
 		clean, err := sanitizeVirtualPath(target)
@@ -1087,7 +1087,7 @@ func (a *App) cmdRm(args []string) error {
 				"folder":  true,
 			})
 		}
-		fmt.Fprintf(a.Stdout, "Deleted folder %s\n", clean)
+		fmt.Fprintf(a.Stdout, "Deleted folder %s\n", sanitizeTerminalString(clean))
 		return nil
 	}
 
@@ -1096,7 +1096,7 @@ func (a *App) cmdRm(args []string) error {
 		return err
 	}
 	if item.IsDir() {
-		return fmt.Errorf("%s is a directory; pass --folder to delete it", target)
+		return fmt.Errorf("%s is a directory; pass --folder to delete it", sanitizeTerminalString(target))
 	}
 
 	if err := client.DeleteFile(item.ID); err != nil {
@@ -1110,7 +1110,7 @@ func (a *App) cmdRm(args []string) error {
 			"folder":  false,
 		})
 	}
-	fmt.Fprintf(a.Stdout, "Deleted %s (id=%s)\n", target, item.ID)
+	fmt.Fprintf(a.Stdout, "Deleted %s (id=%s)\n", sanitizeTerminalString(target), sanitizeTerminalString(item.ID))
 	return nil
 }
 

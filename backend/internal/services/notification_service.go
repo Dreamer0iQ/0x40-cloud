@@ -486,6 +486,9 @@ func validateOutboundURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("%w: URL scheme must be http or https", ErrInvalidInput)
 	}
+	if u.User != nil {
+		return nil, fmt.Errorf("%w: URL must not contain embedded credentials", ErrInvalidInput)
+	}
 	host := u.Hostname()
 	if host == "" {
 		return nil, fmt.Errorf("%w: URL host is required", ErrInvalidInput)
@@ -500,6 +503,36 @@ func validateOutboundURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 		}
 	}
 	return u, nil
+}
+
+// redactURLCredentials strips any embedded userinfo (user:pass@) from a URL
+// before writing audit logs or returning legacy stored URLs in settings responses.
+func redactURLCredentials(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if u.User == nil {
+			return trimmed
+		}
+		u.User = nil
+		return u.String()
+	}
+	if schemeSep := strings.Index(trimmed, "://"); schemeSep >= 0 {
+		rest := trimmed[schemeSep+3:]
+		authEnd := strings.IndexAny(rest, "/?#")
+		auth := rest
+		suffix := ""
+		if authEnd >= 0 {
+			auth = rest[:authEnd]
+			suffix = rest[authEnd:]
+		}
+		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+			return trimmed[:schemeSep+3] + auth[at+1:] + suffix
+		}
+	}
+	return trimmed
 }
 
 func isBlockedHostname(host string) bool {

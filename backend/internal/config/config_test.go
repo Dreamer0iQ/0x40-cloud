@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -417,3 +419,30 @@ func TestParseS3ChecksumModeAndLoad(t *testing.T) {
 		t.Fatalf("S3_CHECKSUM_MODE=required: got %q, want required", cfgReq.Storage.S3.ChecksumMode)
 	}
 }
+
+func TestLoad_TempUploadDirPerUIDDefaultAndOverride(t *testing.T) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	t.Setenv("JWT_SECRET", "Test-JWT-Secret-High-Entropy-Value-0123456789abcdef")
+	t.Setenv("ENCRYPTION_KEY", hex.EncodeToString(raw))
+	t.Setenv("TEMP_UPLOAD_DIR", "")
+
+	wantDefault := filepath.Join(os.TempDir(), fmt.Sprintf("0x40-uploads-%d", os.Getuid()))
+	if got := DefaultTempUploadDir(); got != wantDefault {
+		t.Fatalf("DefaultTempUploadDir() = %q, want %q", got, wantDefault)
+	}
+
+	cfgDefault := Load()
+	if cfgDefault.Storage.TempUploadDir != wantDefault {
+		t.Fatalf("default TempUploadDir = %q, want %q", cfgDefault.Storage.TempUploadDir, wantDefault)
+	}
+
+	t.Setenv("TEMP_UPLOAD_DIR", "/tmp/0x40-uploads")
+	cfgOverride := Load()
+	if cfgOverride.Storage.TempUploadDir != "/tmp/0x40-uploads" {
+		t.Fatalf("explicit TEMP_UPLOAD_DIR override = %q, want /tmp/0x40-uploads", cfgOverride.Storage.TempUploadDir)
+	}
+}
+

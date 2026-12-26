@@ -35,7 +35,7 @@ This creates `recovery-kit.txt` with mode `0600` containing:
 1. Sign in to 0x40 Cloud as an administrator and open **Admin → Crypto & Maintenance**.
 2. Paste your `0x40_pqpub_...` public key and save (`PUT /api/admin/crypto/pq-recovery/public-key`).
 3. Click **Sync Manifest** (`POST /api/admin/crypto/manifest/sync`) to write `_0x40/manifest.enc` immediately to your storage backend.
-   *(Both actions are guarded by `authLimiter` and require admin step-up re-authentication sharing `twoFAUserScope`: `current_password` for local-password accounts or a fresh 10-minute SSO step-up `StepUpVerifiedAt` — via OIDC `prompt=login&max_age=0` + `auth_time` or ForwardAuth — for passwordless accounts, plus a live TOTP/backup code when 2FA is enabled. All crypto admin actions record the authenticated admin's real `actor_id` in the audit log.)*
+   *(Both actions are guarded by `authLimiter` and require admin step-up re-authentication sharing `twoFAUserScope`: `current_password` for local-password accounts, or a fresh 10-minute SSO step-up `StepUpVerifiedAt` — via OIDC `prompt=login&max_age=0` + fresh `auth_time`, or initial 10-minute account onboarding only on header-only ForwardAuth; recurring ForwardAuth step-up requires setting a local password in **Settings → Profile & Password** or using OIDC — for passwordless accounts, plus a live TOTP/backup code when 2FA is enabled. All crypto admin actions record the authenticated admin's real `actor_id` in the audit log.)*
 
 ### Step 3: Verify Offline Recovery (Dry Check, Zero Plaintext Written)
 
@@ -156,6 +156,7 @@ The bundled `/app/0x40-migrate` binary streams raw `0X40V2` ciphertext objects (
 
 Safety guarantees built into `0x40-migrate`:
 - **Honest end-to-end SHA-256 verification (including multipart objects)**: Verifies exact **SHA-256 digests** on both newly copied and already-present destination objects (safe, idempotent resume). For S3 multipart objects where ETag/metadata alone cannot prove byte-level integrity, `0x40-migrate` **streams the destination object back and computes its full SHA-256** before confirming verification or allowing `--delete-source` to remove any source object.
+- **Scoped `--update-db` cutover**: Updates `files.storage_backend` and `file_versions.storage_backend` strictly for `VerifiedSourceKeys` in 500-key batches so unverified objects are never switched prematurely.
 - **S3 checksum compatibility (`S3_CHECKSUM_MODE`)**: Defaults to `S3_CHECKSUM_MODE=when_required` for broad compatibility with Cloudflare R2, Backblaze B2, Yandex Cloud, Selectel, Ceph, and MinIO (set `S3_CHECKSUM_MODE=required` if you intentionally want AWS SDK v2 to send request checksum headers unconditionally).
 - Restricts empty-prefix scans strictly to `users/`, `thumbs/`, and `_0x40/` (never copies SQLite DBs or stray files).
 - Executes `--delete-source` in a **second pass only if Pass 1 completes with zero failures**.

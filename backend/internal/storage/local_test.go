@@ -594,3 +594,66 @@ func TestLocalBackend_SweepStaleTempFiles(t *testing.T) {
 	}
 }
 
+func TestLocalBackend_StatInfo(t *testing.T) {
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	b, err := NewLocalBackend(baseDir)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	defer b.Close()
+
+	var provider StatInfoProvider = b
+	key := "_0x40/manifest.enc"
+	payload := []byte("sealed-manifest-payload")
+	if err := b.Put(ctx, key, bytes.NewReader(payload), int64(len(payload))); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	wantMod := time.Date(2026, 6, 15, 10, 20, 30, 0, time.UTC)
+	fullPath := filepath.Join(baseDir, filepath.FromSlash(key))
+	if err := os.Chtimes(fullPath, wantMod, wantMod); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	info, err := provider.StatInfo(ctx, key)
+	if err != nil {
+		t.Fatalf("StatInfo(%q): %v", key, err)
+	}
+	if info.Key != key || info.Size != int64(len(payload)) {
+		t.Fatalf("StatInfo = %+v, want key=%q size=%d", info, key, len(payload))
+	}
+	if info.LastModified.Location() != time.UTC || !info.LastModified.Equal(wantMod) {
+		t.Fatalf("StatInfo LastModified = %v (loc=%v), want %v UTC", info.LastModified, info.LastModified.Location(), wantMod)
+	}
+
+	if _, err := provider.StatInfo(ctx, "_0x40/missing.enc"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing key, got %v", err)
+	}
+	if _, err := provider.StatInfo(ctx, "_0x40"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for directory key, got %v", err)
+	}
+	if _, err := provider.StatInfo(ctx, "../escape"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for traversal key, got %v", err)
+	}
+
+	// Symlink rejection.
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	linkPath := filepath.Join(baseDir, "_0x40", "link.enc")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := provider.StatInfo(ctx, "_0x40/link.enc"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("expected ErrInvalidKey for symlink, got %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := provider.StatInfo(canceled, key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+

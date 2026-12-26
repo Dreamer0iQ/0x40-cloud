@@ -8,6 +8,7 @@ import {
     inspectZipUncompressedSize,
     MAX_CLIENT_PARSE_BYTES,
     MAX_PDF_PREVIEW_BYTES,
+    readResponseBounded,
 } from '../../utils/previewSafety';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { isTopMostDialog, useDialogA11y } from '../../hooks/useDialogA11y';
@@ -242,31 +243,19 @@ export default function FilePreview({
                     throw new Error(`HTTP ${resp.status}`);
                 }
 
-                const contentLength = Number(resp.headers.get('content-length') || '0');
-                if (contentLength > sizeLimit) {
-                    throw new Error('PREVIEW_TOO_LARGE');
-                }
+                const buf = await readResponseBounded(resp, sizeLimit, abortController.signal);
+                if (cancelled || abortController.signal.aborted) return;
 
                 if (kind === 'pdf') {
-                    const buf = await resp.arrayBuffer();
-                    if (cancelled || abortController.signal.aborted) return;
-                    if (buf.byteLength > MAX_PDF_PREVIEW_BYTES) {
-                        throw new Error('PREVIEW_TOO_LARGE');
-                    }
                     const bytes = new Uint8Array(buf);
                     if (!hasPdfMagicBytes(bytes)) {
                         throw new Error('INVALID_PDF_SIGNATURE');
                     }
                     setPdfBytes(bytes);
                 } else if (kind === 'heic') {
-                    const rawBlob = await resp.blob();
-                    if (cancelled || abortController.signal.aborted) return;
-                    if (rawBlob.size > MAX_CLIENT_PARSE_BYTES) {
-                        throw new Error('PREVIEW_TOO_LARGE');
-                    }
                     const { default: heic2any } = await import('heic2any');
                     if (cancelled || abortController.signal.aborted) return;
-                    const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
+                    const heicBlob = new Blob([buf], { type: 'image/heic' });
                     const converted = await heic2any({
                         blob: heicBlob,
                         toType: 'image/jpeg',
@@ -277,11 +266,6 @@ export default function FilePreview({
                     createdObjectUrl = URL.createObjectURL(outBlob);
                     setHeicUrl(createdObjectUrl);
                 } else if (kind === 'docx') {
-                    const buf = await resp.arrayBuffer();
-                    if (cancelled || abortController.signal.aborted) return;
-                    if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
-                        throw new Error('PREVIEW_TOO_LARGE');
-                    }
                     const zipCheck = inspectZipUncompressedSize(buf, MAX_UNCOMPRESSED_PARSE_BYTES);
                     if (!zipCheck.valid) {
                         throw new Error(`UNSAFE_ARCHIVE:${zipCheck.reason || 'Uncompressed size limit exceeded'}`);
@@ -290,11 +274,6 @@ export default function FilePreview({
                 } else if (kind === 'spreadsheet') {
                     const ext = getPreviewFileExt(file.original_name);
                     if (ext === 'csv' || ext === 'tsv') {
-                        const buf = await resp.arrayBuffer();
-                        if (cancelled || abortController.signal.aborted) return;
-                        if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
-                            throw new Error('PREVIEW_TOO_LARGE');
-                        }
                         const text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
                         const allRows = parseCsv(text, ext === 'tsv' ? '\t' : ',');
                         const truncated = allRows.length > MAX_PREVIEW_ROWS;
@@ -307,11 +286,6 @@ export default function FilePreview({
                             },
                         ]);
                     } else {
-                        const buf = await resp.arrayBuffer();
-                        if (cancelled || abortController.signal.aborted) return;
-                        if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
-                            throw new Error('PREVIEW_TOO_LARGE');
-                        }
                         const zipCheck = inspectZipUncompressedSize(buf, MAX_UNCOMPRESSED_PARSE_BYTES);
                         if (!zipCheck.valid) {
                             throw new Error(`UNSAFE_ARCHIVE:${zipCheck.reason || 'Uncompressed size limit exceeded'}`);
@@ -334,11 +308,6 @@ export default function FilePreview({
                         setSheets(mapped);
                     }
                 } else if (kind === 'markdown' || kind === 'text') {
-                    const buf = await resp.arrayBuffer();
-                    if (cancelled || abortController.signal.aborted) return;
-                    if (buf.byteLength > MAX_CLIENT_PARSE_BYTES) {
-                        throw new Error('PREVIEW_TOO_LARGE');
-                    }
                     const text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
                     setTextContent(text);
                 }

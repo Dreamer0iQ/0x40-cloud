@@ -1271,11 +1271,11 @@ func TestS3ClientSigV4PaginationAndRescueS3(t *testing.T) {
 	checkFile("_versions/alice/Docs/contract.pdf.v1", v1Plain)
 }
 
-// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.13.0 ---
+// --- 6. Developer Ergonomics: --copy, completion, Global --json, Version 2.13.1 ---
 
 func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
-	if Version != "2.13.0" {
-		t.Fatalf("Version = %q, want 2.13.0", Version)
+	if Version != "2.13.1" {
+		t.Fatalf("Version = %q, want 2.13.1", Version)
 	}
 
 	const token = "0x40_pat_ergonomics"
@@ -1445,16 +1445,16 @@ func TestShareCopyCompletionAndGlobalJSON(t *testing.T) {
 		t.Fatalf("--json version: %v", err)
 	}
 	m = assertValidJSON("version", stdout.Bytes())
-	if m["version"] != "2.13.0" {
+	if m["version"] != "2.13.1" {
 		t.Errorf("version json = %v", m)
 	}
 
-	// Help text includes all v2.13.0 features
+	// Help text includes all v2.13.1 features
 	stdout.Reset()
 	if err := app.Run([]string{"--help"}); err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, kw := range []string{"2.13.0", "--json", "--force", "bisync", "--reset-state", "--password-stdin", "--token-stdin", "--key-stdin", "OX40_PQ_KEY", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
+	for _, kw := range []string{"2.13.1", "--json", "--force", "bisync", "--reset-state", "--password-stdin", "--token-stdin", "--key-stdin", "OX40_PQ_KEY", "0600 temp file", "completion", "--copy", "--s3", "S3_BUCKET", "AWS_ACCESS_KEY_ID"} {
 		if !strings.Contains(stdout.String(), kw) {
 			t.Errorf("help output missing %q", kw)
 		}

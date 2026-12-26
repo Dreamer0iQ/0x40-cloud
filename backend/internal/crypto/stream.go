@@ -872,11 +872,13 @@ func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src 
 		}
 	}
 
+	var trailingDecrypted int64
 	if copyErr != nil {
 		_ = pr.CloseWithError(copyErr)
 	} else {
-		// Drain pipe to guarantee decryptChunksRaw completes EOF verification before returning.
-		_, _ = io.Copy(io.Discard, pr)
+		// Drain pipe to guarantee decryptChunksRaw completes EOF verification before returning,
+		// and fail closed if any unread decrypted bytes remain after zstd EOF.
+		trailingDecrypted, _ = io.Copy(io.Discard, pr)
 		_ = pr.Close()
 	}
 
@@ -893,7 +895,13 @@ func decryptChunksCompressed(h *StreamHeader, dek []byte, objectKey string, src 
 		if errors.Is(copyErr, ErrSizeMismatch) {
 			return copyErr
 		}
+		if written > 0 && errors.Is(copyErr, zstd.ErrMagicMismatch) {
+			return fmt.Errorf("%w: trailing non-zstd bytes after compressed frame: %v", ErrTrailingData, copyErr)
+		}
 		return fmt.Errorf("crypto: zstd decompress: %w", copyErr)
+	}
+	if trailingDecrypted > 0 {
+		return fmt.Errorf("%w: %d unread compressed stream bytes after zstd EOF", ErrTrailingData, trailingDecrypted)
 	}
 	return nil
 }

@@ -99,7 +99,7 @@ services:
 
   # Backend API (bridges edge proxy and isolated internal database/cache network)
   backend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.13.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/backend:${IMAGE_TAG:-v2.13.1}${BACKEND_IMAGE_DIGEST:-}
     container_name: 0x40-backend
     restart: unless-stopped
     stop_grace_period: 25s
@@ -129,7 +129,7 @@ services:
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
-      - GIN_TRUSTED_PROXIES=${GIN_TRUSTED_PROXIES:-127.0.0.1/8,::1/128,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
+      - GIN_TRUSTED_PROXIES=${GIN_TRUSTED_PROXIES:-127.0.0.1/8,::1/128,${CADDY_EDGE_IP:-172.28.40.10}/32}
 
       # Database
       - DB_HOST=postgres
@@ -219,7 +219,7 @@ services:
 
   # Frontend SPA (edge network only, zero direct path to Postgres or Redis, unprivileged nginx on port 8080)
   frontend:
-    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.13.0}
+    image: ghcr.io/dreamer0iq/0x40-cloud/frontend:${IMAGE_TAG:-v2.13.1}${FRONTEND_IMAGE_DIGEST:-}
     container_name: 0x40-frontend
     restart: unless-stopped
     read_only: true
@@ -287,7 +287,8 @@ services:
       frontend:
         condition: service_healthy
     networks:
-      - 0x40-edge
+      0x40-edge:
+        ipv4_address: ${CADDY_EDGE_IP:-172.28.40.10}
 
 volumes:
   postgres_data:
@@ -304,6 +305,9 @@ volumes:
 networks:
   0x40-edge:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-172.28.40.0/24}
   0x40-internal:
     driver: bridge
     internal: true

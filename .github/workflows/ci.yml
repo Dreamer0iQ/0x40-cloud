@@ -238,7 +238,7 @@ jobs:
           {
             printf '#!/bin/bash\nset -euo pipefail\n'
             printf 'INSTALL_PATH=/opt/0x40-cloud\n'
-            printf 'DEFAULT_TAG=v2.13.0\n'
+            printf 'DEFAULT_TAG=v2.13.1\n'
             printf 'DOCKER_CMD=(docker)\n'
             awk '/^[[:space:]]*cat <<'\''EOF'\''$/{flag=1;next}/^EOF$/{flag=0}flag' install.sh
           } > /tmp/0x40-cloud-wrapper.sh
@@ -463,7 +463,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.1"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"
           echo "$readyz_json"
@@ -507,7 +507,7 @@ jobs:
             -w /app \
             0x40-cloud-ci/management:ci --version)"
           echo "$ver_out"
-          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.13.0"
+          echo "$ver_out" | grep -Fq "0x40-cloud-management 2.13.1"
 
           # 1st atomic write: creates .env owned by 1000:1000 mode 600 via CAP_CHOWN (no CAP_FOWNER).
           docker run --rm \
@@ -732,7 +732,7 @@ jobs:
 
           health_json="$(curl -fsS http://127.0.0.1:18081/health)"
           echo "$health_json"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.1"' >/dev/null
 
           readyz_json="$(curl -fsS http://127.0.0.1:18081/readyz)"
           echo "$readyz_json"
@@ -843,10 +843,10 @@ jobs:
           ! printf '%s' "$fe_nets" | grep -Fq "0x40-internal"
           ! printf '%s' "$caddy_nets" | grep -Fq "0x40-internal"
 
-          # 4. Verify Caddy -> /health returns 2.13.0.
+          # 4. Verify Caddy -> /health returns 2.13.1.
           health_json="$(curl -fsS http://127.0.0.1:18080/health)"
           echo "Caddy /health: ${health_json}"
-          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.0"' >/dev/null
+          printf '%s' "$health_json" | jq -e '.status == "ok" and .version == "2.13.1"' >/dev/null
 
           # 5. Verify Caddy -> /readyz returns ready (Postgres + Redis + local storage).
           readyz_json="$(curl -fsS http://127.0.0.1:18080/readyz)"

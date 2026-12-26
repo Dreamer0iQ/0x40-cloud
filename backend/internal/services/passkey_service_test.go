@@ -11,11 +11,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/google/uuid"
 )
@@ -81,6 +84,29 @@ func (m *memPasskeyStore) UpdateCredentialJSON(id uuid.UUID, credentialJSON stri
 	t := lastUsedAt
 	c.LastUsedAt = &t
 	return nil
+}
+
+func (m *memPasskeyStore) UpdateCredentialJSONAtomic(id uuid.UUID, prevSignCount, newSignCount uint32, credentialJSON string, lastUsedAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.creds[id]
+	if !ok {
+		return false, nil
+	}
+	if prevSignCount == 0 && newSignCount == 0 {
+		if c.SignCount != 0 {
+			return false, nil
+		}
+	} else {
+		if newSignCount <= prevSignCount || c.SignCount != prevSignCount || c.SignCount >= newSignCount {
+			return false, nil
+		}
+	}
+	c.CredentialJSON = credentialJSON
+	c.SignCount = newSignCount
+	t := lastUsedAt
+	c.LastUsedAt = &t
+	return true, nil
 }
 
 func (m *memPasskeyStore) DeleteByIDAndUserID(id uuid.UUID, userID uint) (bool, error) {
@@ -774,3 +800,162 @@ func (a *virtualAuthenticator) makeAttestationJSONWithFlags(t *testing.T, rpID, 
 	}
 	return payload
 }
+
+type barrierPasskeyStore struct {
+	*repositories.PasskeyRepository
+	beforeAtomic func()
+}
+
+func (b *barrierPasskeyStore) UpdateCredentialJSONAtomic(
+	id uuid.UUID,
+	prevSignCount, newSignCount uint32,
+	credentialJSON string,
+	lastUsedAt time.Time,
+) (bool, error) {
+	if b.beforeAtomic != nil {
+		b.beforeAtomic()
+	}
+	return b.PasskeyRepository.UpdateCredentialJSONAtomic(id, prevSignCount, newSignCount, credentialJSON, lastUsedAt)
+}
+
+func TestPasskeyService_AtomicSignCountRejectsConcurrentAndStaleReplay(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "passkey_atomic.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	userRepo := repositories.NewUserRepository(db)
+	pkRepo := repositories.NewPasskeyRepository(db)
+	alice := &models.User{
+		Username: "alice_pk",
+		Email:    "alice_pk@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userRepo.Create(alice); err != nil {
+		t.Fatalf("create alice: %v", err)
+	}
+
+	const (
+		origin = "https://vault.local.test"
+		rpID   = "vault.local.test"
+	)
+
+	// 1. Concurrent non-zero sign_count race: two concurrent logins both verified against
+	//    DB sign_count=1 and asserting sign_count=2 hit the barrier right before CAS update.
+	//    Exactly ONE must succeed; the other MUST fail closed with ErrPasskeyCloneDetected
+	//    and record auth.passkey.clone_warning.
+	var (
+		barrierMu sync.Mutex
+		arrived   int
+		releaseCh = make(chan struct{})
+	)
+	wrappedStore := &barrierPasskeyStore{
+		PasskeyRepository: pkRepo,
+		beforeAtomic: func() {
+			barrierMu.Lock()
+			arrived++
+			if arrived == 2 {
+				close(releaseCh)
+			}
+			barrierMu.Unlock()
+			<-releaseCh
+		},
+	}
+	issuer := &mockSessionIssuer{}
+	audit := &mockAuditRecorder{}
+	svc := NewPasskeyService(wrappedStore, userRepo, issuer, nil, PasskeyConfig{
+		RPDisplayName: "0x40 Cloud",
+		RPID:          rpID,
+		RPOrigins:     []string{origin},
+	})
+	svc.SetAuditRecorder(audit)
+
+	// Register non-zero counter passkey (signCount = 1).
+	creation, regCeremony, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	authNonZero := newVirtualAuthenticator(t, creation.Response.User.ID)
+	attJSON := authNonZero.makeAttestationJSON(t, rpID, origin, creation.Response.Challenge.String())
+	if _, err := svc.FinishRegistration(ctx, alice.ID, regCeremony, "Hardware Key", attJSON, "10.0.0.1"); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+
+	optsA, cerA, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(A): %v", err)
+	}
+	optsB, cerB, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginLogin(B): %v", err)
+	}
+	assertA := authNonZero.makeAssertionJSON(t, rpID, origin, optsA.Response.Challenge.String(), 2, false)
+	assertB := authNonZero.makeAssertionJSON(t, rpID, origin, optsB.Response.Challenge.String(), 2, false)
+
+	var (
+		wg   sync.WaitGroup
+		errA error
+		errB error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _, errA = svc.FinishLogin(ctx, cerA, assertA, "UA-A", "10.0.0.2")
+	}()
+	go func() {
+		defer wg.Done()
+		_, _, errB = svc.FinishLogin(ctx, cerB, assertB, "UA-B", "10.0.0.3")
+	}()
+	wg.Wait()
+
+	if (errA == nil && errB == nil) || (errA != nil && errB != nil) {
+		t.Fatalf("expected exactly one concurrent login to succeed and one to fail, got errA=%v errB=%v", errA, errB)
+	}
+	loserErr := errA
+	if loserErr == nil {
+		loserErr = errB
+	}
+	if !errors.Is(loserErr, ErrPasskeyCloneDetected) {
+		t.Fatalf("concurrent replay loser error = %v, want ErrPasskeyCloneDetected", loserErr)
+	}
+	if !audit.hasAction("auth.passkey.clone_warning") {
+		t.Fatalf("expected auth.passkey.clone_warning audit event on atomic sign_count CAS failure")
+	}
+
+	// 2. Zero-counter authenticator (sign_count = 0 -> 0, e.g. iCloud Keychain / Windows Hello)
+	//    continues to authenticate cleanly across multiple logins.
+	wrappedStore.beforeAtomic = nil
+	regZeroOpts, regZeroCer, err := svc.BeginRegistration(ctx, alice.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration(zero-counter): %v", err)
+	}
+	authZero := newVirtualAuthenticator(t, regZeroOpts.Response.User.ID)
+	authZero.signCount = 0
+	attZeroJSON := authZero.makeAttestationJSON(t, rpID, origin, regZeroOpts.Response.Challenge.String())
+	if _, err := svc.FinishRegistration(ctx, alice.ID, regZeroCer, "iCloud Passkey", attZeroJSON, "10.0.0.4"); err != nil {
+		t.Fatalf("FinishRegistration(zero-counter): %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		zOpts, zCer, err := svc.BeginLogin(ctx, alice.Email, origin, rpID, "https")
+		if err != nil {
+			t.Fatalf("BeginLogin(zero %d): %v", i, err)
+		}
+		zAssert := authZero.makeAssertionJSON(t, rpID, origin, zOpts.Response.Challenge.String(), 0, false)
+		if _, _, err := svc.FinishLogin(ctx, zCer, zAssert, "Safari", "10.0.0.5"); err != nil {
+			t.Fatalf("FinishLogin(zero %d): %v", i, err)
+		}
+	}
+}
+

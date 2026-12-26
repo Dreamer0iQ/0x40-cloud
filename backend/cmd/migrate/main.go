@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -19,7 +18,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const migrateDeleteChunkSize = 1000
+const (
+	migrateDeleteChunkSize   = 1000
+	migrateDBUpdateChunkSize = 500
+)
 
 func main() {
 	var (
@@ -121,8 +123,8 @@ func main() {
 		},
 	}
 
-	report, err := runMigration(ctx, src, dst, opts, updateDB, func() error {
-		return updateDatabaseBackend(targetBackendName, prefix)
+	report, err := runMigration(ctx, src, dst, opts, updateDB, func(verifiedKeys []string) error {
+		return updateDatabaseBackend(targetBackendName, verifiedKeys)
 	})
 	if report != nil {
 		log.Printf("Migration summary: scanned=%d copied=%d skipped=%d deleted=%d failed=%d bytes_copied=%d duration=%s",
@@ -136,14 +138,14 @@ func main() {
 // runMigration executes the migration pipeline with strict crash-safe ordering (P1-5):
 // When both updateDB and DeleteSource are enabled (and not dry-run), it performs:
 //  1. Copy + SHA-256 verification (DeleteSource=false)
-//  2. Database storage_backend update
+//  2. Database storage_backend update scoped strictly to report.VerifiedSourceKeys
 //  3. Batched source deletion (chunks of 1000 via storage.DeleteBatch) ONLY if step 2 succeeds.
 func runMigration(
 	ctx context.Context,
 	src, dst storage.Backend,
 	opts storage.MigrateOptions,
 	updateDB bool,
-	updateDBFn func() error,
+	updateDBFn func(verifiedKeys []string) error,
 ) (*storage.MigrateReport, error) {
 	deferDeleteUntilAfterDB := updateDB && opts.DeleteSource && !opts.DryRun
 
@@ -168,7 +170,11 @@ func runMigration(
 		if updateDBFn == nil {
 			return report, fmt.Errorf("update-db enabled but database updater is nil")
 		}
-		if err := updateDBFn(); err != nil {
+		var verifiedKeys []string
+		if report != nil {
+			verifiedKeys = report.VerifiedSourceKeys
+		}
+		if err := updateDBFn(verifiedKeys); err != nil {
 			return report, fmt.Errorf("failed to update database storage_backend (source objects preserved): %w", err)
 		}
 	}
@@ -226,7 +232,7 @@ func deleteVerifiedSourceKeys(
 	return deletedTotal, failedTotal, nil
 }
 
-func updateDatabaseBackend(targetBackendName, prefix string) error {
+func updateDatabaseBackend(targetBackendName string, verifiedKeys []string) error {
 	dbCfg := &config.Config{
 		Server: config.ServerConfig{
 			Env: getEnv("ENV", "production"),
@@ -255,7 +261,7 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 		}()
 	}
 
-	filesUpdated, versionsUpdated, err := updateDatabaseBackendWithDB(db, targetBackendName, prefix)
+	filesUpdated, versionsUpdated, err := updateDatabaseBackendWithDB(db, targetBackendName, verifiedKeys)
 	if err != nil {
 		return err
 	}
@@ -265,58 +271,61 @@ func updateDatabaseBackend(targetBackendName, prefix string) error {
 	return nil
 }
 
-func updateDatabaseBackendWithDB(db *gorm.DB, targetBackendName, prefix string) (filesUpdated, versionsUpdated int64, err error) {
-	cleanPrefix := strings.TrimPrefix(prefix, "/")
+func dedupeNonEmptyKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
+}
+
+func updateDatabaseBackendWithDB(db *gorm.DB, targetBackendName string, verifiedKeys []string) (filesUpdated, versionsUpdated int64, err error) {
+	cleanKeys := dedupeNonEmptyKeys(verifiedKeys)
+	if len(cleanKeys) == 0 {
+		return 0, 0, nil
+	}
 
 	err = db.Transaction(func(tx *gorm.DB) error {
-		fileQ := tx.Unscoped().Model(&models.File{}).Where("storage_backend != ?", targetBackendName)
-		versionQ := tx.Model(&models.FileVersion{}).Where("storage_backend != ?", targetBackendName)
+		for start := 0; start < len(cleanKeys); start += migrateDBUpdateChunkSize {
+			end := start + migrateDBUpdateChunkSize
+			if end > len(cleanKeys) {
+				end = len(cleanKeys)
+			}
+			chunk := cleanKeys[start:end]
 
-		if cleanPrefix != "" {
-			fileQ = whereKeyPrefix(fileQ, "object_key", cleanPrefix)
-			versionQ = whereKeyPrefix(versionQ, "object_key", cleanPrefix)
-		}
+			resFiles := tx.Unscoped().
+				Model(&models.File{}).
+				Where("object_key IN ? AND storage_backend != ?", chunk, targetBackendName).
+				Update("storage_backend", targetBackendName)
+			if resFiles.Error != nil {
+				return fmt.Errorf("update files.storage_backend: %w", resFiles.Error)
+			}
+			filesUpdated += resFiles.RowsAffected
 
-		resFiles := fileQ.Update("storage_backend", targetBackendName)
-		if resFiles.Error != nil {
-			return fmt.Errorf("update files.storage_backend: %w", resFiles.Error)
+			resVersions := tx.
+				Model(&models.FileVersion{}).
+				Where("object_key IN ? AND storage_backend != ?", chunk, targetBackendName).
+				Update("storage_backend", targetBackendName)
+			if resVersions.Error != nil {
+				return fmt.Errorf("update file_versions.storage_backend: %w", resVersions.Error)
+			}
+			versionsUpdated += resVersions.RowsAffected
 		}
-		filesUpdated = resFiles.RowsAffected
-
-		resVersions := versionQ.Update("storage_backend", targetBackendName)
-		if resVersions.Error != nil {
-			return fmt.Errorf("update file_versions.storage_backend: %w", resVersions.Error)
-		}
-		versionsUpdated = resVersions.RowsAffected
 
 		return nil
 	})
 	return filesUpdated, versionsUpdated, err
-}
-
-func prefixUpperBound(prefix string) (string, bool) {
-	b := []byte(prefix)
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] < 0xff {
-			b[i]++
-			return string(b[:i+1]), true
-		}
-	}
-	return "", false
-}
-
-func whereKeyPrefix(q *gorm.DB, column, prefix string) *gorm.DB {
-	isPostgres := q != nil && q.Dialector != nil && q.Dialector.Name() == "postgres"
-	if isPostgres {
-		if upper, ok := prefixUpperBound(prefix); ok && utf8.ValidString(upper) {
-			return q.Where(column+` COLLATE "C" >= ? AND `+column+` COLLATE "C" < ?`, prefix, upper)
-		}
-		return q.Where("starts_with("+column+", ?)", prefix)
-	}
-	if upper, ok := prefixUpperBound(prefix); ok {
-		return q.Where(column+" >= ? AND "+column+" < ?", prefix, upper)
-	}
-	return q.Where(column+" >= ?", prefix)
 }
 
 func getEnv(key, defaultValue string) string {

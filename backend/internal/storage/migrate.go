@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -385,6 +386,7 @@ func Migrate(ctx context.Context, src, dst Backend, opts MigrateOptions) (*Migra
 			keys = append(keys, obj.Key)
 		}
 		sort.Strings(keys)
+		keys = slices.Compact(keys)
 		report.VerifiedSourceKeys = keys
 	}
 

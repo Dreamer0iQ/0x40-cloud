@@ -55,54 +55,56 @@ func authMiddleware(authValidator sessionTokenValidator, tokenValidator apiToken
 	return func(c *gin.Context) {
 		bearerToken, hasAuthHeader, validBearer := parseBearerHeader(c.GetHeader("Authorization"))
 
-		// Prefer PAT authentication whenever an explicit Bearer 0x40_pat_ header is supplied.
-		if validBearer && strings.HasPrefix(bearerToken, models.PATRawPrefix) {
-			if tokenValidator == nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
-				c.Abort()
-				return
-			}
-
-			claims, err := tokenValidator.ValidateToken(c.Request.Context(), bearerToken)
-			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
-				c.Abort()
-				return
-			}
-
-			c.Set("auth_method", AuthMethodPAT)
-			c.Set("user_id", claims.UserID)
-			c.Set("user_role", claims.Role)
-			c.Set("email", claims.Email)
-			c.Set("username", claims.Username)
-			c.Set("token_scopes", claims.Scopes)
-			c.Set("token_id", claims.TokenID)
-			c.Request = c.Request.WithContext(services.WithAuditActor(c.Request.Context(), services.AuditActor{
-				UserID:   claims.UserID,
-				Username: claims.Username,
-				IP:       c.ClientIP(),
-			}))
-
-			c.Next()
-			return
-		}
-
-		// Fall back to session cookie or Bearer JWT authentication.
-		token, err := c.Cookie("auth_token")
-		if err != nil || strings.TrimSpace(token) == "" {
-			if !hasAuthHeader {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "authorization required"})
-				c.Abort()
-				return
-			}
+		var token string
+		if hasAuthHeader {
 			if !validBearer {
 				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid authorization header format"})
 				c.Abort()
 				return
 			}
+
+			// Prefer PAT authentication whenever an explicit Bearer 0x40_pat_ header is supplied.
+			if strings.HasPrefix(bearerToken, models.PATRawPrefix) {
+				if tokenValidator == nil {
+					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
+					c.Abort()
+					return
+				}
+
+				claims, err := tokenValidator.ValidateToken(c.Request.Context(), bearerToken)
+				if err != nil {
+					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
+					c.Abort()
+					return
+				}
+
+				c.Set("auth_method", AuthMethodPAT)
+				c.Set("user_id", claims.UserID)
+				c.Set("user_role", claims.Role)
+				c.Set("email", claims.Email)
+				c.Set("username", claims.Username)
+				c.Set("token_scopes", claims.Scopes)
+				c.Set("token_id", claims.TokenID)
+				c.Request = c.Request.WithContext(services.WithAuditActor(c.Request.Context(), services.AuditActor{
+					UserID:   claims.UserID,
+					Username: claims.Username,
+					IP:       c.ClientIP(),
+				}))
+
+				c.Next()
+				return
+			}
+
+			// Explicit Bearer token must validate as a session JWT; never silently fall back to cookies.
 			token = bearerToken
 		} else {
-			token = strings.TrimSpace(token)
+			cookieToken, err := c.Cookie("auth_token")
+			if err != nil || strings.TrimSpace(cookieToken) == "" {
+				c.JSON(http.StatusUnauthorized, gin.H{"error": "authorization required"})
+				c.Abort()
+				return
+			}
+			token = strings.TrimSpace(cookieToken)
 		}
 
 		if authValidator == nil {

@@ -86,6 +86,13 @@ type ChecksumProvider interface {
 	StatSHA256(ctx context.Context, key string) (size int64, sha256Hex string, ok bool, err error)
 }
 
+// StatInfoProvider is an optional extension interface implemented by storage backends
+// capable of returning full ObjectInfo metadata (key, size, last-modified timestamp) in
+// a single O(1) Stat/HeadObject call without listing parent prefixes.
+type StatInfoProvider interface {
+	StatInfo(ctx context.Context, key string) (ObjectInfo, error)
+}
+
 // DeleteBatch removes multiple keys from b, delegating to BatchDeleter when supported
 // and falling back to sequential b.Delete calls otherwise.
 func DeleteBatch(ctx context.Context, b Backend, keys []string) (int, error) {

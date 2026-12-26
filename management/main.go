@@ -25,8 +25,8 @@ import (
 )
 
 // Version is injected at build time via:
-// go build -ldflags "-X main.Version=2.13.0" .
-var Version = "2.13.0"
+// go build -ldflags "-X main.Version=2.13.1" .
+var Version = "2.13.1"
 
 const (
 	composeProjectName = "0x40-cloud"
