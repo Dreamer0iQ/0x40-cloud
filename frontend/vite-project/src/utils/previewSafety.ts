@@ -403,3 +403,119 @@ export function inspectZipUncompressedSize(
 
     return { valid: true, totalUncompressed, entryCount };
 }
+
+function makeAbortError(signal: AbortSignal): Error {
+    if (signal.reason instanceof Error) {
+        return signal.reason;
+    }
+    if (typeof DOMException !== 'undefined') {
+        return new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const err = new Error('The operation was aborted.');
+    err.name = 'AbortError';
+    return err;
+}
+
+/**
+ * Reads a Fetch Response body into an ArrayBuffer while strictly enforcing a
+ * byte cap (`maxBytes`). Rejects upfront when `Content-Length > maxBytes` and
+ * reads `resp.body` incrementally so chunked responses without `Content-Length`
+ * cancel immediately and throw `Error('PREVIEW_TOO_LARGE')` without buffering
+ * unbounded data into browser RAM.
+ */
+export async function readResponseBounded(
+    resp: Response,
+    maxBytes: number,
+    signal?: AbortSignal
+): Promise<ArrayBuffer> {
+    if (signal?.aborted) {
+        throw makeAbortError(signal);
+    }
+
+    const rawContentLength = resp.headers?.get('content-length');
+    if (rawContentLength !== null && rawContentLength !== undefined && rawContentLength !== '') {
+        const parsedLength = Number(rawContentLength);
+        if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+            if (resp.body && typeof resp.body.cancel === 'function') {
+                await resp.body.cancel().catch(() => {});
+            }
+            throw new Error('PREVIEW_TOO_LARGE');
+        }
+    }
+
+    if (resp.body && typeof resp.body.getReader === 'function') {
+        const reader = resp.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+
+        const onAbort = () => {
+            void reader.cancel().catch(() => {});
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        try {
+            while (true) {
+                if (signal?.aborted) {
+                    await reader.cancel().catch(() => {});
+                    throw makeAbortError(signal);
+                }
+                const { done, value } = await reader.read();
+                if (signal?.aborted) {
+                    await reader.cancel().catch(() => {});
+                    throw makeAbortError(signal);
+                }
+                if (done) {
+                    break;
+                }
+                if (value && value.byteLength > 0) {
+                    total += value.byteLength;
+                    if (total > maxBytes) {
+                        await reader.cancel().catch(() => {});
+                        throw new Error('PREVIEW_TOO_LARGE');
+                    }
+                    chunks.push(value);
+                }
+            }
+        } finally {
+            signal?.removeEventListener('abort', onAbort);
+            try {
+                reader.releaseLock();
+            } catch {
+                // Ignore if stream was already released or canceled
+            }
+        }
+
+        if (chunks.length === 0) {
+            return new ArrayBuffer(0);
+        }
+        if (
+            chunks.length === 1 &&
+            chunks[0].byteOffset === 0 &&
+            chunks[0].byteLength === chunks[0].buffer.byteLength &&
+            !(
+                typeof SharedArrayBuffer !== 'undefined' &&
+                chunks[0].buffer instanceof SharedArrayBuffer
+            )
+        ) {
+            return chunks[0].buffer as ArrayBuffer;
+        }
+
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+        return merged.buffer;
+    }
+
+    // Fallback when resp.body is absent (e.g. minimal jsdom fetch mocks)
+    const buf = await resp.arrayBuffer();
+    if (signal?.aborted) {
+        throw makeAbortError(signal);
+    }
+    if (buf.byteLength > maxBytes) {
+        throw new Error('PREVIEW_TOO_LARGE');
+    }
+    return buf;
+}

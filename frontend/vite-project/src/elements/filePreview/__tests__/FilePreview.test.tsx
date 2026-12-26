@@ -471,4 +471,47 @@ describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sa
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('cancels unbounded chunked ReadableStream responses without Content-Length and displays size-limit alert', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cancelSpy = vi.fn();
+    let chunksPulled = 0;
+    const chunkSize = 8 * 1024 * 1024; // 8 MiB per chunk -> exceeds 25 MiB cap on 4th chunk
+    const reusableChunk = new Uint8Array(chunkSize);
+
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled += 1;
+        controller.enqueue(reusableChunk);
+      },
+      cancel() {
+        cancelSpy();
+      },
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(), // deliberately omit Content-Length
+      body: stream,
+    } as unknown as Response);
+
+    const bigTextFile = makeFile({
+      id: 'chunked-overflow',
+      original_name: 'streamed.log',
+      mime_type: 'text/plain',
+      size: 1024, // stale/lying metadata size smaller than actual chunked stream
+    });
+
+    render(
+      <main>
+        <FilePreview file={bigTextFile} onClose={vi.fn()} />
+      </main>
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/File exceeds the in-browser preview limit/i);
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(chunksPulled).toBeLessThanOrEqual(5);
+  });
 });

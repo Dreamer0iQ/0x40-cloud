@@ -1,6 +1,7 @@
 import 'virtual:wasm-exec';
+import { computeSha384Base64 } from '../utils/sha384';
 
-const DEFAULT_VERSION = '2.13.0';
+const DEFAULT_VERSION = '2.13.1';
 const INIT_POLL_INTERVAL_MS = 10;
 const INIT_TIMEOUT_MS = 5000;
 const BUILD_WASM_BINARY_SRI: string =
@@ -121,16 +122,6 @@ function toTransferableUint8Array(view: unknown): Uint8Array<ArrayBuffer> {
   return copy;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) {
     return false;
@@ -148,43 +139,34 @@ function makeSriError(message: string): CodedError {
   return err;
 }
 
-function canRunSubtleDigest(
-  scope: WasmWorkerScope,
-  url: string,
-  expectedSri: string
-): boolean {
-  if (!expectedSri) {
-    return false;
-  }
-  if (!expectedSri.startsWith('sha384-')) {
-    throw makeSriError(`Unsupported SRI digest algorithm for ${url}`);
-  }
-  const subtle = scope.crypto?.subtle;
-  if (!subtle || typeof subtle.digest !== 'function') {
-    if (scope.location?.protocol === 'https:') {
-      throw makeSriError(
-        `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
-      );
-    }
-    console.warn(
-      `[0x40-crypto] Insecure HTTP context detected in worker: SubtleCrypto is unavailable, so SHA-384 SRI verification for ${url} is disabled. Serve over HTTPS for full integrity protection.`
-    );
-    return false;
-  }
-  return true;
-}
-
 async function verifyBufferSri(
   scope: WasmWorkerScope,
   url: string,
   buffer: ArrayBuffer,
   expectedSri: string
 ): Promise<void> {
-  if (!canRunSubtleDigest(scope, url, expectedSri)) {
+  if (!expectedSri) {
     return;
   }
-  const digestBuffer = await scope.crypto!.subtle.digest('SHA-384', buffer);
-  const actualSri = `sha384-${bytesToBase64(new Uint8Array(digestBuffer))}`;
+  if (!expectedSri.startsWith('sha384-')) {
+    throw makeSriError(`Unsupported SRI digest algorithm for ${url}`);
+  }
+  const subtle = scope.crypto?.subtle;
+  let digestB64: string;
+  if (subtle && typeof subtle.digest === 'function') {
+    digestB64 = await computeSha384Base64(buffer, subtle);
+  } else {
+    if (scope.location?.protocol === 'https:') {
+      throw makeSriError(
+        `Web Crypto SubtleCrypto unavailable over HTTPS; cannot verify SRI for ${url}`
+      );
+    }
+    console.warn(
+      `[0x40-crypto] Insecure HTTP context detected in worker: transport lacks TLS confidentiality, while SHA-384 SRI integrity for ${url} is still verified via pure-TS fallback. Serve over HTTPS for full transport protection.`
+    );
+    digestB64 = await computeSha384Base64(buffer, null);
+  }
+  const actualSri = `sha384-${digestB64}`;
   if (!constantTimeEqual(actualSri, expectedSri)) {
     throw makeSriError(`SRI integrity mismatch for ${url}`);
   }
@@ -213,10 +195,9 @@ export function createWasmWorkerHandler(scope: WasmWorkerScope) {
           : DEFAULT_VERSION;
       const encodedVersion = encodeURIComponent(rawVersion);
       const wasmBinaryUrl = `/0x40-crypto.wasm?v=${encodedVersion}`;
-      const expectedWasmSri =
-        payload && typeof payload.wasmSri === 'string' && payload.wasmSri
-          ? payload.wasmSri
-          : BUILD_WASM_BINARY_SRI;
+      // Always enforce the compile-time SRI hash baked into the worker bundle;
+      // never permit postMessage callers to override or weaken expectedWasmSri.
+      const expectedWasmSri = BUILD_WASM_BINARY_SRI;
 
       // Go runtime is statically bundled via `virtual:wasm-exec` (zero importScripts, zero TOCTOU).
       const GoCtor = scope.Go ?? (globalThis as unknown as { Go?: GoRuntimeConstructor }).Go;
