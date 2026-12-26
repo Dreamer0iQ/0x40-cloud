@@ -35,8 +35,7 @@ const (
 	manifestFormatVersion           = "0x40-manifest-v1"
 	ManifestFormatVersionV2         = "0x40-rescue-manifest-v2"
 	ManifestV2Magic                 = "0X40RMV2"
-	manifestPrefix                  = "_0x40/"
-	cryptoInstanceVersion           = "2.13.0"
+	cryptoInstanceVersion           = "2.13.1"
 	cryptoTLSPQCGroup               = "TLS 1.3 X25519MLKEM768 (when terminated via compatible reverse proxy)"
 	cryptoAtRestCipher              = "AES-256-GCM (0X40V2)"
 	cryptoHybridKEMName             = "X25519 + ML-KEM-768"
@@ -2030,22 +2029,38 @@ func (s *CryptoService) GetCryptoStatus(ctx context.Context) (*CryptoStatusRespo
 		manifestUpdatedAt *time.Time
 	)
 	if s.storageBackend != nil {
-		size, err := s.storageBackend.Stat(ctx, ManifestObjectKey)
-		if err == nil {
-			manifestExists = true
-			manifestSize = size
-			_ = s.storageBackend.List(ctx, manifestPrefix, func(obj storage.ObjectInfo) error {
-				if obj.Key == ManifestObjectKey && !obj.LastModified.IsZero() {
-					t := obj.LastModified.UTC()
+		if statInfoBackend, ok := s.storageBackend.(storage.StatInfoProvider); ok {
+			info, err := statInfoBackend.StatInfo(ctx, ManifestObjectKey)
+			if err == nil {
+				manifestExists = true
+				manifestSize = info.Size
+				if !info.LastModified.IsZero() {
+					t := info.LastModified.UTC()
 					manifestUpdatedAt = &t
+				} else if cachedSync != nil {
+					manifestUpdatedAt = cachedSync
 				}
-				return nil
-			})
-			if manifestUpdatedAt == nil && cachedSync != nil {
-				manifestUpdatedAt = cachedSync
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				return nil, fmt.Errorf("crypto service: stat %s: %w", ManifestObjectKey, err)
 			}
-		} else if !errors.Is(err, storage.ErrNotFound) {
-			return nil, fmt.Errorf("crypto service: stat %s: %w", ManifestObjectKey, err)
+		} else {
+			size, err := s.storageBackend.Stat(ctx, ManifestObjectKey)
+			if err == nil {
+				manifestExists = true
+				manifestSize = size
+				_ = s.storageBackend.List(ctx, ManifestObjectKey, func(obj storage.ObjectInfo) error {
+					if obj.Key == ManifestObjectKey && !obj.LastModified.IsZero() {
+						t := obj.LastModified.UTC()
+						manifestUpdatedAt = &t
+					}
+					return nil
+				})
+				if manifestUpdatedAt == nil && cachedSync != nil {
+					manifestUpdatedAt = cachedSync
+				}
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				return nil, fmt.Errorf("crypto service: stat %s: %w", ManifestObjectKey, err)
+			}
 		}
 	}
 

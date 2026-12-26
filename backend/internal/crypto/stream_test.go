@@ -1137,3 +1137,37 @@ func TestPQStreamEncryptDecryptAndRange(t *testing.T) {
 		}
 	})
 }
+
+func TestDecryptStream_CompressedTrailingPlaintextReturnsErrTrailingData(t *testing.T) {
+	kek := mustRandomBytes(t, 32)
+	objectKey := "users/7/zstd-trailing-plaintext.enc"
+
+	validPlain := bytes.Repeat([]byte("0x40-cloud zstd compressed stream payload line\n"), 64)
+	validFrame := mustCompressZstd(t, validPlain)
+
+	// Control: exact valid zstd frame decrypts cleanly.
+	var cleanEnc bytes.Buffer
+	if _, _, err := encryptStreamInternal(kek, 0, FlagCompressed, nil, objectKey, int64(len(validFrame)), bytes.NewReader(validFrame), &cleanEnc); err != nil {
+		t.Fatalf("encryptStreamInternal(clean): %v", err)
+	}
+	var cleanOut bytes.Buffer
+	if err := DecryptStream(kek, objectKey, bytes.NewReader(cleanEnc.Bytes()), &cleanOut); err != nil {
+		t.Fatalf("DecryptStream(clean): %v", err)
+	}
+	if !bytes.Equal(cleanOut.Bytes(), validPlain) {
+		t.Fatalf("clean decompressed plaintext mismatch")
+	}
+
+	// Regression: valid zstd frame followed by extra plaintext bytes MUST fail closed with ErrTrailingData.
+	withExtraPlain := append(append([]byte(nil), validFrame...), []byte("trailing-plaintext-after-zstd-eof")...)
+	var badEnc bytes.Buffer
+	if _, _, err := encryptStreamInternal(kek, 0, FlagCompressed, nil, objectKey, int64(len(withExtraPlain)), bytes.NewReader(withExtraPlain), &badEnc); err != nil {
+		t.Fatalf("encryptStreamInternal(withExtraPlain): %v", err)
+	}
+
+	var out bytes.Buffer
+	err := DecryptStream(kek, objectKey, bytes.NewReader(badEnc.Bytes()), &out)
+	if !errors.Is(err, ErrTrailingData) {
+		t.Fatalf("DecryptStream(zstd frame + extra plaintext) = %v, want ErrTrailingData", err)
+	}
+}

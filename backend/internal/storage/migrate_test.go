@@ -571,3 +571,69 @@ func TestMigrate_UnverifiedMetadataForcesReadBackAndProtectsDeleteSource(t *test
 		}
 	}
 }
+
+type duplicateListBackend struct {
+	Backend
+}
+
+func (d *duplicateListBackend) List(ctx context.Context, prefix string, fn func(ObjectInfo) error) error {
+	return d.Backend.List(ctx, prefix, func(info ObjectInfo) error {
+		if err := fn(info); err != nil {
+			return err
+		}
+		// Simulate duplicate emission from an eventually consistent listing backend.
+		return fn(info)
+	})
+}
+
+func TestMigrate_VerifiedSourceKeysPopulatedWithoutDeleteSource(t *testing.T) {
+	ctx := context.Background()
+	srcLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(src): %v", err)
+	}
+	defer srcLocal.Close()
+	dstLocal, err := NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend(dst): %v", err)
+	}
+	defer dstLocal.Close()
+
+	mustPut(t, srcLocal, "users/2/copied.enc", []byte("copied-payload"))
+	mustPut(t, srcLocal, "users/1/skipped.enc", []byte("already-verified"))
+	mustPut(t, dstLocal, "users/1/skipped.enc", []byte("already-verified"))
+	mustPut(t, srcLocal, "_0x40/manifest.enc", []byte("manifest-payload"))
+
+	// DryRun must leave VerifiedSourceKeys empty.
+	dryRep, err := Migrate(ctx, srcLocal, dstLocal, MigrateOptions{
+		DryRun:       true,
+		DeleteSource: false,
+		Concurrency:  2,
+	})
+	if err != nil {
+		t.Fatalf("Migrate(DryRun): %v", err)
+	}
+	if len(dryRep.VerifiedSourceKeys) != 0 {
+		t.Fatalf("expected empty VerifiedSourceKeys in DryRun, got %v", dryRep.VerifiedSourceKeys)
+	}
+
+	// Real migration with DeleteSource=false and duplicate listing emissions must still
+	// return every copied AND skipped-verified key, sorted and deduplicated.
+	rep, err := Migrate(ctx, &duplicateListBackend{Backend: srcLocal}, dstLocal, MigrateOptions{
+		DryRun:       false,
+		DeleteSource: false,
+		Concurrency:  1,
+	})
+	if err != nil {
+		t.Fatalf("Migrate(DeleteSource=false): %v", err)
+	}
+	want := []string{"_0x40/manifest.enc", "users/1/skipped.enc", "users/2/copied.enc"}
+	if len(rep.VerifiedSourceKeys) != len(want) {
+		t.Fatalf("VerifiedSourceKeys = %v, want %v", rep.VerifiedSourceKeys, want)
+	}
+	for i, k := range want {
+		if rep.VerifiedSourceKeys[i] != k {
+			t.Fatalf("VerifiedSourceKeys[%d] = %q, want %q (full=%v)", i, rep.VerifiedSourceKeys[i], k, rep.VerifiedSourceKeys)
+		}
+	}
+}

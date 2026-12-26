@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -92,9 +91,9 @@ func TestRunMigration_UpdateDBRunsBeforeDeleteSourceViaDeleteBatch(t *testing.T)
 	defer dstLocal.Close()
 
 	objects := map[string][]byte{
-		"users/1/a.enc":     []byte("ciphertext-alpha"),
-		"users/2/b.enc":     bytes.Repeat([]byte("B"), 4096),
-		"thumbs/1/t.enc":    []byte("thumb-ciphertext"),
+		"users/1/a.enc":      []byte("ciphertext-alpha"),
+		"users/2/b.enc":      bytes.Repeat([]byte("B"), 4096),
+		"thumbs/1/t.enc":     []byte("thumb-ciphertext"),
 		"_0x40/manifest.enc": []byte("manifest-ciphertext"),
 	}
 	for k, v := range objects {
@@ -103,12 +102,14 @@ func TestRunMigration_UpdateDBRunsBeforeDeleteSourceViaDeleteBatch(t *testing.T)
 
 	srcSpy := &spyBatchBackend{Backend: srcLocal}
 	dbCalled := false
+	var gotVerifiedKeys []string
 
 	report, err := runMigration(ctx, srcSpy, dstLocal, storage.MigrateOptions{
 		Concurrency:  4,
 		DeleteSource: true,
-	}, true, func() error {
+	}, true, func(verifiedKeys []string) error {
 		dbCalled = true
+		gotVerifiedKeys = append([]string(nil), verifiedKeys...)
 		// At the exact moment --update-db executes, ALL objects must ALREADY exist on dst
 		// AND ZERO source objects may have been deleted yet.
 		if srcSpy.batchCalls.Load() != 0 {
@@ -130,6 +131,9 @@ func TestRunMigration_UpdateDBRunsBeforeDeleteSourceViaDeleteBatch(t *testing.T)
 	}
 	if !dbCalled {
 		t.Fatalf("expected updateDBFn to be invoked")
+	}
+	if len(gotVerifiedKeys) != len(objects) {
+		t.Fatalf("expected %d verifiedKeys passed to updateDBFn, got %v", len(objects), gotVerifiedKeys)
 	}
 	if report.Copied != int64(len(objects)) || report.Deleted != int64(len(objects)) || report.Failed != 0 {
 		t.Fatalf("unexpected report: %+v", report)
@@ -167,7 +171,7 @@ func TestRunMigration_UpdateDBFailurePreservesSourceObjects(t *testing.T) {
 	report, err := runMigration(ctx, srcSpy, dstLocal, storage.MigrateOptions{
 		Concurrency:  2,
 		DeleteSource: true,
-	}, true, func() error {
+	}, true, func(_ []string) error {
 		return dbErr
 	})
 	if !errors.Is(err, dbErr) {
@@ -204,7 +208,7 @@ func TestRunMigration_CopyFailureSkipsDBUpdateAndSourceDelete(t *testing.T) {
 	report, err := runMigration(ctx, srcSpy, dstFail, storage.MigrateOptions{
 		Concurrency:  2,
 		DeleteSource: true,
-	}, true, func() error {
+	}, true, func(_ []string) error {
 		dbCalled = true
 		return nil
 	})
@@ -244,7 +248,7 @@ func TestRunMigration_DryRunNeverUpdatesDBOrDeletesSource(t *testing.T) {
 		Concurrency:  2,
 		DryRun:       true,
 		DeleteSource: true,
-	}, true, func() error {
+	}, true, func(_ []string) error {
 		dbCalled = true
 		return nil
 	})
@@ -265,7 +269,7 @@ func TestRunMigration_DryRunNeverUpdatesDBOrDeletesSource(t *testing.T) {
 	}
 }
 
-func TestUpdateDatabaseBackendWithDB_SQLiteAndPrefixScoping(t *testing.T) {
+func TestUpdateDatabaseBackendWithDB_SQLiteAndVerifiedKeyScoping(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "migrate.db")
 	db, err := config.InitDatabase(&config.Config{
 		Server: config.ServerConfig{Env: "test"},
@@ -321,8 +325,12 @@ func TestUpdateDatabaseBackendWithDB_SQLiteAndPrefixScoping(t *testing.T) {
 		}
 	}
 
-	// Scoped prefix update: must update active + trashed files and versions under users/1/ ONLY.
-	filesUpdated, versionsUpdated, err := updateDatabaseBackendWithDB(db, "s3", "/users/1/")
+	// Scoped verified-key update: must update ONLY verified active + trashed files and versions.
+	filesUpdated, versionsUpdated, err := updateDatabaseBackendWithDB(db, "s3", []string{
+		"users/1/a.enc",
+		"users/1/trash.enc",
+		"users/1/v1.enc",
+	})
 	if err != nil {
 		t.Fatalf("updateDatabaseBackendWithDB(users/1/): %v", err)
 	}
@@ -357,18 +365,25 @@ func TestUpdateDatabaseBackendWithDB_SQLiteAndPrefixScoping(t *testing.T) {
 	checkVerBackend(v1.ID, "s3")
 	checkVerBackend(v2.ID, "local")
 
-	// Unscoped update: updates remaining rows; subsequent run is idempotent (0, 0).
-	filesUpdated, versionsUpdated, err = updateDatabaseBackendWithDB(db, "s3", "")
+	// Updating remaining verified keys; subsequent re-run with all keys is idempotent (0, 0).
+	allKeys := []string{
+		"users/1/a.enc",
+		"users/1/trash.enc",
+		"users/1/v1.enc",
+		"users/2/b.enc",
+		"users/2/v1.enc",
+	}
+	filesUpdated, versionsUpdated, err = updateDatabaseBackendWithDB(db, "s3", allKeys)
 	if err != nil {
 		t.Fatalf("updateDatabaseBackendWithDB(all): %v", err)
 	}
 	if filesUpdated != 1 || versionsUpdated != 1 {
-		t.Fatalf("unscoped update = (files=%d, versions=%d), want (1, 1)", filesUpdated, versionsUpdated)
+		t.Fatalf("remaining update = (files=%d, versions=%d), want (1, 1)", filesUpdated, versionsUpdated)
 	}
 	checkFileBackend(f2.ID, "s3")
 	checkVerBackend(v2.ID, "s3")
 
-	filesUpdated, versionsUpdated, err = updateDatabaseBackendWithDB(db, "s3", "")
+	filesUpdated, versionsUpdated, err = updateDatabaseBackendWithDB(db, "s3", allKeys)
 	if err != nil || filesUpdated != 0 || versionsUpdated != 0 {
 		t.Fatalf("idempotent re-run = (%d, %d, %v), want (0, 0, nil)", filesUpdated, versionsUpdated, err)
 	}
@@ -402,15 +417,5 @@ func TestDeleteVerifiedSourceKeys_ChunksInto1000KeyBatches(t *testing.T) {
 	srcSpy.mu.Unlock()
 	if len(sizes) != 2 || sizes[0] != 1000 || sizes[1] != 50 {
 		t.Fatalf("expected chunk sizes [1000, 50], got %v", sizes)
-	}
-}
-
-func TestPrefixUpperBound(t *testing.T) {
-	upper, ok := prefixUpperBound("users/1/")
-	if !ok || upper != "users/10" {
-		t.Fatalf("prefixUpperBound(users/1/) = (%q, %v), want (users/10, true)", upper, ok)
-	}
-	if _, ok := prefixUpperBound(strings.Repeat("\xff", 4)); ok {
-		t.Fatalf("expected ok=false for all-0xff prefix")
 	}
 }

@@ -569,3 +569,65 @@ func TestParseHybridPublicKey_RejectsLowOrderX25519Points(t *testing.T) {
 		}
 	}
 }
+
+func TestDecapsulateHybridMinVersion(t *testing.T) {
+	priv, pub, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer priv.Zeroize()
+
+	// Construct a valid legacy v1 KEM ciphertext.
+	ephPriv, err := ecdh.X25519().GenerateKey(bytes.NewReader(bytes.Repeat([]byte{0x3C}, 32)))
+	if err != nil {
+		t.Fatalf("generate eph X25519: %v", err)
+	}
+	ssX, err := ephPriv.ECDH(pub.x25519)
+	if err != nil {
+		t.Fatalf("ECDH: %v", err)
+	}
+	ssML, mlCT := pub.mlkem.Encapsulate()
+	ephPubBytes := ephPriv.PublicKey().Bytes()
+	recipPubBytes := pub.x25519.Bytes()
+
+	wantV1Key, err := combineHybridSecretsV1(ssX, ssML, PQStreamKEMContext, ephPubBytes, recipPubBytes, mlCT)
+	if err != nil {
+		t.Fatalf("combineHybridSecretsV1: %v", err)
+	}
+	v1KemCT := make([]byte, HybridKEMCiphertextSize)
+	binary.BigEndian.PutUint16(v1KemCT[0:2], HybridKEMVersion)
+	copy(v1KemCT[2:34], ephPubBytes)
+	copy(v1KemCT[34:], mlCT)
+
+	// Legacy v1 ciphertext succeeds under minVersion=HybridKEMVersion (and DecapsulateHybrid).
+	gotV1, err := DecapsulateHybridMinVersion(priv, v1KemCT, PQStreamKEMContext, HybridKEMVersion)
+	if err != nil {
+		t.Fatalf("DecapsulateHybridMinVersion(v1, min=v1): %v", err)
+	}
+	if !bytes.Equal(gotV1, wantV1Key) {
+		t.Fatalf("v1 shared key mismatch")
+	}
+
+	// Legacy v1 ciphertext MUST be rejected with ErrUnsupportedFormat under minVersion=HybridKEMVersionV2.
+	if _, err := DecapsulateHybridMinVersion(priv, v1KemCT, PQStreamKEMContext, HybridKEMVersionV2); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("DecapsulateHybridMinVersion(v1, min=v2) = %v, want ErrUnsupportedFormat", err)
+	}
+
+	// Modern v2 ciphertext succeeds under minVersion=HybridKEMVersionV2.
+	wantV2Key, v2KemCT, err := EncapsulateHybrid(pub, PQStreamKEMContext)
+	if err != nil {
+		t.Fatalf("EncapsulateHybrid: %v", err)
+	}
+	gotV2, err := DecapsulateHybridMinVersion(priv, v2KemCT, PQStreamKEMContext, HybridKEMVersionV2)
+	if err != nil {
+		t.Fatalf("DecapsulateHybridMinVersion(v2, min=v2): %v", err)
+	}
+	if !bytes.Equal(gotV2, wantV2Key) {
+		t.Fatalf("v2 shared key mismatch")
+	}
+
+	// Requiring a version higher than v2 rejects v2 with ErrUnsupportedFormat.
+	if _, err := DecapsulateHybridMinVersion(priv, v2KemCT, PQStreamKEMContext, HybridKEMVersionV2+1); !errors.Is(err, ErrUnsupportedFormat) {
+		t.Fatalf("DecapsulateHybridMinVersion(v2, min=v3) = %v, want ErrUnsupportedFormat", err)
+	}
+}

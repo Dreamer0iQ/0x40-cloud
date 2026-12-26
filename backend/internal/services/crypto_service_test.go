@@ -1068,8 +1068,8 @@ func TestCryptoService_MultiReplicaSyncManifestGetStatusActiveAndRedisLease(t *t
 	if parsed.Format != ManifestFormatVersionV2 {
 		t.Fatalf("manifest Format = %q, want %q", parsed.Format, ManifestFormatVersionV2)
 	}
-	if parsed.InstanceVersion != "2.13.0" {
-		t.Fatalf("manifest InstanceVersion = %q, want 2.13.0", parsed.InstanceVersion)
+	if parsed.InstanceVersion != "2.13.1" {
+		t.Fatalf("manifest InstanceVersion = %q, want 2.13.1", parsed.InstanceVersion)
 	}
 	if len(parsed.KEKs) != 3 || parsed.KEKs[0].KEKID != 0 || parsed.KEKs[1].KEKID != 1 || parsed.KEKs[2].KEKID != 2 {
 		t.Fatalf("manifest missing peer-rotated KEKs: %+v", parsed.KEKs)
@@ -2022,5 +2022,151 @@ func TestCryptoService_SyncManifest_StreamingSchemaAndHdrLenOverflowGuard(t *tes
 	}
 	if !foundTrashedVer {
 		t.Fatalf("missing trashed file version in streamed manifest")
+	}
+}
+
+type statInfoSpyBackend struct {
+	storage.Backend
+	provider      storage.StatInfoProvider
+	statInfoCalls atomic.Int32
+	statCalls     atomic.Int32
+	listCalls     atomic.Int32
+}
+
+var _ storage.StatInfoProvider = (*statInfoSpyBackend)(nil)
+
+func (b *statInfoSpyBackend) Stat(ctx context.Context, key string) (int64, error) {
+	b.statCalls.Add(1)
+	return b.Backend.Stat(ctx, key)
+}
+
+func (b *statInfoSpyBackend) StatInfo(ctx context.Context, key string) (storage.ObjectInfo, error) {
+	b.statInfoCalls.Add(1)
+	return b.provider.StatInfo(ctx, key)
+}
+
+func (b *statInfoSpyBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	b.listCalls.Add(1)
+	return b.Backend.List(ctx, prefix, fn)
+}
+
+// legacyNoStatInfoBackend intentionally implements ONLY storage.Backend (not storage.StatInfoProvider)
+// so we can verify GetCryptoStatus's exact-key List fallback.
+type legacyNoStatInfoBackend struct {
+	inner        storage.Backend
+	mu           sync.Mutex
+	listPrefixes []string
+}
+
+func (b *legacyNoStatInfoBackend) Name() string        { return b.inner.Name() }
+func (b *legacyNoStatInfoBackend) Info() map[string]any { return b.inner.Info() }
+func (b *legacyNoStatInfoBackend) Put(ctx context.Context, key string, r io.Reader, size int64) error {
+	return b.inner.Put(ctx, key, r, size)
+}
+func (b *legacyNoStatInfoBackend) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	return b.inner.Get(ctx, key)
+}
+func (b *legacyNoStatInfoBackend) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	return b.inner.GetRange(ctx, key, offset, length)
+}
+func (b *legacyNoStatInfoBackend) Stat(ctx context.Context, key string) (int64, error) {
+	return b.inner.Stat(ctx, key)
+}
+func (b *legacyNoStatInfoBackend) Delete(ctx context.Context, key string) error {
+	return b.inner.Delete(ctx, key)
+}
+func (b *legacyNoStatInfoBackend) List(ctx context.Context, prefix string, fn func(storage.ObjectInfo) error) error {
+	b.mu.Lock()
+	b.listPrefixes = append(b.listPrefixes, prefix)
+	b.mu.Unlock()
+	return b.inner.List(ctx, prefix, fn)
+}
+func (b *legacyNoStatInfoBackend) DiskUsage(ctx context.Context) (int64, int64, bool) {
+	return b.inner.DiskUsage(ctx)
+}
+func (b *legacyNoStatInfoBackend) HealthCheck(ctx context.Context) error {
+	return b.inner.HealthCheck(ctx)
+}
+
+func TestCryptoService_GetCryptoStatus_UsesO1StatInfoWithoutListingPrefix(t *testing.T) {
+	ctx := context.Background()
+	local, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = local.Close() })
+
+	// Seed dummy upload-chunk objects under _0x40/upload-chunks/ alongside the manifest.
+	for i := range 5 {
+		chunkKey := fmt.Sprintf("_0x40/upload-chunks/sess-%d/chunk-0001", i)
+		if err := local.Put(ctx, chunkKey, bytes.NewReader([]byte("chunk-data")), 10); err != nil {
+			t.Fatalf("Put(%s): %v", chunkKey, err)
+		}
+	}
+
+	keyStore := newMemEncryptionKeyStore()
+	settingsStore := newMemCryptoSettingsStore()
+	dataStore := newMemManifestDataStore()
+
+	spy := &statInfoSpyBackend{Backend: local, provider: local}
+	svc := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, spy)
+	if _, _, err := svc.BootstrapKeyRing(ctx, makeTestMasterKey(0xE1), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing: %v", err)
+	}
+	pqPriv, pqPub, err := appcrypto.GenerateHybridKeypair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeypair: %v", err)
+	}
+	defer pqPriv.Zeroize()
+	if _, err := svc.SetPQRecoveryPublicKey(pqPub.String()); err != nil {
+		t.Fatalf("SetPQRecoveryPublicKey: %v", err)
+	}
+	syncRes, err := svc.SyncManifest(ctx)
+	if err != nil {
+		t.Fatalf("SyncManifest: %v", err)
+	}
+
+	// Reset counters after setup.
+	spy.statInfoCalls.Store(0)
+	spy.statCalls.Store(0)
+	spy.listCalls.Store(0)
+
+	status, err := svc.GetCryptoStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetCryptoStatus(StatInfoProvider): %v", err)
+	}
+	if !status.ManifestExists || status.ManifestSize != syncRes.Size || status.ManifestUpdatedAt == nil || status.ManifestUpdatedAt.IsZero() {
+		t.Fatalf("unexpected manifest status via StatInfo: exists=%v size=%d updatedAt=%v (want size=%d)",
+			status.ManifestExists, status.ManifestSize, status.ManifestUpdatedAt, syncRes.Size)
+	}
+	if spy.statInfoCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 O(1) StatInfo call, got %d", spy.statInfoCalls.Load())
+	}
+	if spy.listCalls.Load() != 0 {
+		t.Fatalf("GetCryptoStatus MUST NOT call List when StatInfoProvider is implemented (listCalls=%d)", spy.listCalls.Load())
+	}
+	if spy.statCalls.Load() != 0 {
+		t.Fatalf("expected 0 redundant Stat calls when StatInfoProvider is implemented, got %d", spy.statCalls.Load())
+	}
+
+	// Fallback path: custom backend without StatInfoProvider scopes List strictly to ManifestObjectKey (NOT "_0x40/").
+	legacyBackend := &legacyNoStatInfoBackend{inner: local}
+	fallbackSvc := NewCryptoServiceWithStores(keyStore, settingsStore, dataStore, legacyBackend)
+	if _, _, err := fallbackSvc.BootstrapKeyRing(ctx, makeTestMasterKey(0xE1), nil); err != nil {
+		t.Fatalf("BootstrapKeyRing(fallback): %v", err)
+	}
+	fallbackStatus, err := fallbackSvc.GetCryptoStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetCryptoStatus(fallback): %v", err)
+	}
+	if !fallbackStatus.ManifestExists || fallbackStatus.ManifestSize != syncRes.Size || fallbackStatus.ManifestUpdatedAt == nil {
+		t.Fatalf("unexpected fallback manifest status: exists=%v size=%d updatedAt=%v",
+			fallbackStatus.ManifestExists, fallbackStatus.ManifestSize, fallbackStatus.ManifestUpdatedAt)
+	}
+	legacyBackend.mu.Lock()
+	prefixes := append([]string(nil), legacyBackend.listPrefixes...)
+	legacyBackend.mu.Unlock()
+	if len(prefixes) != 1 || prefixes[0] != ManifestObjectKey {
+		t.Fatalf("fallback List prefixes = %v, want [%q] (must never list _0x40/)", prefixes, ManifestObjectKey)
 	}
 }

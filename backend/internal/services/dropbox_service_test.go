@@ -1648,17 +1648,24 @@ func TestDropBox_LegacyV1PipeDelimitedReceiptsAndContextNonce(t *testing.T) {
 		baseReceipt.PQFingerprint,
 	)
 
-	// 1. v2.6.2 HKDF-derived JWT_SECRET "dropbox-receipt-v1:" pipe-delimited receipt.
+	// 1. v2.6.2 HKDF-derived JWT_SECRET "dropbox-receipt-v1:" pipe-delimited receipt
+	//    (authentic pre-v2.7 receipts never populated v2.7+ fields).
 	hkdfKey := svc.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
 	macV262 := hmac.New(sha256.New, hkdfKey)
 	macV262.Write([]byte("dropbox-receipt-v1:" + legacyV1Payload))
 	receiptV262 := baseReceipt
+	receiptV262.CiphertextSHA256 = ""
+	receiptV262.PlaintextSHA256Asserted = ""
+	receiptV262.SHA256Source = ""
 	receiptV262.ReceiptSignature = hex.EncodeToString(macV262.Sum(nil))
 
 	// 2. v2.6.0 raw JWT_SECRET "dropbox-receipt-v1:" pipe-delimited receipt.
 	macV260 := hmac.New(sha256.New, []byte(jwtSecret))
 	macV260.Write([]byte("dropbox-receipt-v1:" + legacyV1Payload))
 	receiptV260 := baseReceipt
+	receiptV260.CiphertextSHA256 = ""
+	receiptV260.PlaintextSHA256Asserted = ""
+	receiptV260.SHA256Source = ""
 	receiptV260.ReceiptSignature = hex.EncodeToString(macV260.Sum(nil))
 
 	// 3. v2.7.0 HKDF-derived JWT_SECRET 12-field pipe-delimited "dropbox-receipt-v2:" receipt.
@@ -1735,6 +1742,93 @@ func TestDropBox_LegacyV1PipeDelimitedReceiptsAndContextNonce(t *testing.T) {
 	initResp, err := svc.InitPreEncryptedUploadWithContext(ctx, pqBox.Token, true)
 	if err != nil || initResp == nil || initResp.UploadToken == "" {
 		t.Fatalf("InitPreEncryptedUploadWithContext: resp=%+v err=%v", initResp, err)
+	}
+}
+
+func TestDropBox_LegacyV1ReceiptHardening(t *testing.T) {
+	masterKey := makeTestMasterKey(0xC4)
+	jwtSecret := "legacy-v1-hardening-jwt-secret-key"
+	boxToken := "tok_legacy_hardening_box_012345"
+
+	svc := NewDropBoxService(newMemDropBoxStore(), &mockDropBoxUploader{}, nil, jwtSecret)
+	svc.SetReceiptMasterKey(masterKey)
+	svc.SetAllowLegacyV1ReceiptVerify(true)
+
+	receivedAt := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
+	fileID := uuid.New()
+
+	// 1. Valid legacy v1 receipt (with empty v2.7+ fields) verifies when allowLegacyV1=true.
+	validV1 := DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:            fileID,
+			ReceiptID:     "rcpt_" + uuid.New().String(),
+			OriginalName:  "evidence.pdf",
+			Size:          2048,
+			ReceivedAt:    receivedAt,
+			SHA256:        strings.Repeat("a", 64),
+			IsPQEncrypted: true,
+			PQFingerprint: "0123456789abcdef",
+		},
+	}
+	hkdfKey := svc.deriveDropBoxSubkey(dropBoxReceiptHKDFInfo)
+	v1Payload := dropBoxReceiptLegacyV1Payload(boxToken, &validV1)
+	validV1.ReceiptSignature = computeDropBoxReceiptMACWithPrefix(hkdfKey, dropBoxReceiptLegacyV1Prefix, v1Payload)
+
+	if !svc.VerifyUploadReceipt(boxToken, &validV1) {
+		t.Fatalf("expected valid legacy v1 receipt (empty v2 fields) to verify when allowLegacyV1=true")
+	}
+
+	// 2. Injecting unauthenticated v2.7+ fields onto a valid legacy v1 receipt MUST be rejected.
+	for name, mutate := range map[string]func(*DropBoxReceipt){
+		"forged_sha256_source": func(r *DropBoxReceipt) {
+			r.SHA256Source = "server_verified"
+		},
+		"forged_ciphertext_sha256": func(r *DropBoxReceipt) {
+			r.CiphertextSHA256 = strings.Repeat("f", 64)
+		},
+		"forged_plaintext_sha256_asserted": func(r *DropBoxReceipt) {
+			r.PlaintextSHA256Asserted = strings.Repeat("e", 64)
+		},
+	} {
+		forged := validV1
+		mutate(&forged)
+		if svc.VerifyUploadReceipt(boxToken, &forged) {
+			t.Fatalf("%s: expected legacy v1 receipt with unauthenticated v2.7+ field injection to be REJECTED", name)
+		}
+	}
+
+	// 3. Pipe-character '|' smuggling in OriginalName on legacy v1 AND legacy pipe-v2 receipts MUST be rejected.
+	pipeV1 := validV1
+	pipeV1.OriginalName = "evil|9999|name.pdf"
+	pipeV1.ReceiptSignature = computeDropBoxReceiptMACWithPrefix(hkdfKey, dropBoxReceiptLegacyV1Prefix, dropBoxReceiptLegacyV1Payload(boxToken, &pipeV1))
+	if svc.VerifyUploadReceipt(boxToken, &pipeV1) {
+		t.Fatalf("expected legacy v1 receipt with '|' in OriginalName to be REJECTED")
+	}
+
+	pipeV2 := DropBoxReceipt{
+		DropBoxUploadReceipt: models.DropBoxUploadReceipt{
+			ID:            fileID,
+			ReceiptID:     "rcpt_" + uuid.New().String(),
+			OriginalName:  "invoice|smuggled.pdf",
+			Size:          1024,
+			ReceivedAt:    receivedAt,
+			SHA256:        strings.Repeat("b", 64),
+			IsPQEncrypted: false,
+		},
+		CiphertextSHA256:        strings.Repeat("c", 64),
+		PlaintextSHA256Asserted: strings.Repeat("b", 64),
+		SHA256Source:            "client_asserted",
+	}
+	pipeV2.ReceiptSignature = computeDropBoxReceiptMACWithPrefix(hkdfKey, dropBoxReceiptMACPrefix, dropBoxReceiptLegacyPipeV2Payload(boxToken, &pipeV2))
+	if svc.VerifyUploadReceipt(boxToken, &pipeV2) {
+		t.Fatalf("expected legacy pipe-v2 receipt with '|' in OriginalName to be REJECTED")
+	}
+
+	// Verify modern canonical JSON receipts containing '|' in OriginalName remain fully supported.
+	modernWithPipe := pipeV2
+	modernWithPipe.ReceiptSignature = svc.signUploadReceipt(boxToken, &modernWithPipe)
+	if !svc.VerifyUploadReceipt(boxToken, &modernWithPipe) {
+		t.Fatalf("expected modern canonical JSON receipt with '|' in OriginalName to still verify")
 	}
 }
 

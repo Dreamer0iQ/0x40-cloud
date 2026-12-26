@@ -312,8 +312,18 @@ func EncapsulateHybrid(pub *HybridPublicKey, contextLabel string) (sharedKey []b
 }
 
 // DecapsulateHybrid recovers the 32-byte hybrid shared key from a 1122-byte KEM ciphertext,
-// transparently supporting both legacy v1 and RFC 5869 v2 combiners.
+// delegating to DecapsulateHybridMinVersion with minVersion = HybridKEMVersion (v1) to preserve
+// backward compatibility with pre-v2.13 .0x40enc Drop-Box streams and legacy v1 envelopes.
+// Callers that require the RFC 5869 / HPKE-aligned v2 combiner exclusively should call
+// DecapsulateHybridMinVersion(..., HybridKEMVersionV2).
 func DecapsulateHybrid(priv *HybridPrivateKey, kemCiphertext []byte, contextLabel string) (sharedKey []byte, err error) {
+	return DecapsulateHybridMinVersion(priv, kemCiphertext, contextLabel, HybridKEMVersion)
+}
+
+// DecapsulateHybridMinVersion recovers the 32-byte hybrid shared key from a 1122-byte KEM
+// ciphertext, rejecting any unsupported KEM version or any version below minVersion with
+// ErrUnsupportedFormat before performing X25519/ML-KEM decapsulation.
+func DecapsulateHybridMinVersion(priv *HybridPrivateKey, kemCiphertext []byte, contextLabel string, minVersion uint16) (sharedKey []byte, err error) {
 	if priv == nil || priv.x25519 == nil || priv.mlkem == nil {
 		return nil, ErrInvalidPQKey
 	}
@@ -323,6 +333,9 @@ func DecapsulateHybrid(priv *HybridPrivateKey, kemCiphertext []byte, contextLabe
 	ver := binary.BigEndian.Uint16(kemCiphertext[0:2])
 	if ver != HybridKEMVersion && ver != HybridKEMVersionV2 {
 		return nil, fmt.Errorf("%w: unsupported KEM ciphertext version %d", ErrUnsupportedFormat, ver)
+	}
+	if ver < minVersion {
+		return nil, fmt.Errorf("%w: KEM ciphertext version %d is below minimum required version %d", ErrUnsupportedFormat, ver, minVersion)
 	}
 
 	ephPubBytes := kemCiphertext[2:34]
@@ -486,7 +499,11 @@ func OpenHybrid(priv *HybridPrivateKey, contextLabel string, aad, envelope []byt
 	nonce := envelope[10+HybridKEMCiphertextSize : hybridEnvelopeHeaderSize]
 	ciphertext := envelope[hybridEnvelopeHeaderSize:]
 
-	sharedKey, err := DecapsulateHybrid(priv, kemCT, contextLabel)
+	minKEMVersion := HybridKEMVersion
+	if ver == HybridKEMVersionV2 {
+		minKEMVersion = HybridKEMVersionV2
+	}
+	sharedKey, err := DecapsulateHybridMinVersion(priv, kemCT, contextLabel, minKEMVersion)
 	if err != nil {
 		return nil, err
 	}
