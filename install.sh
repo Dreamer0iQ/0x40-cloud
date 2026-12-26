@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DEFAULT_IMAGE_TAG="v2.13.0"
+DEFAULT_IMAGE_TAG="v2.13.1"
 SKIP_IP_LOOKUP="${SKIP_IP_LOOKUP:-0}"
 
 # Enhanced Colors
@@ -498,6 +498,118 @@ write_env_kv() {
     fi
 }
 
+# Atomically update or append a single KEY=VALUE entry in .env with chmod 600 (refuses symlinks).
+upsert_env_kv() {
+    local file="$1"
+    local key="$2"
+    local val="$3"
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+        return 1
+    fi
+    (
+        umask 077
+        local tmp_env=""
+        tmp_env="$(mktemp "${file}.tmp.XXXXXX")"
+        trap 'rm -f "$tmp_env"' EXIT
+        local line="" replaced=0
+        local key_re="^[[:space:]]*(export[[:space:]]+)?${key}="
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [[ "$line" =~ $key_re ]]; then
+                if [ "$replaced" -eq 0 ]; then
+                    write_env_kv "$tmp_env" "$key" "$val"
+                    replaced=1
+                fi
+            else
+                printf '%s\n' "$line" >> "$tmp_env"
+            fi
+        done < "$file"
+        if [ "$replaced" -eq 0 ]; then
+            write_env_kv "$tmp_env" "$key" "$val"
+        fi
+        chmod 600 "$tmp_env"
+        if [ "$(id -u)" -eq 0 ] && { [ "${HOST_OP_UID:-0}" != "0" ] || [ "${HOST_OP_GID:-0}" != "0" ]; }; then
+            chown "${HOST_OP_UID}:${HOST_OP_GID}" "$tmp_env"
+        fi
+        mv -f "$tmp_env" "$file"
+        trap - EXIT
+    )
+}
+
+# Download and strictly validate release image-digests.env without ever sourcing untrusted content.
+# Sets PINNED_BACKEND_DIGEST, PINNED_FRONTEND_DIGEST, PINNED_AIO_DIGEST, PINNED_MGMT_DIGEST only if
+# every single line matches ^(BACKEND|FRONTEND|AIO|MANAGEMENT)_IMAGE_DIGEST=@sha256:[0-9a-f]{64}$.
+fetch_release_image_digests() {
+    local url="$1"
+    local tmp_digests=""
+    tmp_digests="$(mktemp "${TMPDIR:-/tmp}/0x40-digests.XXXXXX")"
+    local fetched=0
+    if command -v curl >/dev/null 2>&1; then
+        if curl -fsSL --connect-timeout 5 --max-time 10 --max-filesize 4096 "$url" -o "$tmp_digests" 2>/dev/null; then
+            fetched=1
+        fi
+    elif command -v wget >/dev/null 2>&1; then
+        if wget -qO "$tmp_digests" --timeout=10 "$url" 2>/dev/null; then
+            fetched=1
+        fi
+    fi
+    if [ "$fetched" -ne 1 ] || [ ! -s "$tmp_digests" ]; then
+        rm -f "$tmp_digests"
+        return 1
+    fi
+    local file_bytes=""
+    file_bytes="$(wc -c < "$tmp_digests" | tr -d '[:space:]')"
+    if [[ ! "$file_bytes" =~ ^[0-9]+$ ]] || (( file_bytes == 0 || file_bytes > 4096 )); then
+        rm -f "$tmp_digests"
+        return 1
+    fi
+
+    local b_dig="" f_dig="" a_dig="" m_dig=""
+    local line="" valid_count=0
+    local digest_line_re='^(BACKEND|FRONTEND|AIO|MANAGEMENT)_IMAGE_DIGEST=(@sha256:[0-9a-f]{64})$'
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ ! "$line" =~ $digest_line_re ]]; then
+            rm -f "$tmp_digests"
+            return 1
+        fi
+        case "${BASH_REMATCH[1]}" in
+            BACKEND)    b_dig="${BASH_REMATCH[2]}" ;;
+            FRONTEND)   f_dig="${BASH_REMATCH[2]}" ;;
+            AIO)        a_dig="${BASH_REMATCH[2]}" ;;
+            MANAGEMENT) m_dig="${BASH_REMATCH[2]}" ;;
+        esac
+        valid_count=$((valid_count + 1))
+    done < "$tmp_digests"
+    rm -f "$tmp_digests"
+
+    if [ "$valid_count" -eq 0 ]; then
+        return 1
+    fi
+    PINNED_BACKEND_DIGEST="$b_dig"
+    PINNED_FRONTEND_DIGEST="$f_dig"
+    PINNED_AIO_DIGEST="$a_dig"
+    PINNED_MGMT_DIGEST="$m_dig"
+    return 0
+}
+
+# Extract matching @sha256:<64-hex> digest from local Docker image RepoDigests.
+extract_repo_digest() {
+    local image_ref="$1"
+    local repo_prefix="${image_ref%%@*}"
+    repo_prefix="${repo_prefix%:*}"
+    local line="" rd=""
+    while IFS= read -r line; do
+        if [[ "$line" == "${repo_prefix}@sha256:"* ]]; then
+            rd="@${line#*@}"
+            if [[ "$rd" =~ ^@sha256:[0-9a-f]{64}$ ]]; then
+                printf '%s' "$rd"
+                return 0
+            fi
+        fi
+    done < <("${DOCKER_ARGS[@]}" image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_ref" 2>/dev/null || true)
+    return 1
+}
+
 # ASCII Logo
 printf '%b\n' "${BOLD}${CYAN}
   __  _  _  ___   __         ___  __     __   _  _  ____
@@ -917,13 +1029,42 @@ else
     INSTALL_IMAGE_TAG="$DEFAULT_IMAGE_TAG"
 fi
 
-IMAGE_NAME="ghcr.io/dreamer0iq/0x40-cloud/management:${INSTALL_IMAGE_TAG}"
+PINNED_BACKEND_DIGEST=""
+PINNED_FRONTEND_DIGEST=""
+PINNED_AIO_DIGEST=""
+PINNED_MGMT_DIGEST=""
+
+if [[ "$INSTALL_IMAGE_TAG" == v* ]]; then
+    DIGESTS_URL="https://github.com/Dreamer0iQ/0x40-cloud/releases/download/${INSTALL_IMAGE_TAG}/image-digests.env"
+    print_info "Fetching release image digests for ${INSTALL_IMAGE_TAG}..."
+    if fetch_release_image_digests "$DIGESTS_URL"; then
+        [ -n "$PINNED_BACKEND_DIGEST" ] && upsert_env_kv ".env" "BACKEND_IMAGE_DIGEST" "$PINNED_BACKEND_DIGEST"
+        [ -n "$PINNED_FRONTEND_DIGEST" ] && upsert_env_kv ".env" "FRONTEND_IMAGE_DIGEST" "$PINNED_FRONTEND_DIGEST"
+        [ -n "$PINNED_AIO_DIGEST" ] && upsert_env_kv ".env" "AIO_IMAGE_DIGEST" "$PINNED_AIO_DIGEST"
+        print_success "Verified release image digests written to .env."
+    else
+        print_warn "Release image-digests.env unavailable for ${INSTALL_IMAGE_TAG}; will pin management image from local RepoDigests after pull."
+    fi
+fi
+
+IMAGE_NAME="ghcr.io/dreamer0iq/0x40-cloud/management:${INSTALL_IMAGE_TAG}${PINNED_MGMT_DIGEST}"
 LOCAL_IMAGE_NAME="0x40-cloud-management:${INSTALL_IMAGE_TAG}"
 FINAL_IMAGE=""
 
 print_info "Trying to pull $IMAGE_NAME..."
 if "${DOCKER_ARGS[@]}" pull "$IMAGE_NAME" 2>/dev/null; then
     print_success "Management image pulled from registry."
+    if [ -z "$PINNED_MGMT_DIGEST" ]; then
+        LOCAL_MGMT_DIGEST="$(extract_repo_digest "$IMAGE_NAME" || true)"
+        if [[ "$LOCAL_MGMT_DIGEST" =~ ^@sha256:[0-9a-f]{64}$ ]]; then
+            PINNED_MGMT_DIGEST="$LOCAL_MGMT_DIGEST"
+            IMAGE_NAME="ghcr.io/dreamer0iq/0x40-cloud/management:${INSTALL_IMAGE_TAG}${PINNED_MGMT_DIGEST}"
+        fi
+    fi
+    if [ -n "$PINNED_MGMT_DIGEST" ]; then
+        upsert_env_kv ".env" "MANAGEMENT_IMAGE_DIGEST" "$PINNED_MGMT_DIGEST"
+        print_success "Management image pinned by immutable digest (${PINNED_MGMT_DIGEST})."
+    fi
     FINAL_IMAGE="$IMAGE_NAME"
 fi
 
@@ -984,6 +1125,7 @@ trap cleanup_wrapper_tmp EXIT
     printf 'DOCKER_CMD=(%s)\n' "$DOCKER_CMD"
     cat <<'EOF'
 TAG="$DEFAULT_TAG"
+MGMT_DIGEST=""
 ENV_FILE="${INSTALL_PATH}/.env"
 if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
     RAW_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n1 || true)"
@@ -1010,11 +1152,38 @@ if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
             TAG="$RAW_TAG"
         fi
     fi
+
+    RAW_DIGEST_LINE="$(grep -E '^[[:space:]]*(export[[:space:]]+)?MANAGEMENT_IMAGE_DIGEST=' "$ENV_FILE" 2>/dev/null | tail -n1 || true)"
+    if [ -n "$RAW_DIGEST_LINE" ]; then
+        RAW_DIGEST_VAL="${RAW_DIGEST_LINE#*=}"
+        RAW_DIGEST_VAL="${RAW_DIGEST_VAL//$'\r'/}"
+        RAW_DIGEST="${RAW_DIGEST_VAL#"${RAW_DIGEST_VAL%%[![:blank:]]*}"}"
+        case "$RAW_DIGEST" in
+            \'*\'*)
+                RAW_DIGEST="${RAW_DIGEST#\'}"
+                RAW_DIGEST="${RAW_DIGEST%%\'*}"
+                ;;
+            \"*\"*)
+                RAW_DIGEST="${RAW_DIGEST#\"}"
+                RAW_DIGEST="${RAW_DIGEST%%\"*}"
+                ;;
+            *)
+                RAW_DIGEST="${RAW_DIGEST_VAL%%[[:blank:]]#*}"
+                RAW_DIGEST="${RAW_DIGEST#"${RAW_DIGEST%%[![:blank:]]*}"}"
+                RAW_DIGEST="${RAW_DIGEST%"${RAW_DIGEST##*[![:blank:]]}"}"
+                ;;
+        esac
+        if [[ "$RAW_DIGEST" =~ ^@sha256:[0-9a-f]{64}$ ]]; then
+            MGMT_DIGEST="$RAW_DIGEST"
+        fi
+    fi
 fi
 
-IMAGE="ghcr.io/dreamer0iq/0x40-cloud/management:${TAG}"
+IMAGE="ghcr.io/dreamer0iq/0x40-cloud/management:${TAG}${MGMT_DIGEST}"
 if ! "${DOCKER_CMD[@]}" image inspect "$IMAGE" >/dev/null 2>&1; then
-    if "${DOCKER_CMD[@]}" image inspect "0x40-cloud-management:${TAG}" >/dev/null 2>&1; then
+    if [ -n "$MGMT_DIGEST" ] && "${DOCKER_CMD[@]}" image inspect "ghcr.io/dreamer0iq/0x40-cloud/management${MGMT_DIGEST}" >/dev/null 2>&1; then
+        IMAGE="ghcr.io/dreamer0iq/0x40-cloud/management${MGMT_DIGEST}"
+    elif [ -z "$MGMT_DIGEST" ] && "${DOCKER_CMD[@]}" image inspect "0x40-cloud-management:${TAG}" >/dev/null 2>&1; then
         IMAGE="0x40-cloud-management:${TAG}"
     fi
 fi
@@ -1029,7 +1198,7 @@ fi
 PROXY_FLAGS=()
 for _pvar in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
     if [ -n "${!_pvar:-}" ]; then
-        PROXY_FLAGS+=(-e "${_pvar}=${!_pvar}")
+        PROXY_FLAGS+=(-e "${_pvar}")
     fi
 done
 
@@ -1075,7 +1244,7 @@ if [ "$TUI_HAS_TTY_IN" -eq 1 ] && [ -t 1 ]; then
     TUI_PROXY_ARGS=()
     for _pvar in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
         if [ -n "${!_pvar:-}" ]; then
-            TUI_PROXY_ARGS+=(-e "${_pvar}=${!_pvar}")
+            TUI_PROXY_ARGS+=(-e "${_pvar}")
         fi
     done
     TUI_RUN_ARGS=(

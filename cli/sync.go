@@ -436,8 +436,12 @@ func (a *App) cmdSync(args []string) error {
 		if exists {
 			for _, old := range remotes {
 				if old.ID != "" && old.ID != uploaded.ID {
-					if delErr := client.DeleteFileContext(ctx, old.ID); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
-						fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
+					if delErr := client.DeleteFileIfMatchContext(ctx, old.ID, old.SHA256); delErr != nil && !isAPIStatus(delErr, http.StatusNotFound) {
+						if errors.Is(delErr, ErrPreconditionFailed) {
+							fmt.Fprintf(a.Stderr, "Warning: skipping deletion of concurrently modified superseded version %s of %s (HTTP 412)\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath))
+						} else {
+							fmt.Fprintf(a.Stderr, "Warning: failed to remove superseded version %s of %s: %v\n", sanitizeTerminalString(old.ID), sanitizeTerminalString(lf.relPath), delErr)
+						}
 					}
 				}
 			}
@@ -493,7 +497,18 @@ func (a *App) cmdSync(args []string) error {
 					}
 					continue
 				}
-				if err := client.DeleteFileContext(ctx, rf.ID); err != nil {
+				if err := client.DeleteFileIfMatchContext(ctx, rf.ID, rf.SHA256); err != nil {
+					if errors.Is(err, ErrPreconditionFailed) {
+						summary.Skipped++
+						summary.Actions = append(summary.Actions, syncActionRecord{
+							Action: "skip_conflict",
+							Path:   relPath,
+							Size:   rf.Size,
+							FileID: rf.ID,
+						})
+						fmt.Fprintf(a.Stderr, "Warning: skipping deletion of concurrently modified remote file %s (id=%s, HTTP 412)\n", sanitizeTerminalString(relPath), sanitizeTerminalString(rf.ID))
+						continue
+					}
 					return fmt.Errorf("failed to delete remote file %s (id=%s): %w", relPath, rf.ID, err)
 				}
 				summary.Deleted++
