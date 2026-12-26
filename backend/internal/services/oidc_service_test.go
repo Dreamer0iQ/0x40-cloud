@@ -88,6 +88,19 @@ func (m *memOIDCUserStore) FindByUsername(username string) (*models.User, error)
 	return nil, nil
 }
 
+func (m *memOIDCUserStore) FindByUsernameInsensitive(username string) (*models.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := strings.ToLower(strings.TrimSpace(username))
+	for _, u := range m.users {
+		if strings.ToLower(u.Username) == want {
+			cp := *u
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
 func (m *memOIDCUserStore) Create(user *models.User) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1676,6 +1689,89 @@ func TestOIDCService_AtomicPasswordlessProvisioningAndTargetedLink(t *testing.T)
 	if countingStore.updateCalls != 0 || countingStore.updateColumnsCalls != 1 {
 		t.Fatalf("expected OIDC link to use UpdateColumns (1) and never full Update (0), got update=%d updateCols=%d",
 			countingStore.updateCalls, countingStore.updateColumnsCalls)
+	}
+}
+
+func TestForwardAuth_EmailFirstLookupBlocksUsernameSquatAndAllocatesSafeUsernames(t *testing.T) {
+	ctx := context.Background()
+
+	// Simulate a legacy database where an attacker previously squatted username "admin@corp.com"
+	// while the real administrator has username "admin" and email "admin@corp.com".
+	adminUser := &models.User{
+		ID:       1,
+		Username: "admin",
+		Email:    "admin@corp.com",
+		Role:     models.RoleAdmin,
+		IsActive: true,
+	}
+	squatter := &models.User{
+		ID:       2,
+		Username: "admin@corp.com",
+		Email:    "attacker@evil.example",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	userStore := newMemOIDCUserStore(adminUser, squatter)
+	issuer := &mockSessionIssuer{}
+
+	svc := NewOIDCService(userStore, issuer, nil, "secret-email-first", OIDCConfig{}, ForwardAuthConfig{
+		Header:       "Remote-User",
+		EmailHeader:  "Remote-Email",
+		TrustedCIDRs: []string{"127.0.0.1/32"},
+		AutoRegister: true,
+	})
+
+	// 1. ForwardAuth sending email in primary header MUST resolve to admin (email match), NEVER squatter!
+	headers := http.Header{}
+	headers.Set("Remote-User", "admin@corp.com")
+	resp, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", headers, "Browser/1.0", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth(admin@corp.com): %v", err)
+	}
+	if resp.User.ID != adminUser.ID || resp.User.Username != "admin" || resp.User.Role != models.RoleAdmin {
+		t.Fatalf("ForwardAuth resolved squatter instead of real admin! got=%+v", resp.User)
+	}
+
+	// 2. If email does NOT exist in DB even though a squatter has username == "victim@corp.com",
+	// ForwardAuth with "@" in primary header MUST NOT log victim into squatter's account!
+	squatterOnly := &models.User{
+		Username: "victim@corp.com",
+		Email:    "squatter2@evil.example",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userStore.Create(squatterOnly); err != nil {
+		t.Fatalf("Create(squatterOnly): %v", err)
+	}
+
+	headersVictim := http.Header{}
+	headersVictim.Set("Remote-User", "victim@corp.com")
+	respVictim, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", headersVictim, "Browser/1.0", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth(victim@corp.com): %v", err)
+	}
+	if respVictim.User.ID == squatterOnly.ID {
+		t.Fatalf("ForwardAuth fell into username-squatted account %+v!", respVictim.User)
+	}
+	if respVictim.User.Email != "victim@corp.com" {
+		t.Fatalf("expected auto-provisioned user with email victim@corp.com, got %+v", respVictim.User)
+	}
+
+	// 3. Case-collision & Windows reserved name safety in allocateUniqueUsername.
+	uCase, err := svc.allocateUniqueUsername("ADMIN", "", "admin2@corp.com")
+	if err != nil {
+		t.Fatalf("allocateUniqueUsername(ADMIN): %v", err)
+	}
+	if strings.EqualFold(uCase, "admin") {
+		t.Fatalf("allocateUniqueUsername must avoid case-collision with existing 'admin', got %q", uCase)
+	}
+
+	uRes, err := svc.allocateUniqueUsername("CON", "", "con@corp.com")
+	if err != nil {
+		t.Fatalf("allocateUniqueUsername(CON): %v", err)
+	}
+	if strings.EqualFold(uRes, "con") || uRes == "" {
+		t.Fatalf("allocateUniqueUsername must avoid reserved name CON, got %q", uRes)
 	}
 }
 

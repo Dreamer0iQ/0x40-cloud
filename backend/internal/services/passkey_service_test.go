@@ -959,3 +959,113 @@ func TestPasskeyService_AtomicSignCountRejectsConcurrentAndStaleReplay(t *testin
 	}
 }
 
+func TestPasskeyStepUp_UnblocksStalePasswordlessSessionWithUV1(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "passkey_stepup.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	pkRepo := repositories.NewPasskeyRepository(db)
+
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "test-jwt-secret-pk-stepup", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0x32)},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+
+	const (
+		origin = "https://vault.local.test"
+		rpID   = "vault.local.test"
+	)
+	pkSvc := NewPasskeyService(pkRepo, userRepo, authSvc, nil, PasskeyConfig{
+		RPDisplayName: "0x40 Cloud",
+		RPID:          rpID,
+		RPOrigins:     []string{origin},
+	})
+	pkSvc.SetStepUpMarker(authSvc.MarkSessionStepUpVerified)
+
+	user := &models.User{
+		Username:         "fwd_pk",
+		Email:            "fwd_pk@example.com",
+		Password:         "!",
+		HasLocalPassword: true,
+		Role:             models.RoleUser,
+		IsActive:         true,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	_ = userRepo.UpdateColumns(user.ID, map[string]any{"has_local_password": false})
+	user, _ = userRepo.FindByID(user.ID)
+
+	_, tok, err := authSvc.IssueSessionForUser(user, "UA", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser: %v", err)
+	}
+	claims, err := authSvc.ValidateSessionToken(ctx, tok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken: %v", err)
+	}
+
+	// Register a passkey while session is still fresh, then age the session past 10 minutes.
+	creation, regCer, err := pkSvc.BeginRegistration(ctx, user.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	auth := newVirtualAuthenticator(t, creation.Response.User.ID)
+	attJSON := auth.makeAttestationJSON(t, rpID, origin, creation.Response.Challenge.String())
+	if _, err := pkSvc.FinishRegistration(ctx, user.ID, regCer, "Biometric Key", attJSON, "10.0.0.1"); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+
+	staleTS := time.Now().UTC().Add(-30 * time.Minute)
+	if err := db.Model(&models.Session{}).Where("id = ?", claims.SessionID).Updates(map[string]any{
+		"created_at":          staleTS,
+		"step_up_verified_at": staleTS,
+	}).Error; err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+
+	if err := authSvc.VerifyStepUpSessionContext(ctx, user.ID, claims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("expected ErrStepUpReauthRequired on aged session, got %v", err)
+	}
+
+	// Non-UV assertion (UP only = 0x01) must fail closed.
+	optsNoUV, cerNoUV, err := pkSvc.BeginStepUp(ctx, user.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginStepUp(no-uv): %v", err)
+	}
+	assertNoUV := auth.makeAssertionJSONWithFlags(t, rpID, origin, optsNoUV.Response.Challenge.String(), 2, 0x01, false)
+	if _, err := pkSvc.FinishStepUp(ctx, user.ID, claims.SessionID, cerNoUV, assertNoUV, "10.0.0.1"); !errors.Is(err, ErrPasskeyVerifyFailed) {
+		t.Fatalf("FinishStepUp without UV=1 = %v, want ErrPasskeyVerifyFailed", err)
+	}
+
+	// UV=1 assertion marks session step-up verified without resetting CreatedAt, unblocking ChangePassword.
+	optsUV, cerUV, err := pkSvc.BeginStepUp(ctx, user.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginStepUp(uv): %v", err)
+	}
+	assertUV := auth.makeAssertionJSON(t, rpID, origin, optsUV.Response.Challenge.String(), 2, false)
+	if _, err := pkSvc.FinishStepUp(ctx, user.ID, claims.SessionID, cerUV, assertUV, "10.0.0.1"); err != nil {
+		t.Fatalf("FinishStepUp(uv): %v", err)
+	}
+	if err := authSvc.ChangePasswordWithOptions(ctx, user.ID, claims.SessionID, &models.ChangePasswordRequest{
+		NewPassword: "PasskeyStepUpPW!2026",
+	}, ChangePasswordOptions{}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions after passkey step-up: %v", err)
+	}
+}
+

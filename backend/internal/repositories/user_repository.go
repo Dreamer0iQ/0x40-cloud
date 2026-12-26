@@ -189,6 +189,21 @@ func (r *UserRepository) FindByUsername(username string) (*models.User, error) {
 	return &user, nil
 }
 
+// FindByUsernameInsensitive looks up a user case-insensitively by username so
+// registration and SSO provisioning cannot allocate case-colliding usernames (e.g. Admin vs admin).
+func (r *UserRepository) FindByUsernameInsensitive(username string) (*models.User, error) {
+	var user models.User
+	normalized := strings.ToLower(strings.TrimSpace(username))
+	err := r.db.Where("LOWER(username) = ?", normalized).First(&user).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &user, nil
+}
+
 func (r *UserRepository) FindByID(id uint) (*models.User, error) {
 	var user models.User
 	err := r.db.First(&user, id).Error

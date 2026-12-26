@@ -29,6 +29,7 @@ import (
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 )
@@ -93,6 +94,8 @@ type OIDCLoginOptions struct {
 	// StepUp requests fresh interactive re-authentication (prompt=login & max_age=0)
 	// and marks require_fresh_auth in the single-use OIDC state record.
 	StepUp bool
+	// ReturnTo specifies a sanitized in-app relative redirect path after callback completion.
+	ReturnTo string
 }
 
 // OIDCConfig configures standard OpenID Connect Authorization Code + PKCE SSO.
@@ -133,6 +136,34 @@ type oidcStateRecord struct {
 	CodeVerifier     string `json:"code_verifier"`
 	RedirectURL      string `json:"redirect_url"`
 	RequireFreshAuth bool   `json:"require_fresh_auth,omitempty"`
+	ReturnTo         string `json:"return_to,omitempty"`
+}
+
+// SanitizeOIDCReturnTo validates an in-app relative post-login redirect target,
+// rejecting open redirects (scheme-relative //, full URLs, backslashes, control chars)
+// and redirect loops (/login, /api/). Invalid inputs safely normalize to "/".
+func SanitizeOIDCReturnTo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 512 || !strings.HasPrefix(trimmed, "/") {
+		return "/"
+	}
+	if strings.HasPrefix(trimmed, "//") || strings.Contains(trimmed, "\\") || strings.Contains(trimmed, "://") {
+		return "/"
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "/"
+		}
+	}
+	pathOnly := trimmed
+	if idx := strings.IndexAny(pathOnly, "?#"); idx >= 0 {
+		pathOnly = pathOnly[:idx]
+	}
+	lowerPath := strings.ToLower(pathOnly)
+	if lowerPath == "/login" || strings.HasPrefix(lowerPath, "/login/") || lowerPath == "/api" || strings.HasPrefix(lowerPath, "/api/") {
+		return "/"
+	}
+	return trimmed
 }
 
 type jwkDocument struct {
@@ -387,6 +418,7 @@ func (s *OIDCService) BeginOIDCLoginWithOptions(
 		CodeVerifier:     codeVerifier,
 		RedirectURL:      redirectURL,
 		RequireFreshAuth: opts.StepUp,
+		ReturnTo:         SanitizeOIDCReturnTo(opts.ReturnTo),
 	}
 	encodedRec, err := json.Marshal(rec)
 	if err != nil {
@@ -456,48 +488,61 @@ func (s *OIDCService) CompleteOIDCCallback(
 	userAgent string,
 	ipAddress string,
 ) (*models.AuthResponse, string, error) {
+	authResp, token, _, err := s.CompleteOIDCCallbackWithReturnTo(ctx, state, code, userAgent, ipAddress)
+	return authResp, token, err
+}
+
+// CompleteOIDCCallbackWithReturnTo performs the complete OIDC callback verification and
+// also returns the sanitized in-app ReturnTo path stored in the single-use OIDC state record.
+func (s *OIDCService) CompleteOIDCCallbackWithReturnTo(
+	ctx context.Context,
+	state string,
+	code string,
+	userAgent string,
+	ipAddress string,
+) (*models.AuthResponse, string, string, error) {
 	if !s.IsOIDCEnabled() {
-		return nil, "", ErrOIDCDisabled
+		return nil, "", "/", ErrOIDCDisabled
 	}
 	if s.sessionIssuer == nil {
-		return nil, "", errors.New("oidc service: session issuer is not configured")
+		return nil, "", "/", errors.New("oidc service: session issuer is not configured")
 	}
 
 	state = strings.TrimSpace(state)
 	code = strings.TrimSpace(code)
 	if state == "" || code == "" {
-		return nil, "", ErrOIDCInvalidState
+		return nil, "", "/", ErrOIDCInvalidState
 	}
 
 	rawRec, found, err := s.stateStore.Take(ctx, state)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to load OIDC state: %w", err)
+		return nil, "", "/", fmt.Errorf("failed to load OIDC state: %w", err)
 	}
 	if !found {
-		return nil, "", ErrOIDCInvalidState
+		return nil, "", "/", ErrOIDCInvalidState
 	}
 
 	var rec oidcStateRecord
 	if err := json.Unmarshal(rawRec, &rec); err != nil {
-		return nil, "", ErrOIDCInvalidState
+		return nil, "", "/", ErrOIDCInvalidState
 	}
 
 	doc, err := s.getDiscovery(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to load OIDC discovery metadata: %w", err)
+		return nil, "", "/", fmt.Errorf("failed to load OIDC discovery metadata: %w", err)
 	}
 
 	tokenResp, err := s.exchangeCode(ctx, doc.TokenEndpoint, code, rec.CodeVerifier, rec.RedirectURL)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "/", err
 	}
 	if strings.TrimSpace(tokenResp.IDToken) == "" {
-		return nil, "", fmt.Errorf("%w: token endpoint response missing id_token", ErrOIDCInvalidIDToken)
+		return nil, "", "/", fmt.Errorf("%w: token endpoint response missing id_token", ErrOIDCInvalidIDToken)
 	}
 
 	claims, err := s.verifyIDToken(ctx, doc, tokenResp.IDToken, rec.Nonce)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "/", err
 	}
 
 	email := strings.ToLower(strings.TrimSpace(claims.Email))
@@ -526,10 +571,10 @@ func (s *OIDCService) CompleteOIDCCallback(
 	canonicalIssuer := normalizeIssuer(doc.Issuer)
 	user, err := s.resolveOrProvisionOIDCUser(canonicalIssuer, claims.Subject, email, emailVerified, preferredUsername, displayName)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "/", err
 	}
 	if !user.IsActive {
-		return nil, "", ErrAccountDeactivated
+		return nil, "", "/", ErrAccountDeactivated
 	}
 
 	stepUpVerifiedAt := resolveOIDCStepUpTime(claims.AuthTime, rec.RequireFreshAuth, time.Now().UTC())
@@ -544,7 +589,7 @@ func (s *OIDCService) CompleteOIDCCallback(
 		authResp, token, err = s.sessionIssuer.IssueSessionForUser(user, userAgent, ipAddress)
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to issue OIDC session: %w", err)
+		return nil, "", "/", fmt.Errorf("failed to issue OIDC session: %w", err)
 	}
 	resolvedToken := ResolveIssuedToken(authResp, token)
 	if authResp == nil {
@@ -562,7 +607,7 @@ func (s *OIDCService) CompleteOIDCCallback(
 		"step_up_stamped": stepUpVerifiedAt != nil,
 	})
 
-	return authResp, resolvedToken, nil
+	return authResp, resolvedToken, SanitizeOIDCReturnTo(rec.ReturnTo), nil
 }
 
 // IsTrustedForwardProxy verifies whether the direct TCP peer remoteAddr (NOT X-Forwarded-For)
@@ -1286,20 +1331,26 @@ func (s *OIDCService) resolveOrProvisionOIDCUser(
 }
 
 func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail string) (*models.User, error) {
-	// Lookup by username first.
-	user, err := s.userRepo.FindByUsername(rawIdentity)
-	if err != nil {
-		return nil, fmt.Errorf("failed to lookup forward-auth user: %w", err)
-	}
-	if user != nil {
-		return user, nil
-	}
+	var (
+		user *models.User
+		err  error
+	)
 
-	// If header carries an email address (common with Authentik/Cloudflare Access), look up by email.
+	// When the primary identity header carries an email address (common with Cloudflare Access,
+	// Authentik, and Authelia), look up strictly by email FIRST and NEVER fall back to FindByUsername,
+	// preventing account takeover via a squatted "victim@corp.com" username.
 	if strings.Contains(rawIdentity, "@") {
 		user, err = s.userRepo.FindByEmail(strings.ToLower(rawIdentity))
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup forward-auth user by email: %w", err)
+		}
+		if user != nil {
+			return user, nil
+		}
+	} else {
+		user, err = s.userRepo.FindByUsername(rawIdentity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to lookup forward-auth user: %w", err)
 		}
 		if user != nil {
 			return user, nil
@@ -1362,11 +1413,18 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 	return newUser, nil
 }
 
+func (s *OIDCService) findUsernameConflict(candidate string) (*models.User, error) {
+	if ciFinder, ok := s.userRepo.(caseInsensitiveUsernameFinder); ok {
+		return ciFinder.FindByUsernameInsensitive(candidate)
+	}
+	return s.userRepo.FindByUsername(candidate)
+}
+
 func (s *OIDCService) allocateUniqueUsername(candidates ...string) (string, error) {
 	base := ""
 	for _, cand := range candidates {
 		cleaned := sanitizeUsernameCandidate(cand)
-		if len(cleaned) >= 3 {
+		if len(cleaned) >= utils.UsernameMinLength {
 			base = cleaned
 			break
 		}
@@ -1375,13 +1433,18 @@ func (s *OIDCService) allocateUniqueUsername(candidates ...string) (string, erro
 		base = "user"
 	}
 	if len(base) > 40 {
-		base = base[:40]
+		base = strings.TrimRight(base[:40], "._-")
+		if _, err := utils.ValidateUsername(base); err != nil {
+			base = "user"
+		}
 	}
 
-	if existing, err := s.userRepo.FindByUsername(base); err != nil {
-		return "", fmt.Errorf("failed to check username availability: %w", err)
-	} else if existing == nil {
-		return base, nil
+	if _, err := utils.ValidateUsername(base); err == nil {
+		if existing, err := s.findUsernameConflict(base); err != nil {
+			return "", fmt.Errorf("failed to check username availability: %w", err)
+		} else if existing == nil {
+			return base, nil
+		}
 	}
 
 	for i := 0; i < 10; i++ {
@@ -1390,10 +1453,13 @@ func (s *OIDCService) allocateUniqueUsername(candidates ...string) (string, erro
 			return "", err
 		}
 		candidate := base + "_" + suffix
-		if len(candidate) > 50 {
-			candidate = candidate[:50]
+		if len(candidate) > utils.UsernameMaxLength {
+			candidate = candidate[:utils.UsernameMaxLength]
 		}
-		existing, err := s.userRepo.FindByUsername(candidate)
+		if _, err := utils.ValidateUsername(candidate); err != nil {
+			continue
+		}
+		existing, err := s.findUsernameConflict(candidate)
 		if err != nil {
 			return "", fmt.Errorf("failed to check username availability: %w", err)
 		}
@@ -1413,13 +1479,27 @@ func sanitizeUsernameCandidate(raw string) string {
 	b.Grow(len(s))
 	for _, r := range s {
 		switch {
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '.':
-			b.WriteRune(unicode.ToLower(r))
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.':
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteRune(r)
 		case unicode.IsSpace(r):
 			b.WriteByte('_')
 		}
 	}
-	return strings.Trim(b.String(), "._-")
+	cleaned := strings.Trim(b.String(), "._-")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", ".")
+	}
+	cleaned = strings.Trim(cleaned, "._-")
+	if len(cleaned) > 40 {
+		cleaned = strings.TrimRight(cleaned[:40], "._-")
+	}
+	if _, err := utils.ValidateUsername(cleaned); err != nil {
+		return ""
+	}
+	return cleaned
 }
 
 func generateUnguessablePasswordHash() (string, error) {

@@ -29,8 +29,9 @@ type User struct {
 	TOTPEnabled bool   `gorm:"not null;default:false" json:"totp_enabled"`
 	BackupCodes string `gorm:"type:text;default:''" json:"-"` // JSON array of HKDF-keyed HMAC-SHA256 hashed backup codes
 
-	OIDCIssuer  string `gorm:"column:oidc_issuer;size:255;index" json:"-"`
-	OIDCSubject string `gorm:"column:oidc_subject;size:255;index" json:"-"`
+	OIDCIssuer        string     `gorm:"column:oidc_issuer;size:255;index" json:"-"`
+	OIDCSubject       string     `gorm:"column:oidc_subject;size:255;index" json:"-"`
+	StepUpUnlockUntil *time.Time `json:"-"`
 }
 
 type RegisterRequest struct {
@@ -84,15 +85,16 @@ type AuthResponse struct {
 }
 
 type UserResponse struct {
-	ID               uint      `json:"id"`
-	Username         string    `json:"username"`
-	Email            string    `json:"email"`
-	Role             string    `json:"role"`
-	IsActive         bool      `json:"is_active"`
-	StorageLimit     int64     `json:"storage_limit"`
-	TOTPEnabled      bool      `json:"totp_enabled"`
-	HasLocalPassword bool      `json:"has_local_password"`
-	CreatedAt        time.Time `json:"created_at"`
+	ID                uint       `json:"id"`
+	Username          string     `json:"username"`
+	Email             string     `json:"email"`
+	Role              string     `json:"role"`
+	IsActive          bool       `json:"is_active"`
+	StorageLimit      int64      `json:"storage_limit"`
+	TOTPEnabled       bool       `json:"totp_enabled"`
+	HasLocalPassword  bool       `json:"has_local_password"`
+	StepUpUnlockUntil *time.Time `json:"step_up_unlock_until,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 func (u *User) ToResponse() UserResponse {
@@ -100,15 +102,21 @@ func (u *User) ToResponse() UserResponse {
 	if role == "" {
 		role = RoleUser
 	}
+	var activeUnlock *time.Time
+	if u.StepUpUnlockUntil != nil && u.StepUpUnlockUntil.After(time.Now().UTC()) {
+		t := u.StepUpUnlockUntil.UTC()
+		activeUnlock = &t
+	}
 	return UserResponse{
-		ID:               u.ID,
-		Username:         u.Username,
-		Email:            u.Email,
-		Role:             role,
-		IsActive:         u.IsActive,
-		StorageLimit:     u.StorageLimit,
-		TOTPEnabled:      u.TOTPEnabled,
-		HasLocalPassword: u.HasLocalPassword,
-		CreatedAt:        u.CreatedAt,
+		ID:                u.ID,
+		Username:          u.Username,
+		Email:             u.Email,
+		Role:              role,
+		IsActive:          u.IsActive,
+		StorageLimit:      u.StorageLimit,
+		TOTPEnabled:       u.TOTPEnabled,
+		HasLocalPassword:  u.HasLocalPassword,
+		StepUpUnlockUntil: activeUnlock,
+		CreatedAt:         u.CreatedAt,
 	}
 }

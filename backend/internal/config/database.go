@@ -273,6 +273,7 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
+			`CREATE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
 		}
 	case "sqlite":
 		stmts = []string{
@@ -281,6 +282,7 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
+			`CREATE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
 		}
 	}
 

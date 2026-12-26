@@ -111,7 +111,8 @@ func (h *AuthHandler) Register(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		case errors.Is(err, services.ErrAccountAlreadyExists):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-		case errors.Is(err, services.ErrPasswordTooLong):
+		case errors.Is(err, services.ErrInvalidUsername),
+			errors.Is(err, services.ErrPasswordTooLong):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to register user"})

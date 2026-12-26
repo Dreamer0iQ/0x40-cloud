@@ -1475,3 +1475,64 @@ func TestAuthService_TargetedColumnUpdatesPreventLostUpdates(t *testing.T) {
 	}
 }
 
+func TestAuthRegister_RejectsInvalidAndCaseCollidingUsernames(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open("file:auth_reg_username_policy?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Session{}); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	cfg := &config.Config{
+		JWT:  config.JWTConfig{Secret: "test-jwt-secret-uname-policy", Expiration: "24h"},
+		Auth: config.AuthConfig{DisableRegistration: false},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x63),
+		},
+	}
+	authSvc := NewAuthService(userRepo, sessionRepo, nil, nil, cfg)
+
+	badUsernames := []string{
+		"admin@corp.com",
+		"_versions",
+		"_trash",
+		"_0x40",
+		"a/b",
+		"a:b",
+		"CON",
+		"con.txt",
+		"alice.",
+		"al..ice",
+	}
+	for i, bad := range badUsernames {
+		_, err := authSvc.Register(ctx, &models.RegisterRequest{
+			Username: bad,
+			Email:    fmt.Sprintf("bad%d@example.com", i),
+			Password: "StrongPassword!2026",
+		}, "TestUA", "127.0.0.1")
+		if !errors.Is(err, ErrInvalidUsername) {
+			t.Fatalf("Register(%q): expected ErrInvalidUsername, got %v", bad, err)
+		}
+	}
+
+	if _, err := authSvc.Register(ctx, &models.RegisterRequest{
+		Username: "admin",
+		Email:    "admin@example.com",
+		Password: "StrongPassword!2026",
+	}, "TestUA", "127.0.0.1"); err != nil {
+		t.Fatalf("Register(admin): %v", err)
+	}
+
+	if _, err := authSvc.Register(ctx, &models.RegisterRequest{
+		Username: "Admin",
+		Email:    "other-admin@example.com",
+		Password: "StrongPassword!2026",
+	}, "TestUA", "127.0.0.1"); !errors.Is(err, ErrAccountAlreadyExists) {
+		t.Fatalf("Register(Admin): expected ErrAccountAlreadyExists on case collision, got %v", err)
+	}
+}
+

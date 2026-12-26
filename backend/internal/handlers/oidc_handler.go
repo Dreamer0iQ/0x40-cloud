@@ -203,11 +203,15 @@ func (h *OIDCHandler) BeginOIDCLogin(c *gin.Context) {
 	fallbackRedirect := h.resolveFallbackRedirect(c)
 	stepUpRaw := strings.TrimSpace(c.Query("step_up"))
 	stepUp := stepUpRaw == "1" || strings.EqualFold(stepUpRaw, "true")
+	returnTo := services.SanitizeOIDCReturnTo(c.Query("return_to"))
 
 	authURL, state, err := h.service.BeginOIDCLoginWithOptions(
 		c.Request.Context(),
 		fallbackRedirect,
-		services.OIDCLoginOptions{StepUp: stepUp},
+		services.OIDCLoginOptions{
+			StepUp:   stepUp,
+			ReturnTo: returnTo,
+		},
 	)
 	if err != nil {
 		writeOIDCError(c, err)
@@ -223,21 +227,71 @@ func (h *OIDCHandler) BeginOIDCLogin(c *gin.Context) {
 	c.Redirect(http.StatusFound, authURL)
 }
 
+func prefersJSONResponse(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	accept := strings.ToLower(c.GetHeader("Accept"))
+	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
+}
+
+func sanitizeIdPErrorCode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "access_denied") {
+		return "access_denied"
+	}
+	return "provider_error"
+}
+
+func mapOIDCErrorToQueryCode(err error) string {
+	switch {
+	case errors.Is(err, services.ErrOIDCInvalidState):
+		return "invalid_state"
+	case errors.Is(err, services.ErrOIDCInvalidIDToken):
+		return "invalid_token"
+	case errors.Is(err, services.ErrOIDCExchangeFailed):
+		return "exchange_failed"
+	case errors.Is(err, services.ErrOIDCRegistrationDisabled):
+		return "registration_disabled"
+	case errors.Is(err, services.ErrAccountDeactivated):
+		return "account_disabled"
+	case errors.Is(err, services.ErrOIDCIdentityConflict):
+		return "identity_conflict"
+	case errors.Is(err, services.ErrOIDCDisabled):
+		return "oidc_disabled"
+	default:
+		return "provider_error"
+	}
+}
+
+func writeOIDCCallbackError(c *gin.Context, code string, jsonFallback func()) {
+	if prefersJSONResponse(c) {
+		jsonFallback()
+		return
+	}
+	c.Redirect(http.StatusFound, "/login?oidc_error="+url.QueryEscape(code))
+}
+
 // OIDCCallback validates the IdP callback state cookie, exchanges the authorization code,
-// verifies the ID token signature & claims, sets the HttpOnly auth_token cookie, and redirects home.
+// verifies the ID token signature & claims, sets the HttpOnly auth_token cookie, and redirects back to the app.
 // GET /api/auth/oidc/callback
 func (h *OIDCHandler) OIDCCallback(c *gin.Context) {
 	if h.service == nil || !h.service.IsOIDCEnabled() {
-		c.JSON(http.StatusForbidden, gin.H{"error": services.ErrOIDCDisabled.Error()})
+		h.clearOIDCStateCookie(c)
+		writeOIDCCallbackError(c, "oidc_disabled", func() {
+			c.JSON(http.StatusForbidden, gin.H{"error": services.ErrOIDCDisabled.Error()})
+		})
 		return
 	}
 
 	if idpErr := strings.TrimSpace(c.Query("error")); idpErr != "" {
 		h.clearOIDCStateCookie(c)
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"error":             "OIDC provider denied login",
-			"provider_error":    idpErr,
-			"error_description": strings.TrimSpace(c.Query("error_description")),
+		log.Printf("OIDC provider callback returned error=%q description=%q", idpErr, strings.TrimSpace(c.Query("error_description")))
+		writeOIDCCallbackError(c, sanitizeIdPErrorCode(idpErr), func() {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"error":             "OIDC provider denied login",
+				"provider_error":    idpErr,
+				"error_description": strings.TrimSpace(c.Query("error_description")),
+			})
 		})
 		return
 	}
@@ -247,11 +301,13 @@ func (h *OIDCHandler) OIDCCallback(c *gin.Context) {
 	cookieSig, err := c.Cookie(oidcStateCookieName)
 	h.clearOIDCStateCookie(c)
 	if err != nil || !h.service.VerifyStateCookie(state, cookieSig) {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrOIDCInvalidState.Error()})
+		writeOIDCCallbackError(c, "invalid_state", func() {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": services.ErrOIDCInvalidState.Error()})
+		})
 		return
 	}
 
-	authResp, token, err := h.service.CompleteOIDCCallback(
+	authResp, token, returnTo, err := h.service.CompleteOIDCCallbackWithReturnTo(
 		c.Request.Context(),
 		state,
 		code,
@@ -259,18 +315,20 @@ func (h *OIDCHandler) OIDCCallback(c *gin.Context) {
 		c.ClientIP(),
 	)
 	if err != nil {
-		writeOIDCError(c, err)
+		log.Printf("OIDC callback completion failed: %v", err)
+		writeOIDCCallbackError(c, mapOIDCErrorToQueryCode(err), func() {
+			writeOIDCError(c, err)
+		})
 		return
 	}
 
 	h.setSessionAuthCookie(c, token)
 
-	accept := strings.ToLower(c.GetHeader("Accept"))
-	if strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html") {
+	if prefersJSONResponse(c) {
 		c.JSON(http.StatusOK, gin.H{"user": authResp.User})
 		return
 	}
-	c.Redirect(http.StatusFound, "/")
+	c.Redirect(http.StatusFound, services.SanitizeOIDCReturnTo(returnTo))
 }
 
 // ForwardAuthLogin authenticates a user from a trusted reverse proxy identity header.

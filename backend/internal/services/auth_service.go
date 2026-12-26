@@ -19,6 +19,7 @@ import (
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/utils"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
@@ -59,6 +60,7 @@ return current
 	ErrTooManyLoginAttempts = errors.New("too many failed login attempts, please try again later")
 	ErrAccountDeactivated   = errors.New("account is deactivated")
 	ErrAccountAlreadyExists = errors.New("an account with these details already exists")
+	ErrInvalidUsername      = utils.ErrInvalidUsername
 	ErrPasswordTooLong      = errors.New("password must be at most 1024 bytes")
 	ErrInvalid2FAChallenge  = errors.New("invalid or expired 2FA challenge")
 	ErrInvalid2FACode       = errors.New("invalid 2FA code")
@@ -104,6 +106,12 @@ type authUserStore interface {
 	FindByID(id uint) (*models.User, error)
 	Create(user *models.User) error
 	Update(user *models.User) error
+}
+
+// caseInsensitiveUsernameFinder is optionally implemented by user stores (including
+// *repositories.UserRepository) to reject case-colliding usernames (e.g. Admin vs admin).
+type caseInsensitiveUsernameFinder interface {
+	FindByUsernameInsensitive(username string) (*models.User, error)
 }
 
 // userTokenRevoker is optionally wired (e.g. repositories.APITokenRepository) so password
@@ -969,13 +977,21 @@ func (s *AuthService) Register(ctx context.Context, req *models.RegisterRequest,
 	}
 
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	username := strings.TrimSpace(req.Username)
+	username, err := utils.ValidateUsername(req.Username)
+	if err != nil {
+		return nil, err
+	}
 
 	existingByEmail, err := s.userRepo.FindByEmail(email)
 	if err != nil {
 		return nil, err
 	}
-	existingByUsername, err := s.userRepo.FindByUsername(username)
+	var existingByUsername *models.User
+	if ciFinder, ok := s.userRepo.(caseInsensitiveUsernameFinder); ok {
+		existingByUsername, err = ciFinder.FindByUsernameInsensitive(username)
+	} else {
+		existingByUsername, err = s.userRepo.FindByUsername(username)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1467,16 +1483,25 @@ func (s *AuthService) VerifyStepUpSessionContext(
 			return sessErr
 		}
 		now := time.Now()
+		nowUTC := now.UTC()
 		if session == nil ||
 			session.UserID != userID ||
 			session.RevokedAt != nil ||
-			now.After(session.ExpiresAt) ||
-			session.CreatedAt.IsZero() ||
-			now.Sub(session.CreatedAt) > stepUpFreshSessionWindow ||
-			session.StepUpVerifiedAt == nil ||
-			session.StepUpVerifiedAt.IsZero() ||
-			now.Sub(*session.StepUpVerifiedAt) > stepUpFreshSessionWindow ||
-			session.StepUpVerifiedAt.After(now.Add(stepUpClockSkewTolerance)) {
+			now.After(session.ExpiresAt) {
+			return ErrStepUpReauthRequired
+		}
+		hasFreshInitialSession := !session.CreatedAt.IsZero() &&
+			now.Sub(session.CreatedAt) <= stepUpFreshSessionWindow &&
+			session.StepUpVerifiedAt != nil &&
+			!session.StepUpVerifiedAt.IsZero() &&
+			now.Sub(*session.StepUpVerifiedAt) <= stepUpFreshSessionWindow &&
+			!session.StepUpVerifiedAt.After(now.Add(stepUpClockSkewTolerance))
+		hasPasskeyStepUp := session.StepUpReverifiedAt != nil &&
+			!session.StepUpReverifiedAt.IsZero() &&
+			now.Sub(*session.StepUpReverifiedAt) <= stepUpFreshSessionWindow &&
+			!session.StepUpReverifiedAt.After(now.Add(stepUpClockSkewTolerance))
+		hasAdminStepUpUnlock := user.StepUpUnlockUntil != nil && nowUTC.Before(*user.StepUpUnlockUntil)
+		if !hasFreshInitialSession && !hasPasskeyStepUp && !hasAdminStepUpUnlock {
 			return ErrStepUpReauthRequired
 		}
 	}
@@ -1504,6 +1529,39 @@ func (s *AuthService) VerifyStepUpSessionContext(
 
 	s.clear2FAAttempts(ctx, attemptScope)
 	return nil
+}
+
+// MarkSessionStepUpVerified records an explicit post-login step-up verification timestamp
+// (e.g. from FIDO2/Passkey UV=1 assertion) on an active, unrevoked session owned by userID.
+func (s *AuthService) MarkSessionStepUpVerified(ctx context.Context, userID uint, sessionID uuid.UUID, verifiedAt time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sessionID == uuid.Nil || s.sessionRepo == nil || s.isSessionRevokedInCache(ctx, sessionID) {
+		return ErrStepUpReauthRequired
+	}
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+	if !user.IsActive {
+		return ErrAccountDeactivated
+	}
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if session == nil || session.UserID != userID || session.RevokedAt != nil || now.After(session.ExpiresAt) {
+		return ErrStepUpReauthRequired
+	}
+	if verifiedAt.IsZero() {
+		verifiedAt = now.UTC()
+	}
+	return s.sessionRepo.UpdateStepUpReverifiedAt(sessionID, verifiedAt.UTC())
 }
 
 // ChangePasswordWithOptions updates (or initializes for passwordless SSO accounts)
@@ -1559,9 +1617,11 @@ func (s *AuthService) ChangePasswordWithOptions(
 	wasPasswordless := !user.HasLocalPassword
 	user.Password = hashedPassword
 	user.HasLocalPassword = true
+	user.StepUpUnlockUntil = nil
 	if err := s.updateUserColumns(user, map[string]any{
-		"password":           hashedPassword,
-		"has_local_password": true,
+		"password":             hashedPassword,
+		"has_local_password":   true,
+		"step_up_unlock_until": nil,
 	}); err != nil {
 		return fmt.Errorf("failed to update password: %w", err)
 	}

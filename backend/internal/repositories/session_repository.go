@@ -37,7 +37,7 @@ func (r *SessionRepository) FindByID(id uuid.UUID) (*models.Session, error) {
 func (r *SessionRepository) FindActiveByUserID(userID uint) ([]models.Session, error) {
 	var sessions []models.Session
 	err := r.db.
-		Where("user_id = ? AND revoked_at IS NULL AND expires_at > ?", userID, time.Now()).
+		Where("user_id = ? AND revoked_at IS NULL AND expires_at > ?", userID, time.Now().UTC()).
 		Order("last_used_at DESC").
 		Find(&sessions).Error
 	if err != nil {
@@ -52,22 +52,32 @@ func (r *SessionRepository) UpdateLastUsed(id uuid.UUID, t time.Time) error {
 		Update("last_used_at", t).Error
 }
 
+func (r *SessionRepository) UpdateStepUpReverifiedAt(id uuid.UUID, verifiedAt time.Time) error {
+	ts := verifiedAt.UTC()
+	return r.db.Model(&models.Session{}).
+		Where("id = ? AND revoked_at IS NULL", id).
+		Updates(map[string]any{
+			"step_up_verified_at":   ts,
+			"step_up_reverified_at": ts,
+		}).Error
+}
+
 func (r *SessionRepository) Revoke(id uuid.UUID) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	return r.db.Model(&models.Session{}).
 		Where("id = ? AND revoked_at IS NULL", id).
 		Update("revoked_at", now).Error
 }
 
 func (r *SessionRepository) RevokeAllExcept(userID uint, exceptSessionID uuid.UUID) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	return r.db.Model(&models.Session{}).
 		Where("user_id = ? AND id <> ? AND revoked_at IS NULL", userID, exceptSessionID).
 		Update("revoked_at", now).Error
 }
 
 func (r *SessionRepository) RevokeAllForUser(userID uint) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	return r.db.Model(&models.Session{}).
 		Where("user_id = ? AND revoked_at IS NULL", userID).
 		Update("revoked_at", now).Error
@@ -83,6 +93,6 @@ func (r *SessionRepository) DeleteExpiredContext(ctx context.Context) (int64, er
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res := r.db.WithContext(ctx).Where("expires_at < ?", time.Now()).Delete(&models.Session{})
+	res := r.db.WithContext(ctx).Where("expires_at < ?", time.Now().UTC()).Delete(&models.Session{})
 	return res.RowsAffected, res.Error
 }

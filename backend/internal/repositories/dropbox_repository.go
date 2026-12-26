@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -62,6 +63,35 @@ func (r *DropBoxRepository) Update(box *models.DropBox) error {
 
 func (r *DropBoxRepository) Delete(token string) error {
 	return r.db.Where("token = ?", token).Delete(&models.DropBox{}).Error
+}
+
+func (r *DropBoxRepository) FindByIDForUser(id, userID uint) (*models.DropBox, error) {
+	var box models.DropBox
+	if err := r.db.Where("id = ? AND user_id = ?", id, userID).First(&box).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	box.HasPassword = box.PasswordHash != ""
+	return &box, nil
+}
+
+func (r *DropBoxRepository) DeactivateByUserID(userID uint) (int64, error) {
+	res := r.db.Model(&models.DropBox{}).
+		Where("user_id = ? AND is_active = ?", userID, true).
+		Update("is_active", false)
+	return res.RowsAffected, res.Error
+}
+
+func (r *DropBoxRepository) DeleteByIDForUser(id, userID uint) (bool, error) {
+	res := r.db.Where("id = ? AND user_id = ?", id, userID).Delete(&models.DropBox{})
+	return res.RowsAffected > 0, res.Error
+}
+
+func (r *DropBoxRepository) DeleteAllByUserID(userID uint) (int64, error) {
+	res := r.db.Where("user_id = ?", userID).Delete(&models.DropBox{})
+	return res.RowsAffected, res.Error
 }
 
 // TryReserveUpload atomically reserves an upload slot and byte quota in a single SQL UPDATE,

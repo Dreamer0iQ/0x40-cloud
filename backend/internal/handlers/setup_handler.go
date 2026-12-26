@@ -110,12 +110,12 @@ func (h *SetupHandler) Init(c *gin.Context) {
 		return
 	}
 
-	username := strings.TrimSpace(req.Username)
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if len(username) < 3 || len(username) > 50 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Username must be between 3 and 50 characters"})
+	username, err := utils.ValidateUsername(req.Username)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	email := strings.ToLower(strings.TrimSpace(req.Email))
 	if req.ConfirmPassword != "" && req.ConfirmPassword != req.Password {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Passwords do not match"})
 		return

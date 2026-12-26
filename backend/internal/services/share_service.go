@@ -114,10 +114,16 @@ type ShareThumbnailService interface {
 	GetThumbnailBytes(ctx context.Context, fileID uuid.UUID, userID uint) ([]byte, error)
 }
 
+// ShareUserStore checks whether a share's owning account is still active.
+type ShareUserStore interface {
+	FindByID(id uint) (*models.User, error)
+}
+
 var (
 	_ ShareStore                     = (*repositories.SharedFileRepository)(nil)
 	_ AtomicConsumeAndBurnShareStore = (*repositories.SharedFileRepository)(nil)
 	_ ShareFileStore                 = (*repositories.FileRepository)(nil)
+	_ ShareUserStore                 = (*repositories.UserRepository)(nil)
 	_ ShareFileService               = (*FileService)(nil)
 	_ SharePreparedStreamService     = (*FileService)(nil)
 	_ ShareThumbnailService          = (*FileService)(nil)
@@ -127,6 +133,7 @@ var (
 type ShareService struct {
 	repo             ShareStore
 	fileRepo         ShareFileStore
+	userRepo         ShareUserStore
 	fileService      ShareFileService
 	jwtSecret        string
 	accessHMACKey    []byte
@@ -231,6 +238,42 @@ func (s *ShareService) SetNotifier(notifier Notifier) {
 // SetAuditRecorder attaches an optional tamper-evident audit recorder (SEC-28).
 func (s *ShareService) SetAuditRecorder(recorder AuditRecorder) {
 	s.auditRecorder = recorder
+}
+
+// SetUserRepository attaches a user store so public share access fails closed whenever
+// the owning user account is deactivated or deleted.
+func (s *ShareService) SetUserRepository(repo ShareUserStore) {
+	s.userRepo = repo
+}
+
+func (s *ShareService) isOwnerActive(userID uint) (bool, error) {
+	if userID == 0 {
+		return false, nil
+	}
+	if s.userRepo != nil {
+		u, err := s.userRepo.FindByID(userID)
+		if err != nil {
+			return false, err
+		}
+		return u != nil && u.IsActive, nil
+	}
+	s.burnLeaseMu.Lock()
+	db := s.db
+	s.burnLeaseMu.Unlock()
+	if db != nil {
+		var row struct {
+			IsActive bool `gorm:"column:is_active"`
+		}
+		err := db.Table("users").Select("is_active").Where("id = ? AND deleted_at IS NULL", userID).Take(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return row.IsActive, nil
+	}
+	return true, nil
 }
 
 func (s *ShareService) recordAudit(ctx context.Context, fallbackUserID uint, action, target string, metadata map[string]any) {
@@ -753,6 +796,14 @@ func (s *ShareService) loadActiveShare(token string) (*models.SharedFile, error)
 			return nil, ErrShareNotFound
 		}
 		return nil, fmt.Errorf("failed to lookup share: %w", err)
+	}
+
+	active, ownerErr := s.isOwnerActive(share.UserID)
+	if ownerErr != nil {
+		return nil, fmt.Errorf("failed to check share owner status: %w", ownerErr)
+	}
+	if !active {
+		return nil, ErrShareNotFound
 	}
 
 	if share.ExpiresAt != nil && time.Now().After(*share.ExpiresAt) {

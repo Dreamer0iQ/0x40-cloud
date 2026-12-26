@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,26 @@ type atomicUserDeleter interface {
 	DeleteAllUserDataAndAccount(ctx context.Context, userID uint) error
 }
 
+// AdminShareStore defines share inspection and revocation methods used by AdminService.
+type AdminShareStore interface {
+	GetByUserID(userID uint) ([]models.SharedFile, error)
+	DeleteByIDForUser(id, userID uint) (zkObjectKey string, deleted bool, err error)
+	DeleteAllByUserID(userID uint) (zkObjectKeys []string, deletedCount int64, err error)
+}
+
+// AdminDropBoxStore defines drop-box inspection, pause, and revocation methods used by AdminService.
+type AdminDropBoxStore interface {
+	GetByUserID(userID uint) ([]models.DropBox, error)
+	DeactivateByUserID(userID uint) (int64, error)
+	DeleteByIDForUser(id, userID uint) (bool, error)
+	DeleteAllByUserID(userID uint) (int64, error)
+}
+
+var (
+	_ AdminShareStore   = (*repositories.SharedFileRepository)(nil)
+	_ AdminDropBoxStore = (*repositories.DropBoxRepository)(nil)
+)
+
 type SystemStats struct {
 	TotalUsers     int64          `json:"total_users"`
 	ActiveUsers    int64          `json:"active_users"`
@@ -40,17 +62,40 @@ type SystemStats struct {
 }
 
 type AdminUserInfo struct {
-	ID             uint      `json:"id"`
-	Username       string    `json:"username"`
-	Email          string    `json:"email"`
-	Role           string    `json:"role"`
-	IsActive       bool      `json:"is_active"`
-	TOTPEnabled    bool      `json:"totp_enabled"`
-	StorageLimit   int64     `json:"storage_limit"`
-	EffectiveLimit int64     `json:"effective_limit"`
-	UsedBytes      int64     `json:"used_bytes"`
-	FileCount      int64     `json:"file_count"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                uint       `json:"id"`
+	Username          string     `json:"username"`
+	Email             string     `json:"email"`
+	Role              string     `json:"role"`
+	IsActive          bool       `json:"is_active"`
+	HasLocalPassword  bool       `json:"has_local_password"`
+	TOTPEnabled       bool       `json:"totp_enabled"`
+	StepUpUnlockUntil *time.Time `json:"step_up_unlock_until,omitempty"`
+	StorageLimit      int64      `json:"storage_limit"`
+	EffectiveLimit    int64      `json:"effective_limit"`
+	UsedBytes         int64      `json:"used_bytes"`
+	FileCount         int64      `json:"file_count"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+type AdminUserDropBoxItem struct {
+	ID                 uint       `json:"id"`
+	Token              string     `json:"token"`
+	Title              string     `json:"title"`
+	FolderPath         string     `json:"folder_path"`
+	HasPassword        bool       `json:"has_password"`
+	IsActive           bool       `json:"is_active"`
+	IsPQEncrypted      bool       `json:"is_pq_encrypted"`
+	UploadCount        int        `json:"upload_count"`
+	MaxFiles           *int       `json:"max_files"`
+	TotalUploadedBytes int64      `json:"total_uploaded_bytes"`
+	MaxTotalSize       int64      `json:"max_total_size"`
+	ExpiresAt          *time.Time `json:"expires_at"`
+	CreatedAt          time.Time  `json:"created_at"`
+}
+
+type AdminUserPublicLinks struct {
+	Shares    []models.ShareListItem `json:"shares"`
+	DropBoxes []AdminUserDropBoxItem `json:"drop_boxes"`
 }
 
 type AdminUpdateUserRequest struct {
@@ -62,6 +107,8 @@ type AdminUpdateUserRequest struct {
 type AdminService struct {
 	userRepo        *repositories.UserRepository
 	sessionRepo     *repositories.SessionRepository
+	shareRepo       AdminShareStore
+	dropBoxRepo     AdminDropBoxStore
 	settingsService *SettingsService
 	fileAdmin       FileAdminProvider
 	storageBackend  storage.Backend
@@ -91,6 +138,17 @@ func NewAdminService(
 // SetAuditRecorder attaches an optional AuditRecorder for admin management events.
 func (s *AdminService) SetAuditRecorder(recorder AuditRecorder) {
 	s.audit = recorder
+}
+
+// SetShareRepository attaches a share store so admins can inspect and revoke user shares.
+func (s *AdminService) SetShareRepository(repo AdminShareStore) {
+	s.shareRepo = repo
+}
+
+// SetDropBoxRepository attaches a drop-box store so user deactivation pauses drop-boxes
+// and admins can inspect or permanently revoke user drop-boxes.
+func (s *AdminService) SetDropBoxRepository(repo AdminDropBoxStore) {
+	s.dropBoxRepo = repo
 }
 
 func (s *AdminService) recordAudit(ctx context.Context, actorID uint, action, target string, metadata map[string]any) {
@@ -227,10 +285,16 @@ func (s *AdminService) UpdateUser(ctx context.Context, adminID, targetUserID uin
 		return nil, ErrUserNotFound
 	}
 
-	// If the user is deactivated, revoke all active sessions immediately in DB and Redis.
+	// If the user is deactivated, revoke all active sessions immediately in DB and Redis,
+	// and pause any active Drop-Box links owned by the user.
 	if !user.IsActive {
 		if err := s.revokeAllUserSessions(ctx, targetUserID); err != nil {
 			return nil, fmt.Errorf("user updated but failed to revoke sessions: %w", err)
+		}
+		if s.dropBoxRepo != nil {
+			if _, err := s.dropBoxRepo.DeactivateByUserID(targetUserID); err != nil {
+				return nil, fmt.Errorf("user updated but failed to deactivate drop-boxes: %w", err)
+			}
 		}
 	}
 
@@ -288,6 +352,18 @@ func (s *AdminService) DeleteUser(ctx context.Context, adminID, targetUserID uin
 			return fmt.Errorf("failed to delete user account and data: %w", err)
 		}
 	} else {
+		if s.shareRepo != nil {
+			zkKeys, _, shareErr := s.shareRepo.DeleteAllByUserID(targetUserID)
+			if shareErr != nil {
+				return fmt.Errorf("failed to delete user shares: %w", shareErr)
+			}
+			s.deleteZKKeysBestEffort(ctx, zkKeys)
+		}
+		if s.dropBoxRepo != nil {
+			if _, boxErr := s.dropBoxRepo.DeleteAllByUserID(targetUserID); boxErr != nil {
+				return fmt.Errorf("failed to delete user drop-boxes: %w", boxErr)
+			}
+		}
 		if s.fileAdmin != nil {
 			if err := s.fileAdmin.DeleteAllUserFilesPermanently(ctx, targetUserID); err != nil {
 				return fmt.Errorf("failed to delete user files: %w", err)
@@ -406,6 +482,210 @@ func (s *AdminService) revokeAllUserSessions(ctx context.Context, userID uint) e
 	return nil
 }
 
+func (s *AdminService) deleteZKKeysBestEffort(ctx context.Context, zkKeys []string) {
+	if s.storageBackend == nil || len(zkKeys) == 0 {
+		return
+	}
+	cleanupCtx := context.Background()
+	if ctx != nil {
+		cleanupCtx = context.WithoutCancel(ctx)
+	}
+	for _, k := range zkKeys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if err := s.storageBackend.Delete(cleanupCtx, k); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Warning: failed to delete ZK object %s during admin share revocation: %v", k, err)
+		}
+	}
+}
+
+func (s *AdminService) ListUserPublicLinks(_ context.Context, targetUserID uint) (*AdminUserPublicLinks, error) {
+	user, err := s.userRepo.FindByID(targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		return nil, ErrUserNotFound
+	}
+
+	out := &AdminUserPublicLinks{
+		Shares:    []models.ShareListItem{},
+		DropBoxes: []AdminUserDropBoxItem{},
+	}
+	if s.shareRepo != nil {
+		shares, err := s.shareRepo.GetByUserID(targetUserID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list user shares: %w", err)
+		}
+		for i := range shares {
+			out.Shares = append(out.Shares, shares[i].ToListItem())
+		}
+	}
+	if s.dropBoxRepo != nil {
+		boxes, err := s.dropBoxRepo.GetByUserID(targetUserID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list user drop-boxes: %w", err)
+		}
+		for i := range boxes {
+			enrichDropBoxPQFields(&boxes[i])
+			out.DropBoxes = append(out.DropBoxes, AdminUserDropBoxItem{
+				ID:                 boxes[i].ID,
+				Token:              boxes[i].Token,
+				Title:              boxes[i].Title,
+				FolderPath:         boxes[i].FolderPath,
+				HasPassword:        boxes[i].HasPassword,
+				IsActive:           boxes[i].IsActive,
+				IsPQEncrypted:      boxes[i].IsPQEncrypted,
+				UploadCount:        boxes[i].UploadCount,
+				MaxFiles:           boxes[i].MaxFiles,
+				TotalUploadedBytes: boxes[i].TotalUploadedBytes,
+				MaxTotalSize:       boxes[i].MaxTotalSize,
+				ExpiresAt:          boxes[i].ExpiresAt,
+				CreatedAt:          boxes[i].CreatedAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *AdminService) RevokeUserShare(ctx context.Context, adminID, targetUserID, shareID uint) error {
+	user, err := s.userRepo.FindByID(targetUserID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+	if s.shareRepo == nil {
+		return errors.New("share repository is not configured")
+	}
+
+	zkKey, deleted, err := s.shareRepo.DeleteByIDForUser(shareID, targetUserID)
+	if err != nil {
+		return fmt.Errorf("failed to revoke user share: %w", err)
+	}
+	if !deleted {
+		return ErrShareNotFound
+	}
+	if zkKey != "" {
+		s.deleteZKKeysBestEffort(ctx, []string{zkKey})
+	}
+
+	s.recordAudit(ctx, adminID, "admin.share.revoke", fmt.Sprintf("user:%d:share:%d", targetUserID, shareID), map[string]any{
+		"target_user_id":  targetUserID,
+		"target_username": user.Username,
+		"share_id":        shareID,
+		"had_zk_object":   zkKey != "",
+	})
+	return nil
+}
+
+func (s *AdminService) RevokeUserDropBox(ctx context.Context, adminID, targetUserID, dropBoxID uint) error {
+	user, err := s.userRepo.FindByID(targetUserID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return ErrUserNotFound
+	}
+	if s.dropBoxRepo == nil {
+		return errors.New("drop-box repository is not configured")
+	}
+
+	deleted, err := s.dropBoxRepo.DeleteByIDForUser(dropBoxID, targetUserID)
+	if err != nil {
+		return fmt.Errorf("failed to revoke user drop-box: %w", err)
+	}
+	if !deleted {
+		return ErrDropBoxNotFound
+	}
+
+	s.recordAudit(ctx, adminID, "admin.dropbox.revoke", fmt.Sprintf("user:%d:dropbox:%d", targetUserID, dropBoxID), map[string]any{
+		"target_user_id":  targetUserID,
+		"target_username": user.Username,
+		"dropbox_id":      dropBoxID,
+	})
+	return nil
+}
+
+func (s *AdminService) RevokeAllUserPublicLinks(ctx context.Context, adminID, targetUserID uint) (int64, int64, error) {
+	user, err := s.userRepo.FindByID(targetUserID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if user == nil {
+		return 0, 0, ErrUserNotFound
+	}
+
+	var sharesRevoked, dropBoxesRevoked int64
+	if s.shareRepo != nil {
+		zkKeys, n, shareErr := s.shareRepo.DeleteAllByUserID(targetUserID)
+		if shareErr != nil {
+			return 0, 0, fmt.Errorf("failed to revoke user shares: %w", shareErr)
+		}
+		sharesRevoked = n
+		s.deleteZKKeysBestEffort(ctx, zkKeys)
+	}
+	if s.dropBoxRepo != nil {
+		n, boxErr := s.dropBoxRepo.DeleteAllByUserID(targetUserID)
+		if boxErr != nil {
+			return sharesRevoked, 0, fmt.Errorf("failed to revoke user drop-boxes: %w", boxErr)
+		}
+		dropBoxesRevoked = n
+	}
+
+	s.recordAudit(ctx, adminID, "admin.user.revoke_public_links", fmt.Sprintf("user:%d", targetUserID), map[string]any{
+		"target_user_id":     targetUserID,
+		"target_username":    user.Username,
+		"shares_revoked":     sharesRevoked,
+		"drop_boxes_revoked": dropBoxesRevoked,
+	})
+	return sharesRevoked, dropBoxesRevoked, nil
+}
+
+// GrantStepUpUnlock grants a short temporary step-up unlock window (default 15m, max 60m)
+// for an active user (e.g. a stale passwordless ForwardAuth account needing to set a local
+// password or enroll a passkey without access to interactive SSO step-up).
+func (s *AdminService) GrantStepUpUnlock(ctx context.Context, adminID, targetUserID uint, duration time.Duration) (time.Time, error) {
+	if s.userRepo == nil {
+		return time.Time{}, errors.New("admin service: user repository is not configured")
+	}
+	if duration <= 0 {
+		duration = 15 * time.Minute
+	}
+	if duration > 60*time.Minute {
+		duration = 60 * time.Minute
+	}
+
+	user, err := s.userRepo.FindByID(targetUserID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to find user: %w", err)
+	}
+	if user == nil {
+		return time.Time{}, ErrUserNotFound
+	}
+	if !user.IsActive {
+		return time.Time{}, ErrAccountDeactivated
+	}
+
+	unlockUntil := time.Now().UTC().Add(duration)
+	if err := s.userRepo.UpdateColumns(targetUserID, map[string]any{
+		"step_up_unlock_until": unlockUntil,
+	}); err != nil {
+		return time.Time{}, fmt.Errorf("failed to grant temporary step-up unlock: %w", err)
+	}
+
+	s.recordAudit(ctx, adminID, "admin.grant_step_up_unlock", fmt.Sprintf("user:%d", targetUserID), map[string]any{
+		"target_user_id":        targetUserID,
+		"target_username":       user.Username,
+		"step_up_unlock_until":  unlockUntil.Format(time.RFC3339),
+		"duration_minutes":      int(duration.Minutes()),
+	})
+	return unlockUntil, nil
+}
+
 func buildAdminUserInfo(user *models.User, usage UserStorageUsage, defaultLimit int64) AdminUserInfo {
 	role := user.Role
 	if role == "" {
@@ -415,17 +695,24 @@ func buildAdminUserInfo(user *models.User, usage UserStorageUsage, defaultLimit 
 	if effectiveLimit <= 0 {
 		effectiveLimit = defaultLimit
 	}
+	var activeUnlock *time.Time
+	if user.StepUpUnlockUntil != nil && user.StepUpUnlockUntil.After(time.Now().UTC()) {
+		t := user.StepUpUnlockUntil.UTC()
+		activeUnlock = &t
+	}
 	return AdminUserInfo{
-		ID:             user.ID,
-		Username:       user.Username,
-		Email:          user.Email,
-		Role:           role,
-		IsActive:       user.IsActive,
-		TOTPEnabled:    user.TOTPEnabled,
-		StorageLimit:   user.StorageLimit,
-		EffectiveLimit: effectiveLimit,
-		UsedBytes:      usage.UsedBytes,
-		FileCount:      usage.FileCount,
-		CreatedAt:      user.CreatedAt,
+		ID:                user.ID,
+		Username:          user.Username,
+		Email:             user.Email,
+		Role:              role,
+		IsActive:          user.IsActive,
+		HasLocalPassword:  user.HasLocalPassword,
+		TOTPEnabled:       user.TOTPEnabled,
+		StepUpUnlockUntil: activeUnlock,
+		StorageLimit:      user.StorageLimit,
+		EffectiveLimit:    effectiveLimit,
+		UsedBytes:         usage.UsedBytes,
+		FileCount:         usage.FileCount,
+		CreatedAt:         user.CreatedAt,
 	}
 }

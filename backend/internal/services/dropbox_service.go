@@ -112,9 +112,15 @@ type DropBoxPreEncryptedUploader interface {
 	) (*models.File, error)
 }
 
+// DropBoxUserStore checks whether a drop-box owner account is active.
+type DropBoxUserStore interface {
+	FindByID(id uint) (*models.User, error)
+}
+
 // Compile-time interface satisfaction checks.
 var (
 	_ DropBoxStore                = (*repositories.DropBoxRepository)(nil)
+	_ DropBoxUserStore            = (*repositories.UserRepository)(nil)
 	_ DropBoxFileUploader         = (*FileService)(nil)
 	_ DropBoxPreEncryptedUploader = (*FileService)(nil)
 )
@@ -191,6 +197,8 @@ func parseCachedHybridPublicKey(raw string) (*crypto.HybridPublicKey, error) {
 
 type DropBoxService struct {
 	repo            DropBoxStore
+	userRepo        DropBoxUserStore
+	db              *gorm.DB
 	fileService     DropBoxFileUploader
 	quotaProvider   QuotaProvider
 	jwtSecret       string
@@ -333,6 +341,44 @@ func (s *DropBoxService) SetNotifier(notifier Notifier) {
 // SetAuditRecorder attaches an optional tamper-evident audit recorder (SEC-28).
 func (s *DropBoxService) SetAuditRecorder(recorder AuditRecorder) {
 	s.auditRecorder = recorder
+}
+
+// SetUserRepository attaches a user store so public drop-box access fails closed whenever
+// the owning user account is deactivated or deleted.
+func (s *DropBoxService) SetUserRepository(repo DropBoxUserStore) {
+	s.userRepo = repo
+}
+
+// SetDB attaches the underlying *gorm.DB as a fallback owner status lookup when userRepo is unset.
+func (s *DropBoxService) SetDB(db *gorm.DB) {
+	s.db = db
+}
+
+func (s *DropBoxService) isOwnerActive(userID uint) (bool, error) {
+	if userID == 0 {
+		return false, nil
+	}
+	if s.userRepo != nil {
+		u, err := s.userRepo.FindByID(userID)
+		if err != nil {
+			return false, err
+		}
+		return u != nil && u.IsActive, nil
+	}
+	if s.db != nil {
+		var row struct {
+			IsActive bool `gorm:"column:is_active"`
+		}
+		err := s.db.Table("users").Select("is_active").Where("id = ? AND deleted_at IS NULL", userID).Take(&row).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		return row.IsActive, nil
+	}
+	return true, nil
 }
 
 // SetRedisClient attaches an optional Redis client so single-use Drop-Box pre-encrypt
@@ -786,6 +832,14 @@ func (s *DropBoxService) loadActiveDropBox(token string) (*models.DropBox, error
 			return nil, ErrDropBoxNotFound
 		}
 		return nil, fmt.Errorf("failed to lookup drop-box: %w", err)
+	}
+
+	active, ownerErr := s.isOwnerActive(box.UserID)
+	if ownerErr != nil {
+		return nil, fmt.Errorf("failed to check drop-box owner status: %w", ownerErr)
+	}
+	if !active {
+		return nil, ErrDropBoxInactive
 	}
 
 	if !box.IsActive {

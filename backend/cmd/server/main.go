@@ -231,6 +231,7 @@ func main() {
 
 	activityService := services.NewActivityService(redisClient, fileRepo)
 	shareService := services.NewShareService(sharedFileRepo, fileRepo, fileService, cfg.JWT.Secret)
+	shareService.SetUserRepository(userRepo)
 	shareService.SetBrandingProvider(settingsService)
 	shareService.SetNotifier(notificationService)
 	shareService.SetAuditRecorder(auditService)
@@ -239,6 +240,8 @@ func main() {
 		shareService.SetRedisClient(redisClient)
 	}
 	dropBoxService := services.NewDropBoxService(dropBoxRepo, fileService, settingsService, cfg.JWT.Secret)
+	dropBoxService.SetUserRepository(userRepo)
+	dropBoxService.SetDB(db)
 	dropBoxService.SetNotifier(notificationService)
 	dropBoxService.SetAuditRecorder(auditService)
 	dropBoxService.SetReceiptMasterKey(cfg.Storage.EncryptionKeyBytes)
@@ -251,6 +254,8 @@ func main() {
 		dropBoxService.SetRedisClient(redisClient)
 	}
 	adminService := services.NewAdminService(userRepo, sessionRepo, settingsService, fileService, storageBackend, redisClient)
+	adminService.SetShareRepository(sharedFileRepo)
+	adminService.SetDropBoxRepository(dropBoxRepo)
 	adminService.SetAuditRecorder(auditService)
 	janitorService := services.NewJanitorService(
 		storageBackend,
@@ -285,6 +290,7 @@ func main() {
 		},
 	)
 	passkeyService.SetAuditRecorder(auditService)
+	passkeyService.SetStepUpMarker(authService.MarkSessionStepUpVerified)
 
 	oidcService := services.NewOIDCService(
 		userRepo,
@@ -464,6 +470,8 @@ func main() {
 			// Passkeys / WebAuthn management (session-only)
 			protected.POST("/auth/passkeys/register/begin", authLimiter, sessionOnly, passkeyHandler.BeginRegistration)
 			protected.POST("/auth/passkeys/register/finish", sessionOnly, passkeyHandler.FinishRegistration)
+			protected.POST("/auth/passkeys/step-up/begin", authLimiter, sessionOnly, passkeyHandler.BeginStepUp)
+			protected.POST("/auth/passkeys/step-up/finish", authLimiter, sessionOnly, passkeyHandler.FinishStepUp)
 			protected.GET("/auth/passkeys", sessionOnly, passkeyHandler.ListPasskeys)
 			protected.DELETE("/auth/passkeys/:id", authLimiter, sessionOnly, passkeyHandler.DeletePasskey)
 			protected.POST("/auth/passkeys/:id/revoke", authLimiter, sessionOnly, passkeyHandler.DeletePasskey)
@@ -545,6 +553,11 @@ func main() {
 				admin.PATCH("/users/:id", authLimiter, adminHandler.UpdateUser)
 				admin.DELETE("/users/:id", authLimiter, adminHandler.DeleteUser)
 				admin.POST("/users/:id/delete", authLimiter, adminHandler.DeleteUser)
+				admin.GET("/users/:id/public-links", adminHandler.ListUserPublicLinks)
+				admin.POST("/users/:id/shares/:shareId/revoke", authLimiter, adminHandler.RevokeUserShare)
+				admin.POST("/users/:id/dropboxes/:dropBoxId/revoke", authLimiter, adminHandler.RevokeUserDropBox)
+				admin.POST("/users/:id/public-links/revoke-all", authLimiter, adminHandler.RevokeAllUserPublicLinks)
+				admin.POST("/users/:id/grant-step-up", authLimiter, adminHandler.GrantStepUpUnlock)
 				admin.GET("/settings", adminHandler.GetSettings)
 				admin.PATCH("/settings", authLimiter, adminHandler.UpdateSettings)
 				admin.POST("/notifications/test", authLimiter, adminHandler.SendTestNotification)

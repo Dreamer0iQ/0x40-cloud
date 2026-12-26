@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/repositories"
+	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/storage"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -303,6 +305,268 @@ func TestAdminService_RejectsEmbeddedCredentialsInNotificationURLsAndNeverAudits
 	}
 	if got := redactURLCredentials("https://hooks.example.com/notify?token=ok"); got != "https://hooks.example.com/notify?token=ok" {
 		t.Fatalf("redactURLCredentials(clean) = %q", got)
+	}
+}
+
+func TestDeactivatedUserBlocksSharesAndDropBoxes_AndAdminCanInspectAndRevokeLinks(t *testing.T) {
+	ctx := WithAuditActor(context.Background(), AuditActor{
+		UserID:   1,
+		Username: "rootadmin",
+		IP:       "10.20.0.1",
+	})
+	db := openAdminTestDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	fileRepo := repositories.NewFileRepository(db)
+	shareRepo := repositories.NewSharedFileRepository(db)
+	dropBoxRepo := repositories.NewDropBoxRepository(db)
+
+	localBackend, err := storage.NewLocalBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+
+	cfg := &config.Config{
+		JWT: config.JWTConfig{Secret: "test-jwt-secret-chain3", Expiration: "24h"},
+		Storage: config.StorageConfig{
+			EncryptionKeyBytes: makeTestMasterKey(0x29),
+		},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	audit := &mockAuditRecorder{}
+
+	admin := &models.User{Username: "rootadmin", Email: "root@example.com", Password: "h", Role: models.RoleAdmin, IsActive: true}
+	alice := &models.User{Username: "alice", Email: "alice@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	for _, u := range []*models.User{admin, alice} {
+		if err := userRepo.Create(u); err != nil {
+			t.Fatalf("create %s: %v", u.Username, err)
+		}
+	}
+
+	// Seed a regular file, a file share, a ZK share (with blob), and a Drop-Box for alice.
+	file := &models.File{
+		ID:           uuid.New(),
+		UserID:       alice.ID,
+		Filename:     "secret.txt",
+		OriginalName: "secret.txt",
+		ObjectKey:    "users/2/secret.enc",
+		VirtualPath:  "/",
+		MimeType:     "text/plain",
+		Size:         12,
+	}
+	if err := db.Create(file).Error; err != nil {
+		t.Fatalf("create file: %v", err)
+	}
+
+	fileShare := &models.SharedFile{
+		Token:        "tok-alice-file",
+		UserID:       alice.ID,
+		ShareType:    models.ShareTypeFile,
+		FileID:       &file.ID,
+		AllowPreview: true,
+	}
+	if err := shareRepo.Create(fileShare); err != nil {
+		t.Fatalf("create file share: %v", err)
+	}
+
+	zkKey := "users/2/zk/zkblob.enc"
+	if err := localBackend.Put(ctx, zkKey, bytes.NewReader([]byte("zk-ciphertext")), 13); err != nil {
+		t.Fatalf("put zk blob: %v", err)
+	}
+	zkShare := &models.SharedFile{
+		Token:       "tok-alice-zk",
+		UserID:      alice.ID,
+		ShareType:   models.ShareTypeFile,
+		IsZK:        true,
+		ZKObjectKey: zkKey,
+		ZKFileName:  "zk.txt",
+		ZKMimeType:  "text/plain",
+		ZKSize:      13,
+	}
+	if err := shareRepo.Create(zkShare); err != nil {
+		t.Fatalf("create zk share: %v", err)
+	}
+
+	box := &models.DropBox{
+		Token:        "tok-alice-box",
+		UserID:       alice.ID,
+		Title:        "Alice Inbox",
+		FolderPath:   "/Inbox/",
+		MaxFileSize:  1024 * 1024,
+		MaxTotalSize: 10 * 1024 * 1024,
+		IsActive:     true,
+	}
+	if err := dropBoxRepo.Create(box); err != nil {
+		t.Fatalf("create dropbox: %v", err)
+	}
+
+	shareSvc := NewShareService(shareRepo, fileRepo, nil, cfg.JWT.Secret)
+	shareSvc.SetUserRepository(userRepo)
+	shareSvc.SetDB(db)
+
+	dropBoxSvc := NewDropBoxService(dropBoxRepo, nil, settingsSvc, cfg.JWT.Secret)
+	dropBoxSvc.SetUserRepository(userRepo)
+	dropBoxSvc.SetDB(db)
+
+	adminSvc := NewAdminService(userRepo, sessionRepo, settingsSvc, &stubFileAdmin{}, localBackend, nil)
+	adminSvc.SetShareRepository(shareRepo)
+	adminSvc.SetDropBoxRepository(dropBoxRepo)
+	adminSvc.SetAuditRecorder(audit)
+
+	// 1. Active user: share & drop-box work.
+	if _, err := shareSvc.GetPublicShareInfo(fileShare.Token, false); err != nil {
+		t.Fatalf("active share GetPublicShareInfo: %v", err)
+	}
+	if _, err := dropBoxSvc.GetPublicDropBoxInfo(box.Token, false); err != nil {
+		t.Fatalf("active dropbox GetPublicDropBoxInfo: %v", err)
+	}
+
+	// 2. Deactivate alice -> BOTH share AND drop-box fail closed immediately AND drop-box row is paused.
+	inactive := false
+	if _, err := adminSvc.UpdateUser(ctx, admin.ID, alice.ID, &AdminUpdateUserRequest{IsActive: &inactive}); err != nil {
+		t.Fatalf("UpdateUser(deactivate alice): %v", err)
+	}
+	if _, err := shareSvc.GetPublicShareInfo(fileShare.Token, false); !errors.Is(err, ErrShareNotFound) {
+		t.Fatalf("deactivated user share GetPublicShareInfo = %v, want ErrShareNotFound", err)
+	}
+	if _, err := shareSvc.ResolvePublicShareTarget(fileShare.Token, nil, true, true); !errors.Is(err, ErrShareNotFound) {
+		t.Fatalf("deactivated user share ResolvePublicShareTarget = %v, want ErrShareNotFound", err)
+	}
+	if _, err := dropBoxSvc.GetPublicDropBoxInfo(box.Token, false); !errors.Is(err, ErrDropBoxInactive) {
+		t.Fatalf("deactivated user dropbox GetPublicDropBoxInfo = %v, want ErrDropBoxInactive", err)
+	}
+	if _, err := dropBoxSvc.PreflightUpload(box.Token, true); !errors.Is(err, ErrDropBoxInactive) {
+		t.Fatalf("deactivated user dropbox PreflightUpload = %v, want ErrDropBoxInactive", err)
+	}
+	storedBox, err := dropBoxRepo.GetByToken(box.Token)
+	if err != nil || storedBox.IsActive {
+		t.Fatalf("expected drop-box row paused on user deactivation, got is_active=%v err=%v", storedBox.IsActive, err)
+	}
+
+	// 3. Admin inspects alice's links and revokes the ZK share (purging ZK blob from storage).
+	links, err := adminSvc.ListUserPublicLinks(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListUserPublicLinks: %v", err)
+	}
+	if len(links.Shares) != 2 || len(links.DropBoxes) != 1 {
+		t.Fatalf("expected 2 shares and 1 dropbox, got %d shares and %d dropboxes", len(links.Shares), len(links.DropBoxes))
+	}
+	if err := adminSvc.RevokeUserShare(ctx, admin.ID, alice.ID, zkShare.ID); err != nil {
+		t.Fatalf("RevokeUserShare: %v", err)
+	}
+	if _, err := localBackend.Stat(ctx, zkKey); err == nil {
+		t.Fatalf("expected ZK object %s deleted after RevokeUserShare", zkKey)
+	}
+
+	// 4. Admin revokes all remaining public links.
+	sRev, bRev, err := adminSvc.RevokeAllUserPublicLinks(ctx, admin.ID, alice.ID)
+	if err != nil {
+		t.Fatalf("RevokeAllUserPublicLinks: %v", err)
+	}
+	if sRev != 1 || bRev != 1 {
+		t.Fatalf("expected 1 share and 1 dropbox revoked, got shares=%d boxes=%d", sRev, bRev)
+	}
+	linksAfter, err := adminSvc.ListUserPublicLinks(ctx, alice.ID)
+	if err != nil {
+		t.Fatalf("ListUserPublicLinks(after): %v", err)
+	}
+	if len(linksAfter.Shares) != 0 || len(linksAfter.DropBoxes) != 0 {
+		t.Fatalf("expected 0 remaining links, got %+v", linksAfter)
+	}
+}
+
+func TestAdminGrantStepUpUnlock_UnblocksStaleForwardAuthUserAndClearsOnPasswordSet(t *testing.T) {
+	ctx := WithAuditActor(context.Background(), AuditActor{
+		UserID:   1,
+		Username: "rootadmin",
+		IP:       "10.20.0.2",
+	})
+	db := openAdminTestDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "test-jwt-secret-stepup-unlock", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0x31)},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+	adminSvc := NewAdminService(userRepo, sessionRepo, settingsSvc, &stubFileAdmin{}, nil, nil)
+	audit := &mockAuditRecorder{}
+	adminSvc.SetAuditRecorder(audit)
+
+	admin := &models.User{Username: "rootadmin", Email: "root@example.com", Password: "h", Role: models.RoleAdmin, IsActive: true}
+	fwdUser := &models.User{Username: "fwduser", Email: "fwd@example.com", Password: "!", HasLocalPassword: true, Role: models.RoleUser, IsActive: true}
+	for _, u := range []*models.User{admin, fwdUser} {
+		if err := userRepo.Create(u); err != nil {
+			t.Fatalf("create %s: %v", u.Username, err)
+		}
+	}
+	if err := userRepo.UpdateColumns(fwdUser.ID, map[string]any{"has_local_password": false}); err != nil {
+		t.Fatalf("mark passwordless: %v", err)
+	}
+	reloadedFwd, err := userRepo.FindByID(fwdUser.ID)
+	if err != nil || reloadedFwd == nil {
+		t.Fatalf("FindByID(fwdUser): %v", err)
+	}
+
+	_, tok, err := authSvc.IssueSessionForUser(reloadedFwd, "ForwardAuth-UA", "10.0.0.5")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser: %v", err)
+	}
+	claims, err := authSvc.ValidateSessionToken(ctx, tok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken: %v", err)
+	}
+
+	staleTS := time.Now().UTC().Add(-30 * time.Minute)
+	if err := db.Model(&models.Session{}).Where("id = ?", claims.SessionID).Updates(map[string]any{
+		"created_at":         staleTS,
+		"step_up_verified_at": staleTS,
+	}).Error; err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+
+	// 1. Stale passwordless ForwardAuth session is blocked before Admin unlock.
+	if err := authSvc.ChangePasswordWithOptions(ctx, reloadedFwd.ID, claims.SessionID, &models.ChangePasswordRequest{
+		NewPassword: "RecoveredLocalPW!2026",
+	}, ChangePasswordOptions{}); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("expected ErrStepUpReauthRequired before admin unlock, got %v", err)
+	}
+
+	// 2. Admin grants a 15-minute temporary unlock window.
+	unlockUntil, err := adminSvc.GrantStepUpUnlock(ctx, admin.ID, reloadedFwd.ID, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("GrantStepUpUnlock: %v", err)
+	}
+	if !unlockUntil.After(time.Now().UTC()) {
+		t.Fatalf("expected future unlockUntil, got %v", unlockUntil)
+	}
+	usersList, err := adminSvc.ListUsers()
+	if err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	var foundUnlock bool
+	for _, u := range usersList {
+		if u.ID == reloadedFwd.ID && u.StepUpUnlockUntil != nil {
+			foundUnlock = true
+		}
+	}
+	if !foundUnlock {
+		t.Fatalf("expected ListUsers to expose active step_up_unlock_until for fwdUser")
+	}
+
+	// 3. Stale ForwardAuth session can now set a local password, and step_up_unlock_until clears afterward.
+	if err := authSvc.ChangePasswordWithOptions(ctx, reloadedFwd.ID, claims.SessionID, &models.ChangePasswordRequest{
+		NewPassword: "RecoveredLocalPW!2026",
+	}, ChangePasswordOptions{}); err != nil {
+		t.Fatalf("ChangePasswordWithOptions after unlock: %v", err)
+	}
+	afterSet, err := userRepo.FindByID(reloadedFwd.ID)
+	if err != nil || !afterSet.HasLocalPassword || afterSet.StepUpUnlockUntil != nil {
+		t.Fatalf("expected HasLocalPassword=true and StepUpUnlockUntil cleared, got %+v err=%v", afterSet, err)
 	}
 }
 

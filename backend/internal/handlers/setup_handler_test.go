@@ -99,12 +99,27 @@ func TestSetupHandler_FirstRunCreationAndLockout(t *testing.T) {
 		t.Fatalf("unexpected pre-setup status: %+v", statusBefore)
 	}
 
-	// 2. Weak / short password rejected with 400 Bad Request.
+	// 2. Weak / short password and unsafe usernames rejected with 400 Bad Request.
 	badPayload := `{"username":"admin","email":"admin@example.com","password":"short"}`
 	wBad := httptest.NewRecorder()
 	r.ServeHTTP(wBad, httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewBufferString(badPayload)))
 	if wBad.Code != http.StatusBadRequest {
 		t.Fatalf("short password: expected 400, got %d (%s)", wBad.Code, wBad.Body.String())
+	}
+
+	for _, badUser := range []string{"admin@corp.com", "_versions", "CON", "a/b"} {
+		badUserBody, _ := json.Marshal(map[string]any{
+			"username": badUser,
+			"email":    "admin@example.com",
+			"password": "SuperSecurePass!2026",
+		})
+		reqBadUser := httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewReader(badUserBody))
+		reqBadUser.Header.Set("Content-Type", "application/json")
+		wBadUser := httptest.NewRecorder()
+		r.ServeHTTP(wBadUser, reqBadUser)
+		if wBadUser.Code != http.StatusBadRequest {
+			t.Fatalf("unsafe setup username %q: expected 400, got %d (%s)", badUser, wBadUser.Code, wBadUser.Body.String())
+		}
 	}
 
 	// 3. Valid first-run setup creates admin, sets auth_token cookie, updates settings, logs audit.

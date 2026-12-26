@@ -13,9 +13,10 @@ type Session struct {
 	IPAddress        string     `gorm:"size:64" json:"ip_address"`
 	LastUsedAt       time.Time  `gorm:"not null" json:"last_used_at"`
 	ExpiresAt        time.Time  `gorm:"not null;index" json:"expires_at"`
-	RevokedAt        *time.Time `gorm:"index" json:"revoked_at,omitempty"`
-	StepUpVerifiedAt *time.Time `json:"-"`
-	CreatedAt        time.Time  `json:"created_at"`
+	RevokedAt          *time.Time `gorm:"index" json:"revoked_at,omitempty"`
+	StepUpVerifiedAt   *time.Time `json:"-"`
+	StepUpReverifiedAt *time.Time `json:"-"`
+	CreatedAt          time.Time  `json:"created_at"`
 }
 
 type SessionResponse struct {

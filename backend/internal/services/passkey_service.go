@@ -87,6 +87,7 @@ type PasskeyConfig struct {
 
 type passkeyCeremonyRecord struct {
 	UserID       uint                 `json:"user_id"`
+	Purpose      string               `json:"purpose,omitempty"`
 	Discoverable bool                 `json:"discoverable"`
 	Dummy        bool                 `json:"dummy,omitempty"`
 	RPID         string               `json:"rp_id"`
@@ -100,6 +101,7 @@ type PasskeyService struct {
 	passkeyRepo   PasskeyStore
 	userRepo      PasskeyUserStore
 	sessionIssuer SessionIssuer
+	stepUpMarker  func(context.Context, uint, uuid.UUID, time.Time) error
 	audit         AuditRecorder
 	ceremonies    *ephemeralStore
 	cfg           PasskeyConfig
@@ -168,6 +170,12 @@ func (s *PasskeyService) deriveDummyCredentialID(normalizedEmail string) []byte 
 // SetAuditRecorder attaches an optional AuditRecorder for passkey security events.
 func (s *PasskeyService) SetAuditRecorder(recorder AuditRecorder) {
 	s.audit = recorder
+}
+
+// SetStepUpMarker attaches a callback that marks an active session as freshly
+// step-up verified after a UV=1 WebAuthn assertion (used for passwordless ForwardAuth users).
+func (s *PasskeyService) SetStepUpMarker(fn func(context.Context, uint, uuid.UUID, time.Time) error) {
+	s.stepUpMarker = fn
 }
 
 // IsEnabled reports whether passkey authentication is enabled.
@@ -283,7 +291,7 @@ func (s *PasskeyService) FinishRegistration(
 	if err := json.Unmarshal(rawRec, &rec); err != nil {
 		return nil, ErrPasskeyCeremonyInvalid
 	}
-	if rec.UserID != userID {
+	if rec.UserID != userID || (rec.Purpose != "" && rec.Purpose != "reg") {
 		return nil, ErrPasskeyCeremonyInvalid
 	}
 
@@ -540,7 +548,7 @@ func (s *PasskeyService) FinishLogin(
 	if err := json.Unmarshal(rawRec, &rec); err != nil {
 		return nil, "", ErrPasskeyCeremonyInvalid
 	}
-	if rec.Dummy {
+	if rec.Dummy || (rec.Purpose != "" && rec.Purpose != "login") {
 		return nil, "", ErrPasskeyVerifyFailed
 	}
 
@@ -707,6 +715,207 @@ func (s *PasskeyService) FinishLogin(
 	})
 
 	return authResp, resolvedToken, nil
+}
+
+// BeginStepUp initiates a WebAuthn UV=1 assertion ceremony for an authenticated user
+// to re-verify their current session for privileged step-up operations.
+func (s *PasskeyService) BeginStepUp(
+	ctx context.Context,
+	userID uint,
+	reqOrigin string,
+	reqHost string,
+	reqScheme string,
+) (*protocol.CredentialAssertion, string, error) {
+	if !s.IsEnabled() {
+		return nil, "", ErrPasskeyDisabled
+	}
+
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to load user: %w", err)
+	}
+	if user == nil {
+		return nil, "", ErrUserNotFound
+	}
+	if !user.IsActive {
+		return nil, "", ErrAccountDeactivated
+	}
+
+	storedCreds, err := s.passkeyRepo.ListByUserID(user.ID)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to list user passkeys: %w", err)
+	}
+	if len(storedCreds) == 0 {
+		return nil, "", ErrPasskeyNoCredentials
+	}
+
+	wa, rpID, rpOrigins, err := s.buildWebAuthn(reqOrigin, reqHost, reqScheme)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to initialize webauthn relying party: %w", err)
+	}
+
+	waUser := buildWebAuthnUser(user, storedCreds)
+	assertion, session, err := wa.BeginLogin(
+		waUser,
+		webauthn.WithUserVerification(protocol.VerificationRequired),
+	)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to begin passkey step-up: %w", err)
+	}
+
+	ceremonyID, err := generateRandomBase64URL(32)
+	if err != nil {
+		return nil, "", err
+	}
+
+	rec := passkeyCeremonyRecord{
+		UserID:    user.ID,
+		Purpose:   "step_up",
+		RPID:      rpID,
+		RPOrigins: rpOrigins,
+		Session:   *session,
+	}
+	encoded, err := json.Marshal(rec)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to serialize step-up ceremony state: %w", err)
+	}
+	if err := s.ceremonies.Set(ctx, "stepup:"+ceremonyID, encoded, passkeyCeremonyTTL); err != nil {
+		return nil, "", fmt.Errorf("failed to store step-up ceremony state: %w", err)
+	}
+
+	return assertion, ceremonyID, nil
+}
+
+// FinishStepUp verifies a UV=1 WebAuthn assertion for the current user's session,
+// updates credential SignCount/LastUsedAt, and marks the session freshly step-up verified.
+func (s *PasskeyService) FinishStepUp(
+	ctx context.Context,
+	userID uint,
+	sessionID uuid.UUID,
+	ceremonyID string,
+	rawAssertionJSON []byte,
+	ipAddress string,
+) (time.Time, error) {
+	if !s.IsEnabled() {
+		return time.Time{}, ErrPasskeyDisabled
+	}
+	if s.stepUpMarker == nil {
+		return time.Time{}, errors.New("passkey service: step-up marker is not configured")
+	}
+	if sessionID == uuid.Nil {
+		return time.Time{}, ErrStepUpReauthRequired
+	}
+
+	ceremonyID = strings.TrimSpace(ceremonyID)
+	if ceremonyID == "" || len(rawAssertionJSON) == 0 {
+		return time.Time{}, ErrPasskeyCeremonyInvalid
+	}
+
+	rawRec, found, err := s.ceremonies.Take(ctx, "stepup:"+ceremonyID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to load step-up ceremony: %w", err)
+	}
+	if !found {
+		return time.Time{}, ErrPasskeyCeremonyInvalid
+	}
+
+	var rec passkeyCeremonyRecord
+	if err := json.Unmarshal(rawRec, &rec); err != nil {
+		return time.Time{}, ErrPasskeyCeremonyInvalid
+	}
+	if rec.Purpose != "step_up" || rec.Discoverable || rec.Dummy || rec.UserID == 0 || rec.UserID != userID {
+		return time.Time{}, ErrPasskeyCeremonyInvalid
+	}
+
+	user, err := s.userRepo.FindByID(userID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to load user: %w", err)
+	}
+	if user == nil {
+		return time.Time{}, ErrUserNotFound
+	}
+	if !user.IsActive {
+		return time.Time{}, ErrAccountDeactivated
+	}
+
+	storedCreds, err := s.passkeyRepo.ListByUserID(user.ID)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to load user passkeys: %w", err)
+	}
+	if len(storedCreds) == 0 {
+		return time.Time{}, ErrPasskeyNoCredentials
+	}
+
+	wa, err := s.newWebAuthnInstance(rec.RPID, rec.RPOrigins)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to restore webauthn relying party: %w", err)
+	}
+
+	parsedAssertion, err := protocol.ParseCredentialRequestResponseBytes(rawAssertionJSON)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: %v", ErrPasskeyVerifyFailed, err)
+	}
+
+	waUser := buildWebAuthnUser(user, storedCreds)
+	verified, err := wa.ValidateLogin(waUser, rec.Session, parsedAssertion)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: %v", ErrPasskeyVerifyFailed, err)
+	}
+	if !parsedAssertion.Response.AuthenticatorData.Flags.HasUserVerified() {
+		return time.Time{}, fmt.Errorf("%w: user verification (UV=1) is required", ErrPasskeyVerifyFailed)
+	}
+
+	credIDB64 := base64.RawURLEncoding.EncodeToString(verified.ID)
+	dbCred, err := s.passkeyRepo.FindByCredentialID(credIDB64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to lookup matched passkey: %w", err)
+	}
+	if dbCred == nil || dbCred.UserID != user.ID {
+		return time.Time{}, ErrPasskeyVerifyFailed
+	}
+
+	if verified.Authenticator.CloneWarning {
+		s.recordAudit(user.ID, user.Username, "auth.passkey.clone_warning", dbCred.ID.String(), ipAddress, map[string]any{
+			"passkey_id": dbCred.ID.String(),
+			"sign_count": verified.Authenticator.SignCount,
+		})
+		return time.Time{}, ErrPasskeyCloneDetected
+	}
+
+	now := time.Now().UTC()
+	updatedJSON, err := json.Marshal(verified)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to serialize updated passkey state: %w", err)
+	}
+	if atomicStore, ok := s.passkeyRepo.(atomicPasskeyStore); ok {
+		updated, updateErr := atomicStore.UpdateCredentialJSONAtomic(
+			dbCred.ID,
+			dbCred.SignCount,
+			verified.Authenticator.SignCount,
+			string(updatedJSON),
+			now,
+		)
+		if updateErr != nil {
+			return time.Time{}, fmt.Errorf("failed to update passkey sign count: %w", updateErr)
+		}
+		if !updated {
+			return time.Time{}, ErrPasskeyCloneDetected
+		}
+	} else {
+		if err := s.passkeyRepo.UpdateCredentialJSON(dbCred.ID, string(updatedJSON), verified.Authenticator.SignCount, now); err != nil {
+			return time.Time{}, fmt.Errorf("failed to update passkey sign count: %w", err)
+		}
+	}
+
+	if err := s.stepUpMarker(ctx, user.ID, sessionID, now); err != nil {
+		return time.Time{}, err
+	}
+
+	s.recordAudit(user.ID, user.Username, "auth.passkey.step_up", dbCred.ID.String(), ipAddress, map[string]any{
+		"passkey_id": dbCred.ID.String(),
+		"sign_count": verified.Authenticator.SignCount,
+	})
+	return now, nil
 }
 
 func (s *PasskeyService) buildWebAuthn(reqOrigin, reqHost, reqScheme string) (*webauthn.WebAuthn, string, []string, error) {

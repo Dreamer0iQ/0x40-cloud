@@ -3,6 +3,7 @@ package repositories
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/models"
@@ -100,6 +101,79 @@ func (r *SharedFileRepository) Delete(token string) error {
 
 func (r *SharedFileRepository) DeleteByFileID(fileID uuid.UUID) error {
 	return r.db.Where("file_id = ?", fileID).Delete(&models.SharedFile{}).Error
+}
+
+func (r *SharedFileRepository) FindByIDForUser(id, userID uint) (*models.SharedFile, error) {
+	var share models.SharedFile
+	if err := r.db.Preload("File").Where("id = ? AND user_id = ?", id, userID).First(&share).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	share.HasPassword = share.PasswordHash != ""
+	return &share, nil
+}
+
+// DeleteByIDForUser deletes a single share owned by userID and returns its ZK object key (if any).
+func (r *SharedFileRepository) DeleteByIDForUser(id, userID uint) (string, bool, error) {
+	var zkKey string
+	var deleted bool
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var share models.SharedFile
+		if err := tx.Where("id = ? AND user_id = ?", id, userID).First(&share).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if share.IsZK {
+			zkKey = strings.TrimSpace(share.ZKObjectKey)
+		}
+		res := tx.Where("id = ? AND user_id = ?", id, userID).Delete(&models.SharedFile{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deleted = res.RowsAffected > 0
+		return nil
+	})
+	return zkKey, deleted, err
+}
+
+// DeleteAllByUserID removes every share belonging to userID and returns any non-empty ZK object keys.
+func (r *SharedFileRepository) DeleteAllByUserID(userID uint) ([]string, int64, error) {
+	var (
+		zkKeys       []string
+		deletedCount int64
+	)
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		var rows []struct {
+			ZKObjectKey string `gorm:"column:zk_object_key"`
+		}
+		if err := tx.Model(&models.SharedFile{}).
+			Select("zk_object_key").
+			Where("user_id = ? AND is_zk = ? AND zk_object_key != ''", userID, true).
+			Find(&rows).Error; err != nil {
+			return err
+		}
+		seen := make(map[string]struct{}, len(rows))
+		for _, row := range rows {
+			k := strings.TrimSpace(row.ZKObjectKey)
+			if k != "" {
+				if _, ok := seen[k]; !ok {
+					seen[k] = struct{}{}
+					zkKeys = append(zkKeys, k)
+				}
+			}
+		}
+		res := tx.Where("user_id = ?", userID).Delete(&models.SharedFile{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deletedCount = res.RowsAffected
+		return nil
+	})
+	return zkKeys, deletedCount, err
 }
 
 func (r *SharedFileRepository) DeleteByFileIDs(fileIDs []uuid.UUID) error {

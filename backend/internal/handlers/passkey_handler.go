@@ -19,6 +19,7 @@ import (
 const (
 	passkeyRegCookieName      = "passkey_reg_ceremony"
 	passkeyLoginCookieName    = "passkey_login_ceremony"
+	passkeyStepUpCookieName   = "passkey_stepup_ceremony"
 	passkeyCeremonyCookiePath = "/api/auth/passkeys"
 	passkeyMaxBodyBytes       = 1 << 20 // 1 MiB safety cap on WebAuthn JSON payloads
 )
@@ -318,6 +319,89 @@ func (h *PasskeyHandler) FinishLogin(c *gin.Context) {
 	h.setSessionAuthCookie(c, token)
 	c.JSON(http.StatusOK, gin.H{
 		"user": authResp.User,
+	})
+}
+
+// BeginStepUp starts a WebAuthn UV=1 passkey ceremony to re-verify the active session.
+// POST /api/auth/passkeys/step-up/begin
+func (h *PasskeyHandler) BeginStepUp(c *gin.Context) {
+	userID, ok := getContextUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	sessionID, ok := getContextSessionID(c)
+	if !ok || sessionID == uuid.Nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "interactive session required"})
+		return
+	}
+
+	assertion, ceremonyID, err := h.service.BeginStepUp(
+		c.Request.Context(),
+		userID,
+		c.GetHeader("Origin"),
+		c.Request.Host,
+		requestScheme(c),
+	)
+	if err != nil {
+		writePasskeyError(c, err)
+		return
+	}
+
+	h.setCeremonyCookie(c, passkeyStepUpCookieName, ceremonyID)
+	c.JSON(http.StatusOK, gin.H{
+		"publicKey":   assertion.Response,
+		"ceremony_id": ceremonyID,
+	})
+}
+
+// FinishStepUp completes the WebAuthn UV=1 ceremony and marks the active session step-up verified.
+// POST /api/auth/passkeys/step-up/finish
+func (h *PasskeyHandler) FinishStepUp(c *gin.Context) {
+	userID, ok := getContextUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	sessionID, ok := getContextSessionID(c)
+	if !ok || sessionID == uuid.Nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "interactive session required"})
+		return
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, passkeyMaxBodyBytes))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return
+	}
+
+	assertionBytes, ceremonyID, _, mismatch := unpackPasskeyFinishBody(c, rawBody, passkeyStepUpCookieName)
+	h.clearCeremonyCookie(c, passkeyStepUpCookieName)
+	if mismatch {
+		writePasskeyError(c, services.ErrPasskeyCeremonyInvalid)
+		return
+	}
+
+	verifiedAt, err := h.service.FinishStepUp(
+		c.Request.Context(),
+		userID,
+		sessionID,
+		ceremonyID,
+		assertionBytes,
+		c.ClientIP(),
+	)
+	if err != nil {
+		if errors.Is(err, services.ErrStepUpReauthRequired) {
+			writeStepUpError(c, err)
+			return
+		}
+		writePasskeyError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":     "step-up verification completed",
+		"verified_at": verifiedAt,
 	})
 }
 
