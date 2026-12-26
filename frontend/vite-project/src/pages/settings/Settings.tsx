@@ -5,7 +5,7 @@ import { authService } from '../../services/authService';
 import { fileService } from '../../services/fileService';
 import type { SessionInfo } from '../../types/auth';
 import { copyTextToClipboard } from '../../utils/clipboard';
-import { extractStepUpReauthError } from '../../utils/stepUpReauth';
+import { extractStepUpReauthError, isStepUpUnlockActive } from '../../utils/stepUpReauth';
 import { useOidcEnabled } from '../../hooks/useOidcEnabled';
 import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
@@ -380,6 +380,27 @@ export default function Settings() {
 
                             <form onSubmit={handleChangePassword}>
                                 <div className={styles.cardBody}>
+                                    {!hasLocalPassword && (
+                                        <div className={styles.infoNote}>
+                                            {isStepUpUnlockActive(user?.step_up_unlock_until) ? (
+                                                <>
+                                                    Temporary administrator step-up unlock active until{' '}
+                                                    <strong>
+                                                        {new Date(user!.step_up_unlock_until!).toLocaleTimeString()}
+                                                    </strong>
+                                                    . Set your local password below now.
+                                                </>
+                                            ) : (
+                                                <>
+                                                    Passwordless SSO / ForwardAuth account: set a local
+                                                    password within 10 minutes of sign-in, enroll a Passkey
+                                                    in the Two-Factor &amp; Security tab for biometric step-up,
+                                                    or request a temporary 15-minute admin step-up unlock in
+                                                    Admin → Users.
+                                                </>
+                                            )}
+                                        </div>
+                                    )}
                                     {hasLocalPassword ? (
                                         <div className={styles.field}>
                                             <label htmlFor="cur-pw">Current Password</label>
@@ -461,6 +482,7 @@ export default function Settings() {
                                         <StepUpReauthBanner
                                             message={passwordReauthError}
                                             oidcEnabled={oidcEnabled}
+                                            onPasskeyVerified={() => setPasswordReauthError(null)}
                                         />
                                     )}
                                 </div>

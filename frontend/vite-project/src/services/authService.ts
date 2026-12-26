@@ -168,6 +168,28 @@ export const authService = {
         return finishResp.data.user;
     },
 
+    verifyStepUpWithPasskey: async (): Promise<void> => {
+        const beginResp = await api.post<
+            (CredentialRequestOptionsJSON | { options: CredentialRequestOptionsJSON }) & {
+                ceremony_id?: string;
+            }
+        >('/auth/passkeys/step-up/begin', {});
+
+        const ceremonyId = beginResp.data?.ceremony_id;
+        const requestOptions = prepareRequestOptions(beginResp.data);
+        const credential = await navigator.credentials.get(requestOptions);
+        if (!credential || credential.type !== 'public-key') {
+            throw new Error('Browser did not return a valid passkey assertion.');
+        }
+
+        const payload = serializeAuthenticationCredential(credential as PublicKeyCredential);
+        await api.post(
+            '/auth/passkeys/step-up/finish',
+            payload,
+            ceremonyId ? { headers: { 'X-WebAuthn-Ceremony-ID': ceremonyId } } : undefined
+        );
+    },
+
     register: async (data: RegisterRequest): Promise<User> => {
         const response = await api.post<{ user: User }>('/auth/register', data);
         authService.setCachedUser(response.data.user);

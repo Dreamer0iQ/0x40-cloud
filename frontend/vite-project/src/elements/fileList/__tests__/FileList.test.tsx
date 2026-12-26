@@ -9,6 +9,7 @@ import type { FileMetadata } from '../../../types/file';
 import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
 
 const mockNavigate = vi.fn();
+const mockAddToast = vi.fn();
 
 vi.mock('react-router-dom', async () => {
   const actual = await vi.importActual<typeof import('react-router-dom')>('react-router-dom');
@@ -19,7 +20,7 @@ vi.mock('react-router-dom', async () => {
 });
 
 vi.mock('../../../contexts/useToast', () => ({
-  useToast: () => ({ addToast: vi.fn() }),
+  useToast: () => ({ addToast: mockAddToast }),
 }));
 
 vi.mock('../../../contexts/confirmContext', () => ({
@@ -32,6 +33,8 @@ vi.mock('../../../services/fileService', () => ({
     getStarredFiles: vi.fn(),
     getDeletedFiles: vi.fn(),
     deleteFile: vi.fn().mockResolvedValue(undefined),
+    restoreFile: vi.fn().mockResolvedValue(undefined),
+    deleteFilePermanently: vi.fn().mockResolvedValue(undefined),
     batchAction: vi.fn().mockResolvedValue({ affected: 2 }),
     getFileUrl: vi.fn((id: string) => `/api/files/${id}/stream`),
     getDownloadUrl: vi.fn((id: string) => `/api/files/${id}/download`),
@@ -404,5 +407,54 @@ describe('FileList unified DOM focus, roving tabIndex, batch Delete, ContextMenu
     window.dispatchEvent(arrowEvent);
     expect(arrowEvent.defaultPrevented).toBe(false);
     expect(alphaRow).not.toHaveFocus();
+  });
+
+  it('renders Restore and Delete Permanently on trashed folders without navigating to /storage and surfaces 409 error toasts', async () => {
+    const user = userEvent.setup();
+    const trashedFolder = makeFolder('Project', '/');
+    trashedFolder.id = 'folder-trash-1';
+
+    vi.mocked(fileService.getDeletedFiles).mockResolvedValue([trashedFolder]);
+    vi.mocked(fileService.restoreFile).mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: { error: 'path conflicts with an existing file or folder: "Project"' },
+      },
+    });
+
+    const { container } = render(
+      <MemoryRouter>
+        <main>
+          <FileList currentPath="/" mode="trash" />
+        </main>
+      </MemoryRouter>
+    );
+
+    const folderText = await screen.findByText('Project');
+    await user.click(folderText);
+    const folderRow = container.querySelector<HTMLElement>('[data-item-key="folder:/Project/"]');
+    expect(folderRow).not.toBeNull();
+    fireEvent.keyDown(folderRow!, { key: 'Enter' });
+
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    const restoreBtn = screen.getByRole('button', { name: 'Restore Project' });
+    const deleteBtn = screen.getByRole('button', { name: 'Delete Project permanently' });
+    expect(restoreBtn).toBeInTheDocument();
+    expect(deleteBtn).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /favorites/i })).not.toBeInTheDocument();
+
+    await user.click(restoreBtn);
+    await waitFor(() => {
+      expect(mockAddToast).toHaveBeenCalledWith(
+        'path conflicts with an existing file or folder: "Project"',
+        'error'
+      );
+    });
+
+    await user.click(deleteBtn);
+    await waitFor(() => {
+      expect(fileService.deleteFilePermanently).toHaveBeenCalledWith('folder-trash-1');
+    });
   });
 });

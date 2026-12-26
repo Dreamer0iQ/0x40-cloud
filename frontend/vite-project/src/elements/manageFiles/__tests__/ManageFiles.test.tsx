@@ -238,4 +238,65 @@ describe('ManageFiles concurrent drag-and-drop upload guard', () => {
 
     rejectActiveUpload(new DOMException('Upload aborted', 'AbortError'));
   });
+
+  it('aborts in-flight uploads on unmount and keeps failed items visible in the tray until dismissed', async () => {
+    const user = userEvent.setup();
+    let unmountSignal: AbortSignal | undefined;
+
+    vi.mocked(fileService.uploadFileSmart).mockImplementationOnce(
+      (_file, _onProgress, _virtualPath, _folderName, signal) => {
+        unmountSignal = signal;
+        return new Promise<FileMetadata>(() => {
+          // stay pending until unmount aborts
+        });
+      }
+    );
+
+    const ref1 = createRef<ManageFilesHandle>();
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/storage']}>
+        <ManageFiles ref={ref1} currentPath="/" />
+      </MemoryRouter>
+    );
+
+    act(() => {
+      ref1.current?.handleDroppedFiles(
+        makeFileList([new File(['abc'], 'unmount-me.bin', { type: 'application/octet-stream' })])
+      );
+    });
+    await waitFor(() => {
+      expect(fileService.uploadFileSmart).toHaveBeenCalledTimes(1);
+    });
+    expect(unmountSignal?.aborted).toBe(false);
+    unmount();
+    expect(unmountSignal?.aborted).toBe(true);
+
+    // Failed upload persists in error tray with message until Dismiss is clicked
+    vi.mocked(fileService.uploadFileSmart).mockRejectedValueOnce({
+      response: { status: 409, data: { error: 'path conflict with existing folder' } },
+    });
+
+    const ref2 = createRef<ManageFilesHandle>();
+    render(
+      <MemoryRouter initialEntries={['/storage']}>
+        <ManageFiles ref={ref2} currentPath="/" />
+      </MemoryRouter>
+    );
+
+    act(() => {
+      ref2.current?.handleDroppedFiles(
+        makeFileList([new File(['xyz'], 'docs', { type: 'text/plain' })])
+      );
+    });
+
+    expect(await screen.findByText('Upload failed (1/1)')).toBeInTheDocument();
+    expect(screen.getByText('path conflict with existing folder')).toBeInTheDocument();
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+
+    const dismissBtn = screen.getByRole('button', { name: 'Dismiss' });
+    await user.click(dismissBtn);
+    await waitFor(() => {
+      expect(screen.queryByText('Upload failed (1/1)')).not.toBeInTheDocument();
+    });
+  });
 });

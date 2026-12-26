@@ -235,3 +235,20 @@
   color: var(--text-tertiary);
   text-align: center;
 }
+
+.uploadItemError {
+  .uploadItemPct {
+    color: var(--accent-error);
+  }
+
+  .progressFill {
+    background-color: var(--accent-error);
+  }
+}
+
+.uploadItemErrorText {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--accent-error);
+  word-break: break-word;
+}

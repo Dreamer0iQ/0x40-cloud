@@ -547,10 +547,22 @@ export const fileService = {
     };
   },
 
-  updateFileContent: async (fileId: string, content: string): Promise<FileMetadata> => {
+  updateFileContent: async (
+    fileId: string,
+    content: string,
+    expectedSha256?: string
+  ): Promise<FileMetadata> => {
+    const cleanSha = expectedSha256?.trim();
+    const headers: Record<string, string> | undefined = cleanSha
+      ? {
+          'If-Match': `"${cleanSha}"`,
+          'X-Expected-SHA256': cleanSha,
+        }
+      : undefined;
     const response = await api.put<FileMetadata>(
       `/files/${encodeURIComponent(fileId)}/content`,
-      { content }
+      { content },
+      headers ? { headers } : undefined
     );
     return response.data;
   },

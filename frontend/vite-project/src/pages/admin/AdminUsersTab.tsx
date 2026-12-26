@@ -1,9 +1,17 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { adminService } from '../../services/adminService';
 import { fileService } from '../../services/fileService';
-import type { AdminUserInfo, StepUpCredentials, UserRole } from '../../types/auth';
+import type {
+    AdminUserDropBoxItem,
+    AdminUserInfo,
+    AdminUserPublicLinks,
+    StepUpCredentials,
+    UserRole,
+} from '../../types/auth';
+import type { SharedFile } from '../../types/share';
 import { useAuth } from '../../contexts/useAuth';
 import { useToast } from '../../contexts/useToast';
+import { useDialogA11y } from '../../hooks/useDialogA11y';
 import StepUpModal from '../../elements/stepUpModal/StepUpModal';
 import { BYTES_PER_GB, bytesToGBString } from './adminUtils';
 import styles from './admin.module.scss';
@@ -37,6 +45,90 @@ export default function AdminUsersTab({
     const [editingQuotaGB, setEditingQuotaGB] = useState('');
     const [busyUserId, setBusyUserId] = useState<number | null>(null);
     const [pendingStepUp, setPendingStepUp] = useState<PendingUserStepUp | null>(null);
+    const [linksUser, setLinksUser] = useState<AdminUserInfo | null>(null);
+    const [linksData, setLinksData] = useState<AdminUserPublicLinks | null>(null);
+    const [linksLoading, setLinksLoading] = useState(false);
+    const [linksError, setLinksError] = useState<string | null>(null);
+    const linksModalRef = useRef<HTMLDivElement>(null);
+    const linksTitleId = useId();
+
+    const closeLinksModal = useCallback(() => {
+        setLinksUser(null);
+        setLinksData(null);
+        setLinksError(null);
+    }, []);
+
+    useDialogA11y({
+        isOpen: Boolean(linksUser) && !pendingStepUp,
+        containerRef: linksModalRef,
+        onClose: closeLinksModal,
+    });
+
+    const loadUserLinks = async (target: AdminUserInfo) => {
+        setLinksUser(target);
+        setLinksLoading(true);
+        setLinksError(null);
+        try {
+            const data = await adminService.getUserPublicLinks(target.id);
+            setLinksData(data);
+        } catch (err: unknown) {
+            const msg =
+                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
+                'Failed to load public links';
+            setLinksError(msg);
+            setLinksData({ shares: [], drop_boxes: [] });
+        } finally {
+            setLinksLoading(false);
+        }
+    };
+
+    const handleRevokeShare = (target: AdminUserInfo, share: SharedFile) => {
+        setPendingStepUp({
+            title: 'Revoke Share Link',
+            description: `Revoke public share "${share.name || share.token}" owned by "${target.username}"?`,
+            confirmLabel: 'Revoke Share',
+            danger: true,
+            run: async (credentials) => {
+                await adminService.revokeUserShare(target.id, share.id, credentials);
+                setPendingStepUp(null);
+                addToast(`Revoked share for ${target.username}`, 'success');
+                await loadUserLinks(target);
+            },
+        });
+    };
+
+    const handleRevokeDropBox = (target: AdminUserInfo, box: AdminUserDropBoxItem) => {
+        setPendingStepUp({
+            title: 'Revoke Drop-Box',
+            description: `Permanently delete Drop-Box "${box.title || box.token}" owned by "${target.username}"?`,
+            confirmLabel: 'Revoke Drop-Box',
+            danger: true,
+            run: async (credentials) => {
+                await adminService.revokeUserDropBox(target.id, box.id, credentials);
+                setPendingStepUp(null);
+                addToast(`Revoked Drop-Box for ${target.username}`, 'success');
+                await loadUserLinks(target);
+            },
+        });
+    };
+
+    const handleRevokeAllLinks = (target: AdminUserInfo) => {
+        setPendingStepUp({
+            title: 'Revoke All Public Links',
+            description: `Permanently revoke ALL share links and Drop-Boxes owned by "${target.username}"?`,
+            confirmLabel: 'Revoke All Links',
+            danger: true,
+            run: async (credentials) => {
+                const res = await adminService.revokeAllUserPublicLinks(target.id, credentials);
+                setPendingStepUp(null);
+                addToast(
+                    `Revoked ${res.shares_revoked} share(s) and ${res.drop_boxes_revoked} Drop-Box(es)`,
+                    'success'
+                );
+                await loadUserLinks(target);
+            },
+        });
+    };
 
     const filteredUsers = useMemo(() => {
         const q = userFilter.trim().toLowerCase();
@@ -132,6 +224,31 @@ export default function AdminUsersTab({
                     setEditingQuotaUserId(null);
                     setPendingStepUp(null);
                     addToast(`Quota updated for ${target.username}`, 'success');
+                } finally {
+                    setBusyUserId(null);
+                }
+            },
+        });
+    };
+
+    const handleGrantStepUpUnlock = (target: AdminUserInfo) => {
+        setPendingStepUp({
+            title: 'Grant Temporary Step-Up Unlock',
+            description: `Grant "${target.username}" a temporary 15-minute step-up unlock so they can set a local password or enroll a passkey without SSO re-authentication.`,
+            confirmLabel: 'Unlock 15m',
+            run: async (credentials) => {
+                try {
+                    setBusyUserId(target.id);
+                    const resp = await adminService.grantStepUpUnlock(target.id, credentials, 15);
+                    onUsersChange((prev) =>
+                        prev.map((u) =>
+                            u.id === target.id
+                                ? { ...u, step_up_unlock_until: resp.step_up_unlock_until }
+                                : u
+                        )
+                    );
+                    setPendingStepUp(null);
+                    addToast(`Granted 15-minute step-up unlock for ${target.username}`, 'success');
                 } finally {
                     setBusyUserId(null);
                 }
@@ -302,6 +419,25 @@ export default function AdminUsersTab({
                                             </div>
                                         ) : (
                                             <div className={styles.rowActions}>
+                                                {u.has_local_password === false && u.is_active && (
+                                                    <button
+                                                        type="button"
+                                                        className={styles.smallSecondaryBtn}
+                                                        onClick={() => void handleGrantStepUpUnlock(u)}
+                                                        disabled={isBusy}
+                                                        title="Grant a temporary 15-minute step-up unlock"
+                                                    >
+                                                        Unlock Step-Up
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    className={styles.smallSecondaryBtn}
+                                                    onClick={() => void loadUserLinks(u)}
+                                                    disabled={isBusy}
+                                                >
+                                                    Links
+                                                </button>
                                                 <button
                                                     type="button"
                                                     className={styles.smallSecondaryBtn}
@@ -336,6 +472,135 @@ export default function AdminUsersTab({
                     </tbody>
                 </table>
             </div>
+
+            {linksUser && (
+                <div
+                    className={styles.linksOverlay}
+                    onClick={closeLinksModal}
+                    role="presentation"
+                >
+                    <div
+                        ref={linksModalRef}
+                        className={styles.linksModal}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby={linksTitleId}
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className={styles.linksModalHeader}>
+                            <div>
+                                <h3 id={linksTitleId} className={styles.linksModalTitle}>
+                                    Public Links · {linksUser.username}
+                                </h3>
+                                <p className={styles.linksModalSubtitle}>
+                                    {linksUser.is_active
+                                        ? 'Inspect or revoke active shares and Drop-Boxes for this user.'
+                                        : 'User is deactivated — all public shares and Drop-Boxes are currently blocked.'}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                className={styles.smallSecondaryBtn}
+                                onClick={closeLinksModal}
+                                aria-label="Close links dialog"
+                            >
+                                Close
+                            </button>
+                        </div>
+
+                        <div className={styles.linksModalBody}>
+                            {linksLoading ? (
+                                <p className={styles.linksMuted}>Loading shares and Drop-Boxes...</p>
+                            ) : linksError ? (
+                                <p className={styles.linksError} role="alert">
+                                    {linksError}
+                                </p>
+                            ) : (
+                                <>
+                                    <div className={styles.linksSection}>
+                                        <div className={styles.linksSectionHeader}>
+                                            <h4>Shares ({linksData?.shares.length ?? 0})</h4>
+                                        </div>
+                                        {!linksData?.shares.length ? (
+                                            <p className={styles.linksMuted}>No shares found.</p>
+                                        ) : (
+                                            <ul className={styles.linksList}>
+                                                {linksData.shares.map((s) => (
+                                                    <li key={s.id} className={styles.linksRow}>
+                                                        <div className={styles.linksRowMeta}>
+                                                            <span className={styles.linksRowTitle}>
+                                                                {s.name || s.folder_path || s.token}
+                                                            </span>
+                                                            <span className={styles.linksRowSub}>
+                                                                {s.is_zk ? 'ZK · ' : `${s.share_type} · `}
+                                                                {s.downloads}
+                                                                {s.limit ? `/${s.limit}` : ''} downloads
+                                                                {s.burn_after_read ? ' · Burn-after-read' : ''}
+                                                            </span>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            className={styles.dangerGhostBtn}
+                                                            onClick={() => handleRevokeShare(linksUser, s)}
+                                                        >
+                                                            Revoke
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+
+                                    <div className={styles.linksSection}>
+                                        <div className={styles.linksSectionHeader}>
+                                            <h4>Drop-Boxes ({linksData?.drop_boxes.length ?? 0})</h4>
+                                        </div>
+                                        {!linksData?.drop_boxes.length ? (
+                                            <p className={styles.linksMuted}>No Drop-Boxes found.</p>
+                                        ) : (
+                                            <ul className={styles.linksList}>
+                                                {linksData.drop_boxes.map((b) => (
+                                                    <li key={b.id} className={styles.linksRow}>
+                                                        <div className={styles.linksRowMeta}>
+                                                            <span className={styles.linksRowTitle}>
+                                                                {b.title || b.token}
+                                                            </span>
+                                                            <span className={styles.linksRowSub}>
+                                                                {b.folder_path} · {b.is_active ? 'Active' : 'Paused'} ·{' '}
+                                                                {b.upload_count}
+                                                                {b.max_files ? `/${b.max_files}` : ''} uploads
+                                                            </span>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            className={styles.dangerGhostBtn}
+                                                            onClick={() => handleRevokeDropBox(linksUser, b)}
+                                                        >
+                                                            Revoke
+                                                        </button>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+                        </div>
+
+                        {((linksData?.shares.length ?? 0) > 0 || (linksData?.drop_boxes.length ?? 0) > 0) && (
+                            <div className={styles.linksModalFooter}>
+                                <button
+                                    type="button"
+                                    className={styles.dangerGhostBtnMd}
+                                    onClick={() => handleRevokeAllLinks(linksUser)}
+                                >
+                                    Revoke All Links
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            )}
 
             <StepUpModal
                 isOpen={Boolean(pendingStepUp)}

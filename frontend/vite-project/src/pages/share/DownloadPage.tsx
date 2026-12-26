@@ -5,6 +5,12 @@ import { shareService } from '../../services/shareService';
 import type { PublicShareInfo, PublicFileMeta } from '../../services/shareService';
 import { fileService } from '../../services/fileService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import {
+    MAX_ZK_BROWSER_CIPHERTEXT_BYTES,
+    MAX_ZK_SHARE_PLAINTEXT_BYTES,
+    buildZkCliDecryptCommand,
+} from '../../utils/zkLimits';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import {
     classifyDecryptedPreview,
@@ -33,7 +39,6 @@ interface ZKDecryptedPreview {
 }
 
 const MAX_ZK_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024;
-const MAX_ZK_BROWSER_DECRYPT_BYTES = 100 * 1024 * 1024; // 100 MiB hard cap for in-browser WASM decryption
 const PUBLIC_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp', 'svg']);
 const PUBLIC_VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv']);
 
@@ -398,6 +403,8 @@ export default function DownloadPage() {
     const [zkBusy, setZkBusy] = useState<'download' | 'preview' | null>(null);
     const [zkStage, setZkStage] = useState<string | null>(null);
     const [zkError, setZkError] = useState<string | null>(null);
+    const [zkOversizedFallback, setZkOversizedFallback] = useState(false);
+    const [zkCliCopied, setZkCliCopied] = useState(false);
     const [zkPreview, setZkPreview] = useState<ZKDecryptedPreview | null>(null);
     const zkBlobUrlRef = useRef<string | null>(null);
     const mountedRef = useRef(true);
@@ -468,6 +475,7 @@ export default function DownloadPage() {
         setDownloadError(null);
         setDownloadBusy(false);
         setZkError(null);
+        setZkOversizedFallback(false);
         setZkStage(null);
         setGalleryLightboxIndex(null);
         if (zkBlobUrlRef.current) {
@@ -572,7 +580,7 @@ export default function DownloadPage() {
             return;
         }
         // Large files (>100 MiB) stream natively to avoid browser RAM exhaustion.
-        if (knownSize > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+        if (knownSize > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
             triggerDownload(url, filename);
             setBurned(true);
             return;
@@ -648,9 +656,10 @@ export default function DownloadPage() {
         }
 
         const declaredSize = share.file?.size ?? share.size ?? 0;
-        if (declaredSize > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+        if (declaredSize > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
+            setZkOversizedFallback(true);
             setZkError(
-                `File (${fileService.formatFileSize(declaredSize)}) exceeds the 100 MiB browser WASM decryption limit.`
+                `File (${fileService.formatFileSize(declaredSize)}) exceeds the 100 MiB browser WASM decryption limit. Download the raw encrypted file and decrypt with the 0x40 CLI.`
             );
             return;
         }
@@ -680,9 +689,10 @@ export default function DownloadPage() {
                 return;
             }
 
-            if (resp.data.byteLength > MAX_ZK_BROWSER_DECRYPT_BYTES) {
+            if (resp.data.byteLength > MAX_ZK_BROWSER_CIPHERTEXT_BYTES) {
+                setZkOversizedFallback(true);
                 throw new Error(
-                    `Encrypted payload (${fileService.formatFileSize(resp.data.byteLength)}) exceeds the 100 MiB browser WASM memory cap.`
+                    `Encrypted payload (${fileService.formatFileSize(resp.data.byteLength)}) exceeds the browser WASM decryption cap. Download the raw encrypted file and decrypt via the 0x40 CLI.`
                 );
             }
 
@@ -800,8 +810,14 @@ export default function DownloadPage() {
 
     const zkFilename = share?.file?.original_name || share?.name || 'file';
     const zkMime = share?.file?.mime_type || share?.mime_type || 'application/octet-stream';
+    const zkPlainSize = share?.file?.size ?? share?.size ?? 0;
+    const zkExceedsBrowserCap = Boolean(
+        share?.is_zk && (zkPlainSize > MAX_ZK_SHARE_PLAINTEXT_BYTES || zkOversizedFallback)
+    );
+    const zkCliCommand = buildZkCliDecryptCommand(zkFilename, effectiveZkKey);
     const zkPreviewable =
         Boolean(share?.is_zk) &&
+        !zkExceedsBrowserCap &&
         share?.allow_preview !== false &&
         !share?.burn_after_read &&
         detectDecryptedPreviewKindHint(zkFilename, zkMime) !== 'binary';
@@ -1037,38 +1053,83 @@ export default function DownloadPage() {
                                     </div>
                                 )}
 
-                                <div className={styles.zkActionsStack}>
-                                    <button
-                                        type="button"
-                                        className={styles.downloadButton}
-                                        onClick={() => void handleZKDecrypt('download')}
-                                        disabled={zkBusy !== null || !effectiveZkKey}
-                                    >
-                                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                                            <polyline points="7 10 12 15 17 10" />
-                                            <line x1="12" y1="15" x2="12" y2="3" />
-                                        </svg>
-                                        <span>
-                                            {zkBusy === 'download'
-                                                ? 'Decrypting...'
-                                                : share.burn_after_read
-                                                  ? 'Decrypt, Download & Burn Link'
-                                                  : 'Decrypt & Download'}
-                                        </span>
-                                    </button>
-
-                                    {zkPreviewable && (
+                                {zkExceedsBrowserCap ? (
+                                    <div className={styles.cliFallbackBox} role="note">
+                                        <p className={styles.cliFallbackText}>
+                                            This zero-knowledge file ({fileService.formatFileSize(zkPlainSize)}) exceeds
+                                            the 100 MiB in-browser WASM decryption limit. Download the raw encrypted
+                                            file below and decrypt locally using the 0x40 CLI — your browser link has
+                                            not been burned.
+                                        </p>
+                                        <pre className={styles.cliCommandPre}>
+                                            <code>{zkCliCommand}</code>
+                                        </pre>
+                                        <div className={styles.zkActionsStack}>
+                                            <button
+                                                type="button"
+                                                className={styles.downloadButton}
+                                                onClick={() => {
+                                                    if (!token || downloadBusy) return;
+                                                    void performBurnAwareDownload(
+                                                        shareService.getPublicDownloadUrl(token),
+                                                        `${zkFilename}.0x40`,
+                                                        zkPlainSize
+                                                    );
+                                                }}
+                                                disabled={downloadBusy}
+                                            >
+                                                {downloadBusy ? 'Starting download...' : 'Download Encrypted File (.0x40)'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryFullBtn}
+                                                onClick={() => {
+                                                    void copyTextToClipboard(zkCliCommand).then((ok) => {
+                                                        if (ok) {
+                                                            setZkCliCopied(true);
+                                                            setTimeout(() => setZkCliCopied(false), 1800);
+                                                        }
+                                                    });
+                                                }}
+                                            >
+                                                {zkCliCopied ? 'Copied CLI Command' : 'Copy CLI Command'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className={styles.zkActionsStack}>
                                         <button
                                             type="button"
-                                            className={styles.secondaryFullBtn}
-                                            onClick={() => void handleZKDecrypt('preview')}
+                                            className={styles.downloadButton}
+                                            onClick={() => void handleZKDecrypt('download')}
                                             disabled={zkBusy !== null || !effectiveZkKey}
                                         >
-                                            {zkBusy === 'preview' ? 'Decrypting...' : 'Decrypt & Preview'}
+                                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                                <polyline points="7 10 12 15 17 10" />
+                                                <line x1="12" y1="15" x2="12" y2="3" />
+                                            </svg>
+                                            <span>
+                                                {zkBusy === 'download'
+                                                    ? 'Decrypting...'
+                                                    : share.burn_after_read
+                                                      ? 'Decrypt, Download & Burn Link'
+                                                      : 'Decrypt & Download'}
+                                            </span>
                                         </button>
-                                    )}
-                                </div>
+
+                                        {zkPreviewable && (
+                                            <button
+                                                type="button"
+                                                className={styles.secondaryFullBtn}
+                                                onClick={() => void handleZKDecrypt('preview')}
+                                                disabled={zkBusy !== null || !effectiveZkKey}
+                                            >
+                                                {zkBusy === 'preview' ? 'Decrypting...' : 'Decrypt & Preview'}
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
                             </>
                         ) : (
                             <>

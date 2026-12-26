@@ -506,12 +506,16 @@ export function FileListTableView({
                 e.preventDefault();
                 e.stopPropagation();
                 onFocusItem(folderKey);
-                onFolderClick(folder);
+                if (mode === 'trash') {
+                  onToggleInspector(folder);
+                } else {
+                  onFolderClick(folder);
+                }
               }
             }}
-            onDragOver={(e) => onDragOverFolder(e, folderKey)}
-            onDragLeave={(e) => onDragLeaveFolder(e, folderKey)}
-            onDrop={(e) => onDropOnFolder(e, folder)}
+            onDragOver={mode === 'trash' ? undefined : (e) => onDragOverFolder(e, folderKey)}
+            onDragLeave={mode === 'trash' ? undefined : (e) => onDragLeaveFolder(e, folderKey)}
+            onDrop={mode === 'trash' ? undefined : (e) => onDropOnFolder(e, folder)}
             onContextMenu={(e) => onRowContextMenu(e, folder)}
           >
             <div
@@ -524,7 +528,11 @@ export function FileListTableView({
                   onToggleSelect(folder.id, true);
                   return;
                 }
-                onFolderClick(folder);
+                if (mode === 'trash') {
+                  onToggleInspector(folder);
+                } else {
+                  onFolderClick(folder);
+                }
               }}
               style={{ cursor: 'pointer' }}
             >
@@ -571,46 +579,98 @@ export function FileListTableView({
             <div role="cell" className={styles.cellModified}>{formatShortDate(folder.updated_at || folder.created_at)}</div>
             <div role="cell" className={styles.cellSize}>—</div>
             <div role="cell" className={styles.fileActions}>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleInspector(folder);
-                }}
-                title="Inspect"
-                aria-label={`Inspect ${folder.original_name}`}
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="10" />
-                  <line x1="12" y1="16" x2="12" y2="12" />
-                  <line x1="12" y1="8" x2="12.01" y2="8" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => onToggleStarred(folder, e)}
-                title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
-                aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
-                className={folder.is_starred ? styles.starred : ''}
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                onClick={(e) => onMoreButtonClick(e, folder)}
-                title="More actions"
-                aria-label={`More actions for ${folder.original_name}`}
-                aria-haspopup="menu"
-                aria-expanded={isMenuOpen}
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <circle cx="5" cy="12" r="1.75" />
-                  <circle cx="12" cy="12" r="1.75" />
-                  <circle cx="19" cy="12" r="1.75" />
-                </svg>
-              </button>
+              {mode === 'trash' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRestore(folder);
+                    }}
+                    title="Restore"
+                    aria-label={`Restore ${folder.original_name}`}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                      <path d="M4 14h6v6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M20 10c0-4.418-3.582-8-8-8-3.333 0-6.188 2.045-7.355 5.03L4 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDelete(folder);
+                    }}
+                    title="Delete Permanently"
+                    aria-label={`Delete ${folder.original_name} permanently`}
+                    className={styles.danger}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                      <path d="M3 6H5H21" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M8 6V4C8 3.46957 8.21071 2.96086 8.58579 2.58579C8.96086 2.21071 9.46957 2 10 2H14C14.5304 2 15.0391 2.21071 15.4142 2.58579C15.7893 2.96086 16 3.46957 16 4V6M19 6V20C19 20.5304 18.7893 21.0391 18.4142 21.4142C18.0391 21.7893 17.5304 22 17 22H7C6.46957 22 5.96086 21.7893 5.58579 21.4142C5.21071 21.0391 5 20.5304 5 20V6H19Z" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M10 11L14 15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <path d="M14 11L10 15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => onMoreButtonClick(e, folder)}
+                    title="More actions"
+                    aria-label={`More actions for ${folder.original_name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={isMenuOpen}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <circle cx="5" cy="12" r="1.75" />
+                      <circle cx="12" cy="12" r="1.75" />
+                      <circle cx="19" cy="12" r="1.75" />
+                    </svg>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleInspector(folder);
+                    }}
+                    title="Inspect"
+                    aria-label={`Inspect ${folder.original_name}`}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10" />
+                      <line x1="12" y1="16" x2="12" y2="12" />
+                      <line x1="12" y1="8" x2="12.01" y2="8" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => onToggleStarred(folder, e)}
+                    title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                    aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
+                    className={folder.is_starred ? styles.starred : ''}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => onMoreButtonClick(e, folder)}
+                    title="More actions"
+                    aria-label={`More actions for ${folder.original_name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={isMenuOpen}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <circle cx="5" cy="12" r="1.75" />
+                      <circle cx="12" cy="12" r="1.75" />
+                      <circle cx="19" cy="12" r="1.75" />
+                    </svg>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         );
@@ -849,8 +909,11 @@ export function FileListGridView({
   onCheckboxChange,
   onFolderClick,
   onPreview,
+  onToggleInspector,
   onToggleStarred,
   onOpenVersionHistory,
+  onRestore,
+  onDelete,
   onRowContextMenu,
   onMoreButtonClick,
   onDragStart,
@@ -879,9 +942,9 @@ export function FileListGridView({
             key={folderKey}
             role="listitem"
             className={`${styles.gridCard} ${isSelected ? styles.gridCardSelected : ''} ${isFocused ? styles.gridCardFocused : ''} ${isMenuOpen ? styles.gridCardMenuOpen : ''} ${isDragOver ? styles.gridCardDragOver : ''}`}
-            onDragOver={(e) => onDragOverFolder(e, folderKey)}
-            onDragLeave={(e) => onDragLeaveFolder(e, folderKey)}
-            onDrop={(e) => onDropOnFolder(e, folder)}
+            onDragOver={mode === 'trash' ? undefined : (e) => onDragOverFolder(e, folderKey)}
+            onDragLeave={mode === 'trash' ? undefined : (e) => onDragLeaveFolder(e, folderKey)}
+            onDrop={mode === 'trash' ? undefined : (e) => onDropOnFolder(e, folder)}
             onContextMenu={(e) => onRowContextMenu(e, folder)}
           >
             <button
@@ -896,7 +959,11 @@ export function FileListGridView({
                   e.preventDefault();
                   e.stopPropagation();
                   onFocusItem(folderKey);
-                  onFolderClick(folder);
+                  if (mode === 'trash') {
+                    onToggleInspector(folder);
+                  } else {
+                    onFolderClick(folder);
+                  }
                 }
               }}
               onClick={(e) => {
@@ -906,7 +973,11 @@ export function FileListGridView({
                   onToggleSelect(folder.id, true);
                   return;
                 }
-                onFolderClick(folder);
+                if (mode === 'trash') {
+                  onToggleInspector(folder);
+                } else {
+                  onFolderClick(folder);
+                }
               }}
             >
               <div className={styles.gridTop}>
@@ -959,17 +1030,53 @@ export function FileListGridView({
             )}
 
             <div className={styles.gridOverlayActions}>
-              <button
-                type="button"
-                className={`${styles.gridIconBtn} ${folder.is_starred ? styles.gridStarred : ''}`}
-                onClick={(e) => onToggleStarred(folder, e)}
-                title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
-                aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-                </svg>
-              </button>
+              {mode === 'trash' ? (
+                <>
+                  <button
+                    type="button"
+                    className={styles.gridIconBtn}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRestore(folder);
+                    }}
+                    title="Restore"
+                    aria-label={`Restore ${folder.original_name}`}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M4 14h6v6" />
+                      <path d="M20 10c0-4.418-3.582-8-8-8-3.333 0-6.188 2.045-7.355 5.03L4 14" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.gridIconBtn}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDelete(folder);
+                    }}
+                    title="Delete Permanently"
+                    aria-label={`Delete ${folder.original_name} permanently`}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M3 6h18" />
+                      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                    </svg>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className={`${styles.gridIconBtn} ${folder.is_starred ? styles.gridStarred : ''}`}
+                  onClick={(e) => onToggleStarred(folder, e)}
+                  title={folder.is_starred ? 'Remove from favorites' : 'Add to favorites'}
+                  aria-label={folder.is_starred ? `Remove ${folder.original_name} from favorites` : `Add ${folder.original_name} to favorites`}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill={folder.is_starred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                  </svg>
+                </button>
+              )}
               <button
                 type="button"
                 className={styles.gridIconBtn}

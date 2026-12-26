@@ -165,7 +165,11 @@ export function useFileListKeyboard({
       if ((e.key === 'Enter' || e.key === ' ') && focusedItem && !isInteractiveTarget) {
         e.preventDefault();
         if (isFolderItem(focusedItem)) {
-          onOpenFolder(focusedItem);
+          if (mode === 'trash') {
+            onToggleInspector(focusedItem);
+          } else {
+            onOpenFolder(focusedItem);
+          }
         } else {
           onPreview(focusedItem);
         }

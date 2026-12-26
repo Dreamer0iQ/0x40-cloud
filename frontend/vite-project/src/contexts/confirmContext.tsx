@@ -206,3 +206,8 @@ export function useConfirm(): ConfirmFn {
   }
   return context;
 }
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function useOptionalConfirm(): ConfirmFn | null {
+  return useContext(ConfirmContext) ?? null;
+}

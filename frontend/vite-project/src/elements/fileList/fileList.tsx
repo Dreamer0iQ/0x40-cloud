@@ -18,6 +18,11 @@ import { useToast } from '../../contexts/useToast';
 import { useConfirm } from '../../contexts/confirmContext';
 import { emitStorageChanged } from '../../utils/storageEvents';
 import DataPulseLoader from '../Logo/DataPulseLoader';
+
+function extractFileErrorMessage(err: unknown, fallback: string): string {
+  const apiErr = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+  return apiErr && apiErr.trim() ? apiErr : fallback;
+}
 import {
   buildFolderPath as buildFolderPathForCurrent,
   computeNextSelection,
@@ -329,7 +334,7 @@ export default function FileList({
                   await loadFiles();
                 } catch (restoreErr) {
                   console.error('Failed to undo batch delete:', restoreErr);
-                  addToast('Failed to restore items', 'error');
+                  addToast(extractFileErrorMessage(restoreErr, 'Failed to restore items'), 'error');
                 }
               },
             },
@@ -341,7 +346,7 @@ export default function FileList({
         }
       } catch (err) {
         console.error(`Batch ${action} failed:`, err);
-        addToast('Batch action failed', 'error');
+        addToast(extractFileErrorMessage(err, 'Batch action failed'), 'error');
       } finally {
         setBatchLoading(false);
       }
@@ -395,8 +400,9 @@ export default function FileList({
       if (isTrash) {
         const ok = await confirm({
           title: `Permanently delete "${item.original_name}"?`,
-          message:
-            'This file and all of its snapshots will be permanently removed. This cannot be undone.',
+          message: isFolder
+            ? 'This folder and all files inside it will be permanently removed. This cannot be undone.'
+            : 'This file and all of its snapshots will be permanently removed. This cannot be undone.',
           confirmLabel: 'Delete',
           danger: true,
         });
@@ -439,7 +445,10 @@ export default function FileList({
                   await loadFiles();
                 } catch (restoreErr) {
                   console.error('Failed to undo delete:', restoreErr);
-                  addToast(`Failed to restore "${item.original_name}"`, 'error');
+                  addToast(
+                    extractFileErrorMessage(restoreErr, `Failed to restore "${item.original_name}"`),
+                    'error'
+                  );
                 }
               },
             },
@@ -447,7 +456,7 @@ export default function FileList({
         }
       } catch (err) {
         console.error('Failed to delete item:', err);
-        addToast('Failed to delete item', 'error');
+        addToast(extractFileErrorMessage(err, 'Failed to delete item'), 'error');
       }
     },
     [mode, confirm, buildFolderPath, addToast, loadFiles]
@@ -462,7 +471,7 @@ export default function FileList({
         await loadFiles();
       } catch (err) {
         console.error('Failed to restore file:', err);
-        addToast('Failed to restore file', 'error');
+        addToast(extractFileErrorMessage(err, `Failed to restore "${file.original_name}"`), 'error');
       }
     },
     [addToast, loadFiles]
@@ -547,10 +556,11 @@ export default function FileList({
 
   const handleFolderClick = useCallback(
     (folder: FileMetadata) => {
+      if (mode === 'trash') return;
       const newPath = buildFolderPath(folder);
       navigate(`/storage?path=${encodeURIComponent(newPath)}`);
     },
-    [buildFolderPath, navigate]
+    [mode, buildFolderPath, navigate]
   );
 
   const handlePreview = useCallback(
@@ -646,6 +656,7 @@ export default function FileList({
   };
 
   const handleDragOverFolder = (e: DragEvent, folderKey: string) => {
+    if (mode === 'trash') return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     if (dragOverFolderKey !== folderKey) {
@@ -660,6 +671,7 @@ export default function FileList({
   };
 
   const handleDropOnFolder = async (e: DragEvent, targetFolder: FileMetadata) => {
+    if (mode === 'trash') return;
     e.preventDefault();
     setDragOverFolderKey(null);
     const data = e.dataTransfer.getData('application/json');

@@ -13,6 +13,7 @@ import {
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { isTopMostDialog, useDialogA11y } from '../../hooks/useDialogA11y';
 import { useToast } from '../../contexts/useToast';
+import { useOptionalConfirm } from '../../contexts/confirmContext';
 import { emitStorageChanged } from '../../utils/storageEvents';
 import styles from './filePreview.module.scss';
 import type { Sheet, CellValue } from 'read-excel-file/browser';
@@ -21,7 +22,7 @@ const MarkdownViewer = lazy(() => import('./MarkdownViewer'));
 const PdfViewer = lazy(() => import('./PdfViewer'));
 
 export type PreviewableFile = Pick<FileMetadata, 'id' | 'original_name' | 'size' | 'mime_type'> &
-    Partial<Pick<FileMetadata, 'is_e2ee'>>;
+    Partial<Pick<FileMetadata, 'is_e2ee' | 'sha256'>>;
 
 export interface FilePreviewProps {
     file: PreviewableFile;
@@ -132,6 +133,7 @@ export default function FilePreview({
         [customStreamUrl, file.id]
     );
     const { addToast } = useToast();
+    const optionalConfirm = useOptionalConfirm();
 
     const [heicUrl, setHeicUrl] = useState<string | null>(null);
     const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
@@ -151,6 +153,7 @@ export default function FilePreview({
     const [draft, setDraft] = useState('');
     const [saving, setSaving] = useState(false);
     const [displaySize, setDisplaySize] = useState<number | null>(null);
+    const [currentSha256, setCurrentSha256] = useState<string>(file.sha256 || '');
 
     const modalRef = useRef<HTMLDivElement>(null);
     const editorRef = useRef<HTMLTextAreaElement>(null);
@@ -215,6 +218,7 @@ export default function FilePreview({
         setDraft('');
         setSaving(false);
         setDisplaySize(null);
+        setCurrentSha256(file.sha256 || '');
 
         // Streamed media types need zero upfront fetch.
         // PDFs are fetched as raw bytes and rendered safely to <canvas> via PDF.js.
@@ -241,6 +245,12 @@ export default function FilePreview({
                 });
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
+                }
+
+                const etagRaw = resp.headers?.get?.('ETag') || '';
+                const cleanedEtag = etagRaw.replace(/^W\//i, '').replace(/^"+|"+$/g, '').trim();
+                if (cleanedEtag && !cancelled) {
+                    setCurrentSha256(cleanedEtag);
                 }
 
                 const buf = await readResponseBounded(resp, sizeLimit, abortController.signal);
@@ -417,8 +427,27 @@ export default function FilePreview({
         };
     }, [kind, blobContent]);
 
-    const handleClose = useCallback(() => {
-        if (!onClose || isExitingRef.current) return;
+    const hasUnsavedChanges = isEditing && draft !== (textContent ?? '');
+
+    const confirmDiscardIfDirty = useCallback(async (): Promise<boolean> => {
+        if (!hasUnsavedChanges) return true;
+        if (optionalConfirm) {
+            return optionalConfirm({
+                title: 'Discard unsaved changes?',
+                message: `Your changes to "${file.original_name}" have not been saved and will be lost.`,
+                confirmLabel: 'Discard',
+                cancelLabel: 'Keep editing',
+                danger: true,
+            });
+        }
+        return typeof window !== 'undefined'
+            ? window.confirm(`Discard unsaved changes to "${file.original_name}"?`)
+            : true;
+    }, [hasUnsavedChanges, optionalConfirm, file.original_name]);
+
+    const handleClose = useCallback(async () => {
+        if (!onClose || isExitingRef.current || saving) return;
+        if (!(await confirmDiscardIfDirty())) return;
         isExitingRef.current = true;
         setIsExiting(true);
         if (closeTimerRef.current !== null) {
@@ -428,7 +457,7 @@ export default function FilePreview({
             closeTimerRef.current = null;
             onClose();
         }, 180);
-    }, [onClose]);
+    }, [onClose, saving, confirmDiscardIfDirty]);
 
     const handleStartEdit = useCallback(() => {
         if (textContent === null) return;
@@ -439,18 +468,32 @@ export default function FilePreview({
         });
     }, [textContent]);
 
-    const handleCancelEdit = useCallback(() => {
+    const handleCancelEdit = useCallback(async () => {
         if (saving) return;
+        if (!(await confirmDiscardIfDirty())) return;
         setIsEditing(false);
         setDraft('');
-    }, [saving]);
+    }, [saving, confirmDiscardIfDirty]);
+
+    const handleNavigateSafe = useCallback(
+        async (targetFile: FileMetadata) => {
+            if (!onNavigate || saving) return;
+            if (!(await confirmDiscardIfDirty())) return;
+            onNavigate(targetFile);
+        },
+        [onNavigate, saving, confirmDiscardIfDirty]
+    );
 
     const handleSaveEdit = useCallback(async () => {
         if (saving) return;
         try {
             setSaving(true);
-            const updated = await fileService.updateFileContent(file.id, draft);
+            const expectedSha = currentSha256.trim() || undefined;
+            const updated = await fileService.updateFileContent(file.id, draft, expectedSha);
             setTextContent(draft);
+            if (typeof updated?.sha256 === 'string' && updated.sha256.trim()) {
+                setCurrentSha256(updated.sha256.trim());
+            }
             const nextSize =
                 typeof updated?.size === 'number' ? updated.size : new Blob([draft]).size;
             setDisplaySize(nextSize);
@@ -460,21 +503,33 @@ export default function FilePreview({
             onFileUpdated?.();
         } catch (err: unknown) {
             console.error('Failed to save file content:', err);
+            const errObj = err as { response?: { status?: number; data?: { error?: string } } };
             const msg =
-                (err as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                'Failed to save changes';
+                errObj?.response?.status === 412
+                    ? 'File was modified elsewhere since you opened it. Copy your edits or reload before saving again.'
+                    : errObj?.response?.data?.error || 'Failed to save changes';
             addToast(msg, 'error');
         } finally {
             setSaving(false);
         }
-    }, [saving, file.id, file.original_name, draft, addToast, onFileUpdated]);
+    }, [saving, currentSha256, file.id, file.original_name, draft, addToast, onFileUpdated]);
+
+    useEffect(() => {
+        if (!hasUnsavedChanges) return;
+        const onBeforeUnload = (e: BeforeUnloadEvent) => {
+            e.preventDefault();
+            e.returnValue = '';
+        };
+        window.addEventListener('beforeunload', onBeforeUnload);
+        return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    }, [hasUnsavedChanges]);
 
     useEffect(() => {
         if (inline || !onClose) return;
 
         const handleKeyDown = (e: KeyboardEvent) => {
             if (e.defaultPrevented) return;
-            if (document.querySelector('[role="menu"]')) return;
+            if (document.querySelector('[role="menu"], [role="alertdialog"]')) return;
             if (modalRef.current && !isTopMostDialog(modalRef.current)) return;
 
             if (isEditing && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -486,9 +541,9 @@ export default function FilePreview({
             if (e.key === 'Escape') {
                 e.preventDefault();
                 if (isEditing) {
-                    handleCancelEdit();
+                    void handleCancelEdit();
                 } else {
-                    handleClose();
+                    void handleClose();
                 }
                 return;
             }
@@ -511,10 +566,10 @@ export default function FilePreview({
 
             if (e.key === 'ArrowLeft' && prevFile) {
                 e.preventDefault();
-                onNavigate(prevFile);
+                void handleNavigateSafe(prevFile);
             } else if (e.key === 'ArrowRight' && nextFile) {
                 e.preventDefault();
-                onNavigate(nextFile);
+                void handleNavigateSafe(nextFile);
             }
         };
 
@@ -535,6 +590,7 @@ export default function FilePreview({
         handleClose,
         handleCancelEdit,
         handleSaveEdit,
+        handleNavigateSafe,
     ]);
 
     useDialogA11y({
@@ -595,7 +651,6 @@ export default function FilePreview({
         return { lines: [] as string[], isLarge: true, plainText, totalLines, truncated };
     }, [textContent]);
     const draftLineCount = useMemo(() => (isEditing ? draft.split('\n').length : 0), [isEditing, draft]);
-    const hasUnsavedChanges = isEditing && draft !== (textContent ?? '');
     const currentSheet = sheets[activeSheetIdx] || null;
     const effectiveSize = displaySize ?? file.size;
 
@@ -918,7 +973,7 @@ export default function FilePreview({
                     <button
                         type="button"
                         className={styles.textActionBtn}
-                        onClick={handleCancelEdit}
+                        onClick={() => void handleCancelEdit()}
                         disabled={saving}
                     >
                         Cancel
@@ -991,7 +1046,7 @@ export default function FilePreview({
             {!inline && onClose && (
                 <button
                     type="button"
-                    onClick={isEditing ? handleCancelEdit : handleClose}
+                    onClick={isEditing ? () => void handleCancelEdit() : () => void handleClose()}
                     title={isEditing ? 'Cancel editing' : 'Close'}
                     aria-label={isEditing ? 'Cancel editing' : 'Close preview'}
                     disabled={saving}
@@ -1024,7 +1079,7 @@ export default function FilePreview({
             className={`${styles.overlay} ${isExiting ? styles.exiting : ''}`}
             role="presentation"
             onClick={(e) => {
-                if (e.target === e.currentTarget && !isEditing) handleClose();
+                if (e.target === e.currentTarget) void handleClose();
             }}
         >
             <div

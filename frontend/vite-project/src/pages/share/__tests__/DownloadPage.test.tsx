@@ -500,4 +500,75 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
       expect(galleryTab).toHaveFocus();
     });
   });
+
+  it('decrypts a 100 MiB plaintext ZK share whose 0X40V2 ciphertext exceeds 100 MiB by framing overhead', async () => {
+    const shareMeta: PublicShareInfo = {
+      token: 'zk-boundary',
+      share_type: 'file',
+      name: 'boundary-100mib.bin',
+      mime_type: 'application/octet-stream',
+      size: 100 * 1024 * 1024,
+      is_zk: true,
+      zk_object_key: 'users/1/zk/obj-boundary',
+      has_password: false,
+      allow_preview: false,
+      locked: false,
+    };
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValue(shareMeta);
+    vi.spyOn(shareService, 'getPublicDownloadUrl').mockReturnValue('/api/public/share/zk-boundary/download');
+
+    // 100 MiB plaintext + 25,728 bytes 0X40V2 framing overhead = 104,883,328 bytes
+    const encryptedLen = 100 * 1024 * 1024 + 25728;
+    const apiSpy = vi.spyOn(api, 'get').mockResolvedValue({
+      data: new ArrayBuffer(encryptedLen),
+      headers: {},
+    } as never);
+    const decryptSpy = vi.mocked(wasmCrypto.decryptZKFile).mockResolvedValue({
+      plaintext: new Uint8Array([1, 2, 3]),
+      sha256: 'deadbeef',
+    } as never);
+
+    window.location.hash = '#key=test-zk-secret-key';
+    renderDownloadRoute('zk-boundary');
+
+    const btn = await screen.findByRole('button', { name: /Decrypt & Download/i });
+    const user = userEvent.setup();
+    await user.click(btn);
+
+    await waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledTimes(1);
+      expect(decryptSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText(/exceeds the browser WASM/i)).not.toBeInTheDocument();
+  });
+
+  it('renders CLI decrypt fallback and raw .0x40 download for >100 MiB ZK shares without burning the link', async () => {
+    const shareMeta: PublicShareInfo = {
+      token: 'zk-large-burn',
+      share_type: 'file',
+      name: 'archive-200mib.tar',
+      mime_type: 'application/x-tar',
+      size: 200 * 1024 * 1024,
+      is_zk: true,
+      burn_after_read: true,
+      zk_object_key: 'users/1/zk/obj-large',
+      has_password: false,
+      allow_preview: false,
+      locked: false,
+    };
+    vi.spyOn(shareService, 'getPublicShare').mockResolvedValue(shareMeta);
+    vi.spyOn(shareService, 'getPublicDownloadUrl').mockReturnValue('/api/public/share/zk-large-burn/download');
+    const apiSpy = vi.spyOn(api, 'get');
+
+    window.location.hash = '#key=large-cli-secret';
+    renderDownloadRoute('zk-large-burn');
+
+    const rawBtn = await screen.findByRole('button', { name: /Download Encrypted File \(\.0x40\)/i });
+    expect(rawBtn).toBeInTheDocument();
+    expect(
+      screen.getByText(/0x40 decrypt --input 'archive-200mib\.tar\.0x40' --key 'large-cli-secret' --output 'archive-200mib\.tar'/)
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Decrypt, Download & Burn Link/i })).not.toBeInTheDocument();
+    expect(apiSpy).not.toHaveBeenCalled();
+  });
 });

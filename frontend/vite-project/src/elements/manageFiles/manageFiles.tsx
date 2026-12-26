@@ -26,6 +26,7 @@ interface ActiveUploadItem {
     percent: number;
     status: 'queued' | 'uploading' | 'done' | 'cancelled' | 'error';
     isChunked: boolean;
+    error?: string;
 }
 
 interface QueuedUpload {
@@ -171,6 +172,8 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
             mountedRef.current = false;
             activeUploadRef.current = false;
             traversingDropRef.current = false;
+            abortControllerRef.current?.abort();
+            abortControllerRef.current = null;
             if (clearTimerRef.current !== null) {
                 window.clearTimeout(clearTimerRef.current);
                 clearTimerRef.current = null;
@@ -325,16 +328,19 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 if (idx >= queue.length) return;
 
                 const entry = queue[idx];
-                setUploadItems((prev) =>
-                    prev.map((item, i) =>
-                        i === idx ? { ...item, status: 'uploading' } : item
-                    )
-                );
+                if (mountedRef.current) {
+                    setUploadItems((prev) =>
+                        prev.map((item, i) =>
+                            i === idx ? { ...item, status: 'uploading' } : item
+                        )
+                    );
+                }
 
                 try {
                     await fileService.uploadFileSmart(
                         entry.file,
                         (percent, info) => {
+                            if (!mountedRef.current) return;
                             setUploadItems((prev) =>
                                 prev.map((item, i) =>
                                     i === idx
@@ -356,31 +362,43 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     );
 
                     uploadedCount++;
-                    setUploadItems((prev) =>
-                        prev.map((item, i) =>
-                            i === idx
-                                ? { ...item, percent: 100, loadedBytes: item.totalBytes, status: 'done' }
-                                : item
-                        )
-                    );
+                    if (mountedRef.current) {
+                        setUploadItems((prev) =>
+                            prev.map((item, i) =>
+                                i === idx
+                                    ? { ...item, percent: 100, loadedBytes: item.totalBytes, status: 'done' }
+                                    : item
+                            )
+                        );
+                    }
                 } catch (error: unknown) {
                     if (fileService.isAbortError(error) || controller.signal.aborted) {
                         wasCancelled = true;
-                        setUploadItems((prev) =>
-                            prev.map((item, i) =>
-                                i === idx ? { ...item, status: 'cancelled' } : item
-                            )
-                        );
+                        if (mountedRef.current) {
+                            setUploadItems((prev) =>
+                                prev.map((item, i) =>
+                                    i === idx ? { ...item, status: 'cancelled' } : item
+                                )
+                            );
+                        }
                         return;
                     }
                     if (!firstError) {
                         firstError = error;
                     }
-                    setUploadItems((prev) =>
-                        prev.map((item, i) =>
-                            i === idx ? { ...item, status: 'error' } : item
-                        )
-                    );
+                    const itemErr =
+                        (error as { response?: { data?: { error?: string } }; message?: string })
+                            ?.response?.data?.error ||
+                        (error instanceof Error && error.message.trim()
+                            ? error.message
+                            : 'Upload failed');
+                    if (mountedRef.current) {
+                        setUploadItems((prev) =>
+                            prev.map((item, i) =>
+                                i === idx ? { ...item, status: 'error', error: itemErr } : item
+                            )
+                        );
+                    }
                 }
             }
         };
@@ -399,6 +417,10 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 }
             }
 
+            if (!mountedRef.current) {
+                return;
+            }
+
             if (wasCancelled || controller.signal.aborted) {
                 addToast(
                     uploadedCount > 0
@@ -410,24 +432,22 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                     emitStorageChanged();
                     onFileUploaded?.();
                 }
-                if (mountedRef.current) {
-                    setUploadItems([]);
-                }
+                setUploadItems([]);
             } else if (firstError) {
                 console.error('File upload error:', firstError);
                 const failedCount = queue.length - uploadedCount;
                 const msg =
-                    (firstError as { response?: { data?: { error?: string } } })?.response?.data?.error ||
-                    (uploadedCount > 0
-                        ? `Uploaded ${uploadedCount} files, ${failedCount} failed`
-                        : 'Failed to upload file');
+                    (firstError as { response?: { data?: { error?: string } }; message?: string })
+                        ?.response?.data?.error ||
+                    (firstError instanceof Error && firstError.message.trim()
+                        ? firstError.message
+                        : uploadedCount > 0
+                          ? `Uploaded ${uploadedCount} files, ${failedCount} failed`
+                          : 'Failed to upload file');
                 addToast(msg, 'error');
                 if (uploadedCount > 0) {
                     emitStorageChanged();
                     onFileUploaded?.();
-                }
-                if (mountedRef.current) {
-                    setUploadItems([]);
                 }
             } else {
                 emitStorageChanged();
@@ -621,13 +641,17 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
     }));
 
     const activeUploads = uploadItems.filter((u) => u.status === 'uploading');
-    const activeUpload = activeUploads[0] || uploadItems[uploadItems.length - 1];
+    const errorUploads = uploadItems.filter((u) => u.status === 'error');
+    const activeUpload = activeUploads[0] || errorUploads[0] || uploadItems[uploadItems.length - 1];
     const doneCount = uploadItems.filter((u) => u.status === 'done').length;
 
     const visibleItems = [
         ...activeUploads,
+        ...errorUploads,
         ...uploadItems.filter((u) => u.status === 'queued'),
-        ...uploadItems.filter((u) => u.status !== 'uploading' && u.status !== 'queued'),
+        ...uploadItems.filter(
+            (u) => u.status !== 'uploading' && u.status !== 'error' && u.status !== 'queued'
+        ),
     ].slice(0, 4);
 
     return (
@@ -717,17 +741,19 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                             {isUploading && <DataPulseLoader width={20} height={20} />}
                             <span className={styles.uploadCount}>
                                 {!isUploading
-                                    ? uploadItems.length > 1
-                                        ? `Uploaded ${doneCount}/${uploadItems.length}`
-                                        : 'Upload complete'
+                                    ? errorUploads.length > 0
+                                        ? `Upload failed (${errorUploads.length}/${uploadItems.length})`
+                                        : uploadItems.length > 1
+                                          ? `Uploaded ${doneCount}/${uploadItems.length}`
+                                          : 'Upload complete'
                                     : uploadItems.length > 1
-                                        ? `Uploading ${doneCount}/${uploadItems.length} done`
-                                        : activeUpload?.isChunked
-                                            ? 'Chunked upload'
-                                            : 'Uploading...'}
+                                      ? `Uploading ${doneCount}/${uploadItems.length} done`
+                                      : activeUpload?.isChunked
+                                        ? 'Chunked upload'
+                                        : 'Uploading...'}
                             </span>
                         </div>
-                        {isUploading && uploadItems.length > 0 && (
+                        {isUploading && uploadItems.length > 0 ? (
                             <button
                                 type="button"
                                 className={styles.cancelUploadBtn}
@@ -736,17 +762,34 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                             >
                                 Cancel
                             </button>
+                        ) : (
+                            !isUploading &&
+                            uploadItems.length > 0 && (
+                                <button
+                                    type="button"
+                                    className={styles.cancelUploadBtn}
+                                    onClick={() => setUploadItems([])}
+                                    title="Dismiss upload summary"
+                                >
+                                    Dismiss
+                                </button>
+                            )
                         )}
                     </div>
 
                     <div className={styles.uploadItemsList}>
                         {visibleItems.map((item) => (
-                            <div key={item.id} className={styles.uploadItem}>
+                            <div
+                                key={item.id}
+                                className={`${styles.uploadItem} ${item.status === 'error' ? styles.uploadItemError : ''}`}
+                            >
                                 <div className={styles.uploadItemTop}>
                                     <span className={styles.uploadItemName} title={item.name}>
                                         {item.name}
                                     </span>
-                                    <span className={styles.uploadItemPct}>{item.percent}%</span>
+                                    <span className={styles.uploadItemPct}>
+                                        {item.status === 'error' ? 'Failed' : `${item.percent}%`}
+                                    </span>
                                 </div>
                                 <div
                                     className={styles.progressBar}
@@ -764,6 +807,11 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                                 <div className={styles.uploadItemBytes}>
                                     {fileService.formatFileSize(item.loadedBytes)} / {fileService.formatFileSize(item.totalBytes)}
                                 </div>
+                                {item.status === 'error' && item.error && (
+                                    <div className={styles.uploadItemErrorText} role="alert">
+                                        {item.error}
+                                    </div>
+                                )}
                             </div>
                         ))}
                         {uploadItems.length > 4 && (

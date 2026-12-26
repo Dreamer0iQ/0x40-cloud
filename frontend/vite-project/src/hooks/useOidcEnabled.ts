@@ -50,3 +50,50 @@ export function useOidcEnabled(
     }
     return fetchedOidcEnabled;
 }
+
+/**
+ * Checks whether passkey step-up re-verification is usable for the current user
+ * (both instance `passkeys_enabled` is true and the user has >= 1 registered passkey).
+ */
+export function usePasskeyStepUpAvailable(
+    shouldCheck = true,
+    hasPasskeysProp?: boolean
+): boolean {
+    const [canUsePasskey, setCanUsePasskey] = useState(Boolean(hasPasskeysProp));
+
+    useEffect(() => {
+        if (hasPasskeysProp !== undefined) {
+            setCanUsePasskey(hasPasskeysProp);
+            return;
+        }
+        if (!shouldCheck) {
+            return;
+        }
+        let cancelled = false;
+        const check = async () => {
+            try {
+                let passkeysEnabled = false;
+                if (typeof authService.getAuthProviders === 'function') {
+                    const providers = await authService.getAuthProviders();
+                    passkeysEnabled = Boolean(providers?.passkeys_enabled);
+                }
+                if (!passkeysEnabled || typeof authService.listPasskeys !== 'function') {
+                    if (!cancelled) setCanUsePasskey(false);
+                    return;
+                }
+                const list = await authService.listPasskeys();
+                if (!cancelled) {
+                    setCanUsePasskey(Array.isArray(list) && list.length > 0);
+                }
+            } catch {
+                if (!cancelled) setCanUsePasskey(false);
+            }
+        };
+        void check();
+        return () => {
+            cancelled = true;
+        };
+    }, [shouldCheck, hasPasskeysProp]);
+
+    return hasPasskeysProp !== undefined ? hasPasskeysProp : canUsePasskey;
+}

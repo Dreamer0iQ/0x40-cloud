@@ -1,3 +1,5 @@
+import type { SharedFile } from './share';
+
 export type UserRole = 'admin' | 'user';
 
 export interface User {
@@ -9,6 +11,7 @@ export interface User {
     storage_limit: number;
     totp_enabled: boolean;
     has_local_password?: boolean;
+    step_up_unlock_until?: string | null;
     created_at: string;
 }
 
@@ -72,12 +75,35 @@ export interface AdminUserInfo {
     email: string;
     role: UserRole;
     is_active: boolean;
+    has_local_password?: boolean;
     totp_enabled: boolean;
+    step_up_unlock_until?: string | null;
     storage_limit: number;
     effective_limit: number;
     used_bytes: number;
     file_count: number;
     created_at: string;
+}
+
+export interface AdminUserDropBoxItem {
+    id: number;
+    token: string;
+    title: string;
+    folder_path: string;
+    has_password: boolean;
+    is_active: boolean;
+    is_pq_encrypted: boolean;
+    upload_count: number;
+    max_files?: number | null;
+    total_uploaded_bytes: number;
+    max_total_size: number;
+    expires_at?: string | null;
+    created_at: string;
+}
+
+export interface AdminUserPublicLinks {
+    shares: SharedFile[];
+    drop_boxes: AdminUserDropBoxItem[];
 }
 
 export interface UpdateAdminUserRequest {

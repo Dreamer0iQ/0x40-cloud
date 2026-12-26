@@ -2,6 +2,7 @@ import api from '../api/axios';
 import type {
     AdminStats,
     AdminUserInfo,
+    AdminUserPublicLinks,
     UpdateAdminUserRequest,
     SystemSettings,
     UpdateSystemSettingsRequest,
@@ -51,6 +52,59 @@ export const adminService = {
 
     deleteUser: async (id: number, stepUp?: StepUpCredentials): Promise<void> => {
         await api.post(`/admin/users/${id}/delete`, buildStepUpBody(stepUp));
+    },
+
+    getUserPublicLinks: async (userId: number): Promise<AdminUserPublicLinks> => {
+        const response = await api.get<AdminUserPublicLinks>(`/admin/users/${userId}/public-links`);
+        return {
+            shares: response.data?.shares || [],
+            drop_boxes: response.data?.drop_boxes || [],
+        };
+    },
+
+    revokeUserShare: async (
+        userId: number,
+        shareId: number,
+        stepUp?: StepUpCredentials
+    ): Promise<void> => {
+        await api.post(`/admin/users/${userId}/shares/${shareId}/revoke`, buildStepUpBody(stepUp));
+    },
+
+    revokeUserDropBox: async (
+        userId: number,
+        dropBoxId: number,
+        stepUp?: StepUpCredentials
+    ): Promise<void> => {
+        await api.post(
+            `/admin/users/${userId}/dropboxes/${dropBoxId}/revoke`,
+            buildStepUpBody(stepUp)
+        );
+    },
+
+    revokeAllUserPublicLinks: async (
+        userId: number,
+        stepUp?: StepUpCredentials
+    ): Promise<{ shares_revoked: number; drop_boxes_revoked: number }> => {
+        const response = await api.post<{ shares_revoked: number; drop_boxes_revoked: number }>(
+            `/admin/users/${userId}/public-links/revoke-all`,
+            buildStepUpBody(stepUp)
+        );
+        return response.data;
+    },
+
+    grantStepUpUnlock: async (
+        userId: number,
+        stepUp?: StepUpCredentials,
+        durationMinutes = 15
+    ): Promise<{ message?: string; step_up_unlock_until: string }> => {
+        const response = await api.post<{ message?: string; step_up_unlock_until: string }>(
+            `/admin/users/${userId}/grant-step-up`,
+            {
+                duration_minutes: durationMinutes,
+                ...buildStepUpBody(stepUp),
+            }
+        );
+        return response.data;
     },
 
     getSettings: async (): Promise<SystemSettings> => {

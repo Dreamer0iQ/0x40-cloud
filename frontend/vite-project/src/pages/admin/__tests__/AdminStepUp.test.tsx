@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import StepUpModal from '../../../elements/stepUpModal/StepUpModal';
+import { buildOidcStepUpUrl } from '../../../utils/stepUpReauth';
 import AdminCryptoTab from '../AdminCryptoTab';
 import AdminUsersTab from '../AdminUsersTab';
 import AdminSettingsTab from '../AdminSettingsTab';
@@ -311,11 +312,63 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
         await waitFor(() => {
             expect(alert).toHaveTextContent(/header-only ForwardAuth/i);
         });
-        expect(alert).toHaveTextContent(/Settings → Profile & Password/i);
+        expect(alert).toHaveTextContent(/15-minute step-up unlock in Admin → Users/i);
         expect(screen.queryByRole('link', { name: /Sign in again via SSO/i })).not.toBeInTheDocument();
         expect(container.querySelector('a[href*="/auth/oidc/login"]')).toBeNull();
 
         await expectNoAxeViolations(container);
+    });
+
+    it('StepUpModal offers Verify with Passkey for passwordless users with enrolled passkeys and buildOidcStepUpUrl preserves safe return_to', async () => {
+        const user = userEvent.setup();
+        vi.spyOn(authService, 'getAuthProviders').mockResolvedValue({
+            passkeys_enabled: true,
+            oidc_enabled: false,
+            forward_auth_enabled: true,
+        });
+        vi.spyOn(authService, 'listPasskeys').mockResolvedValue([
+            { id: 'pk-1', name: 'Touch ID', created_at: '2026-12-01T00:00:00Z' },
+        ]);
+        const pkSpy = vi.spyOn(authService, 'verifyStepUpWithPasskey').mockResolvedValue(undefined);
+        const onConfirm = vi
+            .fn()
+            .mockRejectedValueOnce({
+                response: {
+                    status: 403,
+                    data: {
+                        error: 'fresh SSO sign-in required within the last 10 minutes',
+                        requires_reauth: true,
+                    },
+                },
+            })
+            .mockResolvedValueOnce(undefined);
+
+        render(
+            <StepUpModal
+                isOpen={true}
+                title="Confirm Sensitive Action"
+                description="ForwardAuth passkey fallback."
+                confirmLabel="Proceed"
+                hasLocalPassword={false}
+                totpEnabled={false}
+                onConfirm={onConfirm}
+                onCancel={vi.fn()}
+            />
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Proceed' }));
+        const pkBtn = await screen.findByRole('button', { name: 'Verify with Passkey' });
+        await user.click(pkBtn);
+
+        await waitFor(() => {
+            expect(pkSpy).toHaveBeenCalledTimes(1);
+            expect(onConfirm).toHaveBeenCalledTimes(2);
+        });
+
+        expect(buildOidcStepUpUrl('/settings?tab=security')).toBe(
+            '/api/auth/oidc/login?step_up=1&return_to=%2Fsettings%3Ftab%3Dsecurity'
+        );
+        expect(buildOidcStepUpUrl('https://evil.com')).toBe('/api/auth/oidc/login?step_up=1');
     });
 
     it('AdminCryptoTab requires step-up modal for Rotate KEK, Save PQ Key, and Sync Manifest with JSON body credentials', async () => {

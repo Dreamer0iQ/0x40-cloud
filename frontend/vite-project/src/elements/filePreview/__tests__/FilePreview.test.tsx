@@ -4,11 +4,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import FilePreview from '../filePreview';
+import { ConfirmProvider } from '../../../contexts/confirmContext';
+import { fileService } from '../../../services/fileService';
 import type { FileMetadata } from '../../../types/file';
 import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
 
+const mockAddToast = vi.fn();
+
 vi.mock('../../../contexts/useToast', () => ({
-  useToast: () => ({ addToast: vi.fn() }),
+  useToast: () => ({ addToast: mockAddToast }),
 }));
 
 vi.mock('../../../services/fileService', () => ({
@@ -513,5 +517,72 @@ describe('FilePreview Edit focus retention, lazy PdfViewer, DOCX allow-popups sa
     expect(alert).toHaveTextContent(/File exceeds the in-browser preview limit/i);
     expect(cancelSpy).toHaveBeenCalledTimes(1);
     expect(chunksPulled).toBeLessThanOrEqual(5);
+  });
+
+  it('guards unsaved edits with confirmation on Cancel/Escape/Close and sends expected SHA256 (handling 412 conflict)', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('initial line', {
+        status: 200,
+        headers: { ETag: '"sha-etag-from-stream"' },
+      })
+    );
+    const updateMock = vi
+      .mocked(fileService.updateFileContent)
+      .mockRejectedValueOnce({
+        response: { status: 412, data: { error: 'Precondition Failed' } },
+      })
+      .mockResolvedValueOnce({ size: 22, sha256: 'sha-after-save' } as FileMetadata);
+
+    const onClose = vi.fn();
+    render(
+      <ConfirmProvider>
+        <main>
+          <FilePreview file={makeFile({ id: 'edit-1', original_name: 'todo.txt' })} onClose={onClose} />
+        </main>
+      </ConfirmProvider>
+    );
+
+    await screen.findByText('initial line');
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+
+    const textarea = screen.getByRole('textbox', { name: /Edit todo\.txt/i });
+    await user.clear(textarea);
+    await user.type(textarea, 'edited locally');
+
+    // Attempt Cancel -> confirmation appears; click Keep editing -> draft preserved
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(/Discard unsaved changes\?/i);
+    await user.click(screen.getByRole('button', { name: 'Keep editing' }));
+    expect(screen.getByRole('textbox', { name: /Edit todo\.txt/i })).toHaveValue('edited locally');
+
+    // Save -> sends ETag SHA256; 412 preserves draft and shows conflict toast
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(updateMock).toHaveBeenNthCalledWith(1, 'edit-1', 'edited locally', 'sha-etag-from-stream');
+    });
+    expect(mockAddToast).toHaveBeenCalledWith(
+      expect.stringMatching(/modified elsewhere/i),
+      'error'
+    );
+    expect(screen.getByRole('textbox', { name: /Edit todo\.txt/i })).toHaveValue('edited locally');
+
+    // Retry Save succeeds
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    });
+
+    // Dirty Escape -> Discard closes edit mode cleanly
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const textarea2 = screen.getByRole('textbox', { name: /Edit todo\.txt/i });
+    await user.type(textarea2, '!');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    });
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

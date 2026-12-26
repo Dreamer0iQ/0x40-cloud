@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
-import { useOidcEnabled } from '../../hooks/useOidcEnabled';
+import { useOidcEnabled, usePasskeyStepUpAvailable } from '../../hooks/useOidcEnabled';
+import { authService } from '../../services/authService';
 import type { StepUpCredentials } from '../../types/auth';
 import {
+    buildOidcStepUpUrl,
     extractStepUpReauthError,
     FORWARD_AUTH_STEP_UP_GUIDANCE,
-    OIDC_STEP_UP_URL,
+    isStepUpUnlockActive,
 } from '../../utils/stepUpReauth';
 import styles from './stepUpModal.module.scss';
 
@@ -23,6 +25,10 @@ export interface StepUpModalProps {
     includeTotp?: boolean;
     /** Optional pre-fetched OIDC availability flag from `/api/auth/providers`. */
     oidcEnabled?: boolean | null;
+    /** Optional pre-fetched passkey availability flag for current user. */
+    hasPasskeys?: boolean;
+    /** Optional admin temporary unlock ISO timestamp. */
+    stepUpUnlockUntil?: string | null;
     /** Runs the step-up protected action. Rejection displays inline error and keeps modal open. */
     onConfirm: (credentials: StepUpCredentials) => Promise<void>;
     onCancel: () => void;
@@ -64,6 +70,8 @@ export default function StepUpModal({
     totpEnabled = false,
     includeTotp = true,
     oidcEnabled,
+    hasPasskeys,
+    stepUpUnlockUntil,
     onConfirm,
     onCancel,
     onRequires2FA,
@@ -77,6 +85,7 @@ export default function StepUpModal({
     const [password, setPassword] = useState('');
     const [totpCode, setTotpCode] = useState('');
     const [submitting, setSubmitting] = useState(false);
+    const [verifyingPasskey, setVerifyingPasskey] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [forcedTotp, setForcedTotp] = useState(false);
     const [requiresReauth, setRequiresReauth] = useState(false);
@@ -87,6 +96,17 @@ export default function StepUpModal({
         oidcEnabled,
         isOpen && !requiresPassword && requiresReauth
     );
+    const canUsePasskey = usePasskeyStepUpAvailable(
+        isOpen && !requiresPassword && requiresReauth,
+        hasPasskeys
+    );
+    const effectiveUnlockUntil =
+        stepUpUnlockUntil !== undefined
+            ? stepUpUnlockUntil
+            : typeof authService.getCachedUser === 'function'
+              ? authService.getCachedUser()?.step_up_unlock_until
+              : null;
+    const unlockActive = !requiresPassword && isStepUpUnlockActive(effectiveUnlockUntil);
 
     useEffect(() => {
         if (!isOpen) {
@@ -96,31 +116,31 @@ export default function StepUpModal({
             setForcedTotp(false);
             setRequiresReauth(false);
             setSubmitting(false);
+            setVerifyingPasskey(false);
         }
     }, [isOpen]);
 
     const handleClose = useCallback(() => {
-        if (submitting) return;
+        if (submitting || verifyingPasskey) return;
         setPassword('');
         setTotpCode('');
         setError(null);
         setForcedTotp(false);
         setRequiresReauth(false);
         onCancel();
-    }, [submitting, onCancel]);
+    }, [submitting, verifyingPasskey, onCancel]);
 
     useDialogA11y({
         isOpen,
         containerRef: modalRef,
         onClose: handleClose,
-        closeOnEscape: !submitting,
+        closeOnEscape: !submitting && !verifyingPasskey,
     });
 
     if (!isOpen) return null;
 
-    const handleSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
-        if (submitting) return;
+    const executeConfirm = async () => {
+        if (submitting || verifyingPasskey) return;
 
         if (requiresPassword && !password) {
             setError('Enter your current password to continue.');
@@ -161,6 +181,31 @@ export default function StepUpModal({
         }
     };
 
+    const handleSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        await executeConfirm();
+    };
+
+    const handlePasskeyStepUp = async () => {
+        if (verifyingPasskey || submitting) return;
+        try {
+            setVerifyingPasskey(true);
+            setError(null);
+            await authService.verifyStepUpWithPasskey();
+            setRequiresReauth(false);
+            if (!requiresTotp || totpCode.trim()) {
+                await onConfirm({
+                    ...(requiresTotp && totpCode.trim() ? { totp_code: totpCode.trim() } : {}),
+                });
+            }
+        } catch (err: unknown) {
+            const parsed = extractStepUpError(err);
+            setError(parsed.message || 'Passkey step-up verification failed.');
+        } finally {
+            setVerifyingPasskey(false);
+        }
+    };
+
     return (
         <div className={styles.overlay} role="presentation" onClick={handleClose}>
             <div
@@ -196,9 +241,14 @@ export default function StepUpModal({
                                     placeholder="••••••••"
                                     value={password}
                                     onChange={(e) => setPassword(e.target.value)}
-                                    disabled={submitting}
+                                    disabled={submitting || verifyingPasskey}
                                     required
                                 />
+                            </div>
+                        ) : unlockActive ? (
+                            <div className={styles.ssoNote} role="note">
+                                Temporary administrator step-up unlock active until{' '}
+                                {new Date(effectiveUnlockUntil!).toLocaleTimeString()}.
                             </div>
                         ) : (
                             <div className={styles.ssoNote} role="note">
@@ -217,7 +267,7 @@ export default function StepUpModal({
                                     placeholder="6-digit code or backup code"
                                     value={totpCode}
                                     onChange={(e) => setTotpCode(e.target.value)}
-                                    disabled={submitting}
+                                    disabled={submitting || verifyingPasskey}
                                     required
                                 />
                             </div>
@@ -234,11 +284,23 @@ export default function StepUpModal({
                             </div>
                         )}
 
-                        {requiresReauth && !requiresPassword && resolvedOidcEnabled === true && (
+                        {requiresReauth && !requiresPassword && (canUsePasskey || resolvedOidcEnabled === true) && (
                             <div className={styles.reauthRow}>
-                                <a href={OIDC_STEP_UP_URL} className={styles.reauthLink}>
-                                    Sign in again via SSO
-                                </a>
+                                {canUsePasskey && (
+                                    <button
+                                        type="button"
+                                        className={styles.reauthLink}
+                                        onClick={() => void handlePasskeyStepUp()}
+                                        disabled={verifyingPasskey || submitting}
+                                    >
+                                        {verifyingPasskey ? 'Verifying passkey...' : 'Verify with Passkey'}
+                                    </button>
+                                )}
+                                {resolvedOidcEnabled === true && (
+                                    <a href={buildOidcStepUpUrl()} className={styles.reauthLink}>
+                                        Sign in again via SSO
+                                    </a>
+                                )}
                             </div>
                         )}
                     </div>
@@ -248,14 +310,14 @@ export default function StepUpModal({
                             type="button"
                             className={styles.cancelBtn}
                             onClick={handleClose}
-                            disabled={submitting}
+                            disabled={submitting || verifyingPasskey}
                         >
                             Cancel
                         </button>
                         <button
                             type="submit"
                             className={`${styles.confirmBtn} ${danger ? styles.danger : ''}`}
-                            disabled={submitting}
+                            disabled={submitting || verifyingPasskey}
                         >
                             {submitting ? 'Verifying...' : confirmLabel}
                         </button>

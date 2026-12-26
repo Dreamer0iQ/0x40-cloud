@@ -7,6 +7,7 @@ import { shareService } from '../../services/shareService';
 import type { SharedFile } from '../../services/shareService';
 import { wasmCrypto } from '../../utils/wasmCrypto';
 import { copyTextToClipboard } from '../../utils/clipboard';
+import { MAX_ZK_SHARE_PLAINTEXT_BYTES } from '../../utils/zkLimits';
 import { useDialogA11y } from '../../hooks/useDialogA11y';
 import styles from './shareModal.module.scss';
 import type { FileMetadata } from '../../types/file';
@@ -26,8 +27,6 @@ export interface ShareModalProps {
 }
 
 type ExpiryPreset = '1h' | '24h' | '7d' | '30d' | 'never';
-
-const MAX_ZK_SHARE_BYTES = 100 * 1024 * 1024; // 100 MiB browser RAM cap
 
 const EXPIRY_OPTIONS: Array<{ key: ExpiryPreset; label: string; hours: number | null }> = [
     { key: '1h', label: '1h', hours: 1 },
@@ -85,7 +84,9 @@ export default function ShareModal({
 
     const isFolder = !file && !!folderPath;
     const isStandaloneLocalZK = Boolean(!file && !folderPath && initialLocalZK);
-    const canUseServerZK = Boolean(!isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_BYTES);
+    const canUseServerZK = Boolean(
+        !isFolder && file && !file.is_e2ee && file.size <= MAX_ZK_SHARE_PLAINTEXT_BYTES
+    );
     const canUseZK = isStandaloneLocalZK || canUseServerZK;
     const activeZkEnabled = isStandaloneLocalZK || (zeroKnowledge && canUseServerZK);
     const targetTitle = localFile
@@ -150,7 +151,7 @@ export default function ShareModal({
         const picked = e.target.files?.[0];
         e.target.value = '';
         if (!picked) return;
-        if (picked.size > MAX_ZK_SHARE_BYTES) {
+        if (picked.size > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
             setLocalFile(null);
             setLocalFileError(
                 `Selected file (${fileService.formatFileSize(picked.size)}) exceeds the 100 MiB browser WASM encryption limit.`
@@ -168,7 +169,7 @@ export default function ShareModal({
             return;
         }
 
-        if (activeZkEnabled && localFile && localFile.size > MAX_ZK_SHARE_BYTES) {
+        if (activeZkEnabled && localFile && localFile.size > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
             setLocalFileError(
                 `Selected file (${fileService.formatFileSize(localFile.size)}) exceeds the 100 MiB browser WASM encryption limit.`
             );

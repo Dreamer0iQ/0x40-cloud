@@ -167,6 +167,8 @@
 
 .reauthRow {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   justify-content: flex-start;
 }
 
@@ -180,12 +182,18 @@
   font-size: 13px;
   font-weight: 500;
   text-decoration: none;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.14s ease;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
 
-  &:hover {
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  &:hover:not(:disabled) {
     background-color: var(--accent-primary-hover);
   }
 
