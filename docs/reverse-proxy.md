@@ -2,7 +2,7 @@
 
 The single-container All-in-One deployment (`docker-compose.aio.yml`) binds strictly to `127.0.0.1:8080` by default and serves plain HTTP so you can terminate TLS 1.3 cleanly at an existing reverse proxy (**Caddy**, **Nginx**, or **Traefik**).
 
-> Always terminate **HTTPS** in front of 0x40 Cloud for any non-localhost deployment. HTTPS is required for `Secure` auth cookies, FIDO2/WebAuthn Passkeys, and browser `crypto.subtle` SHA-384 verification of `0x40-crypto.wasm`.
+> Always terminate **HTTPS** in front of 0x40 Cloud for any non-localhost deployment. HTTPS is required for TLS confidentiality, `Secure` auth cookies, FIDO2/WebAuthn Passkeys, and native browser `crypto.subtle` (while runtime SHA-384 SRI verification of `0x40-crypto.wasm` still runs via a pure-TypeScript fallback if `crypto.subtle` is unavailable over plain HTTP).
 
 ---
 
@@ -160,7 +160,7 @@ Remove `ports:` from `docker-compose.aio.yml`, attach `0x40-cloud` to your exter
 ```yaml
 services:
   0x40-cloud:
-    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.13.0
+    image: ghcr.io/dreamer0iq/0x40-cloud/aio:v2.13.1 # Optional: append @sha256:... from image-digests.env
     # No host ports needed when attached to Traefik's Docker network
     environment:
       - ALLOWED_ORIGINS=https://cloud.example.com

@@ -11,6 +11,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.13.1] - 2026-12-25
+
+Post-`v2.13.0` deep-audit hardening release addressing 11 Medium and 7 Low security, concurrency, and supply-chain findings across Docker Compose & installer digest pinning, narrowed Caddy `/32` `GIN_TRUSTED_PROXIES`, strict `Authorization` header precedence, atomic Passkey `sign_count` CAS anti-clone enforcement, atomic passwordless user creation & targeted user column updates, per-UID private `TEMP_UPLOAD_DIR` confinement, pure-TS FIPS 180-4 SHA-384 WASM SRI fallback & immutable worker SRI, bounded streaming browser previews, WASM JS-boundary validation & panic recovery, PQ `v2` KEM downgrade & Zstd trailing-data guards, webhook/ntfy URL credential rejection & redaction, scoped `0x40-migrate --update-db`, O(1) `StatInfo` manifest status, CLI `sync` `If-Match` `412` delete protection & `rm` terminal ANSI sanitization, and runbook consistency.
+
+> **Upgrading / Breaking Notes**
+> - **Optional immutable digest pinning for 0x40 Cloud images (`image-digests.env`)**: Tagged GitHub Releases now attach a checksummed, SLSA-attested `image-digests.env` file containing `@sha256:` digests for `backend`, `frontend`, `aio`, and `management`. `docker-compose.yml`, `docker-compose.aio.yml`, and the `/usr/local/bin/0x40-cloud` wrapper honor optional `BACKEND_IMAGE_DIGEST`, `FRONTEND_IMAGE_DIGEST`, `AIO_IMAGE_DIGEST`, and `MANAGEMENT_IMAGE_DIGEST` entries in `.env` (populated automatically by `install.sh`, with local `RepoDigests` fallback for `MANAGEMENT_IMAGE_DIGEST`).
+> - **Narrowed multi-container `GIN_TRUSTED_PROXIES` default (`172.28.40.10/32`)**: `docker-compose.yml` now assigns `0x40-edge` a configurable IPAM subnet (`EDGE_SUBNET=172.28.40.0/24`) and pins bundled Caddy to `CADDY_EDGE_IP=172.28.40.10`, narrowing `backend`'s default `GIN_TRUSTED_PROXIES` from broad RFC1918 ranges to `127.0.0.1/8,::1/128,${CADDY_EDGE_IP:-172.28.40.10}/32`. If `172.28.40.0/24` overlaps your LAN/VPN, override `EDGE_SUBNET` and `CADDY_EDGE_IP` in `.env` (or recreate the existing `0x40-edge` network via `docker compose down && docker compose up -d` on upgrade).
+> - **No silent cookie fallback on explicit `Authorization` headers**: Requests supplying an invalid, expired, or malformed `Authorization` header now fail closed with `401 Unauthorized` even if a valid `auth_token` session cookie is also present.
+> - **Webhook / ntfy URLs reject embedded credentials (`user:pass@`)**: Configure webhook secrets or ntfy tokens via their dedicated secret fields rather than embedding credentials in URL userinfo; legacy stored URLs have userinfo redacted in settings responses and admin audit logs.
+
+### Security
+- **Supply-Chain Image Digest Pinning & Safe Proxy Forwarding (`docker-compose.yml`, `docker-compose.aio.yml`, `.github/workflows/release.yml`, `install.sh`)**:
+  - Added optional `@sha256:` digest suffix support (`BACKEND_IMAGE_DIGEST`, `FRONTEND_IMAGE_DIGEST`, `AIO_IMAGE_DIGEST`, `MANAGEMENT_IMAGE_DIGEST`) across Compose manifests and the `/usr/local/bin/0x40-cloud` Docker-socket wrapper.
+  - Updated `release.yml` to capture multi-arch digests from `docker-release` and assemble, SHA-256 checksum, SLSA-attest, and publish `image-digests.env` on GitHub Releases; updated `install.sh` to strictly validate every line of `image-digests.env` (never `source`ing untrusted content) with local `RepoDigests` fallback for `MANAGEMENT_IMAGE_DIGEST`.
+  - Replaced `-e "${_pvar}=${!_pvar}"` with `-e "${_pvar}"` in `install.sh` and the generated `/usr/local/bin/0x40-cloud` wrapper so proxy credentials never leak into `ps aux` / `/proc/PID/cmdline`.
+- **Narrowed `GIN_TRUSTED_PROXIES` on `0x40-edge` (`docker-compose.yml`, `.env.example`, `backend/.env.example`)**:
+  - Assigned `0x40-edge` an explicit IPAM subnet (`${EDGE_SUBNET:-172.28.40.0/24}`) and Caddy static IP `${CADDY_EDGE_IP:-172.28.40.10}`, restricting `backend`'s default `GIN_TRUSTED_PROXIES` to loopback plus Caddy's exact `/32` so sibling containers cannot spoof `X-Forwarded-For`.
+- **Auth Middleware, Passkey CAS Anti-Clone & Atomic User Mutations (`backend/`)**:
+  - Fixed `authMiddleware` so explicit `Authorization` headers (invalid/expired Bearer JWTs or malformed schemes) fail closed with `401` instead of silently falling back to `auth_token` cookies.
+  - Added atomic `UpdateCredentialJSONAtomic` compare-and-swap on Passkey `sign_count` updates to detect and block concurrent replay/counter-downgrade races (`auth.passkey.clone_warning`).
+  - Added atomic single-statement `CreatePasswordless` (`has_local_password = false`) and targeted `UpdateColumns` user updates across auth and OIDC flows to eliminate create+update race windows and prevent clobbering concurrent user column updates.
+- **Cryptography, Upload Staging, Notifications & WASM Hardening (`backend/`, `frontend/`)**:
+  - Added `DecapsulateHybridMinVersion` so `v2` `0X40PQEN` envelopes reject `v1` inner KEM ciphertexts fail-closed, and rejected unread trailing decrypted/non-zstd bytes after Zstd EOF (`ErrTrailingData`).
+  - Rejected opt-in legacy pipe-delimited Drop-Box receipt verification whenever any variable string field contains `|` to block delimiter-smuggling attacks.
+  - Changed default `TEMP_UPLOAD_DIR` to per-UID `0x40-uploads-<uid>` and enforced pre/post-creation `Lstat`, owner-UID, non-symlink, and `0700` checks (`ensurePrivateTempUploadDir`).
+  - Rejected embedded `user:pass@` credentials in webhook/ntfy URLs and redacted legacy embedded userinfo from settings responses and admin audit logs.
+  - Added a zero-dependency pure-TypeScript FIPS 180-4 SHA-384 fallback (`src/utils/sha384.ts`) so runtime `0x40-crypto.wasm` SHA-384 SRI stays enforced even when `crypto.subtle` is absent on plain HTTP, and locked `wasm.worker.ts` to compile-time `BUILD_WASM_BINARY_SRI` (removing `postMessage` override capability).
+  - Hardened `backend/cmd/wasm-crypto` with strict JS argument type/bounds checks and `safeJSFunc` panic recovery across all exported `Ox40Crypto` entry points.
+- **CLI Optimistic Delete Preconditions & Terminal Sanitization (`cli/`)**:
+  - Updated `0x40 sync` (`--delete` and superseded-copy cleanup) to send `If-Match` / `X-Expected-SHA256` via `DeleteFileIfMatchContext`, warning cleanly and skipping concurrently modified remote files on HTTP `412 Precondition Failed`.
+  - Wrapped `0x40 rm` terminal output (file/folder paths, IDs, and directory errors) in `sanitizeTerminalString` to strip C0/C1 ANSI escape sequences while keeping raw values in `--json` output.
+
+### Changed & Fixed
+- **Storage Migration, O(1) Manifest Stat, EXIF UTF-8, Redis Lock Lua & Bounded Previews (`backend/`, `frontend/`)**:
+  - Scoped `0x40-migrate --update-db` strictly to `report.VerifiedSourceKeys` in 500-key batches so unverified keys are never switched in the database.
+  - Added `StatInfoProvider` (`StatInfo`) on local and S3 backends so `crypto_service` reads `_0x40/manifest.enc` size and timestamp in O(1) (`Lstat`/`HeadObject`) without listing `_0x40/`.
+  - Fixed JPEG EXIF `CameraMake`/`CameraModel` truncation to respect UTF-8 rune boundaries and sanitize invalid/control bytes.
+  - Hardened Redis WebDAV lock Lua value parsing to fail closed on malformed or truncated lock records.
+  - Added `readResponseBounded` in `frontend/` previews to enforce byte caps both upfront via `Content-Length` and incrementally on chunked streams (`PREVIEW_TOO_LARGE`).
+- **Version Sync & Operational Docs Alignment**:
+  - Aligned ForwardAuth onboarding-only step-up semantics across `docs/disaster-recovery.md` and `docs/README.md`, documented digest pinning, narrow `GIN_TRUSTED_PROXIES`, and the pure-TS SHA-384 SRI fallback across `README.md`, `SECURITY.md`, `.env.example`, `backend/.env.example`, and `docs/reverse-proxy.md`, and bumped all release versions/templates to `v2.13.1`.
+
+---
+
 ## [2.13.0] - 2026-12-24
 
 Encrypted S3 staging chunks (`upload-chunk-staging-v1`, zero plaintext ever touching S3), atomic `REPEATABLE READ` + `UNION ALL` orphan GC snapshots & immediate `MultipartForm.RemoveAll()` cleanup, atomic single-transaction Burn-After-Read consume+delete with post-stream ZK blob deletion, `S3_CHECKSUM_MODE=when_required` compatibility & honest `0x40-migrate` multipart SHA-256 stream-back verification, CRIME/BREACH-safe `0X40RMV2` rescue manifests & RFC 5869 `info`-bound PQ hybrid combiner `v2` (with `v1` decrypt compatibility), auto-KEK rotation (`KEKID++`) + immediate `SyncManifest` after `RotateActiveKEK`, OIDC `prompt=login&max_age=0` + `auth_time` step-up (`StepUpVerifiedAt`), PAT scope enforcement (`shares:write` + `files:read`/`files:write`), honest direct local-file `#key=` ZK share uploads, Drop-Box 4096-byte minimum billing / default `MaxFiles=1000` / non-blocking `client_asserted` hash verification, real `actor_id` in crypto admin audit logs, `bisync` `If-Match` `412` conflict handling + incremental state + paginated `GET /api/files`, SQLite WAL concurrent readers on modern `modernc.org/sqlite`, and `0x40-cloud` TUI `system_settings` precedence notices.
@@ -583,7 +627,8 @@ Initial public release of 0x40 Cloud (legacy v1 — end of life; upgrade to v2.0
 - Initial self-hosted cloud storage prototype with local disk file uploads, downloads, folders, trash, favorites, and basic file search.
 - Basic JWT authentication, PostgreSQL metadata store, React + Vite web dashboard, Docker Compose stack, and early `0x40-cloud` terminal management utility.
 
-[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.13.0...HEAD
+[Unreleased]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.13.1...HEAD
+[2.13.1]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.13.0...v2.13.1
 [2.13.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.12.0...v2.13.0
 [2.12.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/Dreamer0iQ/0x40-cloud/compare/v2.10.0...v2.11.0
