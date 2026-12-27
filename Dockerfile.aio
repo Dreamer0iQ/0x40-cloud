@@ -2,7 +2,7 @@
 # Bundles: Pure-Go SQLite WAL + In-Memory Cache + Embedded React SPA + Browser PQC WASM (X25519 + ML-KEM-768)
 
 # Stage 1: Build browser-side PQC/ZK WebAssembly crypto module (0x40-crypto.wasm + wasm_exec.js)
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS wasm-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS wasm-builder
 
 WORKDIR /src/backend
 
@@ -22,7 +22,7 @@ RUN mkdir -p /out \
        fi
 
 # Stage 2: Build Vite React SPA with embedded WASM artifacts in public/
-FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS spa-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS spa-builder
 
 WORKDIR /src/frontend
 
@@ -36,7 +36,7 @@ COPY --from=wasm-builder /out/wasm_exec.js ./public/wasm_exec.js
 RUN npm run build
 
 # Stage 3: Build static Go backend with embedded SPA (-tags embedspa) and storage migrator
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -57,7 +57,7 @@ RUN mkdir -p /out \
     && CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -buildvcs=false -ldflags="-w -s -buildid=" -o /out/0x40-migrate ./cmd/migrate
 
 # Stage 4: Minimal runtime image (entrypoint fixes PUID/PGID ownership on /data then drops root via su-exec)
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ARG APK_UPGRADE_EPOCH=2026-12-24
 RUN : "${APK_UPGRADE_EPOCH}" \
