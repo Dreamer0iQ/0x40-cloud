@@ -24,8 +24,14 @@ export function shellSingleQuote(value: string): string {
     return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function buildZkCliDecryptCommand(filename: string, key: string): string {
+export function buildZkCliDecryptCommand(
+    filename: string,
+    key: string,
+    objectKey?: string
+): string {
     const safeName = (filename || 'decrypted-file').trim() || 'decrypted-file';
     const keyArg = key ? shellSingleQuote(key) : "'<key-from-url-fragment>'";
-    return `0x40 decrypt --input ${shellSingleQuote(`${safeName}.0x40`)} --key ${keyArg} --output ${shellSingleQuote(safeName)}`;
+    const cleanObjKey = (objectKey || '').trim();
+    const objKeyArg = cleanObjKey ? shellSingleQuote(cleanObjKey) : "'<object-key>'";
+    return `0x40 decrypt --zk-key ${keyArg} --object-key ${objKeyArg} ${shellSingleQuote(`${safeName}.0x40`)} ${shellSingleQuote(safeName)}`;
 }

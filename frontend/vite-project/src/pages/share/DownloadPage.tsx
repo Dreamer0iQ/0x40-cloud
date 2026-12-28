@@ -396,6 +396,7 @@ export default function DownloadPage() {
     const [burned, setBurned] = useState(false);
     const [downloadBusy, setDownloadBusy] = useState(false);
     const [downloadError, setDownloadError] = useState<string | null>(null);
+    const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
 
     // Zero-Knowledge (#key=) state — key stays strictly client-side.
     const [hashKey, setHashKey] = useState<string>(() => extractKeyFromHash());
@@ -473,6 +474,7 @@ export default function DownloadPage() {
         downloadAbortRef.current = null;
         setBurned(false);
         setDownloadError(null);
+        setDownloadNotice(null);
         setDownloadBusy(false);
         setZkError(null);
         setZkOversizedFallback(false);
@@ -574,15 +576,24 @@ export default function DownloadPage() {
         tempTimersRef.current.add(timer);
     };
 
-    const performBurnAwareDownload = async (url: string, filename: string, knownSize: number) => {
+    const performBurnAwareDownload = async (
+        url: string,
+        filename: string,
+        knownSize: number,
+        skipBlobBurnCheck = false
+    ) => {
         if (!share?.burn_after_read) {
             triggerDownload(url, filename);
             return;
         }
-        // Large files (>100 MiB) stream natively to avoid browser RAM exhaustion.
-        if (knownSize > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
+        // Large files (>100 MiB) or raw CLI-fallback encrypted downloads stream natively
+        // without buffering in JS RAM; do not synchronously claim the link is burned.
+        if (skipBlobBurnCheck || knownSize > MAX_ZK_SHARE_PLAINTEXT_BYTES) {
             triggerDownload(url, filename);
-            setBurned(true);
+            setDownloadError(null);
+            setDownloadNotice(
+                'Download started — this burn-after-read link will self-destruct only after the server completes the transfer.'
+            );
             return;
         }
 
@@ -592,6 +603,7 @@ export default function DownloadPage() {
 
         setDownloadBusy(true);
         setDownloadError(null);
+        setDownloadNotice(null);
         try {
             const resp = await fetch(url, {
                 credentials: 'include',
@@ -814,7 +826,11 @@ export default function DownloadPage() {
     const zkExceedsBrowserCap = Boolean(
         share?.is_zk && (zkPlainSize > MAX_ZK_SHARE_PLAINTEXT_BYTES || zkOversizedFallback)
     );
-    const zkCliCommand = buildZkCliDecryptCommand(zkFilename, effectiveZkKey);
+    const zkCliCommand = buildZkCliDecryptCommand(
+        zkFilename,
+        effectiveZkKey,
+        share?.zk_object_key
+    );
     const zkPreviewable =
         Boolean(share?.is_zk) &&
         !zkExceedsBrowserCap &&
@@ -1046,6 +1062,18 @@ export default function DownloadPage() {
                                     </div>
                                 )}
 
+                                {downloadError && (
+                                    <div className={styles.inlineError} role="alert">
+                                        {downloadError}
+                                    </div>
+                                )}
+
+                                {downloadNotice && (
+                                    <div className={styles.inlineNotice} role="status" aria-live="polite">
+                                        {downloadNotice}
+                                    </div>
+                                )}
+
                                 {zkStage && (
                                     <div className={styles.zkStageBar} role="status" aria-live="polite">
                                         <span className={styles.zkDot} aria-hidden="true" />
@@ -1073,7 +1101,8 @@ export default function DownloadPage() {
                                                     void performBurnAwareDownload(
                                                         shareService.getPublicDownloadUrl(token),
                                                         `${zkFilename}.0x40`,
-                                                        zkPlainSize
+                                                        zkPlainSize,
+                                                        true
                                                     );
                                                 }}
                                                 disabled={downloadBusy}
@@ -1205,6 +1234,11 @@ export default function DownloadPage() {
                         {downloadError && (
                             <div className={styles.inlineError} role="alert">
                                 {downloadError}
+                            </div>
+                        )}
+                        {downloadNotice && (
+                            <div className={styles.inlineNotice} role="status" aria-live="polite">
+                                {downloadNotice}
                             </div>
                         )}
                         <div className={styles.wideHeader}>
@@ -1403,6 +1437,12 @@ export default function DownloadPage() {
                         {downloadError && (
                             <div className={styles.inlineError} role="alert">
                                 {downloadError}
+                            </div>
+                        )}
+
+                        {downloadNotice && (
+                            <div className={styles.inlineNotice} role="status" aria-live="polite">
+                                {downloadNotice}
                             </div>
                         )}
 

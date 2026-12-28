@@ -148,6 +148,14 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
             '/admin/users/7',
             '/admin/users/7/delete',
             '/api/admin/users/7/delete',
+            '/admin/users/7/grant-step-up',
+            '/api/admin/users/7/grant-step-up',
+            '/admin/users/7/shares/99/revoke',
+            '/api/admin/users/7/shares/99/revoke',
+            '/admin/users/7/dropboxes/12/revoke',
+            '/api/admin/users/7/dropboxes/12/revoke',
+            '/admin/users/7/public-links/revoke-all',
+            '/api/admin/users/7/public-links/revoke-all',
             '/admin/settings',
         ];
 
@@ -187,6 +195,25 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
             shouldClearAuthOn401('/admin/users', { error: 'current password is incorrect' })
         ).toBe(true);
         expect(shouldClearAuthOn401('/files', { requires_2fa: true })).toBe(true);
+
+        // Passkey step-up ceremony/verification failures preserve active session; genuine session 401 still logs out
+        for (const stepUpUrl of [
+            '/auth/passkeys/step-up/begin',
+            '/auth/passkeys/step-up/finish',
+            '/api/auth/passkeys/step-up/finish',
+        ]) {
+            expect(
+                shouldClearAuthOn401(stepUpUrl, { error: 'passkey verification failed' })
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(stepUpUrl, { error: 'passkey ceremony expired or invalid' })
+            ).toBe(false);
+            expect(
+                shouldClearAuthOn401(stepUpUrl, { error: 'authenticator clone warning detected' })
+            ).toBe(false);
+            expect(shouldClearAuthOn401(stepUpUrl, { error: 'session revoked' })).toBe(true);
+            expect(shouldClearAuthOn401(stepUpUrl, { error: 'unauthorized' })).toBe(true);
+        }
     });
 
     it('omits password fields on passwordless SSO disable2FA, changePassword, and createToken requests', async () => {

@@ -11,6 +11,7 @@ function isStepUpEndpoint(apiRelative: string): boolean {
         apiRelative === '/auth/2fa/setup' ||
         apiRelative === '/auth/2fa/disable' ||
         apiRelative === '/auth/passkeys/register/begin' ||
+        /^\/auth\/passkeys\/step-up\/(?:begin|finish)$/.test(apiRelative) ||
         /^\/auth\/passkeys\/[^/]+$/.test(apiRelative) ||
         /^\/auth\/passkeys\/[^/]+\/revoke$/.test(apiRelative) ||
         apiRelative === '/admin/crypto/pq-recovery/public-key' ||
@@ -19,6 +20,10 @@ function isStepUpEndpoint(apiRelative: string): boolean {
         apiRelative === '/admin/maintenance/janitor' ||
         /^\/admin\/users\/[^/]+$/.test(apiRelative) ||
         /^\/admin\/users\/[^/]+\/delete$/.test(apiRelative) ||
+        /^\/admin\/users\/[^/]+\/grant-step-up$/.test(apiRelative) ||
+        /^\/admin\/users\/[^/]+\/shares\/[^/]+\/revoke$/.test(apiRelative) ||
+        /^\/admin\/users\/[^/]+\/dropboxes\/[^/]+\/revoke$/.test(apiRelative) ||
+        /^\/admin\/users\/[^/]+\/public-links\/revoke-all$/.test(apiRelative) ||
         apiRelative === '/admin/settings'
     );
 }
@@ -30,7 +35,7 @@ function isStepUpCredentialMismatch(responseData: unknown): boolean {
     }
     const errMsg = (responseData as { error?: unknown }).error;
     if (typeof errMsg !== 'string') return false;
-    return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code|step-up|re-auth|recent\s+(?:sso\s+)?(?:sign-?in|login|authentication))\b/i.test(
+    return /\b(current password|invalid password|invalid 2fa|invalid totp|invalid verification code|step-up|re-auth|recent\s+(?:sso\s+)?(?:sign-?in|login|authentication)|passkey\s+(?:ceremony|verification|authentication)|authenticator\s+clone)\b/i.test(
         errMsg
     );
 }

@@ -6,6 +6,10 @@ import PhotoLightbox from '../PhotoLightbox';
 import type { FileMetadata } from '../../../types/file';
 import { expectNoAxeViolations } from '../../../testUtils/axeHelper';
 
+vi.mock('heic2any', () => ({
+  default: vi.fn(),
+}));
+
 vi.mock('../../../services/fileService', () => ({
   fileService: {
     getStreamUrl: (id: string) => `/api/files/${id}/stream`,
@@ -276,5 +280,58 @@ describe('PhotoLightbox ARIA pressed/expanded states, Escape/menu isolation & ax
     videoEl.focus();
     fireEvent.keyDown(videoEl, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts chunked HEIC response without Content-Length above 25 MiB via readResponseBounded', async () => {
+    const heicPhoto = makePhoto('heic-1', 'huge.heic', {
+      mime_type: 'image/heic',
+      size: 1024, // Spoofed small metadata size with chunked stream lacking Content-Length
+    });
+
+    const chunkSize = 5 * 1024 * 1024;
+    let chunksSent = 0;
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksSent += 1;
+        controller.enqueue(new Uint8Array(chunkSize));
+        if (chunksSent >= 10) {
+          controller.close();
+        }
+      },
+      cancel() {
+        return cancelSpy();
+      },
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(stream, { status: 200 }));
+
+    try {
+      render(
+        <main>
+          <PhotoLightbox
+            photos={[heicPhoto]}
+            currentIndex={0}
+            onClose={vi.fn()}
+            onNavigate={vi.fn()}
+            onToggleStar={vi.fn()}
+            onShare={vi.fn()}
+          />
+        </main>
+      );
+
+      expect(
+        await screen.findByText(/HEIC image exceeds the 25 MB browser preview limit/i)
+      ).toBeInTheDocument();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalled();
+
+      const heicMod = await import('heic2any');
+      expect(heicMod.default).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

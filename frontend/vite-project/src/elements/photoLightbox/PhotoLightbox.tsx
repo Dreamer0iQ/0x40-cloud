@@ -3,6 +3,7 @@ import type { FileMetadata } from '../../types/file';
 import { fileService } from '../../services/fileService';
 import { isVideoMedia } from '../../utils/mediaUtils';
 import { copyTextToClipboard } from '../../utils/clipboard';
+import { readResponseBounded } from '../../utils/previewSafety';
 import { isTopMostDialog, useDialogA11y } from '../../hooks/useDialogA11y';
 import DataPulseLoader from '../Logo/DataPulseLoader';
 import styles from './photoLightbox.module.scss';
@@ -198,18 +199,15 @@ export default function PhotoLightbox({
                 if (!resp.ok) {
                     throw new Error(`HTTP ${resp.status}`);
                 }
-                const contentLength = Number(resp.headers.get('content-length') || '0');
-                if (contentLength > MAX_HEIC_PREVIEW_BYTES) {
-                    throw new Error('HEIC_TOO_LARGE');
-                }
-                const rawBlob = await resp.blob();
+                const rawBuf = await readResponseBounded(
+                    resp,
+                    MAX_HEIC_PREVIEW_BYTES,
+                    abortController.signal
+                );
                 if (cancelled || abortController.signal.aborted) return;
-                if (rawBlob.size > MAX_HEIC_PREVIEW_BYTES) {
-                    throw new Error('HEIC_TOO_LARGE');
-                }
                 const { default: heic2any } = await import('heic2any');
                 if (cancelled || abortController.signal.aborted) return;
-                const heicBlob = new Blob([rawBlob], { type: 'image/heic' });
+                const heicBlob = new Blob([rawBuf], { type: 'image/heic' });
                 const converted = await heic2any({
                     blob: heicBlob,
                     toType: 'image/jpeg',
@@ -221,7 +219,10 @@ export default function PhotoLightbox({
                 setResolvedUrl(objectUrl);
             } catch (err) {
                 if (cancelled || abortController.signal.aborted) return;
-                if (err instanceof Error && err.message === 'HEIC_TOO_LARGE') {
+                if (
+                    err instanceof Error &&
+                    (err.message === 'PREVIEW_TOO_LARGE' || err.message === 'HEIC_TOO_LARGE')
+                ) {
                     setMediaError('HEIC image exceeds the 25 MB browser preview limit. Please download the original.');
                     setMediaLoading(false);
                     return;

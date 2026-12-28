@@ -419,7 +419,7 @@ export default function AdminUsersTab({
                                             </div>
                                         ) : (
                                             <div className={styles.rowActions}>
-                                                {u.has_local_password === false && u.is_active && (
+                                                {!isSelf && u.has_local_password === false && u.is_active && (
                                                     <button
                                                         type="button"
                                                         className={styles.smallSecondaryBtn}

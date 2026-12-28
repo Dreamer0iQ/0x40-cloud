@@ -451,6 +451,19 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
     it('AdminUsersTab requires step-up modal for role update & user deletion (POST /admin/users/:id/delete)', async () => {
         const user = userEvent.setup();
         const bob = makeTargetUser();
+        const selfPasswordlessAdmin = makeTargetUser({
+            id: 1,
+            username: 'rootadmin',
+            email: 'admin@example.com',
+            role: 'admin',
+            has_local_password: false,
+        });
+        const otherPasswordless = makeTargetUser({
+            id: 43,
+            username: 'sso.carol',
+            email: 'carol@example.com',
+            has_local_password: false,
+        });
         const onUsersChange = vi.fn();
         const onStatsRefresh = vi.fn().mockResolvedValue(undefined);
 
@@ -459,12 +472,16 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
 
         render(
             <AdminUsersTab
-                users={[bob]}
+                users={[selfPasswordlessAdmin, bob, otherPasswordless]}
                 currentUserId={1}
                 onUsersChange={onUsersChange}
                 onStatsRefresh={onStatsRefresh}
             />
         );
+
+        // Self row never exposes Unlock Step-Up even when has_local_password === false,
+        // preventing passwordless admins from self-extending their unlock window.
+        expect(screen.getAllByRole('button', { name: 'Unlock Step-Up' })).toHaveLength(1);
 
         // 1. Change role -> PATCH /admin/users/42 with step-up body
         await user.selectOptions(screen.getByLabelText('Role for bob'), 'admin');
@@ -483,7 +500,7 @@ describe('StepUpModal & Admin / Crypto-Admin step-up re-authentication', () => {
         });
 
         // 2. Delete user -> POST /admin/users/42/delete with step-up JSON body (no DELETE header)
-        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        await user.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
         expect(postSpy).not.toHaveBeenCalled();
 
         await user.type(screen.getByLabelText('Current Password'), 'AdminPass!2026');

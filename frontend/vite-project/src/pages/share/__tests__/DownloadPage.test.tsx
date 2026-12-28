@@ -565,10 +565,26 @@ describe('DownloadPage burn-after-read completion safety, ZK PdfViewer & unmount
 
     const rawBtn = await screen.findByRole('button', { name: /Download Encrypted File \(\.0x40\)/i });
     expect(rawBtn).toBeInTheDocument();
-    expect(
-      screen.getByText(/0x40 decrypt --input 'archive-200mib\.tar\.0x40' --key 'large-cli-secret' --output 'archive-200mib\.tar'/)
-    ).toBeInTheDocument();
+    const expectedCli =
+      "0x40 decrypt --zk-key 'large-cli-secret' --object-key 'users/1/zk/obj-large' 'archive-200mib.tar.0x40' 'archive-200mib.tar'";
+    expect(screen.getByText(expectedCli)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Decrypt, Download & Burn Link/i })).not.toBeInTheDocument();
     expect(apiSpy).not.toHaveBeenCalled();
+
+    // Clicking raw download must NOT synchronously mark >100 MiB burn-after-read share as Self-Destructed
+    // and must keep the CLI decrypt command visible.
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      const user = userEvent.setup();
+      await user.click(rawBtn);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/Self-Destructed/i)).not.toBeInTheDocument();
+      expect(screen.getByText(expectedCli)).toBeInTheDocument();
+      expect(await screen.findByRole('status')).toHaveTextContent(
+        /self-destruct only after the server completes the transfer/i
+      );
+    } finally {
+      anchorClickSpy.mockRestore();
+    }
   });
 });
