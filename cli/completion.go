@@ -135,7 +135,7 @@ _0x40_completions() {
             ;;
         decrypt)
             if [[ "$cur" == -* ]]; then
-                COMPREPLY=( $(compgen -W "--key --key-stdin --object-key --json" -- "$cur") )
+                COMPREPLY=( $(compgen -W "--key --key-stdin --zk-key --zk-key-stdin --object-key --json" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -f -- "$cur") )
             fi
@@ -273,6 +273,8 @@ _0x40() {
                     _arguments \
                         '--key[Post-Quantum private key or recovery kit file]:key:_files' \
                         '--key-stdin[Read Post-Quantum private key from stdin]' \
+                        '--zk-key[Zero-Knowledge symmetric share key (#key= fragment or @file)]:zk-key:' \
+                        '--zk-key-stdin[Read Zero-Knowledge symmetric share key from stdin]' \
                         '--object-key[Storage object key]:object-key:' \
                         '--json[Output structured JSON]' \
                         '1:input file:_files' \
@@ -384,6 +386,8 @@ complete -c 0x40 -n '__fish_seen_subcommand_from keygen' -l force -d 'Overwrite 
 # decrypt
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l key -r -F -d 'Post-Quantum private key or recovery kit file'
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l key-stdin -d 'Read Post-Quantum private key from stdin'
+complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l zk-key -r -d 'Zero-Knowledge symmetric share key (#key= or @file)'
+complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l zk-key-stdin -d 'Read Zero-Knowledge symmetric share key from stdin'
 complete -c 0x40 -n '__fish_seen_subcommand_from decrypt' -l object-key -r -d 'Storage object key'
 
 # rescue

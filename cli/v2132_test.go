@@ -243,3 +243,123 @@ func TestV2132_BisyncDetectsFileVsDirConflictCleanly(t *testing.T) {
 		t.Fatalf("expected path conflict downloading over existing directory, got %v", dlErr)
 	}
 }
+
+func TestV2132_CmdDecryptZKSymmetric(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+
+	zkKey := make([]byte, 32)
+	for i := range zkKey {
+		zkKey[i] = byte(i + 1)
+	}
+	keyB64 := base64.RawURLEncoding.EncodeToString(zkKey)
+	objectKey := "users/7/zk/large-share.enc"
+	plaintext := bytes.Repeat([]byte("zero-knowledge-symmetric-cli-decrypt-"), 3000)
+
+	var encBuf bytes.Buffer
+	_, wantSHA, err := EncryptV2StreamForTest(zkKey, 0, objectKey, int64(len(plaintext)), bytes.NewReader(plaintext), &encBuf)
+	if err != nil {
+		t.Fatalf("EncryptV2StreamForTest: %v", err)
+	}
+	encPath := filepath.Join(tmp, "archive.tar.0x40")
+	if err := os.WriteFile(encPath, encBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct --zk-key (raw base64url from URL #key= fragment)
+	outPath := filepath.Join(tmp, "archive.tar")
+	app, stdout, _ := newTestApp("", "", nil, fixedNow)
+	if err := app.Run([]string{"decrypt", "--zk-key", keyB64, "--object-key", objectKey, encPath, outPath}); err != nil {
+		t.Fatalf("cmdDecrypt(--zk-key): %v", err)
+	}
+	gotBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read decrypted output: %v", err)
+	}
+	if !bytes.Equal(gotBytes, plaintext) {
+		t.Fatalf("decrypted plaintext mismatch (got %d bytes, want %d bytes)", len(gotBytes), len(plaintext))
+	}
+	if !strings.Contains(stdout.String(), wantSHA) {
+		t.Fatalf("expected sha256 %s in stdout, got %q", wantSHA, stdout.String())
+	}
+
+	// 2. --zk-key @file
+	keyFile := filepath.Join(tmp, "zk.key")
+	if err := os.WriteFile(keyFile, []byte(keyB64+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outAt := filepath.Join(tmp, "archive-at.tar")
+	appAt, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appAt.Run([]string{"decrypt", "--zk-key", "@" + keyFile, "--object-key", objectKey, encPath, outAt}); err != nil {
+		t.Fatalf("cmdDecrypt(--zk-key @file): %v", err)
+	}
+	gotAt, _ := os.ReadFile(outAt)
+	if !bytes.Equal(gotAt, plaintext) {
+		t.Fatalf("@file decrypted plaintext mismatch")
+	}
+
+	// 3. --zk-key-stdin (with padded base64url as well)
+	outStdin := filepath.Join(tmp, "archive-stdin.tar")
+	appStdin, _, _ := newTestApp("", "", nil, fixedNow)
+	appStdin.Stdin = strings.NewReader(base64.URLEncoding.EncodeToString(zkKey) + "\n")
+	if err := appStdin.Run([]string{"decrypt", "--zk-key-stdin", "--object-key", objectKey, encPath, outStdin}); err != nil {
+		t.Fatalf("cmdDecrypt(--zk-key-stdin): %v", err)
+	}
+	gotStdin, _ := os.ReadFile(outStdin)
+	if !bytes.Equal(gotStdin, plaintext) {
+		t.Fatalf("stdin decrypted plaintext mismatch")
+	}
+
+	// 4. OX40_ZK_KEY env fallback
+	outEnv := filepath.Join(tmp, "archive-env.tar")
+	appEnv, _, _ := newTestApp("", "", nil, fixedNow)
+	appEnv.Getenv = func(k string) string {
+		if k == EnvZKKey {
+			return keyB64
+		}
+		return ""
+	}
+	if err := appEnv.Run([]string{"decrypt", "--object-key", objectKey, encPath, outEnv}); err != nil {
+		t.Fatalf("cmdDecrypt(OX40_ZK_KEY): %v", err)
+	}
+
+	// 5. Rejects wrong key, wrong object key, and conflicting --key + --zk-key flags
+	badOut := filepath.Join(tmp, "bad.tar")
+	wrongKey := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
+	appWrong, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appWrong.Run([]string{"decrypt", "--zk-key", wrongKey, "--object-key", objectKey, encPath, badOut}); err == nil {
+		t.Fatal("expected cmdDecrypt to fail with wrong --zk-key")
+	}
+	if _, statErr := os.Stat(badOut); !os.IsNotExist(statErr) {
+		t.Fatalf("expected failed decrypt not to create output file %s", badOut)
+	}
+
+	appWrongObj, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appWrongObj.Run([]string{"decrypt", "--zk-key", keyB64, "--object-key", "users/7/zk/other.enc", encPath, badOut}); err == nil {
+		t.Fatal("expected cmdDecrypt to fail with wrong --object-key")
+	}
+
+	_, pub, _ := GenerateHybridKeypair()
+	_ = pub
+	appConflict, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appConflict.Run([]string{"decrypt", "--key", "k.txt", "--zk-key", keyB64, "--object-key", objectKey, encPath, badOut}); err == nil {
+		t.Fatal("expected cmdDecrypt to reject --key + --zk-key conflict")
+	}
+
+	// 6. PQ-encrypted stream rejected cleanly when decrypted with --zk-key
+	pqPub, pqPriv, err := GenerateHybridKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pqPriv.Zeroize()
+	var pqBuf bytes.Buffer
+	if _, _, err := EncryptV2StreamPQForTest(pqPub, "users/7/pq.enc", 5, bytes.NewReader([]byte("pqsec")), &pqBuf); err != nil {
+		t.Fatal(err)
+	}
+	pqPath := filepath.Join(tmp, "pq.0x40enc")
+	_ = os.WriteFile(pqPath, pqBuf.Bytes(), 0o600)
+	appPQ, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appPQ.Run([]string{"decrypt", "--zk-key", keyB64, "--object-key", "users/7/pq.enc", pqPath, badOut}); err == nil {
+		t.Fatal("expected cmdDecrypt(--zk-key) to reject PQ E2EE stream")
+	}
+}

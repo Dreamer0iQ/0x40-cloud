@@ -900,7 +900,7 @@ func TestP0_1_RunComposePassesCanonicalProjectNameAndDirectory(t *testing.T) {
 
 	// Verify buildComposeArgs directly.
 	gotBuilt := buildComposeArgs(workDir, "up", "-d", "--remove-orphans")
-	wantBuilt := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "up", "-d", "--remove-orphans"}
+	wantBuilt := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "-f", filepath.Join(absWorkDir, "docker-compose.yml"), "up", "-d", "--remove-orphans"}
 	if !reflect.DeepEqual(gotBuilt, wantBuilt) {
 		t.Fatalf("buildComposeArgs() = %v, want %v", gotBuilt, wantBuilt)
 	}
@@ -920,7 +920,7 @@ func TestP0_1_RunComposePassesCanonicalProjectNameAndDirectory(t *testing.T) {
 	if capturedBin != "docker" {
 		t.Fatalf("runCompose binary = %q, want docker", capturedBin)
 	}
-	wantDown := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "down"}
+	wantDown := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "-f", filepath.Join(absWorkDir, "docker-compose.yml"), "down"}
 	if !reflect.DeepEqual(capturedArgs, wantDown) {
 		t.Fatalf("runCompose(down) args = %v, want %v", capturedArgs, wantDown)
 	}
@@ -928,7 +928,7 @@ func TestP0_1_RunComposePassesCanonicalProjectNameAndDirectory(t *testing.T) {
 	if err := runComposeWithTimeout(workDir, 10*time.Second, "pull"); err != nil {
 		t.Fatalf("runComposeWithTimeout(pull) failed: %v", err)
 	}
-	wantPull := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "pull"}
+	wantPull := []string{"compose", "-p", "0x40-cloud", "--project-directory", absWorkDir, "-f", filepath.Join(absWorkDir, "docker-compose.yml"), "pull"}
 	if !reflect.DeepEqual(capturedArgs, wantPull) {
 		t.Fatalf("runComposeWithTimeout(pull) args = %v, want %v", capturedArgs, wantPull)
 	}

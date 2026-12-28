@@ -298,8 +298,8 @@ Offline Post-Quantum Cryptography & Disaster Recovery (no server or DB required)
   keygen     [--out <file>] [--force]
              Generate a hybrid X25519 + ML-KEM-768 keypair locally (writes 0600 Recovery Kit with --out; refuses overwrite unless --force)
 
-  decrypt    (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output>
-             Decrypt (and auto-decompress Zstd) a .0x40enc Post-Quantum E2EE file locally (also reads OX40_PQ_KEY)
+  decrypt    (--key <0x40_pqsec_...|file> | --key-stdin | --zk-key <b64url|@file> | --zk-key-stdin) --object-key <key> <input> <output>
+             Decrypt (and auto-decompress Zstd) a PQ E2EE (.0x40enc) or Zero-Knowledge (#key=, .0x40) file locally (also reads OX40_PQ_KEY / OX40_ZK_KEY)
 
   rescue     (--source <dir> | --s3 [s3-flags]) (--key <0x40_pqsec_...|file> | --key-stdin) [--out <dir>] [--verify-only] [--user <name>] [--versions]
              Offline disaster recovery from local storage dump OR directly from S3 (AWS S3, R2, MinIO, B2, Yandex):
@@ -319,6 +319,7 @@ Environment Variables (override config file):
   OX40_URL          Server base URL (e.g. https://cloud.example.com)
   OX40_TOKEN        Personal Access Token (0x40_pat_...)
   OX40_PQ_KEY       Post-Quantum private key or Recovery Kit file path (fallback for get/decrypt/rescue)
+  OX40_ZK_KEY       Zero-Knowledge symmetric share key (#key= fragment, fallback for decrypt)
   XDG_CONFIG_HOME   Config directory override (default: ~/.config)
   S3_BUCKET, S3_ENDPOINT, S3_REGION (AWS_REGION), S3_ACCESS_KEY (AWS_ACCESS_KEY_ID),
   S3_SECRET_KEY (AWS_SECRET_ACCESS_KEY), S3_PREFIX, S3_USE_PATH_STYLE

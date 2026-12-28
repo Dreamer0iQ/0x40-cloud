@@ -2063,6 +2063,8 @@ func buildComposeArgs(dir string, args ...string) []string {
 	aioPath := filepath.Join(projectDir, aioComposeFile)
 	if fi, err := os.Stat(aioPath); err == nil && !fi.IsDir() && isAIOMode(projectDir) {
 		fullArgs = append(fullArgs, "-f", aioPath)
+	} else {
+		fullArgs = append(fullArgs, "-f", filepath.Join(projectDir, "docker-compose.yml"))
 	}
 	fullArgs = append(fullArgs, args...)
 	return fullArgs

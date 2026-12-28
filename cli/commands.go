@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -117,6 +118,86 @@ func (a *App) resolvePQPrivateKey(flagName, flagVal string, keyStdin, stdinUsedF
 		return nil, fmt.Errorf("--%s, --key-stdin, or %s is required", flagName, EnvPQKey)
 	}
 	return nil, nil
+}
+
+func decodeZKSymmetricKey(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("zero-knowledge share key is empty")
+	}
+	key, err := base64.RawURLEncoding.Strict().DecodeString(trimmed)
+	if err != nil {
+		key, err = base64.URLEncoding.Strict().DecodeString(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid zero-knowledge share key (expected base64url): %w", err)
+		}
+	}
+	if len(key) != streamKeySize {
+		clear(key)
+		return nil, fmt.Errorf("invalid zero-knowledge share key length (%d bytes, expected %d)", len(key), streamKeySize)
+	}
+	return key, nil
+}
+
+func (a *App) resolveZKSymmetricKey(flagVal string, zkStdin, stdinUsedForData bool) ([]byte, error) {
+	trimmedFlag := strings.TrimSpace(flagVal)
+	if trimmedFlag != "" && zkStdin {
+		return nil, errors.New("--zk-key and --zk-key-stdin cannot be used together")
+	}
+	if zkStdin && stdinUsedForData {
+		return nil, errors.New("--zk-key-stdin cannot be used when reading input data from stdin ('-')")
+	}
+	if zkStdin {
+		if f, ok := a.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			raw, err := readSecretFromInput(a.Stdin, nil, a.Stderr, "Zero-Knowledge Share Key (#key=): ")
+			if err != nil {
+				return nil, fmt.Errorf("failed to read zk key from stdin: %w", err)
+			}
+			return decodeZKSymmetricKey(raw)
+		}
+		const maxZKKeyBytes = 4096
+		data, err := io.ReadAll(io.LimitReader(a.Stdin, maxZKKeyBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read zk key from stdin: %w", err)
+		}
+		defer clear(data)
+		if len(data) > maxZKKeyBytes {
+			return nil, fmt.Errorf("zk key from stdin exceeds safety limit of %d bytes", maxZKKeyBytes)
+		}
+		return decodeZKSymmetricKey(string(data))
+	}
+
+	raw := trimmedFlag
+	if raw == "" {
+		raw = strings.TrimSpace(a.getenv(EnvZKKey))
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "@") {
+		keyPath := strings.TrimSpace(raw[1:])
+		if keyPath == "" {
+			return nil, errors.New("empty @file path for --zk-key")
+		}
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to access zk key file %s: %w", keyPath, err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("zk key path %s is a directory", keyPath)
+		}
+		const maxZKKeyFileBytes = 4096
+		if info.Size() > maxZKKeyFileBytes {
+			return nil, fmt.Errorf("zk key file %s exceeds safety limit of %d bytes", keyPath, maxZKKeyFileBytes)
+		}
+		data, err := os.ReadFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read zk key file %s: %w", keyPath, err)
+		}
+		defer clear(data)
+		return decodeZKSymmetricKey(string(data))
+	}
+	return decodeZKSymmetricKey(raw)
 }
 
 var errNoClipboardTool = errors.New("no clipboard utility found")
@@ -1390,10 +1471,13 @@ func (c *ctxWriter) Write(p []byte) (int, error) {
 }
 
 func (a *App) cmdDecrypt(args []string) error {
+	const decryptUsage = "usage: 0x40 decrypt (--key <0x40_pqsec_...|file> | --key-stdin | --zk-key <b64url|@file> | --zk-key-stdin) --object-key <key> <input> <output> [--json]"
 	fs := flag.NewFlagSet("decrypt", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	keyFlag := fs.String("key", "", "Post-Quantum private key (0x40_pqsec_..., @/path/to/file, or key/recovery-kit file path; fallback: OX40_PQ_KEY)")
 	keyStdinFlag := fs.Bool("key-stdin", false, "Read Post-Quantum private key from stdin")
+	zkKeyFlag := fs.String("zk-key", "", "Zero-Knowledge symmetric share key (base64url from URL #key= fragment or @/path/to/file; fallback: OX40_ZK_KEY)")
+	zkKeyStdinFlag := fs.Bool("zk-key-stdin", false, "Read Zero-Knowledge symmetric share key from stdin")
 	objectKeyFlag := fs.String("object-key", "", "Storage object key (from X-0x40-Object-Key header or manifest)")
 	jsonFlag := a.registerJSONFlag(fs)
 
@@ -1401,21 +1485,51 @@ func (a *App) cmdDecrypt(args []string) error {
 		return err
 	}
 	if fs.NArg() != 2 {
-		return errors.New("usage: 0x40 decrypt (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output> [--json]")
+		return errors.New(decryptUsage)
 	}
 	objectKey := strings.TrimSpace(*objectKeyFlag)
 	if objectKey == "" {
-		return errors.New("--object-key is required\nusage: 0x40 decrypt (--key <0x40_pqsec_...|file> | --key-stdin) --object-key <key> <input> <output> [--json]")
+		return errors.New("--object-key is required\n" + decryptUsage)
 	}
 
 	inputPath := fs.Arg(0)
 	outputPath := fs.Arg(1)
 
-	priv, err := a.resolvePQPrivateKey("key", *keyFlag, *keyStdinFlag, inputPath == "-", true)
-	if err != nil {
-		return err
+	hasPQExplicit := strings.TrimSpace(*keyFlag) != "" || *keyStdinFlag
+	hasZKExplicit := strings.TrimSpace(*zkKeyFlag) != "" || *zkKeyStdinFlag
+	if hasPQExplicit && hasZKExplicit {
+		return errors.New("--key/--key-stdin and --zk-key/--zk-key-stdin cannot be used together")
 	}
-	defer priv.Zeroize()
+
+	var (
+		priv  *HybridPrivateKey
+		zkKey []byte
+		err   error
+	)
+	useZK := hasZKExplicit || (!hasPQExplicit && strings.TrimSpace(a.getenv(EnvPQKey)) == "" && strings.TrimSpace(a.getenv(EnvZKKey)) != "")
+	if useZK {
+		zkKey, err = a.resolveZKSymmetricKey(*zkKeyFlag, *zkKeyStdinFlag, inputPath == "-")
+		if err != nil {
+			return err
+		}
+		defer clear(zkKey)
+	} else {
+		priv, err = a.resolvePQPrivateKey("key", *keyFlag, *keyStdinFlag, inputPath == "-", true)
+		if err != nil {
+			if !hasPQExplicit && strings.TrimSpace(a.getenv(EnvPQKey)) == "" {
+				return fmt.Errorf("--key, --key-stdin, --zk-key, --zk-key-stdin, %s, or %s is required\n%s", EnvPQKey, EnvZKKey, decryptUsage)
+			}
+			return err
+		}
+		defer priv.Zeroize()
+	}
+
+	decryptStream := func(src io.Reader, dst io.Writer) (string, error) {
+		if len(zkKey) > 0 {
+			return DecryptV2Stream(map[uint32][]byte{0: zkKey}, nil, objectKey, src, dst)
+		}
+		return DecryptV2Stream(nil, priv, objectKey, src, dst)
+	}
 
 	if inputPath != "-" && outputPath != "-" {
 		absIn, errIn := filepath.Abs(inputPath)
@@ -1450,7 +1564,7 @@ func (a *App) cmdDecrypt(args []string) error {
 	ctxSrc := &ctxReader{ctx: ctx, r: src}
 
 	if outputPath == "-" {
-		if _, err := DecryptV2Stream(nil, priv, objectKey, ctxSrc, &ctxWriter{ctx: ctx, w: a.Stdout}); err != nil {
+		if _, err := decryptStream(ctxSrc, &ctxWriter{ctx: ctx, w: a.Stdout}); err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("decryption interrupted: %w", ctx.Err())
 			}
@@ -1488,7 +1602,7 @@ func (a *App) cmdDecrypt(args []string) error {
 	}
 
 	cw := &countingWriter{w: &ctxWriter{ctx: ctx, w: tmpFile}}
-	shaHex, decErr := DecryptV2Stream(nil, priv, objectKey, ctxSrc, cw)
+	shaHex, decErr := decryptStream(ctxSrc, cw)
 	if decErr != nil {
 		cleanup()
 		if ctx.Err() != nil {

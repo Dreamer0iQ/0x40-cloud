@@ -17,6 +17,7 @@ const (
 	EnvURL             = "OX40_URL"
 	EnvToken           = "OX40_TOKEN"
 	EnvPQKey           = "OX40_PQ_KEY"
+	EnvZKKey           = "OX40_ZK_KEY"
 	maxConfigFileBytes = int64(1 << 20) // 1 MiB safety cap for config.json reads
 )
 
