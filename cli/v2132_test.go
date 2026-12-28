@@ -297,6 +297,16 @@ func TestV2132_CmdDecryptZKSymmetric(t *testing.T) {
 	if !bytes.Equal(gotAt, plaintext) {
 		t.Fatalf("@file decrypted plaintext mismatch")
 	}
+	appAtDir, _, _ := newTestApp("", "", nil, fixedNow)
+	if err := appAtDir.Run([]string{"decrypt", "--zk-key", "@" + tmp, "--object-key", objectKey, encPath, filepath.Join(tmp, "bad-dir.tar")}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected not a regular file error for @<dir>, got %v", err)
+	}
+	if _, statErr := os.Stat(os.DevNull); statErr == nil {
+		appAtDev, _, _ := newTestApp("", "", nil, fixedNow)
+		if err := appAtDev.Run([]string{"decrypt", "--zk-key", "@" + os.DevNull, "--object-key", objectKey, encPath, filepath.Join(tmp, "bad-dev.tar")}); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected not a regular file error for @%s, got %v", os.DevNull, err)
+		}
+	}
 
 	// 3. --zk-key-stdin (with padded base64url as well)
 	outStdin := filepath.Join(tmp, "archive-stdin.tar")

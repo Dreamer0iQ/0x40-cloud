@@ -196,8 +196,11 @@ describe('axios 401 AuthContext clearing (SEC-47)', () => {
         ).toBe(true);
         expect(shouldClearAuthOn401('/files', { requires_2fa: true })).toBe(true);
 
-        // Passkey step-up ceremony/verification failures preserve active session; genuine session 401 still logs out
+        // Passkey register & step-up ceremony/verification failures preserve active session; genuine session 401 still logs out
         for (const stepUpUrl of [
+            '/auth/passkeys/register/begin',
+            '/auth/passkeys/register/finish',
+            '/api/auth/passkeys/register/finish',
             '/auth/passkeys/step-up/begin',
             '/auth/passkeys/step-up/finish',
             '/api/auth/passkeys/step-up/finish',

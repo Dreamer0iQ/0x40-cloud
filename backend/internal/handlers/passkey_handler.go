@@ -249,18 +249,14 @@ func (h *PasskeyHandler) DeletePasskey(c *gin.Context) {
 		return
 	}
 
-	verifier := h.enrollmentStepUpVerifier
-	if verifier == nil {
-		verifier = h.stepUpVerifier
-	}
-	if verifier != nil {
+	if h.stepUpVerifier != nil {
 		var req stepUpCredentialsRequest
 		if err := bindOptionalStepUpJSON(c, &req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
 		sessionID, _ := getContextSessionID(c)
-		if err := verifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}

@@ -10,7 +10,7 @@ function isStepUpEndpoint(apiRelative: string): boolean {
         apiRelative === '/auth/change-password' ||
         apiRelative === '/auth/2fa/setup' ||
         apiRelative === '/auth/2fa/disable' ||
-        apiRelative === '/auth/passkeys/register/begin' ||
+        /^\/auth\/passkeys\/register\/(?:begin|finish)$/.test(apiRelative) ||
         /^\/auth\/passkeys\/step-up\/(?:begin|finish)$/.test(apiRelative) ||
         /^\/auth\/passkeys\/[^/]+$/.test(apiRelative) ||
         /^\/auth\/passkeys\/[^/]+\/revoke$/.test(apiRelative) ||

@@ -398,3 +398,146 @@ func TestHandlers_V270SecurityHardening(t *testing.T) {
 	}
 }
 
+func TestPasskeyHandler_EnrollmentUnlockAllowsBeginRegistrationButBlocksDeletePasskey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := newTestSQLiteDB(t)
+	userRepo := repositories.NewUserRepository(db)
+	passkeyRepo := repositories.NewPasskeyRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+
+	masterKey := make([]byte, 32)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 40)
+	}
+	cfg := &config.Config{
+		Server:  config.ServerConfig{CookieSecure: "false"},
+		JWT:     config.JWTConfig{Secret: "passkey-delete-stepup-regression-secret-32chars!", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: masterKey},
+	}
+	settingsSvc := services.NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := services.NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+	pkSvc := services.NewPasskeyService(passkeyRepo, userRepo, authSvc, nil, services.PasskeyConfig{
+		RPDisplayName:  "Test Cloud",
+		RPID:           "cloud.example.com",
+		RPOrigins:      []string{"https://cloud.example.com"},
+		AllowedOrigins: []string{"https://cloud.example.com"},
+		DummyIDSecret:  masterKey,
+	})
+	pkHandler := NewPasskeyHandler(pkSvc, "false", 24*time.Hour)
+	pkHandler.SetStepUpVerifier(authSvc.VerifyStepUpSessionContext)
+	pkHandler.SetEnrollmentStepUpVerifier(authSvc.VerifyFactorEnrollmentStepUpSessionContext)
+
+	unlockUntil := time.Now().UTC().Add(15 * time.Minute)
+	user := &models.User{
+		Username:          "fwd_pk_del",
+		Email:             "fwd_pk_del@example.com",
+		Password:          "!",
+		HasLocalPassword:  true,
+		Role:              models.RoleUser,
+		IsActive:          true,
+		StepUpUnlockUntil: &unlockUntil,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := userRepo.UpdateColumns(user.ID, map[string]any{
+		"has_local_password":   false,
+		"step_up_unlock_until": unlockUntil,
+	}); err != nil {
+		t.Fatalf("mark passwordless + unlock: %v", err)
+	}
+	user, err := userRepo.FindByID(user.ID)
+	if err != nil || user == nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+
+	existingCred := &models.PasskeyCredential{
+		ID:             uuid.New(),
+		UserID:         user.ID,
+		CredentialID:   "cred-regression-test",
+		Name:           "Hardware Key",
+		CredentialJSON: `{"id":"cred-regression-test"}`,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := passkeyRepo.Create(existingCred); err != nil {
+		t.Fatalf("create passkey: %v", err)
+	}
+
+	_, tok, err := authSvc.IssueSessionForUser(user, "ForwardAuth-UA", "10.0.0.10")
+	if err != nil {
+		t.Fatalf("IssueSessionForUser: %v", err)
+	}
+	claims, err := authSvc.ValidateSessionToken(t.Context(), tok)
+	if err != nil {
+		t.Fatalf("ValidateSessionToken: %v", err)
+	}
+	staleTS := time.Now().UTC().Add(-30 * time.Minute)
+	if err := db.Model(&models.Session{}).Where("id = ?", claims.SessionID).Updates(map[string]any{
+		"created_at":          staleTS,
+		"step_up_verified_at": staleTS,
+	}).Error; err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+
+	r := gin.New()
+	attachCtx := func(c *gin.Context) {
+		c.Set("user_id", user.ID)
+		c.Set("session_id", claims.SessionID)
+	}
+	r.POST("/api/auth/passkeys/register/begin", func(c *gin.Context) {
+		attachCtx(c)
+		pkHandler.BeginRegistration(c)
+	})
+	r.DELETE("/api/auth/passkeys/:id", func(c *gin.Context) {
+		attachCtx(c)
+		pkHandler.DeletePasskey(c)
+	})
+	r.POST("/api/auth/passkeys/:id/revoke", func(c *gin.Context) {
+		attachCtx(c)
+		pkHandler.DeletePasskey(c)
+	})
+
+	// 1. BeginRegistration honors active StepUpUnlockUntil -> 200 OK.
+	reqBegin := httptest.NewRequest(http.MethodPost, "https://cloud.example.com/api/auth/passkeys/register/begin", bytes.NewBufferString(`{}`))
+	reqBegin.Header.Set("Content-Type", "application/json")
+	reqBegin.Header.Set("Origin", "https://cloud.example.com")
+	wBegin := httptest.NewRecorder()
+	r.ServeHTTP(wBegin, reqBegin)
+	if wBegin.Code != http.StatusOK {
+		t.Fatalf("BeginRegistration with StepUpUnlockUntil: expected 200, got %d (%s)", wBegin.Code, wBegin.Body.String())
+	}
+
+	// 2. DeletePasskey (DELETE + POST /revoke) MUST reject StepUpUnlockUntil with 403 requires_reauth
+	//    and keep the passkey intact in DB.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodDelete, "https://cloud.example.com/api/auth/passkeys/" + existingCred.ID.String()},
+		{http.MethodPost, "https://cloud.example.com/api/auth/passkeys/" + existingCred.ID.String() + "/revoke"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with StepUpUnlockUntil: expected 403, got %d (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		if body["requires_reauth"] != true {
+			t.Fatalf("%s %s expected requires_reauth=true, got %v", tc.method, tc.path, body)
+		}
+	}
+
+	credsAfter, err := passkeyRepo.ListByUserID(user.ID)
+	if err != nil {
+		t.Fatalf("ListByUserID: %v", err)
+	}
+	if len(credsAfter) != 1 || credsAfter[0].ID != existingCred.ID {
+		t.Fatalf("expected passkey %s to remain untouched after rejected DeletePasskey, got %+v", existingCred.ID, credsAfter)
+	}
+}
+

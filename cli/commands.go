@@ -183,18 +183,33 @@ func (a *App) resolveZKSymmetricKey(flagVal string, zkStdin, stdinUsedForData bo
 		if err != nil {
 			return nil, fmt.Errorf("failed to access zk key file %s: %w", keyPath, err)
 		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("zk key path %s is a directory", keyPath)
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("zk key path %s is not a regular file", keyPath)
 		}
 		const maxZKKeyFileBytes = 4096
 		if info.Size() > maxZKKeyFileBytes {
 			return nil, fmt.Errorf("zk key file %s exceeds safety limit of %d bytes", keyPath, maxZKKeyFileBytes)
 		}
-		data, err := os.ReadFile(keyPath)
+		f, err := os.Open(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open zk key file %s: %w", keyPath, err)
+		}
+		defer f.Close()
+		openedInfo, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("failed to stat zk key file %s: %w", keyPath, err)
+		}
+		if !openedInfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("zk key path %s is not a regular file", keyPath)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxZKKeyFileBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read zk key file %s: %w", keyPath, err)
 		}
 		defer clear(data)
+		if len(data) > maxZKKeyFileBytes {
+			return nil, fmt.Errorf("zk key file %s exceeds safety limit of %d bytes", keyPath, maxZKKeyFileBytes)
+		}
 		return decodeZKSymmetricKey(string(data))
 	}
 	return decodeZKSymmetricKey(raw)
