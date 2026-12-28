@@ -65,6 +65,10 @@ type PasskeyUserStore interface {
 	FindByEmail(email string) (*models.User, error)
 }
 
+type passkeyUserColumnUpdater interface {
+	UpdateColumns(id uint, updates map[string]any) error
+}
+
 var (
 	_ PasskeyStore       = (*repositories.PasskeyRepository)(nil)
 	_ atomicPasskeyStore = (*repositories.PasskeyRepository)(nil)
@@ -357,6 +361,15 @@ func (s *PasskeyService) FinishRegistration(
 	}
 	if err := s.passkeyRepo.Create(record); err != nil {
 		return nil, fmt.Errorf("failed to persist passkey: %w", err)
+	}
+	if user.StepUpUnlockUntil != nil {
+		if updater, ok := s.userRepo.(passkeyUserColumnUpdater); ok {
+			if clearErr := updater.UpdateColumns(user.ID, map[string]any{
+				"step_up_unlock_until": nil,
+			}); clearErr != nil {
+				return nil, fmt.Errorf("failed to clear temporary step-up unlock: %w", clearErr)
+			}
+		}
 	}
 
 	s.recordAudit(user.ID, user.Username, "auth.passkey.register", record.ID.String(), ipAddress, map[string]any{

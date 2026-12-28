@@ -536,6 +536,19 @@ func TestAdminGrantStepUpUnlock_UnblocksStaleForwardAuthUserAndClearsOnPasswordS
 		t.Fatalf("expected ErrStepUpReauthRequired before admin unlock, got %v", err)
 	}
 
+	// Self-unlock and unlocking passworded users must be rejected.
+	if _, err := adminSvc.GrantStepUpUnlock(ctx, admin.ID, admin.ID, 15*time.Minute); !errors.Is(err, ErrCannotUnlockSelf) {
+		t.Fatalf("expected ErrCannotUnlockSelf on self-unlock, got %v", err)
+	}
+	otherPWHash := "hashed-pw"
+	pwUser := &models.User{Username: "pwuser", Email: "pwuser@example.com", Password: otherPWHash, HasLocalPassword: true, Role: models.RoleUser, IsActive: true}
+	if err := userRepo.Create(pwUser); err != nil {
+		t.Fatalf("create pwUser: %v", err)
+	}
+	if _, err := adminSvc.GrantStepUpUnlock(ctx, admin.ID, pwUser.ID, 15*time.Minute); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput granting unlock to passworded user, got %v", err)
+	}
+
 	// 2. Admin grants a 15-minute temporary unlock window.
 	unlockUntil, err := adminSvc.GrantStepUpUnlock(ctx, admin.ID, reloadedFwd.ID, 15*time.Minute)
 	if err != nil {
@@ -543,6 +556,14 @@ func TestAdminGrantStepUpUnlock_UnblocksStaleForwardAuthUserAndClearsOnPasswordS
 	}
 	if !unlockUntil.After(time.Now().UTC()) {
 		t.Fatalf("expected future unlockUntil, got %v", unlockUntil)
+	}
+	// General high-privilege step-up (admin/crypto/PAT/delete) MUST still reject StepUpUnlockUntil;
+	// only factor-enrollment step-up honors the temporary unlock window.
+	if err := authSvc.VerifyStepUpSessionContext(ctx, reloadedFwd.ID, claims.SessionID, "", ""); !errors.Is(err, ErrStepUpReauthRequired) {
+		t.Fatalf("expected strict VerifyStepUpSessionContext to reject temporary unlock, got %v", err)
+	}
+	if err := authSvc.VerifyFactorEnrollmentStepUpSessionContext(ctx, reloadedFwd.ID, claims.SessionID, "", ""); err != nil {
+		t.Fatalf("VerifyFactorEnrollmentStepUpSessionContext with active unlock: %v", err)
 	}
 	usersList, err := adminSvc.ListUsers()
 	if err != nil {

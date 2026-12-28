@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -1533,6 +1534,27 @@ func TestAuthRegister_RejectsInvalidAndCaseCollidingUsernames(t *testing.T) {
 		Password: "StrongPassword!2026",
 	}, "TestUA", "127.0.0.1"); !errors.Is(err, ErrAccountAlreadyExists) {
 		t.Fatalf("Register(Admin): expected ErrAccountAlreadyExists on case collision, got %v", err)
+	}
+}
+
+func TestTruncateString_UTF8RuneSafe(t *testing.T) {
+	if got := truncateString("abc", 0); got != "" {
+		t.Fatalf("truncateString(0) = %q, want empty", got)
+	}
+	// Multi-byte Cyrillic + emoji (2-byte + 4-byte runes) must never split mid-rune.
+	input := "Привет🚀Мир"
+	for limit := 0; limit <= len(input)+2; limit++ {
+		out := truncateString(input, limit)
+		if len(out) > limit {
+			t.Fatalf("truncateString(limit=%d) len=%d > limit", limit, len(out))
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("truncateString(limit=%d) produced invalid UTF-8: %x", limit, []byte(out))
+		}
+	}
+	// "Привет" is 12 bytes, "🚀" is 4 bytes -> limit 14 must stop cleanly at "Привет".
+	if got := truncateString(input, 14); got != "Привет" {
+		t.Fatalf("truncateString(14) = %q, want %q", got, "Привет")
 	}
 }
 

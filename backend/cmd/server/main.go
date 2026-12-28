@@ -327,6 +327,7 @@ func main() {
 	authHandler := handlers.NewAuthHandler(authService)
 	passkeyHandler := handlers.NewPasskeyHandler(passkeyService, cfg.Server.CookieSecure, authService.TokenDuration())
 	passkeyHandler.SetStepUpVerifier(authService.VerifyStepUpSessionContext)
+	passkeyHandler.SetEnrollmentStepUpVerifier(authService.VerifyFactorEnrollmentStepUpSessionContext)
 	oidcHandler := handlers.NewOIDCHandler(
 		oidcService,
 		passkeyService.IsEnabled(),

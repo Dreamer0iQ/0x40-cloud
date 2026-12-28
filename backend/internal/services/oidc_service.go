@@ -1345,14 +1345,23 @@ func (s *OIDCService) resolveOrProvisionForwardUser(rawIdentity, headerEmail str
 			return nil, fmt.Errorf("failed to lookup forward-auth user by email: %w", err)
 		}
 		if user != nil {
+			if headerEmail != "" && !strings.EqualFold(user.Email, headerEmail) {
+				return nil, ErrOIDCIdentityConflict
+			}
 			return user, nil
 		}
 	} else {
-		user, err = s.userRepo.FindByUsername(rawIdentity)
+		user, err = s.findUsernameConflict(rawIdentity)
 		if err != nil {
 			return nil, fmt.Errorf("failed to lookup forward-auth user: %w", err)
 		}
 		if user != nil {
+			// When the trusted proxy also supplies an email header, verify it agrees with
+			// the matched account's email so a squatted non-email username cannot hijack
+			// another user authenticated under a separate email by the IdP.
+			if headerEmail != "" && !strings.EqualFold(user.Email, headerEmail) {
+				return nil, ErrOIDCIdentityConflict
+			}
 			return user, nil
 		}
 	}

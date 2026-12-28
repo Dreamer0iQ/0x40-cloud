@@ -198,7 +198,7 @@ func (r *SharedFileRepository) DeleteByFileIDs(fileIDs []uuid.UUID) error {
 // is within its download limit and has not expired, eliminating TOCTOU races.
 func (r *SharedFileRepository) TryIncrementDownloads(token string) (bool, error) {
 	res := r.db.Model(&models.SharedFile{}).
-		Where(`token = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > ?)`, token, time.Now()).
+		Where(`token = ? AND ("limit" IS NULL OR downloads < "limit") AND (expires_at IS NULL OR expires_at > ?)`, token, time.Now().UTC()).
 		UpdateColumn("downloads", gorm.Expr("downloads + 1"))
 	if res.Error != nil {
 		return false, res.Error
@@ -231,7 +231,7 @@ func (r *SharedFileRepository) AtomicConsumeAndBurnShare(token string) (*models.
 		if !share.BurnAfterRead {
 			return ErrShareNotBurnAfterRead
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		if share.ExpiresAt != nil && !now.Before(*share.ExpiresAt) {
 			return ErrShareExpired
 		}

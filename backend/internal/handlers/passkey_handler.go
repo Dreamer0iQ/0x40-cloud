@@ -25,10 +25,11 @@ const (
 )
 
 type PasskeyHandler struct {
-	service          *services.PasskeyService
-	cookieSecureMode string
-	tokenDuration    time.Duration
-	stepUpVerifier   StepUpVerifierFunc
+	service                  *services.PasskeyService
+	cookieSecureMode         string
+	tokenDuration            time.Duration
+	stepUpVerifier           StepUpVerifierFunc
+	enrollmentStepUpVerifier StepUpVerifierFunc
 }
 
 func NewPasskeyHandler(
@@ -51,6 +52,14 @@ func NewPasskeyHandler(
 // enrollment or revoking/deleting an existing passkey.
 func (h *PasskeyHandler) SetStepUpVerifier(verifier StepUpVerifierFunc) {
 	h.stepUpVerifier = verifier
+}
+
+// SetEnrollmentStepUpVerifier attaches an enrollment-scoped step-up verifier
+// used strictly by BeginRegistration so passwordless accounts with a temporary
+// admin-granted unlock window can enroll a first passkey while revocation and
+// all non-enrollment endpoints continue enforcing strict VerifyStepUpSessionContext.
+func (h *PasskeyHandler) SetEnrollmentStepUpVerifier(verifier StepUpVerifierFunc) {
+	h.enrollmentStepUpVerifier = verifier
 }
 
 func writePasskeyError(c *gin.Context, err error) {
@@ -132,14 +141,18 @@ func (h *PasskeyHandler) BeginRegistration(c *gin.Context) {
 		return
 	}
 
-	if h.stepUpVerifier != nil {
+	verifier := h.enrollmentStepUpVerifier
+	if verifier == nil {
+		verifier = h.stepUpVerifier
+	}
+	if verifier != nil {
 		var req stepUpCredentialsRequest
 		if err := bindOptionalStepUpJSON(c, &req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
 		sessionID, _ := getContextSessionID(c)
-		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+		if err := verifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}
@@ -236,14 +249,18 @@ func (h *PasskeyHandler) DeletePasskey(c *gin.Context) {
 		return
 	}
 
-	if h.stepUpVerifier != nil {
+	verifier := h.enrollmentStepUpVerifier
+	if verifier == nil {
+		verifier = h.stepUpVerifier
+	}
+	if verifier != nil {
 		var req stepUpCredentialsRequest
 		if err := bindOptionalStepUpJSON(c, &req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 			return
 		}
 		sessionID, _ := getContextSessionID(c)
-		if err := h.stepUpVerifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
+		if err := verifier(c.Request.Context(), userID, sessionID, req.CurrentPassword, req.TOTPCode); err != nil {
 			writeStepUpError(c, err)
 			return
 		}

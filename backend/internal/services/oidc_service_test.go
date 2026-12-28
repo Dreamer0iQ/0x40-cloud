@@ -1773,5 +1773,43 @@ func TestForwardAuth_EmailFirstLookupBlocksUsernameSquatAndAllocatesSafeUsername
 	if strings.EqualFold(uRes, "con") || uRes == "" {
 		t.Fatalf("allocateUniqueUsername must avoid reserved name CON, got %q", uRes)
 	}
+
+	// 4. Non-email Remote-User matched by username MUST reject when trusted email header conflicts.
+	squatterAlice := &models.User{
+		Username: "alice",
+		Email:    "attacker@evil.example",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userStore.Create(squatterAlice); err != nil {
+		t.Fatalf("Create(squatterAlice): %v", err)
+	}
+	hdrNonEmailConflict := http.Header{}
+	hdrNonEmailConflict.Set("Remote-User", "Alice")
+	hdrNonEmailConflict.Set("Remote-Email", "alice@corp.com")
+	if _, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", hdrNonEmailConflict, "Browser/1.0", "127.0.0.1"); !errors.Is(err, ErrOIDCIdentityConflict) {
+		t.Fatalf("expected ErrOIDCIdentityConflict when non-email Remote-User matches username with conflicting Remote-Email, got %v", err)
+	}
+
+	// Matching Remote-Email (including case-insensitive Remote-User) resolves cleanly.
+	corpBob := &models.User{
+		Username: "bob_sso",
+		Email:    "bob@corp.com",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := userStore.Create(corpBob); err != nil {
+		t.Fatalf("Create(corpBob): %v", err)
+	}
+	hdrNonEmailMatch := http.Header{}
+	hdrNonEmailMatch.Set("Remote-User", "BOB_SSO")
+	hdrNonEmailMatch.Set("Remote-Email", "BOB@corp.com")
+	respBob, _, err := svc.LoginWithForwardAuth(ctx, "127.0.0.1:4444", hdrNonEmailMatch, "Browser/1.0", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginWithForwardAuth(matching non-email): %v", err)
+	}
+	if respBob.User.ID != corpBob.ID {
+		t.Fatalf("expected corpBob (%d), got %+v", corpBob.ID, respBob.User)
+	}
 }
 

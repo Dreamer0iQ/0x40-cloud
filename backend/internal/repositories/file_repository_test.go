@@ -686,3 +686,58 @@ func TestFolderDeletionRevokesDropBoxesAndSparesSiblingPrefix(t *testing.T) {
 	}
 }
 
+func TestRepositoryTimeComparisonsNormalizeNonUTCCutoffs(t *testing.T) {
+	db := openRepoTestSQLiteDB(t)
+	fileRepo := NewFileRepository(db)
+
+	user := &models.User{
+		Username: "tz_repo_user",
+		Email:    "tz@example.com",
+		Password: "hash",
+		Role:     models.RoleUser,
+		IsActive: true,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	bkk := time.FixedZone("Asia/Bangkok", 7*3600)
+	nowUTC := time.Now().UTC()
+
+	// Seed a file deleted 30 minutes ago in UTC, then query FindTrashedOlderThan with
+	// an equivalent cutoff formatted in UTC+7. Without cutoff.UTC(), SQLite string
+	// comparison against +07:00 breaks timezone normalization.
+	oldTrash := &models.File{
+		ID:           uuid.New(),
+		UserID:       user.ID,
+		Filename:     "old-tz.txt",
+		OriginalName: "old-tz.txt",
+		ObjectKey:    "users/1/old-tz.enc",
+		VirtualPath:  "/",
+		MimeType:     "text/plain",
+		Size:         10,
+		DeletedAt:    gorm.DeletedAt{Time: nowUTC.Add(-30 * time.Minute), Valid: true},
+	}
+	if err := db.Create(oldTrash).Error; err != nil {
+		t.Fatalf("create oldTrash: %v", err)
+	}
+
+	cutoffBKK := nowUTC.Add(-5 * time.Minute).In(bkk)
+	found, err := fileRepo.FindTrashedOlderThan(cutoffBKK)
+	if err != nil {
+		t.Fatalf("FindTrashedOlderThan(UTC+7): %v", err)
+	}
+	if len(found) != 1 || found[0].ID != oldTrash.ID {
+		t.Fatalf("expected oldTrash to be found regardless of cutoff timezone, got %+v", found)
+	}
+
+	earlierBKK := nowUTC.Add(-60 * time.Minute).In(bkk)
+	notYet, err := fileRepo.FindTrashedOlderThan(earlierBKK)
+	if err != nil {
+		t.Fatalf("FindTrashedOlderThan(earlier UTC+7): %v", err)
+	}
+	if len(notYet) != 0 {
+		t.Fatalf("expected 0 rows older than -60m, got %d", len(notYet))
+	}
+}
+

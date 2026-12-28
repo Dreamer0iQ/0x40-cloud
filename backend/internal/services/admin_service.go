@@ -21,6 +21,7 @@ var (
 	ErrCannotDeactivateSelf  = errors.New("cannot deactivate your own account")
 	ErrCannotDeleteSelf      = errors.New("cannot delete your own account")
 	ErrCannotDeleteLastAdmin = errors.New("cannot delete the last active admin")
+	ErrCannotUnlockSelf      = errors.New("cannot grant temporary step-up unlock to your own account")
 )
 
 // atomicUserDeleter is optionally implemented by FileAdminProvider (FileService) to atomically
@@ -652,6 +653,9 @@ func (s *AdminService) GrantStepUpUnlock(ctx context.Context, adminID, targetUse
 	if s.userRepo == nil {
 		return time.Time{}, errors.New("admin service: user repository is not configured")
 	}
+	if targetUserID == adminID {
+		return time.Time{}, ErrCannotUnlockSelf
+	}
 	if duration <= 0 {
 		duration = 15 * time.Minute
 	}
@@ -668,6 +672,9 @@ func (s *AdminService) GrantStepUpUnlock(ctx context.Context, adminID, targetUse
 	}
 	if !user.IsActive {
 		return time.Time{}, ErrAccountDeactivated
+	}
+	if user.HasLocalPassword {
+		return time.Time{}, fmt.Errorf("%w: user already has a local password", ErrInvalidInput)
 	}
 
 	unlockUntil := time.Now().UTC().Add(duration)

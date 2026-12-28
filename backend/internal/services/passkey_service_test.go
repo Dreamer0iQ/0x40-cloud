@@ -1069,3 +1069,76 @@ func TestPasskeyStepUp_UnblocksStalePasswordlessSessionWithUV1(t *testing.T) {
 	}
 }
 
+func TestPasskeyService_FinishRegistrationClearsStepUpUnlockUntil(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "passkey_clear_unlock.db")
+	db, err := config.InitDatabase(&config.Config{
+		Database: config.DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, _ := db.DB()
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	userRepo := repositories.NewUserRepository(db)
+	sessionRepo := repositories.NewSessionRepository(db)
+	settingsRepo := repositories.NewSettingsRepository(db)
+	pkRepo := repositories.NewPasskeyRepository(db)
+
+	cfg := &config.Config{
+		JWT:     config.JWTConfig{Secret: "test-jwt-secret-pk-clear-unlock", Expiration: "24h"},
+		Storage: config.StorageConfig{EncryptionKeyBytes: makeTestMasterKey(0x33)},
+	}
+	settingsSvc := NewSettingsService(settingsRepo, userRepo, cfg)
+	authSvc := NewAuthService(userRepo, sessionRepo, settingsSvc, nil, cfg)
+
+	const (
+		origin = "https://vault.local.test"
+		rpID   = "vault.local.test"
+	)
+	pkSvc := NewPasskeyService(pkRepo, userRepo, authSvc, nil, PasskeyConfig{
+		RPDisplayName: "0x40 Cloud",
+		RPID:          rpID,
+		RPOrigins:     []string{origin},
+	})
+
+	unlockUntil := time.Now().UTC().Add(15 * time.Minute)
+	user := &models.User{
+		Username:          "fwd_unlock_pk",
+		Email:             "fwd_unlock_pk@example.com",
+		Password:          "!",
+		HasLocalPassword:  true,
+		Role:              models.RoleUser,
+		IsActive:          true,
+		StepUpUnlockUntil: &unlockUntil,
+	}
+	if err := userRepo.Create(user); err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := userRepo.UpdateColumns(user.ID, map[string]any{"has_local_password": false}); err != nil {
+		t.Fatalf("mark passwordless: %v", err)
+	}
+
+	creation, regCer, err := pkSvc.BeginRegistration(ctx, user.ID, origin, rpID, "https")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	auth := newVirtualAuthenticator(t, creation.Response.User.ID)
+	attJSON := auth.makeAttestationJSON(t, rpID, origin, creation.Response.Challenge.String())
+	if _, err := pkSvc.FinishRegistration(ctx, user.ID, regCer, "Security Key", attJSON, "10.0.0.9"); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+
+	reloaded, err := userRepo.FindByID(user.ID)
+	if err != nil || reloaded == nil {
+		t.Fatalf("FindByID: %v", err)
+	}
+	if reloaded.StepUpUnlockUntil != nil {
+		t.Fatalf("expected StepUpUnlockUntil cleared after passkey FinishRegistration, got %v", *reloaded.StepUpUnlockUntil)
+	}
+}
+

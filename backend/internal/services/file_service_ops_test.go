@@ -357,6 +357,44 @@ func TestRegularFileVsFolderMutualExclusion(t *testing.T) {
 	if copyErr != nil || len(copiedProj) != 1 || copiedProj[0].OriginalName != "project (copy)" {
 		t.Fatalf("CopyFiles(/sub/project -> /) = (%+v, %v), want disambiguated 'project (copy)' without shadowing folder", copiedProj, copyErr)
 	}
+
+	// 3. Verify replaceActiveFilesAndCreate never bypasses AcquireUserNamespaceLockTx + validateRegularFilePath
+	//    even when len(existingFiles) == 0 (WebDAV PUT new-file path).
+	if _, err := svc.CreateFolder(1, "/", "fastpath_dir"); err != nil {
+		t.Fatalf("CreateFolder(fastpath_dir): %v", err)
+	}
+	badOverFolder := &models.File{
+		ID:             uuid.New(),
+		UserID:         1,
+		Filename:       "fastpath.txt",
+		OriginalName:   "fastpath_dir",
+		ObjectKey:      "users/1/fastpath.enc",
+		StorageBackend: localBackend.Name(),
+		VirtualPath:    "/",
+		MimeType:       "text/plain",
+		Size:           4,
+	}
+	if err := svc.replaceActiveFilesAndCreate(ctx, fileRepo, 1, nil, badOverFolder); !errors.Is(err, ErrPathConflict) {
+		t.Fatalf("replaceActiveFilesAndCreate(len=0 over folder) = %v, want ErrPathConflict", err)
+	}
+
+	if _, err := svc.StoreFromReader(ctx, 1, "fast_anc", "/", "", 4, "text/plain", bytes.NewReader([]byte("base"))); err != nil {
+		t.Fatalf("StoreFromReader(fast_anc): %v", err)
+	}
+	badUnderAnc := &models.File{
+		ID:             uuid.New(),
+		UserID:         1,
+		Filename:       "child.txt",
+		OriginalName:   "child.txt",
+		ObjectKey:      "users/1/child.enc",
+		StorageBackend: localBackend.Name(),
+		VirtualPath:    "/fast_anc/",
+		MimeType:       "text/plain",
+		Size:           4,
+	}
+	if err := svc.replaceActiveFilesAndCreate(ctx, fileRepo, 1, nil, badUnderAnc); !errors.Is(err, ErrPathConflict) {
+		t.Fatalf("replaceActiveFilesAndCreate(len=0 under file ancestor) = %v, want ErrPathConflict", err)
+	}
 }
 
 func TestTrashFolderRecursiveRestoreConflictRollbackAndPermanentDelete(t *testing.T) {

@@ -366,3 +366,79 @@ func TestSQLiteWAL_ConcurrentReadsAndWrites(t *testing.T) {
 	}
 }
 
+func TestEnsureDatabaseIndexes_UniqueLowerUsernameAndLegacyUpgrade(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "unique-lower-username.db")
+	db, err := InitDatabase(&Config{
+		Server: ServerConfig{Env: "test"},
+		Database: DatabaseConfig{
+			Driver:     "sqlite",
+			SQLitePath: dbPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("InitDatabase: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db.DB(): %v", err)
+	}
+	defer sqlDB.Close()
+
+	// 1. Fresh DB must create idx_users_lower_username as UNIQUE and reject raw case-duplicate inserts.
+	var indexSQL string
+	if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_users_lower_username'`).Scan(&indexSQL).Error; err != nil {
+		t.Fatalf("inspect sqlite_master: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(indexSQL), "UNIQUE") {
+		t.Fatalf("expected UNIQUE idx_users_lower_username, got %q", indexSQL)
+	}
+
+	first := &models.User{Username: "AliceCorp", Email: "alice1@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(first).Error; err != nil {
+		t.Fatalf("create first user: %v", err)
+	}
+	collide := &models.User{Username: "alicecorp", Email: "alice2@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(collide).Error; err == nil {
+		t.Fatalf("expected DB UNIQUE idx_users_lower_username to reject case-colliding username")
+	}
+
+	// 2. Simulate legacy non-unique index with two case-colliding users -> RunMigrations must
+	//    disambiguate newer collision and upgrade index back to UNIQUE.
+	if err := db.Exec(`DROP INDEX IF EXISTS idx_users_lower_username`).Error; err != nil {
+		t.Fatalf("drop unique username index: %v", err)
+	}
+	if err := db.Exec(`CREATE INDEX idx_users_lower_username ON users (LOWER(username))`).Error; err != nil {
+		t.Fatalf("create legacy non-unique username index: %v", err)
+	}
+	dup := &models.User{Username: "alicecorp", Email: "alice2@example.com", Password: "h", Role: models.RoleUser, IsActive: true}
+	if err := db.Create(dup).Error; err != nil {
+		t.Fatalf("seed legacy duplicate user: %v", err)
+	}
+
+	if err := RunMigrations(db); err != nil {
+		t.Fatalf("RunMigrations(legacy lower username upgrade): %v", err)
+	}
+
+	var gotFirst, gotDup models.User
+	if err := db.First(&gotFirst, first.ID).Error; err != nil {
+		t.Fatalf("load first: %v", err)
+	}
+	if err := db.First(&gotDup, dup.ID).Error; err != nil {
+		t.Fatalf("load dup: %v", err)
+	}
+	if gotFirst.Username != "AliceCorp" {
+		t.Fatalf("expected lowest-ID user to keep %q, got %q", "AliceCorp", gotFirst.Username)
+	}
+	if strings.EqualFold(gotDup.Username, gotFirst.Username) {
+		t.Fatalf("expected duplicate user renamed away from %q, still %q", gotFirst.Username, gotDup.Username)
+	}
+
+	var upgradedSQL string
+	if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_users_lower_username'`).Scan(&upgradedSQL).Error; err != nil {
+		t.Fatalf("inspect upgraded sqlite_master: %v", err)
+	}
+	if !strings.Contains(strings.ToUpper(upgradedSQL), "UNIQUE") {
+		t.Fatalf("expected upgraded UNIQUE idx_users_lower_username, got %q", upgradedSQL)
+	}
+}
+

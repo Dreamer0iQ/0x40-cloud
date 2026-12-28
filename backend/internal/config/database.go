@@ -263,6 +263,16 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 		}
 	}
 
+	usernameUnique, err := upgradeLegacyNonUniqueLowerUsernameIndex(db, dialect)
+	if err != nil {
+		return err
+	}
+	if !usernameUnique {
+		if err := deduplicateLegacyLowerUsernames(db); err != nil {
+			return fmt.Errorf("deduplicate legacy case-colliding usernames: %w", err)
+		}
+	}
+
 	var stmts []string
 	switch dialect {
 	case "postgres":
@@ -273,7 +283,7 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
-			`CREATE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
 		}
 	case "sqlite":
 		stmts = []string{
@@ -282,7 +292,7 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 			`CREATE INDEX IF NOT EXISTS idx_files_thumbnail_key_nonempty ON files (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_file_versions_thumbnail_key_nonempty ON file_versions (thumbnail_key) WHERE thumbnail_key != ''`,
 			`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
-			`CREATE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_lower_username ON users (LOWER(username))`,
 		}
 	}
 
@@ -307,12 +317,7 @@ func ensureDatabaseIndexes(db *gorm.DB) error {
 	return nil
 }
 
-// upgradeLegacyNonUniqueActivePathIndex drops an existing non-unique
-// idx_files_user_vpath_name_active index from pre-v2.9.0 deployments so
-// CREATE UNIQUE INDEX IF NOT EXISTS can replace it without touching already-unique indexes.
-// It returns true when idx_files_user_vpath_name_active already exists and is UNIQUE, allowing
-// callers to skip the full-table legacy deduplication scan on subsequent boots.
-func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) (bool, error) {
+func upgradeLegacyNonUniqueIndex(db *gorm.DB, dialect, indexName string) (bool, error) {
 	switch dialect {
 	case "postgres":
 		var row struct {
@@ -324,36 +329,163 @@ func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) (bool, e
 			FROM pg_index ix
 			JOIN pg_class i ON i.oid = ix.indexrelid
 			JOIN pg_namespace n ON n.oid = i.relnamespace
-			WHERE n.nspname = current_schema() AND i.relname = 'idx_files_user_vpath_name_active'
+			WHERE n.nspname = current_schema() AND i.relname = ?
 			LIMIT 1
-		`).Scan(&row).Error; err != nil {
-			return false, fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+		`, indexName).Scan(&row).Error; err != nil {
+			return false, fmt.Errorf("inspect %s: %w", indexName, err)
 		}
 		if row.Found {
 			if row.IsUnique {
 				return true, nil
 			}
-			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
-				return false, fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+			if err := db.Exec(`DROP INDEX IF EXISTS ` + indexName).Error; err != nil {
+				return false, fmt.Errorf("drop legacy non-unique %s: %w", indexName, err)
 			}
 		}
 	case "sqlite":
 		var row struct {
 			SQL string `gorm:"column:sql"`
 		}
-		if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_user_vpath_name_active' LIMIT 1`).Scan(&row).Error; err != nil {
-			return false, fmt.Errorf("inspect idx_files_user_vpath_name_active: %w", err)
+		if err := db.Raw(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1`, indexName).Scan(&row).Error; err != nil {
+			return false, fmt.Errorf("inspect %s: %w", indexName, err)
 		}
 		if row.SQL != "" {
 			if strings.Contains(strings.ToUpper(row.SQL), "UNIQUE") {
 				return true, nil
 			}
-			if err := db.Exec(`DROP INDEX IF EXISTS idx_files_user_vpath_name_active`).Error; err != nil {
-				return false, fmt.Errorf("drop legacy non-unique idx_files_user_vpath_name_active: %w", err)
+			if err := db.Exec(`DROP INDEX IF EXISTS ` + indexName).Error; err != nil {
+				return false, fmt.Errorf("drop legacy non-unique %s: %w", indexName, err)
 			}
 		}
 	}
 	return false, nil
+}
+
+// upgradeLegacyNonUniqueActivePathIndex drops an existing non-unique
+// idx_files_user_vpath_name_active index from pre-v2.9.0 deployments so
+// CREATE UNIQUE INDEX IF NOT EXISTS can replace it without touching already-unique indexes.
+func upgradeLegacyNonUniqueActivePathIndex(db *gorm.DB, dialect string) (bool, error) {
+	return upgradeLegacyNonUniqueIndex(db, dialect, "idx_files_user_vpath_name_active")
+}
+
+// upgradeLegacyNonUniqueLowerUsernameIndex drops an existing non-unique
+// idx_users_lower_username index so CREATE UNIQUE INDEX IF NOT EXISTS can enforce
+// case-insensitive username uniqueness atomically at the DB layer.
+func upgradeLegacyNonUniqueLowerUsernameIndex(db *gorm.DB, dialect string) (bool, error) {
+	return upgradeLegacyNonUniqueIndex(db, dialect, "idx_users_lower_username")
+}
+
+// deduplicateLegacyLowerUsernames disambiguates any pre-existing case-colliding
+// usernames BEFORE creating UNIQUE idx_users_lower_username. The lowest-ID row keeps
+// its username and newer collisions are renamed to "<stem>_dup<id>".
+func deduplicateLegacyLowerUsernames(db *gorm.DB) error {
+	if db == nil || !db.Migrator().HasTable("users") {
+		return nil
+	}
+
+	type dupLower struct {
+		LowerUsername string `gorm:"column:lower_username"`
+	}
+	findDupGroups := func(q *gorm.DB) ([]dupLower, error) {
+		var groups []dupLower
+		err := q.Raw(`
+			SELECT LOWER(username) AS lower_username
+			FROM users
+			GROUP BY LOWER(username)
+			HAVING COUNT(*) > 1
+			ORDER BY LOWER(username) ASC
+		`).Scan(&groups).Error
+		return groups, err
+	}
+
+	initialGroups, err := findDupGroups(db)
+	if err != nil {
+		return fmt.Errorf("scan legacy duplicate usernames: %w", err)
+	}
+	if len(initialGroups) == 0 {
+		return nil
+	}
+
+	var renamedCount int
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		groups, err := findDupGroups(tx)
+		if err != nil {
+			return fmt.Errorf("reload legacy duplicate usernames: %w", err)
+		}
+		if len(groups) == 0 {
+			return nil
+		}
+
+		var existingLower []string
+		if err := tx.Raw(`SELECT LOWER(username) FROM users`).Scan(&existingLower).Error; err != nil {
+			return fmt.Errorf("load existing lowercase usernames: %w", err)
+		}
+		taken := make(map[string]struct{}, len(existingLower)+len(groups)*2)
+		for _, u := range existingLower {
+			taken[u] = struct{}{}
+		}
+
+		type dupUser struct {
+			ID       uint   `gorm:"column:id"`
+			Username string `gorm:"column:username"`
+		}
+		for _, grp := range groups {
+			var rows []dupUser
+			if err := tx.Raw(
+				`SELECT id, username FROM users WHERE LOWER(username) = ? ORDER BY id ASC`,
+				grp.LowerUsername,
+			).Scan(&rows).Error; err != nil {
+				return fmt.Errorf("load duplicate usernames for %q: %w", grp.LowerUsername, err)
+			}
+			for i := 1; i < len(rows); i++ {
+				row := rows[i]
+				candidate := formatLegacyDuplicateUsername(row.Username, row.ID, taken)
+				if err := tx.Exec(`UPDATE users SET username = ? WHERE id = ?`, candidate, row.ID).Error; err != nil {
+					return fmt.Errorf("disambiguate legacy duplicate username id=%d: %w", row.ID, err)
+				}
+				log.Printf("Warning: renamed legacy case-colliding user id=%d username=%q -> %q", row.ID, row.Username, candidate)
+				taken[strings.ToLower(candidate)] = struct{}{}
+				renamedCount++
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	if renamedCount > 0 {
+		log.Printf("✓ Disambiguated %d legacy case-colliding username(s) before creating unique LOWER(username) index", renamedCount)
+	}
+	return nil
+}
+
+func formatLegacyDuplicateUsername(original string, userID uint, taken map[string]struct{}) string {
+	const maxUsernameBytes = 64
+	baseSuffix := fmt.Sprintf("_dup%d", userID)
+	for seq := 0; seq < 10000; seq++ {
+		suffix := baseSuffix
+		if seq > 0 {
+			suffix = fmt.Sprintf("%s_%d", baseSuffix, seq)
+		}
+		maxStem := maxUsernameBytes - len(suffix)
+		if maxStem <= 0 {
+			cand := truncateUTF8Bytes(strings.TrimPrefix(suffix, "_"), maxUsernameBytes)
+			if _, exists := taken[strings.ToLower(cand)]; !exists && cand != "" {
+				return cand
+			}
+			continue
+		}
+		stem := strings.TrimSpace(truncateUTF8Bytes(original, maxStem))
+		stem = strings.TrimRight(stem, ".")
+		cand := stem + suffix
+		if stem == "" {
+			cand = fmt.Sprintf("user%s", suffix)
+		}
+		if _, exists := taken[strings.ToLower(cand)]; !exists {
+			return cand
+		}
+	}
+	return fmt.Sprintf("u_%d", userID)
 }
 
 // deduplicateLegacyActivePaths disambiguates any pre-v2.9.0 duplicate active

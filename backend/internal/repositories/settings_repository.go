@@ -50,7 +50,7 @@ func (r *SettingsRepository) Set(key, value string) error {
 	setting := models.SystemSetting{
 		Key:       key,
 		Value:     value,
-		UpdatedAt: time.Now(),
+		UpdatedAt: time.Now().UTC(),
 	}
 	return r.db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "key"}},

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Dreamer0iQ/0x40-cloud/backend/internal/config"
 	appcrypto "github.com/Dreamer0iQ/0x40-cloud/backend/internal/crypto"
@@ -1431,6 +1432,30 @@ func (s *AuthService) VerifyStepUpSessionContext(
 	sessionID uuid.UUID,
 	currentPassword, totpCode string,
 ) error {
+	return s.verifyStepUpSessionContext(ctx, userID, sessionID, currentPassword, totpCode, false)
+}
+
+// VerifyFactorEnrollmentStepUpSessionContext is identical to VerifyStepUpSessionContext
+// except it also honors a bounded admin-granted StepUpUnlockUntil window strictly for
+// setting an initial local password or registering a first passkey on a stale
+// passwordless ForwardAuth/SSO account. It must NEVER be used for admin, crypto, PAT,
+// or factor-removal operations.
+func (s *AuthService) VerifyFactorEnrollmentStepUpSessionContext(
+	ctx context.Context,
+	userID uint,
+	sessionID uuid.UUID,
+	currentPassword, totpCode string,
+) error {
+	return s.verifyStepUpSessionContext(ctx, userID, sessionID, currentPassword, totpCode, true)
+}
+
+func (s *AuthService) verifyStepUpSessionContext(
+	ctx context.Context,
+	userID uint,
+	sessionID uuid.UUID,
+	currentPassword, totpCode string,
+	allowAdminUnlock bool,
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1500,7 +1525,7 @@ func (s *AuthService) VerifyStepUpSessionContext(
 			!session.StepUpReverifiedAt.IsZero() &&
 			now.Sub(*session.StepUpReverifiedAt) <= stepUpFreshSessionWindow &&
 			!session.StepUpReverifiedAt.After(now.Add(stepUpClockSkewTolerance))
-		hasAdminStepUpUnlock := user.StepUpUnlockUntil != nil && nowUTC.Before(*user.StepUpUnlockUntil)
+		hasAdminStepUpUnlock := allowAdminUnlock && user.StepUpUnlockUntil != nil && nowUTC.Before(*user.StepUpUnlockUntil)
 		if !hasFreshInitialSession && !hasPasskeyStepUp && !hasAdminStepUpUnlock {
 			return ErrStepUpReauthRequired
 		}
@@ -1595,7 +1620,7 @@ func (s *AuthService) ChangePasswordWithOptions(
 		totpCode = strings.TrimSpace(req.TOTPCode)
 	}
 
-	if err := s.VerifyStepUpSessionContext(ctx, userID, currentSessionID, req.CurrentPassword, totpCode); err != nil {
+	if err := s.VerifyFactorEnrollmentStepUpSessionContext(ctx, userID, currentSessionID, req.CurrentPassword, totpCode); err != nil {
 		return err
 	}
 
@@ -2305,8 +2330,22 @@ func hashBackupCode(pepper []byte, code string) string {
 }
 
 func truncateString(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
 	if len(s) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if size <= 0 || n+size > maxLen {
+			break
+		}
+		n += size
+	}
+	return s[:n]
 }

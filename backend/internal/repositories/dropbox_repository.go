@@ -97,7 +97,7 @@ func (r *DropBoxRepository) DeleteAllByUserID(userID uint) (int64, error) {
 // TryReserveUpload atomically reserves an upload slot and byte quota in a single SQL UPDATE,
 // enforcing is_active, expires_at, max_files, and max_total_size without TOCTOU races.
 func (r *DropBoxRepository) TryReserveUpload(token string, fileSize int64) (bool, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	res := r.db.Model(&models.DropBox{}).
 		Where(
 			`token = ? AND is_active = true AND (expires_at IS NULL OR expires_at > ?) AND (max_files IS NULL OR upload_count < max_files) AND (max_total_size <= 0 OR total_uploaded_bytes + ? <= max_total_size)`,

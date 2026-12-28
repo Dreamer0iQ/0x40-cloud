@@ -792,7 +792,7 @@ func (s *FileService) ReplaceOrUploadStream(
 		}
 		for _, entry := range matches {
 			if entry.MimeType == "inode/directory" {
-				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrPathConflict, cleanName)
 			}
 			existingFiles = append(existingFiles, entry)
 		}
@@ -802,7 +802,7 @@ func (s *FileService) ReplaceOrUploadStream(
 				return nil, fmt.Errorf("failed to check existing folder at %q: %w", cleanPath, subErr)
 			}
 			if hasSubtree {
-				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrPathConflict, cleanName)
 			}
 		}
 	} else {
@@ -815,7 +815,7 @@ func (s *FileService) ReplaceOrUploadStream(
 				continue
 			}
 			if entry.MimeType == "inode/directory" {
-				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrInvalidInput, cleanName)
+				return nil, fmt.Errorf("%w: cannot overwrite directory %q with a file", ErrPathConflict, cleanName)
 			}
 			existingFiles = append(existingFiles, entry)
 		}
@@ -973,6 +973,9 @@ func (s *FileService) ReplaceOrUploadStream(
 		}
 		s.headerCache.Delete(objectKey)
 		_ = s.storageBackend.Delete(context.Background(), objectKey)
+		if errors.Is(err, ErrPathConflict) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to save file metadata: %w", err)
 	}
 
@@ -1021,10 +1024,11 @@ func (s *FileService) createWithCollisionSafeName(ctx context.Context, repo file
 	return lastErr
 }
 
-// replaceActiveFilesAndCreate atomically deletes existingFiles (along with their
-// versions/shares/stars) and inserts fileModel inside a single DB transaction when
-// backed by GORM so the partial UNIQUE index idx_files_user_vpath_name_active is
-// satisfied without a conflict window, removing physical keys only after commit.
+// replaceActiveFilesAndCreate atomically validates regular-file path mutual exclusion
+// under AcquireUserNamespaceLockTx, removes any replaced existingFiles (along with their
+// versions/shares/stars), and inserts fileModel inside a single DB transaction so
+// concurrent WebDAV/upload creates can never bypass file-vs-folder mutual exclusion
+// or race against idx_files_user_vpath_name_active.
 func (s *FileService) replaceActiveFilesAndCreate(
 	ctx context.Context,
 	repo fileRepositoryStore,
@@ -1032,9 +1036,6 @@ func (s *FileService) replaceActiveFilesAndCreate(
 	existingFiles []models.File,
 	fileModel *models.File,
 ) error {
-	if len(existingFiles) == 0 {
-		return repo.Create(fileModel)
-	}
 	if prov, ok := s.fileRepo.(gormDBProvider); ok && prov != nil && prov.DB() != nil {
 		db := prov.DB()
 		if ctx != nil {
@@ -1053,11 +1054,13 @@ func (s *FileService) replaceActiveFilesAndCreate(
 			if err := s.validateRegularFilePath(ctx, txRepo, userID, fileModel.VirtualPath, fileModel.OriginalName); err != nil {
 				return err
 			}
-			_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, ids)
-			if delErr != nil {
-				return delErr
+			if len(ids) > 0 {
+				_, keys, delErr := txRepo.DeletePermanentlyWithVersions(ctx, userID, ids)
+				if delErr != nil {
+					return delErr
+				}
+				replacedKeys = keys
 			}
-			replacedKeys = keys
 			return txRepo.Create(fileModel)
 		})
 		if err != nil {
@@ -1069,10 +1072,15 @@ func (s *FileService) replaceActiveFilesAndCreate(
 		return nil
 	}
 
+	if err := s.validateRegularFilePath(ctx, repo, userID, fileModel.VirtualPath, fileModel.OriginalName); err != nil {
+		return err
+	}
 	if err := repo.Create(fileModel); err != nil {
 		return err
 	}
-	s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
+	if len(existingFiles) > 0 {
+		s.permanentlyDeleteReplacedFiles(context.Background(), existingFiles)
+	}
 	return nil
 }
 

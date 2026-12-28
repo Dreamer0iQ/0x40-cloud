@@ -2027,7 +2027,7 @@ func (r *FileRepository) GetAllUsersStorageUsage() ([]UserStorageUsageRow, error
 func (r *FileRepository) FindTrashedOlderThan(cutoff time.Time) ([]models.File, error) {
 	var files []models.File
 	err := r.db.Unscoped().
-		Where("deleted_at IS NOT NULL AND deleted_at < ?", cutoff).
+		Where("deleted_at IS NOT NULL AND deleted_at < ?", cutoff.UTC()).
 		Order("deleted_at ASC, id ASC").
 		Find(&files).Error
 	return files, err
