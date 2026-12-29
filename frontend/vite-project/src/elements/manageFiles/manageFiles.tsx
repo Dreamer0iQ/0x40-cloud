@@ -671,7 +671,6 @@ const ManageFiles = forwardRef<ManageFilesHandle, ManageFilesProps>(({ onFileUpl
                 multiple
                 tabIndex={-1}
                 aria-hidden="true"
-                // @ts-expect-error webkitdirectory is supported by browsers
                 webkitdirectory="true"
                 style={{ display: 'none' }}
                 onChange={(e) => handleFileUpload(e.target.files, true)}
