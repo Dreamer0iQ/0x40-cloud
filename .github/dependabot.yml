@@ -54,6 +54,9 @@ updates:
       all-updates:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     labels:
       - "dependencies"
       - "frontend"
@@ -129,6 +132,11 @@ updates:
       all-updates:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "redis"
+        update-types: ["version-update:semver-major"]
     labels:
       - "dependencies"
       - "docker"
