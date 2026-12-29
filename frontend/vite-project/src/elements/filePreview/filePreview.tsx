@@ -162,6 +162,8 @@ export default function FilePreview({
     const isExitingRef = useRef(false);
     const fileSizeRef = useRef(file.size);
     fileSizeRef.current = file.size;
+    const fileSha256Ref = useRef(file.sha256);
+    fileSha256Ref.current = file.sha256;
 
     const previewableFiles = useMemo(
         () => (files || []).filter((f) => f.mime_type !== 'inode/directory' && !f.is_e2ee),
@@ -218,7 +220,7 @@ export default function FilePreview({
         setDraft('');
         setSaving(false);
         setDisplaySize(null);
-        setCurrentSha256(file.sha256 || '');
+        setCurrentSha256(fileSha256Ref.current || '');
 
         // Streamed media types need zero upfront fetch.
         // PDFs are fetched as raw bytes and rendered safely to <canvas> via PDF.js.
